@@ -2,9 +2,11 @@
 // Tailwind. Kept generic so every screen composes from the same vocabulary.
 
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type { ChangeEvent, KeyboardEvent, ReactNode } from "react";
 import { ChevronDown, ChevronUp, Eye, EyeOff, SlidersHorizontal } from "lucide-react";
 import { ddmmyyyyToIso, formatDdmmyyyy, isoToDdmmyyyy } from "../../../lib/util/date";
+import { ALL, choiceSummary, normalizeChoice, picker, setPicked, type Choice } from "../domain/choice";
 
 export function Button({
   children,
@@ -160,6 +162,184 @@ export function FiltersPanel({ children, onClear }: { children: ReactNode; onCle
         </div>
       )}
     </Card>
+  );
+}
+
+/** One choice in a `MultiSelect`. `children` are values ticked and unticked together with
+ *  this one (a category's subcategories), listed right below it, indented. `short` is a
+ *  shorter name for the trigger's summary, where space is tight on a phone. */
+export interface MultiOption {
+  value: string;
+  label: string;
+  short?: string;
+  children?: { value: string; label: string }[];
+}
+
+/** A filter that can pick several values: a select-style button whose text summarises the pick
+ *  ("All currencies", "INR, AED", "All except USD"), opening a sheet (a bottom sheet on a phone)
+ *  with All / None, an "Only" shortcut per row and, for long lists, a search box. "All except
+ *  one" is All, then untick that one. Changes apply as they are made; Done just closes. */
+export function MultiSelect({
+  title,
+  allLabel,
+  options,
+  value,
+  onChange,
+}: {
+  /** Sheet heading, e.g. "Currencies". */
+  title: string;
+  /** Summary when nothing is filtered out, e.g. "All currencies". */
+  allLabel: string;
+  options: MultiOption[];
+  /** The effective pick (undefined = everything). */
+  value: Choice | undefined;
+  onChange: (c: Choice) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const current = value ?? ALL;
+  const isPicked = picker(current);
+  // Names for the summary: the short name, with a subcategory shown under its parent so
+  // "All except Food, Groceries" can't be read as the whole Food group.
+  const names = new Map<string, string>();
+  const allValues: string[] = [];
+  for (const o of options) {
+    names.set(o.value, o.short ?? o.label);
+    allValues.push(o.value);
+    for (const c of o.children ?? []) {
+      names.set(c.value, `${o.short ?? o.label} › ${c.label}`);
+      allValues.push(c.value);
+    }
+  }
+  // A category picked or left out together with ALL its subcategories reads as just the
+  // category ("All except Food", not "All except 3").
+  const grouped = (vals: readonly string[]): string[] => {
+    const set = new Set(vals);
+    const used = new Set<string>();
+    const out: string[] = [];
+    for (const o of options) {
+      if (o.children?.length && set.has(o.value) && o.children.every((c) => set.has(c.value))) {
+        out.push(o.value);
+        used.add(o.value);
+        for (const c of o.children) used.add(c.value);
+      }
+    }
+    for (const v of vals) if (!used.has(v)) out.push(v);
+    return out;
+  };
+  const summary = choiceSummary(value && { ...value, values: grouped(value.values) }, allLabel, (v) => names.get(v) ?? v);
+  // Store what the pick SHOWS: every option ticked is "All", every one left out is "None".
+  const emit = (c: Choice): void => onChange(normalizeChoice(c, allValues));
+  const close = (): void => {
+    setOpen(false);
+    setQuery("");
+  };
+  const q = query.trim().toLowerCase();
+  // A search keeps a parent whose name OR any child's name matches, and in it only the matching
+  // children (all of them when the parent itself matched). Ticking the parent still ticks its
+  // WHOLE group, matching or not, as the checkbox's state says.
+  const shown = q
+    ? options.flatMap((o) => {
+        const self = o.label.toLowerCase().includes(q);
+        const kids = self ? o.children : o.children?.filter((c) => c.label.toLowerCase().includes(q));
+        return self || (kids && kids.length > 0) ? [{ option: o, kids: kids ?? [] }] : [];
+      })
+    : options.map((o) => ({ option: o, kids: o.children ?? [] }));
+  const rowCls = "flex min-h-11 items-center gap-3 rounded-lg px-2 hover:bg-slate-50";
+  const onlyBtn = (vals: string[], label: string) => (
+    <button
+      type="button"
+      onClick={() => emit({ except: false, values: vals })}
+      className="min-h-11 shrink-0 rounded px-3 text-xs font-medium text-blue-600 hover:bg-blue-50"
+      aria-label={`Only ${label}`}
+    >
+      Only
+    </button>
+  );
+  return (
+    <>
+      <button
+        type="button"
+        onClick={() => setOpen(true)}
+        aria-haspopup="dialog"
+        className={`${inputCls} flex items-center justify-between gap-2 bg-white text-left ${value ? "border-blue-300 text-blue-800" : "text-slate-700"}`}
+      >
+        <span className="truncate">{summary}</span>
+        <ChevronDown size={16} className="shrink-0 text-slate-400" aria-hidden="true" />
+      </button>
+      {/* Portalled to <body>: these triggers often sit inside a <label> (Field), and a sheet
+          rendered inside it inherits the label's activation, so a backdrop tap that closed it
+          was re-delivered to the trigger and opened it straight back up. */}
+      {open &&
+        createPortal(
+          <Modal title={title} onClose={close} autoFocus={false}>
+            <div className="mb-2 flex items-center gap-2">
+              <Button variant="ghost" onClick={() => emit(ALL)}>
+                All
+              </Button>
+              <Button variant="ghost" onClick={() => emit({ except: false, values: [] })}>
+                None
+              </Button>
+              <span className="ml-auto min-w-0 text-right text-xs text-slate-400">{summary}</span>
+            </div>
+            {allValues.length > 8 && (
+              <div className="mb-2">
+                <TextInput value={query} onChange={setQuery} placeholder="Search…" ariaLabel={`Search ${title}`} />
+              </div>
+            )}
+            <ul className="max-h-[50vh] overflow-y-auto">
+              {shown.map(({ option: o, kids }) => {
+                const group = [o.value, ...(o.children ?? []).map((c) => c.value)];
+                const pickedCount = group.filter(isPicked).length;
+                const all = pickedCount === group.length;
+                return (
+                  <li key={o.value}>
+                    <div className={rowCls}>
+                      <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 py-2">
+                        <input
+                          type="checkbox"
+                          className="h-4 w-4 shrink-0"
+                          checked={all}
+                          ref={(el) => {
+                            if (el) el.indeterminate = pickedCount > 0 && !all;
+                          }}
+                          onChange={() => emit(setPicked(current, group, !all))}
+                        />
+                        <span className="truncate text-sm text-slate-700">{o.label}</span>
+                      </label>
+                      {onlyBtn(group, o.label)}
+                    </div>
+                    {kids.length > 0 && (
+                      <ul>
+                        {kids.map((c) => (
+                          <li key={c.value} className={`${rowCls} pl-8`}>
+                            <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 py-2">
+                              <input
+                                type="checkbox"
+                                className="h-4 w-4 shrink-0"
+                                checked={isPicked(c.value)}
+                                onChange={() => emit(setPicked(current, [c.value], !isPicked(c.value)))}
+                              />
+                              <span className="truncate text-sm text-slate-600">{c.label}</span>
+                            </label>
+                            {onlyBtn([c.value], c.label)}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </li>
+                );
+              })}
+              {shown.length === 0 && <li className="px-2 py-3 text-sm text-slate-400">No matches.</li>}
+            </ul>
+            <p className="mt-2 text-xs text-slate-400">Tip: tap All, then untick what you want to leave out.</p>
+            <div className="mt-3 flex justify-end">
+              <Button onClick={close}>Done</Button>
+            </div>
+          </Modal>,
+          document.body,
+        )}
+    </>
   );
 }
 
@@ -380,22 +560,28 @@ export function Modal({
   children,
   onClose,
   wide = false,
+  autoFocus = true,
 }: {
   title: string;
   children: ReactNode;
   onClose: () => void;
   /** Roomier dialog for multi-field forms (holdings, transactions). */
   wide?: boolean;
+  /** Focus the first field on open. Off for pickers, where it would pop a phone's keyboard
+   *  over the list the user came to tap. */
+  autoFocus?: boolean;
 }) {
   const contentRef = useRef<HTMLDivElement>(null);
 
   // Autofocus the first field when the dialog opens, so you can start typing
   // immediately (standard form UX).
   useEffect(() => {
+    if (!autoFocus) return;
     const first = contentRef.current?.querySelector<HTMLElement>(
       "input:not([type=checkbox]):not([type=radio]):not([type=button]):not([disabled]), select:not([disabled]), textarea:not([disabled])",
     );
     first?.focus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once, on open
   }, []);
 
   // Enter from a text input triggers the PRIMARY action (Add/Save) — but NOT

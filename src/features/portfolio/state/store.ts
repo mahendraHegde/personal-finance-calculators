@@ -328,9 +328,11 @@ export class PortfolioStore {
       const referenced =
         this.state.accounts.some((a) => a.personId === id) ||
         this.state.holdings.some((h) => h.personId === id) ||
-        this.state.transactions.some((t) => t.personId === id);
+        this.state.transactions.some((t) => t.personId === id || (t.sharedWith?.includes(id) ?? false));
       if (referenced) {
-        throw new Error("This person owns accounts, holdings, or transactions — reassign or remove them first.");
+        throw new Error(
+          "This person owns accounts, holdings, or transactions, or shares in a split one. Reassign or remove them first.",
+        );
       }
       return {
         ops: [{ collection: Collections.people, op: "delete", id }],
@@ -1200,6 +1202,7 @@ export class PortfolioStore {
         referencedAccountIds.add(t.accountId);
         if (t.transferToAccountId) referencedAccountIds.add(t.transferToAccountId);
         referencedPersonIds.add(t.personId);
+        for (const id of t.sharedWith ?? []) referencedPersonIds.add(id); // a split member is referenced too
         if (t.categoryId) referencedCategoryIds.add(t.categoryId);
       }
       for (const h of this.state.holdings) {

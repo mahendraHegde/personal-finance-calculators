@@ -132,6 +132,9 @@ const FIELD_LABEL: Record<string, string> = {
   name: "name",
   transferToAccountId: "transfer destination",
   transferToAmount: "received amount",
+  sharedWith: "split between",
+  originalAmount: "amount paid",
+  originalCurrency: "currency paid",
   // Noun phrases only. A verb phrase turns "differs in the amount and counts in reports but
   // not balances" into a sentence that asserts something about the record, and then reads as
   // its own negation next to a "no".
@@ -233,6 +236,8 @@ export function showValue(
 ): string {
   if (typeof value === "boolean") return value ? "yes" : "no";
   if (value === undefined || value === null || value === "") {
+    // Absent means "not split" (one owner, or shared by everyone), never "split between nobody".
+    if (field === "sharedWith") return "not split";
     return BOOLEAN_FIELDS.has(field) ? "no" : "— none —";
   }
   if (typeof value === "number") {
@@ -240,6 +245,11 @@ export function showValue(
       // EXACT, not display-rounded: this number is being chosen, not read. And in the record's
       // OWN currency, resolved through the parent holding when the record carries none.
       return money_(value, rec, ctx);
+    }
+    if (field === "originalAmount") {
+      // In the PAID currency, which is not the record's (that is the account's).
+      const paid = str((rec as unknown as Record<string, unknown>).originalCurrency);
+      return paid ? formatMoneyExact(value, paid) : String(value);
     }
     if (field === "transferToAmount") {
       // This one is in the DESTINATION account's currency, not the record's — formatting it
@@ -267,6 +277,10 @@ export function showValue(
     const target = REF_COLLECTION[field];
     if (target) return ctx.name(target, value) ?? "(no longer exists)";
     return value;
+  }
+  if (Array.isArray(value) && field === "sharedWith") {
+    // People ids → names, as everywhere else on this screen.
+    return value.map((id) => ctx.name("people", String(id)) ?? "(no longer exists)").join(", ");
   }
   if (typeof value === "object") {
     // Nested settings (auto-pay, interest, deposit terms) — readable pairs, not JSON, with any

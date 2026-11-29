@@ -20,6 +20,7 @@ import {
 import { accountBalances, accountBalancesByPerson, netWorth, sumAccountBalances, totalReturn } from "../src/features/portfolio/domain/networth";
 import {
   categoryTotals,
+  compileTxnFilter,
   filterTransactions,
   flowSummary,
   LEDGER_CUSTOM,
@@ -36,7 +37,19 @@ import {
   isAutopayTransaction,
   planAutopayReconcile,
 } from "../src/features/portfolio/domain/autopay";
-import { accountOptions, categoryOptions, composeAccountExtras, fdMaturityStatus, personOptions } from "../src/features/portfolio/ui/helpers";
+import {
+  accountOptions,
+  categoryOptions,
+  composeAccountExtras,
+  fdMaturityStatus,
+  personOptions,
+  accountFilterChoices,
+  canHoldHoldings,
+  peopleChoices,
+  referenceSummary,
+  txnOwnerLabel,
+} from "../src/features/portfolio/ui/helpers";
+import { formatRate, fxEntry, postedAmounts, type FxEntryInput } from "../src/features/portfolio/domain/fx-entry";
 import type { PortfolioState } from "../src/features/portfolio/state/store";
 import { accruedInterest, compoundValue } from "../src/lib/money/interest";
 import { xirr, type Cashflow } from "../src/lib/money/xirr";
@@ -44,6 +57,26 @@ import { addMonthsIso, addTenureIso, daysInMonth, ddmmyyyyToIso, formatDdmmyyyy,
 import type { Account, Category, Holding, HoldingEvent, Transaction } from "../src/features/portfolio/model/types";
 import type { FxTable } from "../src/lib/money/currency";
 import { done, eq, near, ok, section } from "./_harness";
+import {
+  ALL,
+  choiceSummary,
+  effectiveChoice,
+  NO_CATEGORY,
+  normalizeChoice,
+  paidCurrency,
+  picker,
+  setPicked,
+  sharedMembers,
+  toggleChoice,
+  type Choice,
+} from "../src/features/portfolio/domain/choice";
+import {
+  compileHoldingFilter,
+  effectiveHoldingFilter,
+  holdingSecondaryCount,
+  NO_ACCOUNT,
+  type HoldingFilter,
+} from "../src/features/portfolio/domain/holding-filter";
 
 const ev = (e: Partial<HoldingEvent> & Pick<HoldingEvent, "type" | "date">): HoldingEvent => ({
   id: Math.random().toString(36).slice(2),
@@ -1433,21 +1466,61 @@ section("[transactions] filterTransactions month predicate composes with date bo
   eq(ids({}), "a,b,c,d", "no filter → all");
 }
 
-section("[transactions] filterTransactions categoryIds matches any id in the set (parent + its children)");
+section("[choice] only / all-except picks, and what they mean against the values that exist");
 {
-  const t = (id: string, categoryId?: string): Transaction => ({
-    id, date: "2026-01-01", type: "expense", accountId: "A", personId: "p1", amount: 1, currency: "USD", categoryId, updatedAt: "",
-  });
-  const txns = [t("a", "food"), t("b", "dining"), t("c", "salary"), t("d", undefined)];
-  const ids = (f: TxnFilter): string => filterTransactions(txns, f).map((x) => x.id).sort().join(",");
-  eq(ids({ categoryIds: ["food", "dining"] }), "a,b", "parent + its subcategory ids both match");
-  eq(ids({ categoryIds: ["dining"] }), "b", "a single subcategory matches exactly");
-  eq(ids({ categoryIds: ["salary"] }), "c", "an unrelated category matches only itself");
-  eq(ids({ categoryIds: ["nope"] }), "", "no member matches → empty");
-  eq(filterTransactions(txns, { categoryIds: ["food"] }).some((x) => x.id === "d"), false, "uncategorized txn excluded by a category filter");
+  const only = (...values: string[]): Choice => ({ except: false, values });
+  const except = (...values: string[]): Choice => ({ except: true, values });
+  const show = (c: Choice | undefined): string => (c ? `${c.except ? "except" : "only"}:${[...c.values].sort().join(",")}` : "all");
+  const present = ["INR", "AED", "USD"];
+
+  ok(picker(only("INR"))("INR") && !picker(only("INR"))("AED"), "only: just the listed values");
+  ok(!picker(except("USD"))("USD") && picker(except("USD"))("THB"), "all-except: everything else, including values not seen before");
+  eq(show(effectiveChoice(undefined, present)), "all", "no pick = no filter");
+  eq(show(effectiveChoice(ALL, present)), "all", "ALL = no filter");
+  eq(show(effectiveChoice(except("USD"), present)), "except:USD", "all except one stays a filter");
+  eq(show(effectiveChoice(except("GBP"), present)), "all", "excluding only a value that isn't there excludes nothing");
+  eq(show(effectiveChoice(only("INR", "GBP"), present)), "only:INR", "stale values are dropped from an only-pick");
+  eq(show(effectiveChoice(only("GBP"), present)), "all", "an only-pick whose every value went stale collapses to no filter");
+  eq(show(effectiveChoice(only("INR", "AED", "USD"), present)), "all", "picking every present value is no filter");
+  eq(show(effectiveChoice(only(), present)), "only:", "an explicit 'None' is kept (empty view, and the summary says None)");
+  eq(show(effectiveChoice(only("INR", "INR", "AED"), present)), "only:AED,INR", "duplicates don't make a pick look like 'everything'");
+  eq(show(normalizeChoice(only("INR", "AED", "USD"), present)), "except:", "ticking every listed value IS all (so later values are included)");
+  eq(show(normalizeChoice(except("INR", "AED", "USD"), present)), "only:", "leaving every listed value out IS none");
+  eq(show(normalizeChoice(except("USD"), present)), "except:USD", "a partial pick is left alone");
+  eq(show(normalizeChoice(only("INR"), [])), "only:INR", "with nothing listed there is nothing to compare against");
+  eq(show(normalizeChoice(only("INR", "AED", "USD", "GBP"), present)), "except:", "every listed value plus a stale extra is still all");
+
+  eq(show(effectiveChoice(toggleChoice(except("USD"), "USD"), present)), "all", "un-excluding the last value returns to all");
+  eq(show(toggleChoice(only("INR"), "AED")), "only:AED,INR", "ticking adds to an only-pick");
+  eq(show(setPicked(except(), ["food", "dining"], false)), "except:dining,food", "unticking a parent leaves out its children too");
+  eq(show(setPicked(only("food", "dining", "rent"), ["food", "dining"], false)), "only:rent", "and from an only-pick it removes them");
+
+  const name = (v: string): string => ({ INR: "INR", AED: "AED", USD: "USD", THB: "THB" })[v] ?? v;
+  eq(choiceSummary(undefined, "All currencies", name), "All currencies", "summary: all");
+  eq(choiceSummary(except("USD"), "All currencies", name), "All except USD", "summary: all except one");
+  eq(choiceSummary(except("USD", "AED"), "All currencies", name), "All except USD, AED", "summary: all except two names them");
+  eq(choiceSummary(except("USD", "AED", "THB"), "All currencies", name), "All except 3", "summary: all except many");
+  eq(choiceSummary(only("INR", "AED"), "All currencies", name), "INR, AED", "summary: two picked");
+  eq(choiceSummary(only("INR", "AED", "USD"), "All currencies", name), "3 selected", "summary: many picked");
+  eq(choiceSummary(only(), "All currencies", name), "None", "summary: none");
 }
 
-section("[transactions] filterTransactions: owner and account holder are separate filters");
+section("[transactions] category picks: parent + children, and 'No category'");
+{
+  const t = (id: string, categoryId?: string, type: Transaction["type"] = "expense"): Transaction => ({
+    id, date: "2026-01-01", type, accountId: "A", personId: "p1", amount: 1, currency: "USD", categoryId, updatedAt: "",
+  });
+  const txns = [t("a", "food"), t("b", "dining"), t("c", "salary"), t("d", undefined), t("e", undefined, "transfer")];
+  const ids = (categories: Choice): string => filterTransactions(txns, { categories }).map((x) => x.id).sort().join(",");
+  eq(ids({ except: false, values: ["food", "dining"] }), "a,b", "parent + its subcategory both match");
+  eq(ids({ except: false, values: ["dining"] }), "b", "a single subcategory matches exactly");
+  eq(ids({ except: false, values: ["nope"] }), "", "no member matches → empty");
+  eq(ids({ except: true, values: ["salary"] }), "a,b,d,e", "all except Salary keeps uncategorised rows and transfers");
+  eq(ids({ except: true, values: ["salary", NO_CATEGORY] }), "a,b", "leaving out 'No category' drops them");
+  eq(ids({ except: false, values: [NO_CATEGORY] }), "d,e", "'No category' alone");
+}
+
+section("[transactions] owner and account holder are separate filters");
 {
   // Ravi's expense paid from an account in Asha's name: Ravi owns it, Asha holds the account.
   const accounts = [
@@ -1465,33 +1538,224 @@ section("[transactions] filterTransactions: owner and account holder are separat
     t("d", "ravi-bank", "ravi", { type: "transfer", transferToAccountId: "asha-bank" }),
     t("e", "gone", "asha"), // its account was deleted
   ];
+  const only = (...values: string[]): Choice => ({ except: false, values });
   const ids = (f: TxnFilter): string => filterTransactions(txns, f, accounts).map((x) => x.id).sort().join(",");
-  eq(ids({ personId: "ravi" }), "a,b,d", "owner filter reads the transaction's own person");
-  eq(ids({ accountHolderId: "asha" }), "a,d", "holder filter reads the account's person; a transfer INTO her account counts");
-  eq(ids({ accountHolderId: "ravi" }), "b,d", "a transfer OUT of his account counts for him too");
-  eq(ids({ accountHolderId: "shared" }), "c", "a shared account is its own holder");
-  eq(ids({ personId: "ravi", accountHolderId: "asha" }), "a,d", "the two compose: Ravi's money through Asha's account");
+  eq(ids({ owners: only("ravi") }), "a,b,d", "owner filter reads the transaction's own person");
+  eq(ids({ holders: only("asha") }), "a,d", "holder filter reads the account's person; a transfer INTO her account counts");
+  eq(ids({ holders: only("ravi") }), "b,d", "a transfer OUT of his account counts for him too");
+  eq(ids({ holders: only("shared") }), "c", "a shared account is its own holder");
+  eq(ids({ holders: only("asha", "shared") }), "a,c,d", "several holders: any of them");
+  eq(ids({ holders: { except: true, values: ["ravi"] } }), "a,c,d,e", "all holders except Ravi: the transfer passed through Asha's account, and e's account is gone so it is 'No account', not Ravi's");
+  eq(ids({ holders: { except: true, values: ["ravi", NO_ACCOUNT] } }), "a,c,d", "leaving out 'No account' too drops the orphan");
+  eq(ids({ owners: only("ravi"), holders: only("asha") }), "a,d", "the two compose: Ravi's money through Asha's account");
   eq(ids({}), "a,b,c,d,e", "no holder filter leaves an account-less transaction in");
+  eq(ids({ accounts: only("asha-bank") }), "a,d", "account filter: a transfer matches on either end");
   eq(
-    filterTransactions([t("x", "asha-bank", "ravi", { transferToAccountId: "ravi-bank" })], { accountHolderId: "ravi" }, accounts).length,
+    filterTransactions([t("x", "asha-bank", "ravi", { transferToAccountId: "ravi-bank" })], { holders: only("ravi") }, accounts).length,
     0,
     "a stray destination on a NON-transfer is not read",
   );
-  eq(filterTransactions(txns, { accountHolderId: "asha" }).length, 0, "without the accounts list a holder filter matches nothing");
+  eq(filterTransactions(txns, { holders: only("asha") }).length, 0, "without the accounts list a holder filter matches nothing");
+}
+
+section("[transactions] a split expense counts each picked member's equal share");
+{
+  const t = (id: string, personId: string, amount: number, over: Partial<Transaction> = {}): Transaction => ({
+    id, date: "2026-01-01", type: "expense", accountId: "A", personId, amount, currency: "USD", updatedAt: "", ...over,
+  });
+  // A 300 dinner split three ways, a 100 coffee Ravi alone, a 50 bill shared by everyone.
+  const txns = [
+    t("dinner", "shared", 300, { sharedWith: ["asha", "meera", "ravi"] }),
+    t("coffee", "ravi", 100),
+    t("bill", "shared", 50),
+  ];
+  const run = (owners: Choice) => {
+    const { matches, share } = compileTxnFilter({ owners });
+    const rows = txns.filter(matches);
+    const fx = { base: "USD", rates: { USD: 1 } };
+    return { ids: rows.map((r) => r.id).join(","), expense: flowSummary(rows, "USD", fx, share).expense };
+  };
+  let r = run({ except: false, values: ["ravi"] });
+  eq(r.ids, "dinner,coffee", "Ravi's view: his own row and the split he's in, not the everyone-shared bill");
+  near(r.expense, 100 + 300 / 3, 1e-12, "Ravi spent 100 + a third of 300");
+  r = run({ except: false, values: ["asha", "ravi"] });
+  near(r.expense, 100 + (300 * 2) / 3, 1e-12, "two of the three members picked: two thirds of the split");
+  r = run({ except: false, values: ["shared"] });
+  eq(r.ids, "bill", "'Shared (everyone)' is only the everyone-shared rows");
+  r = run({ except: false, values: ["asha", "meera", "ravi", "shared"] });
+  near(r.expense, 450, 1e-12, "everyone picked adds back to the true total (no double counting)");
+  eq(sharedMembers({ personId: "shared", sharedWith: ["ravi"] }), null, "a 'split' with one person is not a split");
+  eq(sharedMembers({ personId: "ravi", sharedWith: ["asha", "ravi"] }), null, "only a SHARED transaction can be split");
+  near(flowSummary(txns, "USD", { base: "USD", rates: { USD: 1 } }).expense, 450, 1e-12, "with no owner filter every row counts in full");
+}
+
+section("[networth] a split transaction's balance effect is divided equally among its members");
+{
+  const accounts: Account[] = [{ id: "A", name: "Joint", type: "bank", currency: "USD", personId: "shared" }];
+  const txns: Transaction[] = [
+    { id: "i", date: "2026-01-01", type: "income", accountId: "A", personId: "shared", amount: 900, currency: "USD", updatedAt: "" },
+    { id: "s", date: "2026-01-02", type: "expense", accountId: "A", personId: "shared", sharedWith: ["asha", "ravi", "meera"], amount: 300, currency: "USD", updatedAt: "" },
+  ];
+  const m = accountBalancesByPerson(accounts, txns).get("A")!;
+  near(m.get("shared") ?? 0, 900, 1e-12, "the everyone-shared income stays in the Shared bucket");
+  near(m.get("asha") ?? 0, -100, 1e-12, "each member carries -300/3");
+  near(m.get("meera") ?? 0, -100, 1e-12, "…Meera too");
+  near(m.get("ravi") ?? 0, -100, 1e-12, "…and Ravi");
+  near(sumAccountBalances(new Map([["A", m]])).get("A") ?? 0, 600, 1e-12, "the parts still sum to the account balance (900 − 300)");
+}
+
+section("[transactions] paid in another currency: balances use the charge, the filter the paid currency");
+{
+  const accounts: Account[] = [{ id: "card", name: "Card", type: "creditcard", currency: "USD", personId: "ravi" }];
+  // AED 150 at a merchant, charged US$41 on the card.
+  const dinner: Transaction = {
+    id: "x", date: "2026-03-01", type: "expense", accountId: "card", personId: "ravi",
+    amount: 41, currency: "USD", originalAmount: 150, originalCurrency: "AED", updatedAt: "",
+  };
+  near(accountBalancesByPerson(accounts, [dinner]).get("card")!.get("ravi") ?? 0, -41, 1e-12, "the card moves by the US$ charge, never by 150");
+  eq(paidCurrency(dinner), "AED", "paid currency is the merchant's");
+  const only = (...values: string[]): Choice => ({ except: false, values });
+  eq(filterTransactions([dinner], { currencies: only("AED") }).length, 1, "the currency filter matches the paid currency");
+  eq(filterTransactions([dinner], { currencies: only("USD") }).length, 0, "…not the card's");
+  near(flowSummary([dinner], "USD", { base: "USD", rates: { USD: 1, AED: 3.6725 } }).expense, 41, 1e-12, "totals count what was charged");
+}
+
+section("[helpers] split owners are named, and a split member counts as referenced");
+{
+  const state = {
+    people: [{ id: "asha", name: "Asha" }, { id: "ravi", name: "Ravi" }, { id: "meera", name: "Meera" }],
+    accounts: [],
+    holdings: [],
+    categories: [],
+    transactions: [
+      { id: "t", date: "2026-01-01", type: "expense", accountId: "A", personId: "shared", sharedWith: ["ravi", "meera"], amount: 1, currency: "USD", updatedAt: "" },
+    ],
+  } as unknown as PortfolioState;
+  eq(txnOwnerLabel(state, { personId: "shared", sharedWith: ["ravi", "asha"] }), "Asha & Ravi", "two members: sorted, joined with &");
+  eq(txnOwnerLabel(state, { personId: "shared", sharedWith: ["ravi", "meera", "asha"] }), "Asha, Meera & Ravi", "three members");
+  eq(txnOwnerLabel(state, { personId: "shared" }), "Shared", "shared by everyone keeps its label");
+  eq(txnOwnerLabel(state, { personId: "ravi" }), "Ravi", "a single owner");
+  const meera = referenceSummary(state, "person", "meera");
+  eq(meera.total, 1, "the delete dialog counts Meera's split membership (it used to say deleting was safe)");
+  ok(meera.summary.includes("shared transaction"), `…and names it (${meera.summary})`);
+  eq(referenceSummary(state, "person", "asha").total, 0, "someone in no split is unreferenced");
+}
+
+section("[fx-entry] paid in another currency: rate and charge, either one fixed by the user");
+{
+  const live = 1 / 3.6725; // USD per AED (the peg)
+  const e = (over: Partial<FxEntryInput>) => fxEntry({ amount: "150", rateOverride: null, chargedOverride: null, liveRate: live, ...over });
+
+  let r = e({});
+  eq(r.shownCharge, "40.84", "no overrides: 150 AED at the live rate = 40.844… → 40.84");
+  eq(r.shownRate, "0.27229408", "…and the rate shows the live one, to 8 significant digits (1/3.6725 = 0.2722940776…)");
+  eq(r.charged, 40.84, "the SAVED charge is the shown one, not the 150 paid");
+  eq(r.warning, null, "the live rate never warns about itself");
+
+  r = e({ rateOverride: "0.25" });
+  eq(`${r.shownCharge}|${r.shownRate}|${r.charged}`, "37.5|0.25|37.5", "a typed rate drives the charge (150 × 0.25)");
+  r = e({ rateOverride: "0." });
+  eq(`${r.shownCharge}|${r.shownRate}|${r.charged}`, "|0.|null", "a half-typed rate is kept exactly as typed, with no charge yet");
+  r = e({ rateOverride: "0.25", amount: "" });
+  eq(`${r.shownCharge}|${r.charged}`, "|null", "a rate with no amount yet gives no charge");
+
+  r = e({ chargedOverride: "41.20" });
+  eq(`${r.shownCharge}|${r.shownRate}|${r.charged}`, "41.20|0.27466667|41.2", "a typed charge is kept, and the rate follows (41.20 / 150 = 0.274666…)");
+  r = e({ chargedOverride: "" });
+  eq(`${r.shownRate}|${r.charged}`, "|null", "a cleared charge shows no rate (not the live one) and can't be saved");
+  eq(e({ chargedOverride: "-5" }).charged, null, "a negative charge can't be saved");
+  eq(e({ chargedOverride: "0" }).charged, null, "nor a zero one");
+
+  r = fxEntry({ amount: "100000", rateOverride: null, chargedOverride: null, liveRate: 0.0107589 });
+  eq(`${r.shownCharge}|${r.shownRate}`, "1075.89|0.0107589", "a weak currency's rate keeps its digits, so rate × amount = the charge shown");
+  eq(formatRate(0.000961223), "0.000961223", "a tiny rate keeps its significant digits, not a fixed count of decimals");
+
+  eq(e({ rateOverride: "3.6725" }).warning, "inverted", "AED-per-USD typed where USD-per-AED is asked: flagged as the other way round");
+  eq(e({ rateOverride: "0.30" }).warning, null, "a bank rate ~10% off the live one is normal: no warning");
+  eq(e({ rateOverride: "0.5" }).warning, "far", "nearly double the live rate: flagged as far off");
+  eq(e({ chargedOverride: "550.88" }).warning, "inverted", "a charge implying the inverted rate is caught too");
+  eq(fxEntry({ amount: "150", rateOverride: "3.6725", chargedOverride: null, liveRate: null }).warning, null, "no live rate: nothing to compare against");
+
+  // Typing and rounding.
+  r = e({ rateOverride: "0.2700" });
+  eq(`${r.shownRate}|${r.shownCharge}`, "0.2700|40.5", "a typed rate is shown exactly as typed (no '0.27' rewrite mid-typing)");
+  eq(e({ rateOverride: "0.27238" }).shownCharge, "40.86", "150 × 0.27238 = 40.857 rounds UP to 40.86");
+  eq(formatRate(83.12345678), "83.123457", "a strong rate keeps its decimals too (5000 × 83.123457 ≈ the 415617.28 charge)");
+
+  // Warning thresholds around live L = 0.27229408: far above 1.25·L = 0.340368, or below 0.8·L = 0.217835
+  // (the reciprocal of +25%, so -20%).
+  eq(e({ rateOverride: "0.3403" }).warning, null, "0.3403 is just inside +25%");
+  eq(e({ rateOverride: "0.3404" }).warning, "far", "0.3404 is just outside +25%");
+  eq(e({ rateOverride: "0.2179" }).warning, null, "0.2179 is just inside the lower bound (0.8·L)");
+  eq(e({ rateOverride: "0.2178" }).warning, "far", "0.2178 is just outside it");
+  eq(e({ chargedOverride: "4.08" }).warning, "far", "a charge typed ten times too small (4.08 for 40.84) is far off");
+  // Inverted: within 5% of 1/L = 3.6725, i.e. 3.4889 to 3.8561.
+  eq(e({ rateOverride: "3.55" }).warning, "inverted", "3.55 is within 5% of the inverse");
+  eq(e({ rateOverride: "3.80" }).warning, "inverted", "3.80 too");
+  eq(e({ rateOverride: "3.45" }).warning, "far", "3.45 is outside the 5% band: just far off");
+  eq(e({ rateOverride: "3.90" }).warning, "far", "3.90 likewise");
+  eq(e({ rateOverride: "3.490" }).warning, "inverted", "3.490 is just inside the 5% band (3.488875)");
+  eq(e({ rateOverride: "3.487" }).warning, "far", "3.487 is just outside it");
+  eq(e({ rateOverride: "3.855" }).warning, "inverted", "3.855 is just inside the top of the band (3.856125)");
+  eq(e({ rateOverride: "3.857" }).warning, "far", "3.857 is just outside it");
+  eq(e({ chargedOverride: "1e999" }).charged, null, "an infinite charge can't be saved");
+  // A pair trading near 1:1, where the inverse is within 25% of the real rate.
+  const eur = (rate: string) => fxEntry({ amount: "100", rateOverride: rate, chargedOverride: null, liveRate: 1.08 }).warning;
+  eq(eur("0.9259"), "inverted", "EUR→USD at 1.08: typing 0.9259 (EUR per USD) is caught although only 14% off");
+  eq(eur("1.10"), null, "a normal bank rate for EUR→USD doesn't warn");
+  eq(fxEntry({ amount: "100", rateOverride: "1", chargedOverride: null, liveRate: 1 }).warning, null, "a 1:1 peg: the inverse IS the rate, never 'inverted'");
+  const near = (live: number, rate: string) => fxEntry({ amount: "100", rateOverride: rate, chargedOverride: null, liveRate: live }).warning;
+  eq(near(1, "1.03"), null, "a 1:1 peg with a 3% bank markup is a spread, not an inverted rate");
+  eq(near(1, "0.97"), null, "…nor 3% under");
+  eq(near(1 / 1.06, "1.06"), "inverted", "the exact inverse 12% off the live rate (live 1/1.06) is caught");
+  eq(near(1 / 1.04, "1.04"), null, "but at 8% off (live 1/1.04) the inverse can't be told from a bank spread, so it isn't flagged (the documented limit near parity)");
+
+  const foreign = postedAmounts(150, "AED", "USD", 40.84)!;
+  eq(`${foreign.amount} ${foreign.currency} | ${foreign.originalAmount} ${foreign.originalCurrency}`, "40.84 USD | 150 AED", "saved: the charge moves the account, the merchant's figure rides along");
+  const plain = postedAmounts(150, "USD", "USD", null)!;
+  eq(`${plain.amount} ${plain.currency} | ${plain.originalAmount} ${plain.originalCurrency}`, "150 USD | undefined undefined", "same currency: no original fields at all");
+  eq(postedAmounts(150, "AED", "USD", null), null, "a foreign payment with no charge can't be saved");
+}
+
+section("[helpers] filter choices: holding accounts, people, and account labels");
+{
+  ok(canHoldHoldings({ type: "brokerage" }) && canHoldHoldings({ type: "bank" }), "a broker or bank account can hold investments");
+  ok(!canHoldHoldings({ type: "creditcard" }) && !canHoldHoldings({ type: "liability" }), "a card or a loan can't");
+  const state = {
+    people: [{ id: "ravi", name: "Ravi" }, { id: "asha", name: "Asha" }, { id: "old", name: "Old", archived: true }],
+    accounts: [
+      { id: "i1", name: "IBKR", type: "brokerage", currency: "USD", personId: "ravi" },
+      { id: "i2", name: "IBKR", type: "brokerage", currency: "USD", personId: "asha" },
+      { id: "h", name: "HDFC", type: "bank", currency: "INR", personId: "asha", archived: true },
+      { id: "s1", name: "Savings", type: "bank", currency: "INR", personId: "ravi" },
+      { id: "s2", name: "Savings", type: "bank", currency: "USD", personId: "ravi" },
+    ],
+  } as unknown as PortfolioState;
+  const people = peopleChoices(state);
+  eq(people[0]?.label, "Shared (everyone)", "Shared is spelled out as everyone");
+  ok(!people.some((p) => p.value === "old"), "archived people are hidden by default");
+  ok(peopleChoices(state, undefined, true).some((p) => p.value === "old"), "…and listed when asked (filters)");
+  const acc = accountFilterChoices(state);
+  eq(acc.map((a) => a.value).join(","), "h,i1,i2,s1,s2", "sorted by name, archived accounts included");
+  ok(acc[0]!.label.endsWith("(archived)"), "an archived account is labelled");
+  eq(acc[0]!.short, "HDFC", "a unique name is short on its own");
+  eq(acc.filter((a) => a.short.startsWith("IBKR")).map((a) => a.short).sort().join(" | "), "IBKR · Asha | IBKR · Ravi", "same-named accounts carry their owner even in the summary");
+  eq(acc.filter((a) => a.short.startsWith("Savings")).map((a) => a.short).sort().join(" | "), "Savings · Ravi · INR | Savings · Ravi · USD", "same name AND owner: the currency tells them apart");
 }
 
 section("[ledger] ledgerFilter: what the toolbar applies to rows AND totals");
 {
   const ctx: LedgerContext = {
     currencies: ["INR", "AED"],
-    people: [{ id: "asha" }, { id: "ravi" }],
-    categories: [{ id: "food" }, { id: "dining", parentId: "food" }, { id: "rent" }, { id: "deposit", parentId: "rent" }],
-    hasAccounts: true,
+    people: ["asha", "ravi"],
+    accounts: ["hdfc", "icici"],
+    categories: ["food", "dining", "rent", "deposit"],
   };
   const sel = (over: Partial<LedgerSelection> = {}): LedgerSelection => ({
-    filter: {}, year: "", month: "", rangeFrom: "", rangeTo: "", categoryId: "", subcategoryId: "", ...over,
+    filter: {}, year: "", month: "", rangeFrom: "", rangeTo: "", ...over,
   });
   const f = (over: Partial<LedgerSelection> = {}, c: Partial<LedgerContext> = {}): TxnFilter => ledgerFilter(sel(over), { ...ctx, ...c });
+  const only = (...values: string[]): Choice => ({ except: false, values });
 
   // Period.
   let r = f({ year: "2026", month: "03" });
@@ -1503,30 +1767,87 @@ section("[ledger] ledgerFilter: what the toolbar applies to rows AND totals");
   r = f({ year: LEDGER_CUSTOM, filter: { from: "1999-01-01", month: "07" } });
   eq(`${r.from}|${r.month}`, "undefined|undefined", "stale bounds or month inside the raw filter never leak through");
   eq(f({ month: "03" }).from, undefined, "all years + a month: no bounds");
-  r = f({ filter: { from: "1999-01-01", to: "1999-12-31", categoryIds: ["rent"] } });
-  eq(`${r.from}|${r.to}|${r.categoryIds}`, "undefined|undefined|undefined", "stale bounds and categories in the raw filter are stripped outside custom mode too");
+  r = f({ filter: { from: "1999-01-01", to: "1999-12-31" } });
+  eq(`${r.from}|${r.to}`, "undefined|undefined", "stale bounds in the raw filter are stripped outside custom mode too");
 
-  // Owner and account holder.
-  eq(f({ filter: { personId: "ravi", accountHolderId: "asha" } }).accountHolderId, "asha", "a live holder is kept");
-  eq(f({ filter: { personId: "gone" } }).personId, undefined, "a deleted owner is dropped");
-  eq(f({ filter: { accountHolderId: "gone" } }).accountHolderId, undefined, "a deleted holder is dropped");
-  eq(f({ filter: { accountHolderId: "shared" } }).accountHolderId, "shared", "Shared always resolves");
-  eq(f({ filter: { accountHolderId: "asha" } }, { hasAccounts: false }).accountHolderId, undefined, "no accounts: the holder select is hidden, so its pick is dropped");
+  // People.
+  eq(f({ filter: { holders: only("asha") } }).holders?.values.join(","), "asha", "a live holder is kept");
+  eq(f({ filter: { owners: only("gone") } }).owners, undefined, "a deleted owner collapses the pick");
+  eq(f({ filter: { holders: only("shared") } }).holders?.values.join(","), "shared", "Shared always resolves");
+  eq(f({ filter: { holders: only("asha") } }, { accounts: [] }).holders, undefined, "no accounts: the holder filter is hidden, so its pick is dropped");
+  eq(f({ filter: { accounts: only("hdfc") } }, { accounts: [] }).accounts, undefined, "…and the account filter too");
+  eq(f({ filter: { accounts: only("hdfc", "icici") } }).accounts, undefined, "picking every account is no filter");
+  eq(f({ filter: { accounts: only() } }, { accounts: [] }).accounts, undefined, "an explicit None behind a hidden account filter is dropped too");
+  eq(f({ filter: { holders: only() } }, { accounts: [] }).holders, undefined, "…and behind a hidden holder filter");
+  eq(f({ filter: { currencies: only() } }, { currencies: ["INR"] }).currencies, undefined, "…and behind a hidden currency filter");
+  eq(f({ filter: { currencies: only() } }).currencies?.values.length, 0, "while a visible None stays (the empty view is explained by its 'None' summary)");
+  eq(f({ filter: { text: "uber" } }).text, "uber", "the notes search passes through");
+  eq(f({ filter: { types: only("expense", "income", "transfer") } }).types, undefined, "all three types is no type filter");
+  eq(f({ filter: { types: only("expense") } }).types?.values.join(","), "expense", "one type is kept");
 
   // Currency.
-  eq(f({ filter: { currency: "AED" } }).currency, "AED", "a present currency is kept");
-  eq(f({ filter: { currency: "USD" } }).currency, undefined, "a currency no longer present is dropped");
-  eq(f({ filter: { currency: "INR" } }, { currencies: ["INR"] }).currency, undefined, "one currency left: its select hides, so the pick is dropped");
+  eq(f({ filter: { currencies: only("AED") } }).currencies?.values.join(","), "AED", "a present currency is kept");
+  eq(f({ filter: { currencies: only("USD") } }).currencies, undefined, "a currency no longer present collapses the pick");
+  eq(f({ filter: { currencies: only("INR") } }, { currencies: ["INR"] }).currencies, undefined, "one currency left: its filter hides, so the pick is dropped");
 
   // Category.
-  eq(f({ categoryId: "food" }).categoryIds?.join(","), "food,dining", "a parent matches itself and ONLY its own subcategories");
-  eq(f({ categoryId: "food", subcategoryId: "dining" }).categoryIds?.join(","), "dining", "a subcategory narrows to exactly itself");
-  eq(f().categoryIds, undefined, "no category: no category filter");
+  eq(f({ filter: { categories: only("food", "dining") } }).categories?.values.join(","), "food,dining", "category picks pass through");
+  eq(f({ filter: { categories: { except: true, values: [NO_CATEGORY] } } }).categories?.values.join(","), NO_CATEGORY, "'No category' is always a valid value");
 
   // The count behind the Filters button reads the EFFECTIVE filter.
-  eq(secondaryFilterCount(f({ categoryId: "rent", filter: { personId: "ravi", accountHolderId: "asha", currency: "AED" } })), 4, "all four secondary filters count");
-  eq(secondaryFilterCount(f({ filter: { personId: "gone", currency: "USD", type: "expense", text: "x" } })), 0, "dropped picks don't count, nor do the main-row type and search");
+  eq(
+    secondaryFilterCount(f({ filter: { categories: only("rent"), owners: only("ravi"), holders: only("asha"), accounts: only("hdfc"), currencies: only("AED") } })),
+    5,
+    "all five secondary filters count",
+  );
+  eq(
+    secondaryFilterCount(f({ filter: { owners: only("gone"), currencies: only("USD"), types: only("expense"), text: "x" } })),
+    0,
+    "collapsed picks don't count, nor do the main-row types and search",
+  );
   eq(secondaryFilterCount(f({ year: "2026", month: "01" })), 0, "the period is not a secondary filter");
+}
+
+section("[investments] holding filter: multi-picks, 'No account', hidden controls dropped");
+{
+  const accounts = [
+    { id: "zerodha", personId: "asha" },
+    { id: "ibkr", personId: "ravi" },
+  ];
+  const h = (id: string, personId: string, accountId: string | undefined, assetClass: Holding["assetClass"], currency = "INR"): Holding => ({
+    id, name: id, personId, accountId, assetClass, currency, incomeMode: "accumulating",
+  });
+  const holdings = [
+    h("nifty", "ravi", "zerodha", "equity"),
+    h("ppf", "asha", "zerodha", "debt"),
+    h("voo", "ravi", "ibkr", "equity", "USD"),
+    h("gold", "shared", undefined, "gold"),
+  ];
+  const ctx = { classes: ["equity", "debt", "gold"], accounts: ["zerodha", "ibkr"], people: ["asha", "ravi"], currencies: ["INR", "USD"] };
+  const ids = (raw: HoldingFilter, c = ctx): string => {
+    const match = compileHoldingFilter(effectiveHoldingFilter(raw, c), accounts);
+    return holdings.filter(match).map((x) => x.id).join(",");
+  };
+  const only = (...values: string[]): Choice => ({ except: false, values });
+  eq(ids({ holders: only("asha") }), "nifty,ppf", "held in Asha's name, whoever owns it");
+  eq(ids({ holders: { except: true, values: ["asha"] } }), "voo,gold", "all holders except Asha keeps the holding in no account");
+  eq(ids({ holders: { except: true, values: ["asha", NO_ACCOUNT] } }), "voo", "…unless 'No account' is left out too");
+  eq(ids({ accounts: only(NO_ACCOUNT) }), "gold", "'No account' as an account pick");
+  eq(ids({ types: only("equity", "gold") }), "nifty,voo,gold", "several asset types");
+  eq(ids({ owners: only("ravi"), holders: only("asha") }), "nifty", "owner and holder compose");
+  eq(ids({ currencies: only("USD") }), "voo", "currency pick");
+  eq(ids({ owners: only("ravi") }, { ...ctx, people: ["ravi"] }), "nifty,ppf,voo,gold", "one person: the owner filter is hidden, so its pick is dropped");
+  eq(ids({ currencies: only("USD") }, { ...ctx, currencies: ["INR"] }), "nifty,ppf,voo,gold", "one currency: its filter is hidden too");
+  eq(holdingSecondaryCount(effectiveHoldingFilter({ types: only("equity"), owners: only("ravi") }, ctx)), 1, "types live in the main row and aren't counted");
+  eq(
+    holdingSecondaryCount(effectiveHoldingFilter({ accounts: only("ibkr"), owners: only("ravi"), holders: only("asha"), currencies: only("INR") }, ctx)),
+    4,
+    "account, owner, holder and currency all count",
+  );
+  eq(ids({ holders: only("asha") }, { ...ctx, people: ["asha"] }), "nifty,ppf,voo,gold", "one person: the holder filter is hidden, so its pick is dropped");
+  eq(ids({ holders: only("asha") }, { ...ctx, accounts: [] }), "nifty,ppf,voo,gold", "no accounts: the holder filter is hidden too");
+  eq(ids({ accounts: only() }, { ...ctx, accounts: [] }), "nifty,ppf,voo,gold", "an explicit None behind a hidden account filter is dropped");
+  eq(ids({ currencies: only() }, { ...ctx, currencies: ["INR"] }), "nifty,ppf,voo,gold", "…and behind a hidden currency filter");
 }
 
 section("[networth] cross-currency transfer credits the explicit transferToAmount (bypasses FX)");

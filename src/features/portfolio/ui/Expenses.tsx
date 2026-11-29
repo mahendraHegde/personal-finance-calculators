@@ -1,12 +1,12 @@
 // Expenses/income ledger: filters, client-paginated list, and an add/edit form.
 
-import { useMemo, useState } from "react";
+import { useDeferredValue, useMemo, useState } from "react";
 import type { BadgeTone } from "./components";
 import { formatDate, formatMoney, todayIso } from "../../../lib/util/format";
 import { tryConvert } from "../../../lib/money/currency";
 import { newId } from "../../../lib/util/id";
 import {
-  filterTransactions,
+  compileTxnFilter,
   flowSummary,
   LEDGER_CUSTOM as CUSTOM,
   ledgerFilter,
@@ -14,6 +14,8 @@ import {
   sortByDateDesc,
   type TxnFilter,
 } from "../domain/transactions";
+import { NO_CATEGORY, paidCurrency, sharedMembers } from "../domain/choice";
+import { formatRate, fxEntry, postedAmounts } from "../domain/fx-entry";
 import { isAutopayTransaction } from "../domain/autopay";
 import { usePortfolio } from "../state/context";
 import type { Category, Transaction, TxnType } from "../model/types";
@@ -27,6 +29,8 @@ import {
   FiltersButton,
   FiltersPanel,
   Modal,
+  MultiSelect,
+  type MultiOption,
   NumberInput,
   Select,
   TextInput,
@@ -38,13 +42,22 @@ import {
   accountOptions,
   categoryOptions,
   categoryPath,
+  accountFilterChoices,
+  CURRENCY_CHOICES,
   displayFx,
-  ownerLabel,
-  personOptions,
+  peopleChoices,
   subcategoryOptions,
+  txnOwnerLabel,
 } from "./helpers";
 
 const PAGE = 25;
+/** Owner-select value for "split between some people" (never a person id). */
+const SPLIT = "__split__";
+const TYPE_OPTIONS: MultiOption[] = [
+  { value: "expense", label: "Expense" },
+  { value: "income", label: "Income" },
+  { value: "transfer", label: "Transfer" },
+];
 const TYPE_TONE: Record<TxnType, BadgeTone> = { income: "green", expense: "red", transfer: "blue" };
 const MONTH_OPTIONS: { value: string; label: string }[] = [
   ["01", "January"], ["02", "February"], ["03", "March"], ["04", "April"],
@@ -63,8 +76,6 @@ export function Expenses() {
   const [rangeFrom, setRangeFrom] = useState("");
   const [rangeTo, setRangeTo] = useState("");
   const [showFilters, setShowFilters] = useState(false);
-  const [fCat, setFCat] = useState<string>(""); // top-level category filter ("" = all)
-  const [fSubCat, setFSubCat] = useState<string>(""); // subcategory filter ("" = all)
   const [limit, setLimit] = useState(PAGE);
   const [editing, setEditing] = useState<Transaction | null>(null);
   const [showForm, setShowForm] = useState(false);
@@ -77,71 +88,72 @@ export function Expenses() {
     return [...set].sort((a, b) => (a < b ? 1 : -1));
   }, [state.transactions]);
 
-  // Currencies present across transactions (for the currency filter).
+  // Currencies PAID in across the ledger (the merchant's when it differs from the account's).
   const currencies = useMemo(
-    () => [...new Set(state.transactions.map((t) => t.currency))].sort(),
+    () => [...new Set(state.transactions.map(paidCurrency))].sort(),
     [state.transactions],
   );
 
-  // Category / subcategory filter. Selecting a PARENT matches it AND its subcategories;
-  // selecting a subcategory narrows to exactly that. Archived categories are included
-  // (labelled) so transactions tagged with a now-archived/merged-away category stay
-  // filterable. Alphabetical by name.
-  const catFilterOptions = useMemo(
-    () => [
-      { value: "", label: "All categories" },
-      ...state.categories
-        .filter((c) => !c.parentId)
-        .sort((a, b) => a.name.localeCompare(b.name))
-        .map((c) => ({ value: c.id, label: c.archived ? `${c.name} (archived)` : c.name })),
-    ],
-    [state.categories],
-  );
-  // Collapse a stale selection (its category was deleted/merged) down to "all".
-  const catVal = fCat && state.categories.some((c) => c.id === fCat && !c.parentId) ? fCat : "";
-  // Subcategories are directly filterable — the dropdown is always available whenever any
-  // subcategory exists (not gated behind picking a parent). With a parent selected it lists
-  // that parent's children by plain name; with NO parent it lists EVERY subcategory,
-  // labelled "Parent › Sub" so you can pick one without first drilling into its parent.
-  const subFilterOptions = useMemo(() => {
-    const label = (c: Category): string => {
-      const base = c.archived ? `${c.name} (archived)` : c.name;
-      if (catVal) return base;
-      const parent = state.categories.find((p) => p.id === c.parentId);
-      return parent ? `${parent.name} › ${base}` : base;
-    };
-    const subs = state.categories
-      .filter((c) => c.parentId !== undefined && (catVal ? c.parentId === catVal : true))
-      .map((c) => ({ value: c.id, label: label(c) }))
-      .sort((a, b) => a.label.localeCompare(b.label));
-    return subs.length > 0 ? [{ value: "", label: "All subcategories" }, ...subs] : [];
-  }, [state.categories, catVal]);
-  const subVal = fSubCat && subFilterOptions.some((o) => o.value === fSubCat) ? fSubCat : "";
+  // Sorted ONCE per data change; filtering keeps the order, so a filter change is one O(n) pass
+  // rather than a fresh sort of the result.
+  const sorted = useMemo(() => sortByDateDesc(state.transactions), [state.transactions]);
+  const accountsById = useMemo(() => new Map(state.accounts.map((a) => [a.id, a])), [state.accounts]);
 
-  // The filter actually applied (rows and totals): drops picks that no longer resolve or whose
-  // control is hidden, and turns the period into date bounds. See ledgerFilter.
+  // Picker options. Archived people, accounts and categories stay listed (labelled) so old
+  // transactions tagged with them remain filterable.
+  const peopleOptions = useMemo<MultiOption[]>(() => peopleChoices(state, undefined, true), [state]);
+  const accountFilterOptions = useMemo<MultiOption[]>(() => accountFilterChoices(state), [state]);
+  // Categories as a two-level tree: ticking a category ticks its subcategories with it. A
+  // subcategory whose parent is gone is listed on its own. "No category" keeps "all except
+  // Rent" from quietly dropping uncategorised transactions and transfers.
+  const categoryFilterOptions = useMemo<MultiOption[]>(() => {
+    const name = (c: Category): string => (c.archived ? `${c.name} (archived)` : c.name);
+    const byName = (a: Category, b: Category): number => a.name.localeCompare(b.name);
+    const ids = new Set(state.categories.map((c) => c.id));
+    const tops = state.categories.filter((c) => !c.parentId || !ids.has(c.parentId)).sort(byName);
+    return [
+      ...tops.map((c) => ({
+        value: c.id,
+        label: name(c),
+        children: state.categories
+          .filter((k) => k.parentId === c.id)
+          .sort(byName)
+          .map((k) => ({ value: k.id, label: name(k) })),
+      })),
+      { value: NO_CATEGORY, label: "No category" },
+    ];
+  }, [state.categories]);
+  const currencyOptions = useMemo<MultiOption[]>(() => currencies.map((c) => ({ value: c, label: c })), [currencies]);
+
+  // The filter actually applied (rows and totals): each pick reduced to what it means against
+  // the data that exists now, hidden controls dropped, the period turned into date bounds.
   const effFilter = useMemo<TxnFilter>(
     () =>
       ledgerFilter(
-        { filter, year, month, rangeFrom, rangeTo, categoryId: catVal, subcategoryId: subVal },
-        { currencies, people: state.people, categories: state.categories, hasAccounts: state.accounts.length > 0 },
+        { filter, year, month, rangeFrom, rangeTo },
+        {
+          currencies,
+          people: state.people.map((p) => p.id),
+          accounts: state.accounts.map((a) => a.id),
+          categories: state.categories.map((c) => c.id),
+        },
       ),
-    [filter, year, month, rangeFrom, rangeTo, catVal, subVal, currencies, state.people, state.categories, state.accounts],
+    [filter, year, month, rangeFrom, rangeTo, currencies, state.people, state.accounts, state.categories],
   );
-  const rows = useMemo(
-    () => sortByDateDesc(filterTransactions(state.transactions, effFilter, state.accounts)),
-    [state.transactions, effFilter, state.accounts],
-  );
+  // Ticking boxes in a filter sheet must stay instant even on a long ledger on a slow phone:
+  // the list and totals follow the filter at lower priority and catch up as soon as React is idle.
+  const appliedFilter = useDeferredValue(effFilter);
+  const compiled = useMemo(() => compileTxnFilter(appliedFilter, state.accounts), [appliedFilter, state.accounts]);
+  const rows = useMemo(() => sorted.filter(compiled.matches), [sorted, compiled]);
+  // An owner filter counts each split transaction by the picked members' equal shares.
+  const share = appliedFilter.owners ? compiled.share : undefined;
+  // Explain share-based totals only when a split row is actually being counted in part.
+  const anySplitShare = useMemo(() => !!share && rows.some((r) => share(r) < 1), [rows, share]);
   // A From after To matches nothing; say so instead of showing an unexplained empty list.
   const rangeInverted = year === CUSTOM && !!rangeFrom && !!rangeTo && rangeFrom > rangeTo;
-  // Secondary filters live behind the Filters button; count the EFFECTIVE (normalized) ones,
-  // so a value that no longer resolves can't leave a phantom count with nothing to clear.
+  // Secondary filters live behind the Filters button; count the EFFECTIVE ones, so a value that
+  // no longer resolves can't leave a phantom count with nothing to clear.
   const secondaryCount = secondaryFilterCount(effFilter);
-  const clearSecondary = (): void => {
-    setFCat("");
-    setFSubCat("");
-    updateFilter({ personId: undefined, accountHolderId: undefined, currency: undefined });
-  };
   const visible = rows.slice(0, limit);
 
   // Income/expense totals for the current view (year + any other filters), in the
@@ -157,8 +169,8 @@ export function Expenses() {
     const unconvertible = [...new Set(rows.map((r) => r.currency))].filter(
       (c) => tryConvert({ amount: 1, currency: c }, base, fx) === null,
     );
-    return { ...flowSummary(rows, base, fx), base, unconvertible };
-  }, [rows, state]);
+    return { ...flowSummary(rows, base, fx, share), base, unconvertible };
+  }, [rows, share, state]);
 
   // Any filter change resets pagination to the first page (uniform with the year
   // selector), so you don't keep an inflated "load more" count after narrowing.
@@ -166,6 +178,8 @@ export function Expenses() {
     setFilter((f) => ({ ...f, ...patch }));
     setLimit(PAGE);
   };
+  const clearSecondary = (): void =>
+    updateFilter({ categories: undefined, owners: undefined, holders: undefined, accounts: undefined, currencies: undefined });
 
   const openNew = (): void => {
     setEditing(null);
@@ -252,16 +266,13 @@ export function Expenses() {
             />
           </div>
         )}
-        <div className="sm:w-32">
-          <Select
-            value={filter.type ?? ""}
-            onChange={(v) => updateFilter({ type: (v || undefined) as TxnType | undefined })}
-            options={[
-              { value: "", label: "All types" },
-              { value: "expense", label: "Expense" },
-              { value: "income", label: "Income" },
-              { value: "transfer", label: "Transfer" },
-            ]}
+        <div className="sm:w-40">
+          <MultiSelect
+            title="Types"
+            allLabel="All types"
+            options={TYPE_OPTIONS}
+            value={effFilter.types}
+            onChange={(c) => updateFilter({ types: c })}
           />
         </div>
         <div className="sm:min-w-[8rem] sm:flex-1">
@@ -285,51 +296,54 @@ export function Expenses() {
       {showFilters && (
         <FiltersPanel onClear={secondaryCount > 0 ? clearSecondary : undefined}>
           <Field label="Category">
-            <Select
-              value={catVal}
-              onChange={(v) => {
-                setFCat(v);
-                setFSubCat(""); // subcategories belong to a parent
-                setLimit(PAGE);
-              }}
-              options={catFilterOptions}
+            <MultiSelect
+              title="Categories"
+              allLabel="All categories"
+              options={categoryFilterOptions}
+              value={effFilter.categories}
+              onChange={(c) => updateFilter({ categories: c })}
             />
           </Field>
-          {subFilterOptions.length > 1 && (
-            <Field label="Subcategory">
-              <Select
-                value={subVal}
-                onChange={(v) => {
-                  setFSubCat(v);
-                  setLimit(PAGE);
-                }}
-                options={subFilterOptions}
-              />
-            </Field>
-          )}
           {/* Two different people: whose transaction it is, and whose name the account is in. */}
           <Field label="Owner">
-            <Select
-              value={effFilter.personId ?? ""}
-              onChange={(v) => updateFilter({ personId: v || undefined })}
-              options={[{ value: "", label: "All owners" }, ...personOptions(state, true, undefined, true)]}
+            <MultiSelect
+              title="Owners"
+              allLabel="All owners"
+              options={peopleOptions}
+              value={effFilter.owners}
+              onChange={(c) => updateFilter({ owners: c })}
             />
           </Field>
           {state.accounts.length > 0 && (
             <Field label="Account holder">
-              <Select
-                value={effFilter.accountHolderId ?? ""}
-                onChange={(v) => updateFilter({ accountHolderId: v || undefined })}
-                options={[{ value: "", label: "All holders" }, ...personOptions(state, true, undefined, true)]}
+              <MultiSelect
+                title="Account holders"
+                allLabel="All holders"
+                options={peopleOptions}
+                value={effFilter.holders}
+                onChange={(c) => updateFilter({ holders: c })}
+              />
+            </Field>
+          )}
+          {state.accounts.length > 0 && (
+            <Field label="Account">
+              <MultiSelect
+                title="Accounts"
+                allLabel="All accounts"
+                options={accountFilterOptions}
+                value={effFilter.accounts}
+                onChange={(c) => updateFilter({ accounts: c })}
               />
             </Field>
           )}
           {currencies.length > 1 && (
-            <Field label="Currency">
-              <Select
-                value={effFilter.currency ?? ""}
-                onChange={(v) => updateFilter({ currency: v || undefined })}
-                options={[{ value: "", label: "All currencies" }, ...currencies.map((c) => ({ value: c, label: c }))]}
+            <Field label="Paid in">
+              <MultiSelect
+                title="Paid in"
+                allLabel="All currencies"
+                options={currencyOptions}
+                value={effFilter.currencies}
+                onChange={(c) => updateFilter({ currencies: c })}
               />
             </Field>
           )}
@@ -345,13 +359,18 @@ export function Expenses() {
       <Card className="flex flex-wrap items-center justify-between gap-2 py-3">
         <span className="text-sm font-medium text-slate-600">
           {periodLabel}
-          {filter.type || filter.text || secondaryCount > 0 ? " (filtered)" : ""}
+          {effFilter.types || filter.text || secondaryCount > 0 ? " (filtered)" : ""}
         </span>
-        <div className="flex gap-4 text-sm">
+        <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm">
           <span className="text-green-600">Income {formatMoney(totals.income, totals.base)}</span>
           <span className="text-red-600">Expenses {formatMoney(totals.expense, totals.base)}</span>
           <span className="font-semibold text-slate-800">Net {formatMoney(totals.net, totals.base)}</span>
         </div>
+        {anySplitShare && (
+          <p className="w-full text-xs text-slate-400">
+            Transactions split between people count only the selected owners' equal share.
+          </p>
+        )}
       </Card>
 
       {totals.unconvertible.length > 0 && (
@@ -367,13 +386,15 @@ export function Expenses() {
         <Card className="p-0">
           <ul className="divide-y divide-slate-100">
             {visible.map((t) => {
-              const account = state.accounts.find((a) => a.id === t.accountId);
+              const account = accountsById.get(t.accountId);
               const catPath = categoryPath(state, t.categoryId);
               // Managed auto-pay transfers are derived from the card's settings —
               // editing/deleting one here would just be reverted/recreated by the
               // reconciler, so they're read-only and badged. Change them via the
               // card's auto-pay settings.
               const managed = isAutopayTransaction(t);
+              const sign = t.type === "expense" ? "−" : t.type === "income" ? "+" : "";
+              const part = share ? share(t) : 1;
               return (
                 <li
                   key={t.id}
@@ -393,25 +414,39 @@ export function Expenses() {
                       </span>
                     </div>
                     <div className="mt-0.5 text-xs text-slate-400">
-                      {formatDate(t.date)} · {accountLabelById(state, t.accountId, { vsOwner: t.personId })} · {ownerLabel(state, t.personId)}
+                      {formatDate(t.date)} · {accountLabelById(state, t.accountId, { vsOwner: t.personId })} · {txnOwnerLabel(state, t)}
                       {catPath && t.note ? ` · ${catPath}` : ""}
                     </div>
                   </div>
                   <div
-                    className={`shrink-0 text-sm font-semibold ${
+                    className={`shrink-0 text-right text-sm font-semibold ${
                       t.type === "income" ? "text-green-600" : "text-slate-800"
                     }`}
                   >
-                    {t.type === "expense" ? "−" : t.type === "income" ? "+" : ""}
-                    {formatMoney(t.amount, t.currency)}
+                    {/* What was paid (the merchant's currency when it differs), then what the
+                        account was charged, then the selected owners' share of a split. */}
+                    {sign}
+                    {t.originalAmount !== undefined && t.originalCurrency
+                      ? formatMoney(t.originalAmount, t.originalCurrency)
+                      : formatMoney(t.amount, t.currency)}
                     {t.type === "transfer" && t.transferToAmount !== undefined
                       ? (() => {
-                          const d = state.accounts.find((a) => a.id === t.transferToAccountId);
+                          const d = accountsById.get(t.transferToAccountId ?? "");
                           return d ? (
                             <span className="font-normal text-slate-400"> → {formatMoney(t.transferToAmount, d.currency)}</span>
                           ) : null;
                         })()
                       : null}
+                    {t.originalAmount !== undefined && t.originalCurrency && (
+                      <span className="block text-xs font-normal text-slate-400">
+                        {formatMoney(t.amount, t.currency)} charged
+                      </span>
+                    )}
+                    {part < 1 && (
+                      <span className="block text-xs font-normal text-slate-400">
+                        share {formatMoney(t.amount * part, t.currency)}
+                      </span>
+                    )}
                   </div>
                 </li>
               );
@@ -468,15 +503,30 @@ function TransactionForm({
   const [type, setType] = useState<TxnType>(initial?.type ?? "expense");
   const [date, setDate] = useState(initial?.date ?? todayIso());
   const [accountId, setAccountId] = useState(initial?.accountId ?? firstAccount?.id ?? "");
-  const [personId, setPersonId] = useState(initial?.personId ?? firstAccount?.personId ?? SHARED);
-  const [amount, setAmount] = useState<string>(initial?.amount !== undefined ? String(initial.amount) : "");
-  // A transaction posts to ONE account, in THAT account's currency (the balance
-  // math debits the amount directly, and we don't store a bank-converted posted
-  // amount) — so the currency is DERIVED from the account, never set independently
-  // (a divergent currency would corrupt account balances & net worth). To record
-  // an amount in another currency, pick/make an account in that currency.
+  const initialMembers = initial ? sharedMembers(initial) : null;
+  // Owner select: a person, SHARED (everyone), or SPLIT (between the people ticked below).
+  const [personId, setPersonId] = useState<string>(
+    initialMembers ? SPLIT : (initial?.personId ?? firstAccount?.personId ?? SHARED),
+  );
+  const [members, setMembers] = useState<string[]>(initialMembers ?? []);
+  const foreignInitial = initial?.originalAmount !== undefined && initial.originalCurrency !== undefined;
+  // The amount PAID, in the paid currency (the merchant's, when it differs from the account's).
+  const [amount, setAmount] = useState<string>(
+    foreignInitial ? String(initial!.originalAmount) : initial?.amount !== undefined ? String(initial.amount) : "",
+  );
+  // A transaction POSTS to one account in THAT account's currency: `amount`/`currency` on the
+  // record are always what the account was charged, so balances and net worth never mix
+  // currencies. Paying in another currency (AED at a merchant on a USD card) is recorded on top:
+  // the paid currency + amount, and the charged amount in the account's currency.
   const account = state.accounts.find((a) => a.id === accountId);
   const currency = account?.currency ?? firstAccount?.currency ?? state.settings.displayCurrency;
+  // "" = paid in the account's own currency (follows the account when it changes).
+  const [payCcy, setPayCcy] = useState<string>(foreignInitial ? initial!.originalCurrency! : "");
+  // A bank rarely charges exactly the live rate, so the user can fix EITHER the rate or the charged
+  // total; the other follows. Only one is held at a time, as typed (null = not set), so neither
+  // field rewrites itself mid-keystroke. With neither set, the live rate is used.
+  const [chargedOverride, setChargedOverride] = useState<string | null>(foreignInitial ? String(initial!.amount) : null);
+  const [rateOverride, setRateOverride] = useState<string | null>(null);
   // Category is stored as a single leaf id; the form edits it as parent + sub.
   const initialCat = state.categories.find((c) => c.id === initial?.categoryId);
   const [parentCat, setParentCat] = useState(
@@ -499,8 +549,24 @@ function TransactionForm({
   const selectAccount = (id: string): void => {
     setAccountId(id);
     const acc = state.accounts.find((a) => a.id === id);
-    if (acc) setPersonId(acc.personId);
+    // Default the owner to the account's, but never undo a split the user has set up.
+    if (acc && personId !== SPLIT) setPersonId(acc.personId);
     setDestOverride(null); // the source currency may have changed → re-suggest the target
+    // A typed rate or statement charge stays valid on another account in the SAME currency
+    // (moving a payment between two USD cards); only a different currency re-suggests it.
+    if (acc?.currency !== currency) {
+      setChargedOverride(null);
+      setRateOverride(null);
+    }
+  };
+  // Leaving a foreign payment (back to the account's currency, or to a transfer) keeps the
+  // money that actually moved: the amount becomes what the account was charged, rather than
+  // the merchant's number silently relabelled in the account's currency (AED 150 → USD 150).
+  const toAccountCurrency = (): void => {
+    if (isForeign && fx.charged !== null) setAmount(fx.shownCharge);
+    setPayCcy("");
+    setChargedOverride(null);
+    setRateOverride(null);
   };
 
   // Any other account can receive a transfer; a different-currency destination makes it a
@@ -511,11 +577,35 @@ function TransactionForm({
     .map((a) => ({ value: a.id, label: accountLabel(state, a, { currency: true }) }));
 
   const amountNum = Number(amount);
+  const round = (n: number, dp: number): string => String(Math.round(n * 10 ** dp) / 10 ** dp);
 
+  // --- Paid in another currency (income/expense only; transfers have their own target amount) ---
+  const paidIn = type !== "transfer" && payCcy ? payCcy : currency;
+  const isForeign = paidIn !== currency;
+  // Live rate: 1 paid-currency unit = ? account-currency units (null when no rate is known).
+  const liveRate = isForeign ? tryConvert({ amount: 1, currency: paidIn }, currency, state.fx) : null;
+  // Rate and charge, either of which the user may fix (see fxEntry).
+  const fx = fxEntry({ amount, rateOverride, chargedOverride, liveRate });
+  // What would be saved: null while a foreign payment has no valid charge.
+  const posted = postedAmounts(amountNum, paidIn, currency, fx.charged);
+  const payOptions = [...new Set([currency, ...CURRENCY_CHOICES, paidIn])].map((c) => ({
+    value: c === currency ? "" : c,
+    label: c === currency ? `${c} (account)` : c,
+  }));
+
+  // --- Split between some people: the live people, plus any archived member already on it ---
+  // An archived member already on the split stays listed even once unticked, so it can be re-ticked.
+  const people = state.people
+    .filter((p) => !p.archived || members.includes(p.id) || (initialMembers?.includes(p.id) ?? false))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const isSplit = type !== "transfer" && personId === SPLIT;
+  const ownerOptions = [
+    ...peopleChoices(state, personId === SPLIT ? undefined : personId),
+    ...(people.length >= 2 || isSplit ? [{ value: SPLIT, label: "Split between…" }] : []),
+  ];
   // --- Cross-currency transfer: destination amount + conversion rate, prefilled from FX ---
   const dest = state.accounts.find((a) => a.id === transferTo);
   const isCrossCurrency = type === "transfer" && !!dest && dest.currency !== currency;
-  const round = (n: number, dp: number): string => String(Math.round(n * 10 ** dp) / 10 ** dp);
   // Live rate: 1 source-unit = ? dest-units (null when no rate is available).
   const fxRate = isCrossCurrency && dest ? tryConvert({ amount: 1, currency }, dest.currency, state.fx) : null;
   // While the user hasn't overridden it, the target is source × the live rate.
@@ -537,9 +627,13 @@ function TransactionForm({
     amountNum > 0 &&
     (type !== "transfer" || (transferTo !== "" && transferTo !== accountId)) &&
     // A cross-currency transfer must have a positive destination amount.
-    (!isCrossCurrency || (Number.isFinite(destNum) && destNum > 0));
+    (!isCrossCurrency || (Number.isFinite(destNum) && destNum > 0)) &&
+    // Paid in another currency: the account's charge is what moves its balance, so it's required.
+    posted !== null &&
+    // A split needs at least two people (one person is just an owner).
+    (!isSplit || members.length >= 2);
   const save = (): void => {
-    if (!canSave) return;
+    if (!canSave || !posted) return;
     onSave({
       id: initial?.id ?? newId(),
       date,
@@ -547,9 +641,10 @@ function TransactionForm({
       accountId,
       // Transfers aren't owned by a person (they net across accounts), so we
       // don't carry a hidden personId that would leak into per-person filters.
-      personId: type === "transfer" ? SHARED : personId,
-      amount: amountNum,
-      currency,
+      personId: type === "transfer" || isSplit ? SHARED : personId,
+      sharedWith: isSplit ? [...members].sort() : undefined,
+      // `amount`/`currency` are always the ACCOUNT's side; a foreign payment adds what was paid.
+      ...posted!,
       categoryId: type === "transfer" ? undefined : leafCategoryId,
       transferToAccountId: type === "transfer" ? transferTo || undefined : undefined,
       // Cross-currency: store the exact destination amount so the credit bypasses FX.
@@ -581,27 +676,85 @@ function TransactionForm({
         <Field label="Type">
           <Select
             value={type}
-            onChange={(v) => setType(v as TxnType)}
+            onChange={(v) => {
+              // A transfer has no paid-in currency of its own (it has a target amount instead).
+              if (v === "transfer" && isForeign) toAccountCurrency();
+              setType(v as TxnType);
+            }}
             // Categories are shared across income & expense now, so switching type keeps
             // the chosen category (transfers ignore it — save() drops categoryId for them).
-            options={[
-              { value: "expense", label: "Expense" },
-              { value: "income", label: "Income" },
-              { value: "transfer", label: "Transfer" },
-            ]}
+            options={TYPE_OPTIONS}
           />
         </Field>
         <div className="grid grid-cols-2 gap-3">
           <Field label="Date">
             <TextInput value={date} onChange={setDate} type="date" />
           </Field>
-          <Field label={`Amount (${currency})`}>
+          <Field label={`Amount (${paidIn})`}>
             <NumberInput value={amount} onChange={setAmount} placeholder="0.00" />
           </Field>
         </div>
         <Field label="Account">
           <Select value={accountId} onChange={selectAccount} options={accountOptions(state, accountId)} />
         </Field>
+        {type !== "transfer" && (
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="Paid in" hint={isForeign ? undefined : "Change it if the merchant charged another currency."}>
+              <Select
+                value={isForeign ? paidIn : ""}
+                onChange={(v) => {
+                  if (v === "") return toAccountCurrency();
+                  setPayCcy(v);
+                  setChargedOverride(null); // re-suggest the charge for the new currency
+                  setRateOverride(null);
+                }}
+                options={payOptions}
+              />
+            </Field>
+            {isForeign && (
+              <Field label={`Rate (1 ${paidIn} = ? ${currency})`}>
+                <NumberInput
+                  value={fx.shownRate}
+                  onChange={(v) => {
+                    setRateOverride(v);
+                    setChargedOverride(null); // the charge now follows the rate
+                  }}
+                  placeholder="rate"
+                />
+              </Field>
+            )}
+            {isForeign && (
+              <div className="col-span-2">
+                <Field
+                  label={`Charged to account (${currency})`}
+                  hint={
+                    liveRate === null && rateOverride === null && chargedOverride === null
+                      ? `No live ${paidIn}→${currency} rate: enter the rate, or the amount from your statement.`
+                      : rateOverride === null && chargedOverride === null
+                        ? "From the live rate. Banks usually differ a little: enter your bank's rate above, or the exact amount here."
+                        : "Edit the rate or this amount; the other follows."
+                  }
+                >
+                  <NumberInput
+                    value={fx.shownCharge}
+                    onChange={(v) => {
+                      setChargedOverride(v);
+                      setRateOverride(null); // the rate now follows the charge
+                    }}
+                    placeholder="amount charged"
+                  />
+                </Field>
+                {fx.warning && liveRate !== null && (
+                  <p className="mt-1 rounded-md bg-amber-50 px-2 py-1 text-xs text-amber-800" role="status">
+                    {fx.warning === "inverted"
+                      ? `This looks like the rate the other way round (${paidIn} per ${currency}). Here 1 ${paidIn} is about ${formatRate(liveRate)} ${currency}.`
+                      : `This is far from today's rate (1 ${paidIn} ≈ ${formatRate(liveRate)} ${currency}). Check it before saving.`}
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+        )}
         {type === "transfer" ? (
           <>
             <Field label="To account">
@@ -639,8 +792,36 @@ function TransactionForm({
         ) : (
           <>
             <Field label="Person">
-              <Select value={personId} onChange={setPersonId} options={personOptions(state, true, personId)} />
+              <Select value={personId} onChange={setPersonId} options={ownerOptions} />
             </Field>
+            {isSplit && (
+              <div>
+                <span className="mb-1 block text-xs font-medium text-slate-500">Split equally between</span>
+                <div className="flex flex-wrap gap-2" role="group" aria-label="Split equally between">
+                  {people.map((p) => {
+                    const on = members.includes(p.id);
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        aria-pressed={on}
+                        onClick={() => setMembers((m) => (on ? m.filter((x) => x !== p.id) : [...m, p.id]))}
+                        className={`min-h-10 rounded-full border px-4 text-sm font-medium transition ${
+                          on ? "border-blue-600 bg-blue-600 text-white" : "border-slate-300 bg-white text-slate-600"
+                        }`}
+                      >
+                        {p.name}
+                      </button>
+                    );
+                  })}
+                </div>
+                <span className={`mt-1 block text-xs ${members.length >= 2 ? "text-slate-400" : "text-amber-700"}`}>
+                  {members.length >= 2
+                    ? `Each pays ${Number.isFinite(amountNum) && amountNum > 0 ? formatMoney(amountNum / members.length, paidIn) : "an equal share"}.`
+                    : "Pick at least two people."}
+                </span>
+              </div>
+            )}
             <div className="grid grid-cols-2 gap-3">
               <Field label="Category">
                 <Select

@@ -316,6 +316,27 @@ section("[store] undo of a transaction import removes exactly what it added");
   eq(await store.undoImportBatch(res.batch!.id), null, "a second undo reports nothing left to revert");
 }
 
+section("[store] undo keeps an import-created person who is now in a split");
+{
+  const store = await createPortfolioStore(createMemoryStorage(SCHEMA));
+  await store.savePerson(person("p1", "Ravi"));
+  await store.saveAccount(bank("A1", "HDFC"));
+  const { rows } = parse("Date,Amount,Bank,Who\n2026-01-05,250,HDFC,Meera\n", { account: "Bank", person: "Who" });
+  const s = store.getState();
+  const plan = planTransactionImport(rows, ctx({ accounts: s.accounts, people: s.people, accountMap: { HDFC: "A1" }, personMap: { Meera: NEW_ENTITY } }));
+  const res = await store.applyTransactionImport(plan, { label: "meera.csv" });
+  const meera = store.getState().people.find((p) => p.name === "Meera")!;
+  ok(!!meera, "the import created Meera");
+  // A hand-entered dinner split with her, owned by nobody in particular.
+  await store.saveTransaction({
+    id: "dinner", date: "2026-02-01", type: "expense", accountId: "A1", personId: "shared",
+    sharedWith: ["p1", meera.id], amount: 60, currency: "INR", updatedAt: "",
+  });
+  await store.undoImportBatch(res.batch!.id);
+  ok(store.getState().people.some((p) => p.id === meera.id), "undo keeps Meera: the split still names her");
+  eq(store.getState().transactions.map((t) => t.id).join(","), "dinner", "only the imported row was reverted");
+}
+
 section("[store] undo KEEPS an import-created account/category you have since used");
 {
   const store = await createPortfolioStore(createMemoryStorage(SCHEMA));

@@ -425,6 +425,22 @@ section("[merge/labels] the SHARED owner sentinel is named, not reported missing
   eq(showValue("personId", "gone", {} as Keyed, ctx), "(no longer exists)", "a genuinely missing person still says so");
 }
 
+section("[merge/labels] a split's people and a foreign payment read as names and money, not ids");
+{
+  const records = new Map<string, Keyed[]>([
+    ["people", [{ id: "p1", name: "Ravi" } as unknown as Keyed, { id: "p2", name: "Asha" } as unknown as Keyed]],
+  ]);
+  const record = (c: string, id: string): Keyed | undefined => (records.get(c) ?? []).find((r) => r.id === id);
+  const ctx = { record, name: makeNameResolver(record) };
+  eq(showValue("sharedWith", ["p2", "p1"], {} as Keyed, ctx), "Asha, Ravi", "split members render as names");
+  eq(showValue("sharedWith", ["p2", "gone"], {} as Keyed, ctx), "Asha, (no longer exists)", "a missing member says so");
+  eq(showValue("sharedWith", undefined, {} as Keyed, ctx), "not split", "absent reads as not split, never as 'nobody'");
+  const paid = showValue("originalAmount", 150, { id: "t", currency: "USD", originalCurrency: "AED" } as unknown as Keyed, ctx);
+  ok(paid.includes("150") && paid.includes("AED") && !paid.includes("$"), `the paid amount is in the PAID currency (${paid})`);
+  eq(humanField("sharedWith"), "split between", "field name for the dialog");
+  eq(humanField("originalAmount"), "amount paid", "…and the paid amount");
+}
+
 section("[merge/labels] same-named accounts stay distinguishable (owner + currency)");
 {
   const records = new Map<string, Keyed[]>([

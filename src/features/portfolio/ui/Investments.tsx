@@ -1,7 +1,7 @@
 // Investments: holdings with XIRR/value/quality, legacy onboarding (opening +
 // valuation), and per-holding event management.
 
-import { useMemo, useState } from "react";
+import { useDeferredValue, useMemo, useState } from "react";
 import { formatCompactMoney, formatDate, formatMoney, formatPercent, todayIso } from "../../../lib/util/format";
 import { newId } from "../../../lib/util/id";
 import {
@@ -38,6 +38,13 @@ import type {
 } from "../model/types";
 import { SHARED } from "../model/types";
 import {
+  compileHoldingFilter,
+  effectiveHoldingFilter,
+  holdingSecondaryCount,
+  NO_ACCOUNT,
+  type HoldingFilter,
+} from "../domain/holding-filter";
+import {
   Badge,
   Button,
   Card,
@@ -46,13 +53,17 @@ import {
   FiltersButton,
   FiltersPanel,
   Modal,
+  MultiSelect,
+  type MultiOption,
   NumberInput,
   Select,
   StatCard,
   TextInput,
 } from "./components";
 import {
+  accountFilterChoices,
   accountLabel,
+  canHoldHoldings,
   accountLabelById,
   holdingAccountOptions,
   CURRENCY_CHOICES,
@@ -62,6 +73,7 @@ import {
   INTEREST_FREQUENCY_OPTIONS,
   makeFxAt,
   ownerLabel,
+  peopleChoices,
   personOptions,
   QUALITY_TONE,
 } from "./helpers";
@@ -234,13 +246,9 @@ export function Investments() {
 
   // --- sort / filter / search ---
   const [search, setSearch] = useState("");
-  const [fClass, setFClass] = useState("all");
-  const [fAccount, setFAccount] = useState("all");
-  const [fOwner, setFOwner] = useState("all");
-  // Whose NAME the holding's account is in, which can differ from the holding's owner.
-  const [fHolder, setFHolder] = useState("all");
+  // Multi-select picks for types, accounts, owners, account holders and currencies.
+  const [hFilter, setHFilter] = useState<HoldingFilter>({});
   const [showFilters, setShowFilters] = useState(false);
-  const [fCurrency, setFCurrency] = useState("all");
   const [statusFilter, setStatusFilter] = useState<"active" | "closed" | "all">("active"); // default: hide fully-exited positions
   const [sortBy, setSortBy] = useState<"value" | "xirr" | "name" | "type">("value");
 
@@ -248,68 +256,61 @@ export function Investments() {
   // there's more than one, like the account/owner filters).
   const currencies = useMemo(() => [...new Set(state.holdings.map((h) => h.currency))].sort(), [state.holdings]);
 
-  // Normalize once: a filter whose account/owner/currency no longer exists (e.g. deleted
-  // or its last holding removed) collapses to "all". Both `filtered` AND `filtersActive`
-  // derive from these, so a stale value can neither blank the list nor leave a phantom
-  // "filtered" badge with no way to clear it. `status: "active"` is the DEFAULT view, so
-  // it doesn't count as filtering.
-  // The account select only exists when there are accounts, and the currency select when
-  // there is more than one currency; a pick behind a hidden select collapses like a stale one.
-  const acc =
-    state.accounts.length > 0 && (fAccount === "none" || state.accounts.some((a) => a.id === fAccount)) ? fAccount : "all";
-  // Owner and account holder also collapse when their select is HIDDEN (one person or fewer,
-  // and for the holder no accounts), so they can't keep narrowing the list out of sight.
-  const resolvesPerson = (id: string): boolean => id === SHARED || state.people.some((p) => p.id === id);
+  // The filter actually applied: picks reduced to the values that exist now and dropped when
+  // their control is hidden (see effectiveHoldingFilter), so a stale or hidden pick can neither
+  // blank the list nor leave a phantom "filtered" badge. `status: "active"` is the DEFAULT
+  // view, so it doesn't count as filtering.
+  // Only accounts a holding can sit in: the picker lists exactly these, so "every account" here
+  // and there is the same set (counting cards too left a phantom filter after ticking them all).
+  const holdingAccounts = useMemo(() => state.accounts.filter(canHoldHoldings), [state.accounts]);
+  const effH = useMemo(
+    () =>
+      effectiveHoldingFilter(hFilter, {
+        classes: ASSET_CLASSES,
+        accounts: holdingAccounts.map((a) => a.id),
+        people: state.people.map((p) => p.id),
+        currencies,
+      }),
+    [hFilter, holdingAccounts, state.people, currencies],
+  );
   const peopleShown = state.people.length > 1;
-  const holderShown = peopleShown && state.accounts.length > 0;
-  const own = peopleShown && fOwner !== "all" && resolvesPerson(fOwner) ? fOwner : "all";
-  const holder = holderShown && fHolder !== "all" && resolvesPerson(fHolder) ? fHolder : "all";
-  const cur = currencies.length > 1 && currencies.includes(fCurrency) ? fCurrency : "all";
-  const filtersActive =
-    search.trim() !== "" ||
-    fClass !== "all" ||
-    acc !== "all" ||
-    own !== "all" ||
-    holder !== "all" ||
-    cur !== "all" ||
-    statusFilter !== "active";
+  const holderShown = peopleShown && holdingAccounts.length > 0;
+  const secondaryCount = holdingSecondaryCount(effH);
+  const filtersActive = search.trim() !== "" || effH.types !== undefined || secondaryCount > 0 || statusFilter !== "active";
   // Shared + people (archived ones kept and labelled, as in the ledger's filters), for both the
   // owner and the account-holder filters.
-  const peopleChoices = personOptions(state, true, undefined, true);
+  const ownerChoices = useMemo<MultiOption[]>(() => peopleChoices(state, undefined, true), [state]);
+  const holderChoices = useMemo<MultiOption[]>(
+    () => [...ownerChoices, { value: NO_ACCOUNT, label: "No account" }],
+    [ownerChoices],
+  );
+  const accountChoices = useMemo<MultiOption[]>(
+    () => [{ value: NO_ACCOUNT, label: "No account" }, ...accountFilterChoices(state, holdingAccounts)],
+    [state, holdingAccounts],
+  );
   // Whether the Filters panel would hold anything at all; with one person and one currency
   // and no accounts there is nothing to put in it, so the button stays out of the way.
-  const hasSecondary = state.accounts.length > 0 || state.people.length > 1 || currencies.length > 1;
-  // The ones behind the Filters button, counted on it.
-  const secondaryCount = [acc, own, holder, cur].filter((v) => v !== "all").length;
-  const clearSecondary = (): void => {
-    setFAccount("all");
-    setFOwner("all");
-    setFHolder("all");
-    setFCurrency("all");
-  };
+  const hasSecondary = holdingAccounts.length > 0 || peopleShown || currencies.length > 1;
+  const patchH = (patch: Partial<HoldingFilter>): void => setHFilter((f) => ({ ...f, ...patch }));
+  const clearSecondary = (): void => patchH({ accounts: undefined, owners: undefined, holders: undefined, currencies: undefined });
   const clearFilters = (): void => {
     setSearch("");
-    setFClass("all");
     setStatusFilter("active");
-    clearSecondary();
+    setHFilter({});
   };
 
-  const holderOf = useMemo(() => new Map(state.accounts.map((a) => [a.id, a.personId])), [state.accounts]);
   // The matching set (pre-sort), recomputed on a filter/search change — cheap array work.
+  const appliedH = useDeferredValue(effH); // keeps ticking in a filter sheet instant
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
+    const matches = compileHoldingFilter(appliedH, state.accounts);
     return state.holdings.filter((h) => {
       if (statusFilter !== "all" && (rows.get(h.id)?.inactive ?? false) !== (statusFilter === "closed")) return false;
-      if (fClass !== "all" && h.assetClass !== fClass) return false;
-      if (acc !== "all" && (acc === "none" ? !!h.accountId : h.accountId !== acc)) return false;
-      if (own !== "all" && h.personId !== own) return false;
-      // A holding with no account has no holder, so it never matches a holder filter.
-      if (holder !== "all" && (h.accountId === undefined || holderOf.get(h.accountId) !== holder)) return false;
-      if (cur !== "all" && h.currency !== cur) return false;
+      if (!matches(h)) return false;
       if (q && !`${h.name} ${h.ticker ?? ""}`.toLowerCase().includes(q)) return false;
       return true;
     });
-  }, [state.holdings, rows, statusFilter, acc, own, holder, holderOf, cur, search, fClass]);
+  }, [state.holdings, state.accounts, rows, statusFilter, appliedH, search]);
 
   // Summary reflects the FILTERED set, so filtering to (say) equity / one account shows
   // that subset's value, cost and return. Only ONE blended XIRR root-find runs here, and
@@ -517,10 +518,12 @@ export function Investments() {
               <TextInput value={search} onChange={setSearch} placeholder="Search name or ticker…" />
             </div>
             <div className="sm:w-44">
-              <Select
-                value={fClass}
-                onChange={setFClass}
-                options={[{ value: "all", label: "All types" }, ...ASSET_CLASSES.map((c) => ({ value: c, label: ASSET_CLASS_LABELS[c] }))]}
+              <MultiSelect
+                title="Types"
+                allLabel="All types"
+                options={ASSET_CLASSES.map((c) => ({ value: c, label: ASSET_CLASS_LABELS[c] }))}
+                value={effH.types}
+                onChange={(c) => patchH({ types: c })}
               />
             </div>
             <div className="sm:w-44">
@@ -556,40 +559,48 @@ export function Investments() {
 
           {hasSecondary && showFilters && (
             <FiltersPanel onClear={secondaryCount > 0 ? clearSecondary : undefined}>
-              {state.accounts.length > 0 && (
+              {holdingAccounts.length > 0 && (
                 <Field label="Account">
-                  <Select
-                    value={acc}
-                    onChange={setFAccount}
-                    options={[
-                      { value: "all", label: "All accounts" },
-                      { value: "none", label: "No account" },
-                      ...holdingAccountOptions(state, fAccount),
-                    ]}
+                  <MultiSelect
+                    title="Accounts"
+                    allLabel="All accounts"
+                    options={accountChoices}
+                    value={effH.accounts}
+                    onChange={(c) => patchH({ accounts: c })}
                   />
                 </Field>
               )}
               {/* Two different people: whose holding it is, and whose name its account is in. */}
               {peopleShown && (
                 <Field label="Owner">
-                  <Select value={own} onChange={setFOwner} options={[{ value: "all", label: "All owners" }, ...peopleChoices]} />
+                  <MultiSelect
+                    title="Owners"
+                    allLabel="All owners"
+                    options={ownerChoices}
+                    value={effH.owners}
+                    onChange={(c) => patchH({ owners: c })}
+                  />
                 </Field>
               )}
               {holderShown && (
                 <Field label="Account holder">
-                  <Select
-                    value={holder}
-                    onChange={setFHolder}
-                    options={[{ value: "all", label: "All holders" }, ...peopleChoices]}
+                  <MultiSelect
+                    title="Account holders"
+                    allLabel="All holders"
+                    options={holderChoices}
+                    value={effH.holders}
+                    onChange={(c) => patchH({ holders: c })}
                   />
                 </Field>
               )}
               {currencies.length > 1 && (
                 <Field label="Currency">
-                  <Select
-                    value={cur}
-                    onChange={setFCurrency}
-                    options={[{ value: "all", label: "All currencies" }, ...currencies.map((c) => ({ value: c, label: c }))]}
+                  <MultiSelect
+                    title="Currencies"
+                    allLabel="All currencies"
+                    options={currencies.map((c) => ({ value: c, label: c }))}
+                    value={effH.currencies}
+                    onChange={(c) => patchH({ currencies: c })}
                   />
                 </Field>
               )}

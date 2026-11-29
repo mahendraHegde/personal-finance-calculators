@@ -20,6 +20,29 @@ const emptyDoc = (version: number): SnapshotDoc => ({
   },
 });
 
+section("[store] a person who is only a split member can't be deleted; the split round-trips");
+{
+  const store = await createPortfolioStore(createMemoryStorage(SCHEMA));
+  for (const [id, name] of [["asha", "Asha"], ["ravi", "Ravi"], ["meera", "Meera"]]) await store.savePerson({ id, name });
+  await store.saveAccount({ id: "A1", name: "Card", type: "creditcard", currency: "USD", personId: "asha" });
+  await store.saveTransaction({
+    id: "t1", date: "2026-01-01", type: "expense", accountId: "A1", personId: "shared",
+    sharedWith: ["asha", "meera"], amount: 41, currency: "USD", originalAmount: 150, originalCurrency: "AED", updatedAt: "",
+  });
+  let threw = false;
+  try {
+    await store.deletePerson("meera"); // owns nothing, but is in the split
+  } catch {
+    threw = true;
+  }
+  ok(threw, "deleting a split member is refused (they'd render as Unknown)");
+  ok(store.getState().people.some((p) => p.id === "meera"), "…and Meera is still there");
+  await store.deletePerson("ravi");
+  ok(!store.getState().people.some((p) => p.id === "ravi"), "someone in no split and owning nothing can still go");
+  const t = store.getState().transactions[0];
+  eq(`${t.sharedWith?.join(",")}|${t.originalAmount}|${t.originalCurrency}|${t.amount}|${t.currency}`, "asha,meera|150|AED|41|USD", "split + paid currency are stored as given");
+}
+
 section("[store] blocks deleting an account that has transactions");
 {
   const store = await createPortfolioStore(createMemoryStorage(SCHEMA));

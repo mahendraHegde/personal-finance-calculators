@@ -102,8 +102,19 @@ export interface Transaction {
   type: TxnType;
   accountId: ID;
   personId: Owner;
+  /** When `personId` is SHARED, the people it is shared between (two or more), each
+   *  carrying an EQUAL share (in per-person filters, totals and net worth). Absent = shared
+   *  by everyone, which stays its own "Shared" bucket as before. */
+  sharedWith?: ID[];
+  /** What hit the ACCOUNT, in the account's currency. Balances, net worth and reports all
+   *  read this pair, so a foreign-currency payment never disturbs them. */
   amount: number;
   currency: CurrencyCode;
+  /** Income/expense paid in a currency OTHER than the account's (AED at a merchant on a
+   *  USD card): what the merchant charged. Display and the currency filter use it; the
+   *  money that moved is still `amount`/`currency`. Both set together, or neither. */
+  originalAmount?: number;
+  originalCurrency?: CurrencyCode;
   categoryId?: ID;
   note?: string;
   /** For transfers: the destination account. */

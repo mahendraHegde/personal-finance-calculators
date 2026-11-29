@@ -5,23 +5,27 @@
 import type { CurrencyCode, FxTable } from "../../../lib/money/currency";
 import { tryConvert } from "../../../lib/money/currency";
 import { monthKey } from "../../../lib/util/format";
-import type { Account, Category, Owner, Transaction, TxnType } from "../model/types";
+import type { Account, Category, Transaction, TxnType } from "../model/types";
 import { SHARED } from "../model/types";
+import { effectiveChoice, NO_ACCOUNT, NO_CATEGORY, paidCurrency, picker, sharedMembers, type Choice } from "./choice";
 
 export interface TxnFilter {
-  /** Whose transaction it is (the transaction's own `personId`). */
-  personId?: Owner;
-  /** Whose NAME the account is in (`Account.personId`), which can differ from the
-   *  transaction's owner. A transfer matches if EITHER of its accounts is held by them,
-   *  since the money moved through that person's account. Needs `accounts`. */
-  accountHolderId?: Owner;
-  accountId?: string;
-  categoryId?: string;
-  /** Match any of these category ids — used by the ledger's category filter, where
-   *  selecting a PARENT category matches the parent AND its subcategories. */
-  categoryIds?: string[];
-  type?: TxnType;
-  currency?: CurrencyCode;
+  /** Expense / income / transfer. */
+  types?: Choice;
+  /** Whose transaction it is: a person id or SHARED (shared by everyone). A transaction SPLIT
+   *  between some people (`sharedWith`) is matched through its members, and counts only the
+   *  picked members' equal shares; see `txnShare`. */
+  owners?: Choice;
+  /** Whose NAME the account is in (`Account.personId`), which can differ from the owner. A
+   *  transfer matches if EITHER of its accounts is held by a picked person, since the money
+   *  moved through that person's account. Needs `accounts`. */
+  holders?: Choice;
+  /** Account ids; a transfer matches on either end. */
+  accounts?: Choice;
+  /** Category ids, with NO_CATEGORY for a transaction that has none. */
+  categories?: Choice;
+  /** The currency PAID in: the merchant's when it differs from the account's. */
+  currencies?: Choice;
   /** Inclusive ISO date bounds. */
   from?: string;
   to?: string;
@@ -33,30 +37,66 @@ export interface TxnFilter {
   text?: string;
 }
 
+/** The share of `t` the filter's owner pick accounts for: 1 with no owner filter or a single
+ *  picked owner, the picked fraction of an equal split (two of four members picked → 0.5), and
+ *  0 when nothing about it is picked. Totals multiply by it, so per-person views add up. */
+export type ShareOf = (t: Transaction) => number;
+
+function ownerShare(owners: Choice | undefined): ShareOf {
+  if (!owners) return () => 1;
+  const isPicked = picker(owners);
+  return (t) => {
+    const members = sharedMembers(t);
+    if (!members) return isPicked(t.personId) ? 1 : 0;
+    let n = 0;
+    for (const m of members) if (isPicked(m)) n++;
+    return n / members.length;
+  };
+}
+
+/** The filter as one predicate plus the share function, built ONCE per pass: every pick turns
+ *  into a Set lookup and the account→holder map is built a single time, so a pass over the
+ *  whole ledger stays O(transactions) whatever is ticked. */
+export function compileTxnFilter(
+  f: TxnFilter,
+  accounts: readonly Pick<Account, "id" | "personId">[] = [],
+): { matches: (t: Transaction) => boolean; share: ShareOf } {
+  const text = f.text?.trim().toLowerCase();
+  const type = f.types ? picker(f.types) : null;
+  const account = f.accounts ? picker(f.accounts) : null;
+  const category = f.categories ? picker(f.categories) : null;
+  const currency = f.currencies ? picker(f.currencies) : null;
+  const holder = f.holders ? picker(f.holders) : null;
+  const holderOf = holder ? new Map(accounts.map((a) => [a.id, a.personId])) : null;
+  const share = ownerShare(f.owners);
+  const endMatches = (t: Transaction, ok: (accountId: string) => boolean): boolean =>
+    ok(t.accountId) || (t.type === "transfer" && t.transferToAccountId !== undefined && ok(t.transferToAccountId));
+  // An account that's gone has no holder: it is "No account", as on the Investments tab, so an
+  // "all except" pick keeps it and an "only" pick doesn't.
+  const held = (id: string): boolean => holder!(holderOf!.get(id) ?? NO_ACCOUNT);
+  const matches = (t: Transaction): boolean => {
+    if (type && !type(t.type)) return false;
+    if (f.from && t.date < f.from) return false;
+    if (f.to && t.date > f.to) return false;
+    if (f.month && t.date.slice(5, 7) !== f.month) return false;
+    if (category && !category(t.categoryId ?? NO_CATEGORY)) return false;
+    if (currency && !currency(paidCurrency(t))) return false;
+    if (account && !endMatches(t, account)) return false;
+    if (holder && !endMatches(t, held)) return false;
+    if (f.owners && share(t) === 0) return false;
+    if (text && !(t.note ?? "").toLowerCase().includes(text)) return false;
+    return true;
+  };
+  return { matches, share };
+}
+
 export function filterTransactions(
   txns: Transaction[],
   f: TxnFilter,
   accounts: readonly Pick<Account, "id" | "personId">[] = [],
 ): Transaction[] {
-  const text = f.text?.trim().toLowerCase();
-  const holderOf = f.accountHolderId ? new Map(accounts.map((a) => [a.id, a.personId])) : null;
-  return txns.filter((t) => {
-    if (f.personId && t.personId !== f.personId) return false;
-    if (holderOf) {
-      const held = (id: string | undefined): boolean => id !== undefined && holderOf.get(id) === f.accountHolderId;
-      if (!held(t.accountId) && !(t.type === "transfer" && held(t.transferToAccountId))) return false;
-    }
-    if (f.accountId && t.accountId !== f.accountId) return false;
-    if (f.categoryId && t.categoryId !== f.categoryId) return false;
-    if (f.categoryIds && (t.categoryId === undefined || !f.categoryIds.includes(t.categoryId))) return false;
-    if (f.type && t.type !== f.type) return false;
-    if (f.currency && t.currency !== f.currency) return false;
-    if (f.from && t.date < f.from) return false;
-    if (f.to && t.date > f.to) return false;
-    if (f.month && t.date.slice(5, 7) !== f.month) return false;
-    if (text && !(t.note ?? "").toLowerCase().includes(text)) return false;
-    return true;
-  });
+  const { matches } = compileTxnFilter(f, accounts);
+  return txns.filter(matches);
 }
 
 /** Year-select value in the ledger toolbar meaning "custom From/To range" (never a real year). */
@@ -64,7 +104,7 @@ export const LEDGER_CUSTOM = "custom";
 
 /** What the ledger toolbar has selected, before it is checked against the current data. */
 export interface LedgerSelection {
-  /** Type, text, owner, account holder and currency as picked. */
+  /** Types, text, owners, holders, accounts, categories and currencies as picked. */
   filter: TxnFilter;
   /** "" = all years, "YYYY", or LEDGER_CUSTOM. */
   year: string;
@@ -73,51 +113,56 @@ export interface LedgerSelection {
   /** Inclusive ISO bounds for a custom range; "" = open on that side. */
   rangeFrom: string;
   rangeTo: string;
-  /** Category and subcategory picks, already checked to exist ("" = none). */
-  categoryId: string;
-  subcategoryId: string;
 }
 
-/** The data a selection is checked against. */
+/** The values each pick is checked against: what exists NOW. */
 export interface LedgerContext {
-  /** Currencies present in the ledger; the currency select hides when there is only one. */
+  /** Paid currencies present in the ledger; the currency filter hides when there is only one. */
   currencies: readonly string[];
-  people: readonly { id: string }[];
-  categories: readonly Pick<Category, "id" | "parentId">[];
-  /** The account-holder select only exists when there are accounts. */
-  hasAccounts: boolean;
+  /** Person ids. SHARED is always a valid owner and holder on top of these. */
+  people: readonly string[];
+  /** Account ids. The account and holder filters only exist when there are accounts. */
+  accounts: readonly string[];
+  /** Category ids. NO_CATEGORY is always valid on top of these. */
+  categories: readonly string[];
 }
+
+const TXN_TYPES: readonly TxnType[] = ["expense", "income", "transfer"];
 
 /** The filter the ledger actually applies, rows AND totals alike.
  *
- *  Drops any pick that no longer resolves or whose control is hidden, so the list and the
- *  Income/Expense/Net figures can never stay SILENTLY scoped to something the toolbar no longer
- *  shows: a currency once only one remains, a hard-deleted person (an ARCHIVED one still
- *  resolves and stays selectable), an account holder when there are no accounts. A category
- *  becomes its id set: a subcategory alone, or a parent plus all its subcategories. The period
- *  becomes inclusive bounds; a custom range ignores the month. */
+ *  Every pick is reduced to what it means against the values that exist now (`effectiveChoice`),
+ *  and dropped when its control is hidden, so the list and the Income/Expense/Net figures can
+ *  never stay SILENTLY scoped to something the toolbar no longer shows: a currency pick once only
+ *  one currency remains, a deleted person (an ARCHIVED one still resolves and stays pickable),
+ *  account or holder picks when there are no accounts. The period becomes inclusive bounds; a
+ *  custom range ignores the month. */
 export function ledgerFilter(sel: LedgerSelection, ctx: LedgerContext): TxnFilter {
-  const resolves = (id: string | undefined): boolean =>
-    id === SHARED || ctx.people.some((p) => p.id === id);
-  let f: TxnFilter = { ...sel.filter, categoryIds: undefined, from: undefined, to: undefined, month: undefined };
-  if (f.currency && (ctx.currencies.length < 2 || !ctx.currencies.includes(f.currency))) f = { ...f, currency: undefined };
-  if (f.personId && !resolves(f.personId)) f = { ...f, personId: undefined };
-  if (f.accountHolderId && (!ctx.hasAccounts || !resolves(f.accountHolderId))) f = { ...f, accountHolderId: undefined };
-  if (sel.subcategoryId) f = { ...f, categoryIds: [sel.subcategoryId] };
-  else if (sel.categoryId) {
-    const kids = ctx.categories.filter((c) => c.parentId === sel.categoryId).map((c) => c.id);
-    f = { ...f, categoryIds: [sel.categoryId, ...kids] };
-  }
+  const raw = sel.filter;
+  const owners = [SHARED, ...ctx.people];
+  const hasAccounts = ctx.accounts.length > 0;
+  const f: TxnFilter = {
+    text: raw.text,
+    types: effectiveChoice(raw.types, TXN_TYPES),
+    owners: effectiveChoice(raw.owners, owners),
+    holders: hasAccounts ? effectiveChoice(raw.holders, owners) : undefined,
+    accounts: hasAccounts ? effectiveChoice(raw.accounts, ctx.accounts) : undefined,
+    categories: effectiveChoice(raw.categories, [NO_CATEGORY, ...ctx.categories]),
+    currencies: ctx.currencies.length > 1 ? effectiveChoice(raw.currencies, ctx.currencies) : undefined,
+  };
   if (sel.year === LEDGER_CUSTOM) return { ...f, from: sel.rangeFrom || undefined, to: sel.rangeTo || undefined };
-  if (sel.year) f = { ...f, from: `${sel.year}-01-01`, to: `${sel.year}-12-31` };
+  if (sel.year) {
+    f.from = `${sel.year}-01-01`;
+    f.to = `${sel.year}-12-31`;
+  }
   return sel.month ? { ...f, month: sel.month } : f;
 }
 
 /** How many of the ledger's SECONDARY filters (the ones behind its Filters button) a filter from
  *  `ledgerFilter` applies. Counted from the effective filter, so a dropped pick can't leave a
- *  phantom count with nothing visible to clear. */
+ *  phantom count with nothing visible to clear. Types and the period live in the main row. */
 export function secondaryFilterCount(f: TxnFilter): number {
-  return [f.categoryIds, f.personId, f.accountHolderId, f.currency].filter((v) => v !== undefined).length;
+  return [f.categories, f.owners, f.holders, f.accounts, f.currencies].filter((v) => v !== undefined).length;
 }
 
 /** Newest-first by date, stable on id. */
@@ -198,13 +243,17 @@ export interface FlowSummary {
   net: number;
 }
 
-export function flowSummary(txns: Transaction[], base: CurrencyCode, fx: FxTable): FlowSummary {
+/** `share` scales each transaction (an owner filter's equal split, see `ShareOf`); omit it to
+ *  count every transaction in full. */
+export function flowSummary(txns: Transaction[], base: CurrencyCode, fx: FxTable, share?: ShareOf): FlowSummary {
   let income = 0;
   let expense = 0;
   for (const t of txns) {
     if (t.excludeFromReports) continue; // internal asset move (e.g. FD settlement) — not earnings/spend
-    if (t.type === "income") income += inBase(t, base, fx);
-    else if (t.type === "expense") expense += inBase(t, base, fx);
+    if (t.type !== "income" && t.type !== "expense") continue;
+    const v = inBase(t, base, fx) * (share ? share(t) : 1);
+    if (t.type === "income") income += v;
+    else expense += v;
   }
   return { income, expense, net: income - expense };
 }

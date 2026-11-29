@@ -14,7 +14,9 @@ import type {
   HoldingEvent,
   InterestFrequency,
   Owner,
+  Transaction,
 } from "../model/types";
+import { sharedMembers } from "../domain/choice";
 
 /** Badge styling + label for a holding's data-quality classification. */
 export const QUALITY_TONE: Record<DataQuality, BadgeTone> = {
@@ -163,6 +165,15 @@ export function ownerLabel(state: PortfolioState, owner: Owner): string {
   return state.people.find((p) => p.id === owner)?.name ?? "Unknown";
 }
 
+/** Who a transaction belongs to, naming the people when it is split between some of them
+ *  ("Asha & Ravi", "Asha, Meera & Ravi"); otherwise as `ownerLabel`. */
+export function txnOwnerLabel(state: PortfolioState, t: Pick<Transaction, "personId" | "sharedWith">): string {
+  const members = sharedMembers(t);
+  if (!members) return ownerLabel(state, t.personId);
+  const names = members.map((id) => ownerLabel(state, id)).sort((a, b) => a.localeCompare(b));
+  return names.length === 2 ? names.join(" & ") : `${names.slice(0, -1).join(", ")} & ${names[names.length - 1]}`;
+}
+
 /** Display label for an account. ALWAYS appends the owner (e.g. "IBKR · Alice") so two
  *  same-named accounts (each person's IBKR) are told apart EVERYWHERE they're shown —
  *  dropdowns, filters, cards, ledgers, breakdowns. `currency: true` also appends the
@@ -224,6 +235,51 @@ export function accountOptions(
     .map((a) => ({ value: a.id, label: accountLabel(state, a, { currency: true }) }));
 }
 
+/** Can a holding sit in this account? (Not a card or a loan.) One rule for the holding form's
+ *  picker, the Investments account filter and that filter's notion of "every account". */
+export const canHoldHoldings = (a: Pick<Account, "type">): boolean => a.type !== "creditcard" && a.type !== "liability";
+
+/** People as owner / holder choices, with SHARED spelled out as "Shared (everyone)" so it reads
+ *  differently from a split between some people. */
+export function peopleChoices(
+  state: PortfolioState,
+  keepId?: string,
+  includeArchived = false,
+): Array<{ value: string; label: string }> {
+  return personOptions(state, true, keepId, includeArchived).map((o) =>
+    o.value === SHARED ? { ...o, label: "Shared (everyone)" } : o,
+  );
+}
+
+/** Accounts as FILTER choices: archived ones included (labelled) so rows still tagged with them
+ *  stay pickable, sorted by name, with the bare name as the short summary label. */
+export function accountFilterChoices(
+  state: PortfolioState,
+  accounts: readonly Account[] = state.accounts,
+): Array<{ value: string; label: string; short: string }> {
+  // Two accounts with one name (each person's "IBKR") need their owner even in the short form,
+  // and the currency too when the owner is the same (Ravi's INR and USD "Savings").
+  const count = (key: (a: Account) => string): Map<string, number> => {
+    const m = new Map<string, number>();
+    for (const a of accounts) m.set(key(a), (m.get(key(a)) ?? 0) + 1);
+    return m;
+  };
+  const byName = count((a) => a.name);
+  const byNameOwner = count((a) => `${a.name}\u0000${a.personId}`);
+  const short = (a: Account): string => {
+    if ((byName.get(a.name) ?? 0) < 2) return a.name;
+    const owned = `${a.name} · ${ownerLabel(state, a.personId)}`;
+    return (byNameOwner.get(`${a.name}\u0000${a.personId}`) ?? 0) > 1 ? `${owned} · ${a.currency}` : owned;
+  };
+  return [...accounts]
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((a) => ({
+      value: a.id,
+      label: `${accountLabel(state, a, { currency: true })}${a.archived ? " (archived)" : ""}`,
+      short: short(a),
+    }));
+}
+
 /** Accounts a holding can sit in — any ASSET account: brokerage, crypto, bank,
  *  FD, real estate, cash. People hold mutual funds / bonds / fixed deposits through
  *  a BANK (or the dedicated `fd` account), property in a real-estate account, etc.,
@@ -234,7 +290,7 @@ export function holdingAccountOptions(
   keepId?: string,
 ): Array<{ value: string; label: string }> {
   return state.accounts
-    .filter((a) => a.type !== "creditcard" && a.type !== "liability" && live(a.archived, a.id, keepId))
+    .filter((a) => canHoldHoldings(a) && live(a.archived, a.id, keepId))
     .sort((a, b) => a.name.localeCompare(b.name))
     .map((a) => ({ value: a.id, label: accountLabel(state, a, { currency: true }) }));
 }
@@ -290,6 +346,12 @@ export function referenceSummary(
     add(state.accounts.filter((a) => a.personId === id).length, "account", "accounts");
     add(state.holdings.filter((h) => h.personId === id).length, "holding", "holdings");
     add(state.transactions.filter((t) => t.personId === id).length, "transaction", "transactions");
+    // Same rule as the store's delete guard: being in a split references the person too.
+    add(
+      state.transactions.filter((t) => t.personId !== id && (t.sharedWith?.includes(id) ?? false)).length,
+      "shared transaction",
+      "shared transactions",
+    );
   } else if (kind === "account") {
     add(
       state.transactions.filter((t) => t.accountId === id || t.transferToAccountId === id).length,

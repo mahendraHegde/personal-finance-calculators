@@ -9,6 +9,7 @@ import { tryConvert } from "../../../lib/money/currency";
 import { accruedInterest, type BalanceDelta } from "../../../lib/money/interest";
 import { xirr, type Cashflow } from "../../../lib/money/xirr";
 import { holdingReturnFlows } from "./holdings";
+import { sharedMembers } from "./choice";
 import type { Account, AccountType, AssetClass, Holding, HoldingEvent, ID, Owner, Transaction } from "../model/types";
 
 /** How a cash ACCOUNT's positive balance maps into the asset-class allocation
@@ -127,6 +128,14 @@ export function accountBalancesByPerson(
     const m = out.get(accId);
     if (m) m.set(who, (m.get(who) ?? 0) + delta);
   };
+  // A transaction split between some people moves each member's part equally; anything else
+  // goes to its own personId (a person, or the everyone-"Shared" bucket). Parts sum to `delta`.
+  const bumpTxn = (accId: ID, t: Transaction, delta: number): void => {
+    const members = sharedMembers(t);
+    if (!members) return bump(accId, t.personId, delta);
+    const part = delta / members.length;
+    for (const m of members) bump(accId, m, part);
+  };
 
   // Seed opening balances (attributed to the account owner — not a transaction, so
   // it stays out of income/expense reports).
@@ -165,8 +174,8 @@ export function accountBalancesByPerson(
       if (credit === null) continue;
       // Both legs carry the transaction's personId (SHARED for transfers), so a
       // transfer nets out within that person and doesn't shift attribution.
-      bump(t.accountId, t.personId, -t.amount); // source leg, in t.currency
-      bump(toId, t.personId, credit); // dest leg (both endpoints confirmed present)
+      bumpTxn(t.accountId, t, -t.amount); // source leg, in t.currency
+      bumpTxn(toId, t, credit); // dest leg (both endpoints confirmed present)
       track(t.accountId, t.date, -t.amount);
       track(toId, t.date, credit);
       continue;
@@ -176,7 +185,7 @@ export function accountBalancesByPerson(
     const acct = byId.get(t.accountId);
     if (!acct) continue;
     const delta = accountTxnDelta(t, acct, fxFor(fx, t.date));
-    bump(t.accountId, t.personId, delta);
+    bumpTxn(t.accountId, t, delta);
     track(t.accountId, t.date, delta);
   }
 
