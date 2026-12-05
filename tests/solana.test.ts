@@ -237,7 +237,7 @@ section("[solana] reading a wallet: balances in batches of 10, prices only for w
   near(pos("SOL")!.valueUsd!, 170.7, 1e-12, "SOL = the wallet's own balance plus wrapped SOL, at the SOL price");
   near(pos("USDC")!.valueUsd!, 1233.819264, 1e-12, "a token = its balance (in its own decimals) × its price");
   eq(pos("BONK")!.valueUsd, 0, "a token the wallet never held reads as 0 (no account = none held)");
-  eq(net.log.rpc.length, Math.ceil((1 + DEFAULT_SOLANA_TOKENS.length) / RPC_BATCH), "the wallet and its 16 token accounts take 2 balance calls");
+  eq(net.log.rpc.length, Math.ceil((1 + DEFAULT_SOLANA_TOKENS.length) / RPC_BATCH), `the wallet and its ${DEFAULT_SOLANA_TOKENS.length} token accounts take 2 balance calls`);
   ok(net.log.rpc.every((c) => c.length <= RPC_BATCH), "no call asks for more than the node's 10 accounts");
   const priceUrl = net.log.urls.find((u) => u.includes("/price/v3"))!;
   eq(priceUrl.split("ids=")[1]!.split(",").sort().join(","), [SOL_MINT, USDC].sort().join(","), "prices are asked only for tokens actually held");
@@ -261,11 +261,11 @@ section("[solana] reading a wallet: each failing source costs only its own posit
   });
   const [r] = await readWallets([{ accountId: "a1", address: W1 }], DEFAULT_SOLANA_TOKENS, net);
   ok(r!.answered.has(`token:${SOL_MINT}`), "the first balance call's tokens are read");
-  ok(!r!.answered.has("token:5oVNBeEEQvYi1cX3ir8Dx5n1P7pdxydbGF2X4TxVusJm") && !r!.positions.some((p) => p.name === "INF"), "the failed call's tokens (INF onward) are unknown, not 0");
+  ok(!r!.answered.has("token:jupSoLaHXQiZZTSfEWMTRRgpnyFm8f6sZdosWBjx93v") && !r!.positions.some((p) => p.name === "JupSOL"), "the failed call's tokens (JupSOL onward) are unknown, not 0");
   ok(!r!.answered.has(`token:${USDC}`) && !r!.positions.some((p) => p.name === "USDC"), "an account that isn't this wallet's is not taken as its balance");
   ok(!r!.answered.has("jupiter-earn") && r!.answered.has("jupiter-borrow"), "Jupiter Earn refusing (429) doesn't affect Borrow");
   ok(![...r!.answered].some((a) => a.startsWith("kamino")), "Kamino offline: nothing from it counts as answered");
-  eq(r!.problems.sort().join(" | "), ["Jupiter Earn unavailable", "Kamino unavailable", "USDC, INF, bSOL, BONK, WIF, PYTH, JTO, RAY on Solana couldn't be read"].sort().join(" | "), "and each problem is reported");
+  eq(r!.problems.sort().join(" | "), ["Jupiter Earn unavailable", "Kamino unavailable", "USDC, JupSOL, INF, bSOL, BONK, WIF, PYTH, JTO, RAY on Solana couldn't be read"].sort().join(" | "), "and each problem is reported");
 }
 
 section("[solana] reading a wallet: answers that don't match what was asked are not believed");
@@ -284,6 +284,13 @@ section("[solana] reading a wallet: answers that don't match what was asked are 
   const [pr] = await readWallets([{ accountId: "a1", address: W1 }], DEFAULT_SOLANA_TOKENS, priced);
   eq(pr!.positions.find((p) => p.name === "USDC")?.valueUsd, null, "a price of 0 is no price: the balance stays unvalued rather than worth $0");
   eq(pr!.positions.find((p) => p.name === "PYUSD")?.valueUsd, 2.5, "the node's display amount is used when given (a scaled Token-2022 balance: 2.5, not the raw 1)");
+  // USDY (Ondo US Dollar Yield): mint and classic Token program checked against the chain and Ondo's
+  // address list on 2026-12-06. A wrong mint or program would read a real balance as 0, silently.
+  const USDY = "A1KLoBrKBde8Ty9qtNQUtq3C2ortoC3u7twggz7sEto6";
+  const usdyAta = await associatedTokenAddress(W1, USDY);
+  const usdy = await stubNet({ ...base, prices: { ...base.prices, [USDY]: 1.15 }, lamports: { [W1]: 0 }, tokens: { [usdyAta]: { owner: W1, mint: USDY, amount: "100000000", decimals: 6 } } });
+  const [uy] = await readWallets([{ accountId: "a1", address: W1 }], DEFAULT_SOLANA_TOKENS, usdy);
+  near(uy!.positions.find((p) => p.name === "USDY")?.valueUsd ?? NaN, 115, 1e-9, "USDY from the built-in list reads its classic token account (100 USDY at $1.15 = $115)");
   const neg = parseJupiterEarn([{ token: { address: JL_USDC, asset: { symbol: "USDC", decimals: 6, price: "-1" } }, ownerAddress: W1, shares: "5", underlyingAssets: "5000000" }]);
   eq(neg.found[0]!.position.valueUsd, null, "a negative Earn price is no price");
   const zeroB = parseJupiterBorrow([{ id: 2, address: "B2", ownerAddress: W1, supply: "1000000000", borrow: "0", vault: { supplyToken: { decimals: 9, price: "0" }, borrowToken: { decimals: 6, price: "1" } } }]);
@@ -325,7 +332,7 @@ section("[solana] token list: built in, the user's additions, and tokens that al
     { onchain: { kind: "jupiter-earn", mint: JL_USDC } },
     {},
   ]);
-  eq(t.length, DEFAULT_SOLANA_TOKENS.length + 2, "16 built in + 1 added + 1 from a holding; Earn links aren't tokens");
+  eq(t.length, DEFAULT_SOLANA_TOKENS.length + 2, `${DEFAULT_SOLANA_TOKENS.length} built in + 1 added + 1 from a holding; Earn links aren't tokens`);
   eq(t.find((x) => x.mint === USDC)!.symbol, "USDC", "a built-in token can't be renamed by an addition");
   eq(t.find((x) => x.symbol === "DEF")!.program, "token-2022", "a holding brings its token's program");
   ok(!t.some((x) => x.symbol === "BAD"), "a malformed mint is left out rather than read");

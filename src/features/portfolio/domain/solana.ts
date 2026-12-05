@@ -8,12 +8,14 @@ import { mergeTokenLists } from "./token-list";
 export const SOL_MINT = "So11111111111111111111111111111111111111112";
 
 /** Checked in every Solana wallet without being added. SOL counts the wallet's own balance plus
- *  any wrapped SOL. Mints, decimals and programs checked against the chain on 2026-12-05. */
+ *  any wrapped SOL. Mints, decimals and programs checked against the chain on 2026-12-05 (USDY on
+ *  2026-12-06). */
 export const DEFAULT_SOLANA_TOKENS: readonly SolanaToken[] = [
   { mint: SOL_MINT, symbol: "SOL" },
   { mint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", symbol: "USDC" },
   { mint: "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", symbol: "USDT" },
   { mint: "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo", symbol: "PYUSD", program: "token-2022" },
+  { mint: "A1KLoBrKBde8Ty9qtNQUtq3C2ortoC3u7twggz7sEto6", symbol: "USDY" },
   { mint: "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN", symbol: "JUP" },
   { mint: "27G8MtK7VtTcCHkpASjSDdkWWYfoqT6ggEuKidVJidD4", symbol: "JLP" },
   { mint: "J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn", symbol: "JitoSOL" },
