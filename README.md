@@ -17,15 +17,26 @@ A collection of interactive personal-finance tools built with React, TypeScript,
 ## Portfolio & Expenses Tracker
 
 A privacy-first net-worth, investment, and expense tracker. **All data lives in your browser**
-(IndexedDB); it never goes to a server. You can optionally sync an **end-to-end-encrypted** snapshot
-to a Google Drive folder you choose, for backup and family sharing.
+(IndexedDB) and is never uploaded. The app does look up public market data: live prices for your
+tickers, and exchange rates, including the rate on or just before each buy, sell and dividend, so
+returns include currency moves (a return that had to use a later rate is marked "approx."). Those
+lookups send only tickers, currency codes and dates, never amounts or names. If you add a crypto
+wallet's public address to an account, Refresh prices reads that wallet: balances and Aave positions
+from public nodes (PublicNode, with Base's and OP Mainnet's own nodes as a fallback), Jupiter Lend
+and Kamino positions from their public APIs, and prices from Jupiter and DefiLlama. Those requests
+carry the wallet's address and token addresses, which are public on the chain anyway; never a key, a
+seed phrase or anything else from the app. To keep requests few, a service that can answer for
+several wallets at once (a node, Jupiter) is asked about them together, so it can see the addresses
+belong together. You can optionally sync an **end-to-end-encrypted** snapshot to a Google Drive
+folder you choose, for backup and family sharing.
 
 - **Accounts, transactions & categories** — income / expense / transfer, multi-currency (per-date
   FX), two-level categories, per-family-member ownership, and a yearly income/expense breakdown.
 - **Investments** — holdings with buys/sells/dividends, since-inception **XIRR**, data-quality
   badges, and multi-broker support (the same security held across brokers). Optional **live prices**
   for stocks/ETFs and Indian mutual funds (GOOGLEFINANCE via your own Google Sheet), crypto
-  (CoinGecko), and MF NAV (mfapi.in).
+  (CoinGecko), and MF NAV (mfapi.in). **Crypto wallets** are read by public address, with no keys:
+  Solana (tokens, Jupiter Lend, Kamino) and Base and OP Mainnet (tokens, Aave v3).
 - **Dashboard** — net worth, per-person and family rollups, asset allocation, per-account/broker
   concentration, monthly income-vs-expense trend, and spending/income by category. Sections are
   hidden by default and computed on demand; financial figures sit behind an eye toggle for privacy.

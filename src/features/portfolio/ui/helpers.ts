@@ -17,6 +17,8 @@ import type {
   Transaction,
 } from "../model/types";
 import { sharedMembers } from "../domain/choice";
+import { newestOnOrBefore, snapshotDates, sortedByDate } from "../domain/fx-history";
+import { isAssetAccount } from "../domain/networth";
 
 /** Badge styling + label for a holding's data-quality classification. */
 export const QUALITY_TONE: Record<DataQuality, BadgeTone> = {
@@ -118,27 +120,17 @@ export function displayFx(state: PortfolioState): { fx: FxTable; base: CurrencyC
  *  else the current table), rebased to `base`. Lets historical charts use
  *  period-appropriate rates instead of today's. */
 export function makeFxAt(
-  fxRates: FxRateSnapshot[],
+  fxRates: readonly FxRateSnapshot[],
   base: CurrencyCode,
   current: FxTable,
 ): (date: string) => FxTable {
-  const sorted = [...fxRates].sort((a, b) => (a.date < b.date ? -1 : 1));
+  const sorted = sortedByDate(fxRates);
+  const dates = snapshotDates(fxRates);
   return (date: string): FxTable => {
-    // Binary search for the newest snapshot with date <= the target — O(log n)
-    // per call instead of O(n), so pricing a long transaction history against
-    // many daily snapshots stays linearithmic rather than quadratic.
-    let lo = 0;
-    let hi = sorted.length - 1;
-    let idx = -1;
-    while (lo <= hi) {
-      const mid = (lo + hi) >> 1;
-      if (sorted[mid].date <= date) {
-        idx = mid;
-        lo = mid + 1;
-      } else {
-        hi = mid - 1;
-      }
-    }
+    // The newest snapshot on or before the target, by binary search: O(log n) per call, so
+    // pricing a long transaction history against many daily snapshots stays linearithmic. The
+    // same search tells returns whether a date's rate is exact (fx-history rateIsExact).
+    const idx = newestOnOrBefore(dates, date);
     // For a date BEFORE the earliest cached snapshot we fall back to that earliest
     // one (there is no better data — the rate cache is device-local and never
     // back-filled). KNOWN LIMITATION: on a fresh device, or for transactions older
@@ -236,8 +228,14 @@ export function accountOptions(
 }
 
 /** Can a holding sit in this account? (Not a card or a loan.) One rule for the holding form's
- *  picker, the Investments account filter and that filter's notion of "every account". */
-export const canHoldHoldings = (a: Pick<Account, "type">): boolean => a.type !== "creditcard" && a.type !== "liability";
+ *  picker, the Investments account filter and that filter's notion of "every account": the same
+ *  accounts the total return counts as assets. */
+export const canHoldHoldings = (a: Pick<Account, "type">): boolean => isAssetAccount(a);
+
+/** A return card's sub-label, marked "approx." when `approximate` of the figures behind it used a
+ *  later exchange rate for some past day (the note under the card says which). */
+export const approxSub = (sub: string | undefined, approximate: number): string | undefined =>
+  approximate > 0 ? (sub ? `${sub} · approx.` : "approx.") : sub;
 
 /** People as owner / holder choices, with SHARED spelled out as "Shared (everyone)" so it reads
  *  differently from a split between some people. */

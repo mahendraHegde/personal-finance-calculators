@@ -3,6 +3,20 @@
 // dependency-free so both the money math (interest) and the domain (autopay
 // billing cycles) can share one implementation instead of re-deriving it.
 
+export const DAY_MS = 86_400_000;
+
+/** The UTC day number of an ISO date (reads only its YYYY-MM-DD head). */
+const dayNumber = (iso: string): number => {
+  const [y, m, d] = iso.slice(0, 10).split("-").map(Number);
+  return Math.floor(Date.UTC(y, (m ?? 1) - 1, d ?? 1) / DAY_MS);
+};
+
+/** Whole calendar days from ISO date `a` to ISO date `b` (negative when `b` is earlier). */
+export const daysBetweenIso = (a: string, b: string): number => dayNumber(b) - dayNumber(a);
+
+/** ISO date `days` after `iso` (before it when negative), UTC. */
+export const addDaysIso = (iso: string, days: number): string => new Date((dayNumber(iso) + days) * DAY_MS).toISOString().slice(0, 10);
+
 /** Number of days in a given month (1-12), UTC. Day 0 of the next month is the
  *  last day of this one, so this also yields 28/29 for February. */
 export function daysInMonth(year: number, month1to12: number): number {

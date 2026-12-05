@@ -13,11 +13,14 @@ import {
   holdingPnl,
   holdingXirr,
   netUnits,
+  holdingNativeFlows,
   portfolioReturn,
+  subsetNativeFlows,
+  usedFallbackRate,
   validateFdInput,
   withFdAccrual,
 } from "../src/features/portfolio/domain/holdings";
-import { accountBalances, accountBalancesByPerson, netWorth, sumAccountBalances, totalReturn } from "../src/features/portfolio/domain/networth";
+import { accountBalances, accountBalancesByPerson, accountReturnFlows, netWorth, sumAccountBalances, totalReturn } from "../src/features/portfolio/domain/networth";
 import {
   categoryTotals,
   compileTxnFilter,
@@ -42,18 +45,32 @@ import {
   categoryOptions,
   composeAccountExtras,
   fdMaturityStatus,
+  makeFxAt,
   personOptions,
   accountFilterChoices,
   canHoldHoldings,
+  CURRENCY_CHOICES,
   peopleChoices,
   referenceSummary,
   txnOwnerLabel,
 } from "../src/features/portfolio/ui/helpers";
 import { formatRate, fxEntry, postedAmounts, type FxEntryInput } from "../src/features/portfolio/domain/fx-entry";
+import {
+  accountRatePoints,
+  HISTORY_SINCE,
+  historicalPerUsd,
+  holdingRatePoints,
+  neededRates,
+  rateIsExact,
+  snapshotDates,
+  sortedByDate,
+  withRateHistory,
+  type RateHistory,
+} from "../src/features/portfolio/domain/fx-history";
 import type { PortfolioState } from "../src/features/portfolio/state/store";
 import { accruedInterest, compoundValue } from "../src/lib/money/interest";
 import { xirr, type Cashflow } from "../src/lib/money/xirr";
-import { addMonthsIso, addTenureIso, daysInMonth, ddmmyyyyToIso, formatDdmmyyyy, isoFromParts, isoToDdmmyyyy } from "../src/lib/util/date";
+import { addDaysIso, addMonthsIso, addTenureIso, daysBetweenIso, daysInMonth, ddmmyyyyToIso, formatDdmmyyyy, isoFromParts, isoToDdmmyyyy } from "../src/lib/util/date";
 import type { Account, Category, Holding, HoldingEvent, Transaction } from "../src/features/portfolio/model/types";
 import type { FxTable } from "../src/lib/money/currency";
 import { done, eq, near, ok, section } from "./_harness";
@@ -503,6 +520,372 @@ section("[portfolio] money-weighted return (XIRR) across holdings, multi-currenc
   near(r.invested, 200, 1e-9, "invested = 100 USD + 8000 INR/80 = 200 USD");
   near(r.value, 300, 1e-9, "value = 150 USD + 12000 INR/80 = 300 USD");
   near(r.xirr ?? NaN, 0.5, 0.02, "~50% p.a. money-weighted (both holdings +50% over 1y)");
+}
+
+section("[fx-history] returns use the real rate of each cashflow's day, not today's");
+{
+  // A US fund: $10,000 bought 2020-01-15 when $1 = ₹71.4, worth $15,000 on 2026-12-05 at ₹83.5.
+  // The device only has rates cached from 2026, which is what makes the old figure wrong.
+  const asOf = "2026-12-05";
+  const holdings: Holding[] = [{ id: "voo", name: "VOO", personId: "p", assetClass: "equity", currency: "USD", incomeMode: "accumulating" }];
+  const events = new Map<string, HoldingEvent[]>([
+    ["voo", [ev({ type: "buy", date: "2020-01-15", units: 100, price: 100 }), ev({ type: "valuation", date: asOf, amount: 15000 })]],
+  ]);
+  const snap = (date: string, inr: number) => ({ id: date, date, base: "USD", rates: { USD: 1, INR: inr, AED: 3.6725 } });
+  const snaps = [snap("2026-06-01", 83.0), snap("2026-12-05", 83.5)];
+  const fxAt = makeFxAt(snaps, "INR", { base: "INR", rates: { INR: 1, USD: 1 / 83.5, AED: 3.6725 / 83.5 } });
+  const dates = snapshotDates(snaps);
+  const years = (Date.parse(asOf) - Date.parse("2020-01-15")) / (365 * 86_400_000);
+
+  const before = portfolioReturn(holdings, events, "INR", fxAt, asOf, (d, c) => rateIsExact({}, dates, d, c));
+  eq(before.approximate, 1, "without the 2020 rate the holding is flagged approximate");
+  near(before.invested, 10000 * 83.0, 1e-6, "…and its cost falls back to the earliest cached rate (₹83.0), not what was paid");
+
+  const history: RateHistory = { "2020-01-15": { INR: 71.4 } };
+  const withH = withRateHistory(fxAt, history, "INR", dates, asOf);
+  const after = portfolioReturn(holdings, events, "INR", withH, asOf, (d, c) => rateIsExact(history, dates, d, c));
+  near(after.xirr ?? NaN, Math.pow((15000 * 83.5) / (10000 * 71.4), 1 / years) - 1, 1e-4, "XIRR in INR includes the dollar's rise: (1,252,500 / 714,000)^(1/years) − 1 ≈ 8.49%");
+  near(after.invested, 714000, 1e-6, "invested is what was actually paid in rupees then (10,000 × 71.4)");
+  near(after.value, 15000 * 83.5, 1e-6, "value is today's rupee value");
+  near(after.absoluteGain ?? NaN, 15000 * 83.5 - 714000, 1e-6, "gain includes the currency gain (₹538,500)");
+  eq(after.approximate, 0, "nothing approximate once the 2020 rate is known");
+
+  // A date the app saw keeps its live table untouched, so today's manual overrides still apply.
+  const live = fxAt("2026-12-05");
+  ok(withH("2026-12-05") === live, "a date with a live snapshot is passed through unchanged");
+  // AED is pegged: known for any date since 1997 without fetching, re-expressed in INR.
+  const aed = withRateHistory(fxAt, history, "INR", dates, asOf)("2020-01-15");
+  near(aed.rates.AED ?? NaN, 3.6725 / 71.4, 1e-12, "AED per INR on 2020-01-15 = 3.6725 / 71.4 (peg over the day's INR rate)");
+  eq(historicalPerUsd({}, "1990-01-01", "AED"), null, "before the peg there is no assumed AED rate");
+  ok(historicalPerUsd({}, "1997-11-01", "AED") === 3.6725 && historicalPerUsd({}, "1997-10-31", "AED") === null, "the peg applies from 1997-11-01");
+  // A home currency with no past rate that day and no USD in the table: nothing to re-express
+  // through, so the table is used as it is rather than guessed at.
+  const noUsd = (): FxTable => ({ base: "CLP", rates: { CLP: 1, INR: 0.1 } });
+  ok(withRateHistory(noUsd, { "2020-01-15": { INR: 71.4 } }, "CLP", [], asOf)("2020-01-15").rates.INR === 0.1, "no way to re-express: the plain table stands");
+}
+
+section("[fx-history] only the missing past rates are asked for");
+{
+  const asOf = "2026-12-05";
+  const h = (id: string, currency: string): Holding => ({ id, name: id, personId: "p", assetClass: "equity", currency, incomeMode: "accumulating" });
+  // A current value, so the holding counts in the return (a holding without one is left out).
+  const val = (date = asOf) => ev({ type: "valuation", date, amount: 1, createdAt: "z" });
+  const buy = (date: string, units = 1) => ev({ type: "buy", date, units, price: 1, createdAt: "a" });
+  // What the planner is given on screen: the points the returns convert.
+  const need = (hs: Holding[], evs: Map<string, HoldingEvent[]>, base: string, hist: RateHistory, sn: string[], extra: { date: string; currency: string }[] = []) =>
+    neededRates([...holdingRatePoints(holdingNativeFlows(hs, evs, asOf).included, base, asOf), ...extra], base, hist, sn, asOf);
+  const holdings = [h("us", "USD"), h("in", "INR"), h("ae", "AED"), h("cl", "CLP"), h("eu", "EUR")];
+  const events = new Map<string, HoldingEvent[]>([
+    ["us", [buy("2020-01-15"), ev({ type: "valuation", date: "2020-02-01", amount: 1 })]],
+    ["in", [buy("2021-05-05"), val()]],
+    ["ae", [buy("2022-02-02"), val()]],
+    ["cl", [buy("2023-03-03"), val()]],
+    ["eu", [buy("2026-11-30"), buy(asOf), val()]],
+  ]);
+  const snaps = ["2026-11-28"];
+  const show = (ps: { date: string; currency: string }[]) => ps.map((x) => `${x.date}:${x.currency}`).join(",");
+  // us: USD needs nothing, but the INR home side does on 2020-01-15 (valuations never need one).
+  // in: the home currency itself, nothing to convert. ae: AED is pegged, but its INR side is needed.
+  // cl: CLP (from 1982 in the source) and its INR side. eu: 2026-11-30 has a snapshot 2 days
+  // before; today is live.
+  eq(show(need(holdings, events, "INR", {}, snaps)), "2020-01-15:INR,2022-02-02:INR,2023-03-03:CLP,2023-03-03:INR",
+    "exact (date, currency) pairs: foreign cashflow dates without a nearby snapshot, only where the conversion can become exact");
+  const known = need(holdings, events, "INR", { "2020-01-15": { INR: 71 }, "2022-02-02": { INR: 75 }, "2023-03-03": { INR: 82, CLP: 800 } }, snaps);
+  eq(known.length, 0, "nothing is asked twice once fetched");
+  eq(need(holdings, events, "INR", { "2020-01-15": { INR: 0 } }, snaps).length, 4, "an implausible stored rate (0) counts as missing");
+  // Every kind of amount a return converts is asked for: buys, sells, dividends, adjustments.
+  const kinds = new Map<string, HoldingEvent[]>([["k", [
+    buy("2020-01-15", 10),
+    ev({ type: "sell", date: "2021-01-15", units: 2, price: 3 }),
+    ev({ type: "dividend", date: "2022-01-15", amount: 4 }),
+    ev({ type: "adjustment", date: "2023-01-15", amount: -1 }),
+    ev({ type: "dividend", date: "2024-01-15", amount: 0 }),
+    val(),
+  ]]]);
+  eq(show(need([h("k", "USD")], kinds, "INR", {}, [])), "2020-01-15:INR,2021-01-15:INR,2022-01-15:INR,2023-01-15:INR",
+    "a buy, a sell, a dividend and an adjustment each need their day's rate; a zero dividend doesn't");
+  // A holding the return leaves out asks for nothing.
+  eq(need([h("st", "USD")], new Map([["st", [buy("2020-01-15")]]]), "INR", {}, []).length, 0, "a holding with no current value (left out of the return) asks for nothing");
+  eq(need([h("vo", "USD")], new Map([["vo", [ev({ type: "valuation", date: "2020-01-15", amount: 50 }), val()]]]), "INR", {}, []).length, 0, "nor a value-only holding (no cost recorded)");
+  const inBuy = (date: string) => new Map([["in", [buy(date), val()]]]);
+  // An INR holding in 1980 with a CLP home: INR exists then, CLP doesn't (1982), so the
+  // conversion can't become exact and asking for INR alone would be wasted.
+  eq(need([h("in", "INR")], inBuy("1980-01-15"), "CLP", {}, []).length, 0,
+    "a home currency the source doesn't have yet on that date: nothing is fetched for it");
+  eq(show(need([h("in", "INR")], inBuy("2020-01-15"), "CLP", {}, [])), "2020-01-15:CLP,2020-01-15:INR",
+    "…while the same holding in 2020 asks for both sides");
+  eq(need([h("in", "INR")], inBuy("2020-01-15"), "XYZ", {}, []).length, 0, "a home currency the source doesn't list: nothing is fetched");
+  // Two USD holdings bought the same day, plus the same point again as an extra: asked once.
+  const twice = new Map<string, HoldingEvent[]>([["u1", [buy("2020-01-15"), val()]], ["u2", [buy("2020-01-15", 2), val()]]]);
+  eq(show(need([h("u1", "USD"), h("u2", "USD")], twice, "INR", {}, [], [{ date: "2020-01-15", currency: "USD" }])), "2020-01-15:INR",
+    "the same (date, currency) is asked for once, however many amounts need it");
+  eq(show(neededRates([{ date: "2020-01-15", currency: "USD" }, { date: "2020-01-15", currency: "USD" }], "INR", {}, [], asOf)), "2020-01-15:INR", "repeated points are asked for once");
+  eq(need([h("us", "USD")], new Map([["us", [buy("2020-02-30"), val()]]]), "INR", {}, []).length, 0,
+    "an impossible stored date is never asked for");
+  eq(show(need(holdings, events, "INR", {}, snaps, [{ date: "2019-07-01", currency: "EUR" }])).split(",")[0], "2019-07-01:EUR",
+    "extra points (account cashflows) count too, and only their own currency on their own date");
+  // Each currency from its own first day in the source: INR from 1973-01-02, EUR from 1999.
+  const usOpen = (date: string) => new Map<string, HoldingEvent[]>([["us", [ev({ type: "opening", date, amount: 1 }), val()]]]);
+  eq(show(need([h("us", "USD")], usOpen("1996-04-01"), "INR", {}, [])), "1996-04-01:INR", "a 1996 date is fetchable for INR");
+  eq(show(need([h("us", "USD")], usOpen("1973-01-02"), "INR", {}, [])), "1973-01-02:INR", "…from INR's first day");
+  eq(need([h("us", "USD")], usOpen("1973-01-01"), "INR", {}, []).length, 0, "…but not the day before");
+  eq(need([h("eu", "EUR")], new Map([["eu", [buy("1998-06-01"), val()]]]), "INR", {}, []).length, 0,
+    "a EUR amount before the euro existed: nothing is fetched");
+  ok(CURRENCY_CHOICES.every((c) => c === "USD" || HISTORY_SINCE[c] !== undefined), "every currency the app offers has past rates in the source");
+  eq(HISTORY_SINCE.USD, undefined, "USD is never fetched (it is the base, always 1)");
+  ok(rateIsExact({}, ["2026-11-28"], "2026-12-03", "INR") && !rateIsExact({}, ["2026-11-28"], "2026-12-05", "INR"), "a snapshot within 6 days counts as that day's rate; 7 days doesn't");
+  ok(rateIsExact({}, ["2026-12-03"], "2026-12-03", "INR"), "a snapshot on the day itself counts");
+  ok(!rateIsExact({}, ["2026-12-04"], "2026-12-03", "INR"), "a snapshot from the day after doesn't");
+
+  // Account points come from the same flows the total return converts.
+  const pAcc = (a: Partial<Account> & Pick<Account, "id" | "type" | "currency">): Account => ({ name: a.id, personId: "p", ...a });
+  const pTx = (t: Partial<Transaction> & Pick<Transaction, "id" | "date" | "type" | "accountId" | "amount" | "currency">): Transaction => ({ personId: "p", updatedAt: "", ...t });
+  const fxP = makeFxAt([{ id: "n", date: asOf, base: "USD", rates: { USD: 1, INR: 83, AED: 3.6725, EUR: 0.95 } }], "INR", { base: "INR", rates: { INR: 1, USD: 1 / 83, AED: 3.6725 / 83, EUR: 0.95 / 83 } });
+  const pointsOf = (accts: Account[], txns: Transaction[], base = "INR") =>
+    show(accountRatePoints(accountReturnFlows(accts, txns, fxP, asOf), base, asOf).sort((x, y) => (x.date + x.currency < y.date + y.currency ? -1 : 1)));
+  const accts = [
+    pAcc({ id: "a", type: "bank", currency: "AED", openingBalance: 100, openingBalanceDate: "2020-01-01" }),
+    pAcc({ id: "c", type: "creditcard", currency: "USD" }),
+    pAcc({ id: "i", type: "bank", currency: "INR" }),
+    pAcc({ id: "l", type: "liability", currency: "USD", openingBalance: 500, openingBalanceDate: "2019-01-01" }),
+  ];
+  const txns = [
+    pTx({ id: "1", date: "2021-01-01", type: "transfer", accountId: "i", transferToAccountId: "a", amount: 2260, currency: "INR", transferToAmount: 100 }),
+    pTx({ id: "2", date: "2021-02-01", type: "expense", accountId: "c", amount: 40, currency: "USD" }),
+    pTx({ id: "3", date: "2021-03-01", type: "transfer", accountId: "c", transferToAccountId: "a", amount: 20, currency: "USD", transferToAmount: 73.45 }),
+    pTx({ id: "4", date: "2021-04-01", type: "transfer", accountId: "a", transferToAccountId: "i", amount: 50, currency: "AED", transferToAmount: 1130 }),
+  ];
+  eq(pointsOf(accts, txns), "2020-01-01:AED,2021-03-01:AED,2021-04-01:AED",
+    "foreign asset accounts only, never cards or loans; money arriving from another included account is converted as the side that left (INR here, no rate needed), money from a card isn't; the AED leaving on 2021-04-01 is asked for once though both accounts convert it");
+
+  // An opening balance with no date takes the account's first activity, even when that is a
+  // transfer in from another included account: its date and currency are asked for.
+  const accM = [
+    pAcc({ id: "in", type: "bank", currency: "INR", openingBalance: 100000, openingBalanceDate: "2020-01-01" }),
+    pAcc({ id: "eu", type: "bank", currency: "EUR", openingBalance: 5000 }),
+  ];
+  const txM = [pTx({ id: "m", date: "2021-03-01", type: "transfer", accountId: "in", transferToAccountId: "eu", amount: 50000, currency: "INR", transferToAmount: 600 })];
+  eq(pointsOf(accM, txM), "2021-03-01:EUR", "an undated EUR opening balance is asked for on the account's first day");
+  eq(show(neededRates(accountRatePoints(accountReturnFlows(accM, txM, fxP, asOf), "INR", asOf), "INR", {}, [], asOf)), "2021-03-01:EUR,2021-03-01:INR",
+    "…along with the home currency's own rate that day");
+  const runM = (hist: RateHistory) => totalReturn([], new Map(), accM, txM, "INR", fxP, asOf, undefined, {
+    fxAt: withRateHistory(fxP, hist, "INR", [asOf], asOf),
+    exact: (d, c) => rateIsExact(hist, [asOf], d, c),
+  });
+  eq(runM({ "2021-03-01": { INR: 72.9, EUR: 0.83 } }).approximate, 0, "with that day's rates, nothing is approximate");
+  eq(runM({ "2021-03-01": { INR: 72.9 } }).approximate, 1, "without the EUR rate, the EUR account is (the INR one never is)");
+
+  // A transaction left out of balances is left out of the return, and so never asked for.
+  const accX = [pAcc({ id: "eu", type: "bank", currency: "EUR", openingBalance: 1000, openingBalanceDate: "2020-01-15" })];
+  const txX = [
+    pTx({ id: "x1", date: "2019-05-05", type: "income", accountId: "eu", amount: 300, currency: "EUR", excludeFromBalance: true }),
+    pTx({ id: "x2", date: "2021-06-01", type: "income", accountId: "eu", amount: 200, currency: "EUR" }),
+  ];
+  eq(pointsOf(accX, txX), "2020-01-15:EUR,2021-06-01:EUR", "an excluded transaction needs no rate");
+  // A transfer recorded with nothing leaving (0 EUR) but a credit on arrival: the arriving side is
+  // converted as minus the leaving side, which is 0, so it needs no rate either.
+  const accZ = [pAcc({ id: "eu", type: "bank", currency: "EUR", openingBalance: 1000, openingBalanceDate: "2020-01-15" }), pAcc({ id: "us", type: "bank", currency: "USD" })];
+  const txZ = [pTx({ id: "z", date: "2021-02-01", type: "transfer", accountId: "eu", transferToAccountId: "us", amount: 0, currency: "EUR", transferToAmount: 50 })];
+  eq(pointsOf(accZ, txZ), "2020-01-15:EUR", "a zero amount needs no rate");
+
+  // Money arriving from an account whose currency has no rate anywhere (legacy or imported data)
+  // is converted as what arrived: the receiving account stays in the return.
+  const accN = [pAcc({ id: "xaf", type: "bank", currency: "XAF", openingBalance: 100000, openingBalanceDate: "2020-01-01" }), pAcc({ id: "inr", type: "bank", currency: "INR" })];
+  const txN = [pTx({ id: "n", date: "2021-01-01", type: "transfer", accountId: "xaf", transferToAccountId: "inr", amount: 60000, currency: "XAF", transferToAmount: 8000 })];
+  const rN = totalReturn([], new Map(), accN, txN, "INR", fxP, asOf);
+  ok(rN.included === 1 && rN.value === 8000, `the INR account that received 8,000 counts (value ${rN.value}, ${rN.included} included); the XAF one can't`);
+
+  // A point dated today or later is never asked for, even if a caller passes one.
+  eq(neededRates([{ date: asOf, currency: "USD" }, { date: "2027-01-01", currency: "USD" }], "INR", {}, [], asOf).length, 0, "today and the future need no past rate");
+
+  // A fixed deposit counts with its accrued value, so its opening date is asked for.
+  const fdH: Holding = { id: "fd", name: "FD", personId: "p", assetClass: "debt", currency: "USD", incomeMode: "accumulating", fd: { ratePct: 7, compounding: "quarterly" } };
+  const fdEvents = new Map<string, HoldingEvent[]>([["fd", [ev({ type: "opening", date: "2020-01-15", amount: 1000 })]]]);
+  const fdFlows = holdingNativeFlows([fdH], fdEvents, asOf).included;
+  ok(fdFlows.length === 1 && String(fdFlows[0]!.flows.at(-1)!.date) === asOf && fdFlows[0]!.flows.at(-1)!.amount > 1000,
+    "an FD with no value entered is in the return, at its accrued value today");
+  eq(show(need([fdH], fdEvents, "INR", {}, [])), "2020-01-15:INR", "and its opening date's rate is asked for");
+
+  // The planner's points and the "approx." count use one rule: another currency, not zero, before today.
+  const inrOnly = holdingNativeFlows([h("in", "INR")], events, asOf).included;
+  eq(holdingRatePoints(inrOnly, "INR", asOf).length, 0, "a holding in the home currency needs no past rate");
+  ok(holdingRatePoints(inrOnly, "USD", asOf).length > 0, "the same holding viewed in another currency does");
+
+  // Holding flows built once (for the planner) and passed in give the same return, and are used.
+  const fxFlat = (): FxTable => ({ base: "INR", rates: { INR: 1, USD: 1 / 80, AED: 1 / 22, CLP: 10, EUR: 1 / 90 } });
+  const built = holdingNativeFlows(holdings, events, asOf);
+  const own = portfolioReturn(holdings, events, "INR", fxFlat, asOf);
+  ok(JSON.stringify(portfolioReturn(holdings, events, "INR", fxFlat, asOf, undefined, built)) === JSON.stringify(own) && own.included > 0,
+    "prebuilt holding flows: the same return as building them");
+  eq(portfolioReturn(holdings, events, "INR", fxFlat, asOf, undefined, { included: [], total: 0 }).included, 0, "and the prebuilt flows are what is used");
+  eq(totalReturn(holdings, events, [], [], "INR", fxFlat, asOf, undefined, undefined, undefined, { included: [], total: 0 }).included, 0,
+    "the total return uses them too");
+  eq(totalReturn(holdings, events, [], [], "INR", fxFlat, asOf, undefined, undefined, undefined, built).included, own.included,
+    "with the same holdings counted as building them");
+}
+
+section("[fx-history] invested and gain convert every kind of amount at its own day's rate");
+{
+  // A USD holding viewed in INR, with each event on a day of a different (made-up, round) rate.
+  const asOf = "2026-12-05";
+  const history: RateHistory = {
+    "2020-01-15": { INR: 70 }, "2021-01-15": { INR: 72 }, "2022-01-15": { INR: 74 },
+    "2023-01-15": { INR: 80 }, "2024-01-15": { INR: 82 },
+  };
+  const fxAt = makeFxAt([{ id: "n", date: asOf, base: "USD", rates: { USD: 1, INR: 90 } }], "INR", { base: "INR", rates: { INR: 1, USD: 1 / 90 } });
+  const look = withRateHistory(fxAt, history, "INR", [asOf], asOf);
+  const holdings: Holding[] = [{ id: "x", name: "X", personId: "p", assetClass: "equity", currency: "USD", incomeMode: "payout" }];
+  const events = new Map<string, HoldingEvent[]>([["x", [
+    ev({ type: "opening", date: "2020-01-15", amount: 1000, fee: 10 }), // −1010 × 70 = −70,700
+    ev({ type: "buy", date: "2021-01-15", units: 10, price: 50, fee: 5 }), // −505 × 72 = −36,360
+    ev({ type: "sell", date: "2022-01-15", units: 4, price: 100, fee: 4 }), // +396 × 74 = +29,304
+    ev({ type: "dividend", date: "2023-01-15", amount: 20 }), // +20 × 80 = +1,600
+    ev({ type: "adjustment", date: "2024-01-15", amount: -15 }), // −15 × 82 = −1,230
+    ev({ type: "valuation", date: asOf, amount: 2000 }), // 2000 × 90 = 180,000
+  ]]]);
+  const r = portfolioReturn(holdings, events, "INR", look, asOf, (d, c) => rateIsExact(history, [asOf], d, c));
+  near(r.invested, 70700 + 36360, 1e-6, "invested = opening (with fee) at 70 + buy (with fee) at 72 = ₹107,060");
+  near(r.value, 180000, 1e-6, "value at today's 90");
+  near(r.absoluteGain ?? NaN, 180000 + 29304 + 1600 - 1230 - 107060, 1e-6, "gain = value + sale (net of fee) + dividend + adjustment − invested, each at its own day's rate");
+  eq(r.approximate, 0, "every rate known: nothing approximate");
+
+  // Approximate counting.
+  const ex = (d: string, c: string) => rateIsExact({}, [asOf], d, c);
+  const inr: Holding = { id: "i", name: "I", personId: "p", assetClass: "equity", currency: "INR", incomeMode: "accumulating" };
+  const todayOnly: Holding = { id: "t", name: "T", personId: "p", assetClass: "equity", currency: "USD", incomeMode: "accumulating" };
+  const evs = new Map<string, HoldingEvent[]>([
+    ["i", [ev({ type: "buy", date: "2020-01-15", units: 1, price: 100 }), ev({ type: "valuation", date: asOf, amount: 120 })]],
+    ["t", [ev({ type: "buy", date: asOf, units: 1, price: 100, createdAt: "a" }), ev({ type: "valuation", date: asOf, amount: 100, createdAt: "b" })]],
+  ]);
+  eq(portfolioReturn([inr, todayOnly], evs, "INR", fxAt, asOf, ex).approximate, 0,
+    "a holding in the home currency, and one bought today, are never approximate");
+  eq(portfolioReturn(holdings, events, "INR", fxAt, asOf, ex).approximate, 1, "the USD holding without its past rates is");
+}
+
+section("[fx-history] the overlay: pegs, a base without history, and today left alone");
+{
+  const asOf = "2026-12-05";
+  // USD as the home currency: AED is known on any past date from the peg, no fetch needed.
+  const usdFx = makeFxAt([{ id: "n", date: asOf, base: "USD", rates: { USD: 1, AED: 3.67 } }], "USD", { base: "USD", rates: { USD: 1, AED: 3.67 } });
+  near(withRateHistory(usdFx, {}, "USD", [asOf], asOf)("2015-06-01").rates.AED ?? NaN, 3.6725, 1e-12, "AED per USD on a past date is the peg");
+  // A home currency with no known past rate that day: past INR is re-expressed through the table's own USD rate.
+  const clpFx = makeFxAt([{ id: "n", date: asOf, base: "USD", rates: { USD: 1, CLP: 950, INR: 90 } }], "CLP", { base: "CLP", rates: { CLP: 1, USD: 1 / 950, INR: 90 / 950 } });
+  near(withRateHistory(clpFx, { "2020-01-15": { INR: 71.4 } }, "CLP", [asOf], asOf)("2020-01-15").rates.INR ?? NaN, 71.4 / 950, 1e-12,
+    "INR per CLP = the day's 71.4 INR/USD over the table's 950 CLP/USD");
+  // Today, even with no snapshot nearby, keeps the live table (and its manual overrides).
+  const withOverride = makeFxAt([{ id: "o", date: "2026-11-01", base: "USD", rates: { USD: 1, AED: 3.6725 } }], "USD", { base: "USD", rates: { USD: 1, AED: 3.9 } });
+  eq(withRateHistory(withOverride, {}, "USD", ["2026-11-01"], asOf)(asOf).rates.AED, 3.9, "today's manual AED override (3.9) still applies in returns");
+}
+
+section("[fx-history] review gaps: past live dates untouched, holdings in the total return, the 6-day edge");
+{
+  const asOf = "2026-12-05";
+  const fxAt = makeFxAt(
+    [{ id: "a", date: "2024-03-01", base: "USD", rates: { USD: 1, INR: 82.9 } }, { id: "b", date: asOf, base: "USD", rates: { USD: 1, INR: 83.5 } }],
+    "INR",
+    { base: "INR", rates: { INR: 1, USD: 1 / 83.5 } },
+  );
+  const snaps = ["2024-03-01", asOf];
+  const history: RateHistory = { "2024-03-03": { INR: 70 } }; // deliberately wrong, to see if it leaks
+  const look = withRateHistory(fxAt, history, "INR", snaps, asOf);
+  near(look("2024-03-03").rates.USD ?? NaN, 1 / 82.9, 1e-12, "a past date 2 days after a live snapshot keeps the live rate (82.9), whatever the history says (70)");
+  ok(rateIsExact({}, ["2024-03-01"], "2024-03-07", "INR"), "exactly 6 days after a snapshot still counts as that day's rate");
+  ok(!rateIsExact({}, ["2024-03-01"], "2024-03-08", "INR"), "7 days doesn't");
+  // totalReturn's holdings use the past-rate lookup too, not only its accounts.
+  const hist2: RateHistory = { "2020-01-15": { INR: 71.4 } };
+  const tr = totalReturn(
+    [{ id: "v", name: "V", personId: "p", assetClass: "equity", currency: "USD", incomeMode: "accumulating" }],
+    new Map([["v", [ev({ type: "buy", date: "2020-01-15", units: 100, price: 100 }), ev({ type: "valuation", date: asOf, amount: 15000 })]]]),
+    [], [], "INR", fxAt, asOf, undefined, { fxAt: withRateHistory(fxAt, hist2, "INR", snaps, asOf) },
+  );
+  const years = (Date.parse(asOf) - Date.parse("2020-01-15")) / (365 * 86_400_000);
+  near(tr.xirr ?? NaN, Math.pow((15000 * 83.5) / (10000 * 71.4), 1 / years) - 1, 1e-4, "the total return's holdings convert at the 2020 rate too");
+}
+
+section("[totalReturn] past rates convert flows, while transfer credits and balances stay as they were");
+{
+  const asOf = "2026-12-05";
+  const snaps = [{ id: "s", date: "2026-12-01", base: "USD", rates: { USD: 1, INR: 83.5 } }];
+  const fxAt = makeFxAt(snaps, "INR", { base: "INR", rates: { INR: 1, USD: 1 / 83.5 } });
+  const accounts: Account[] = [{ id: "u", name: "US bank", type: "bank", currency: "USD", personId: "p", openingBalance: 1000, openingBalanceDate: "2020-01-15" }];
+  const history: RateHistory = { "2020-01-15": { INR: 71.4 } };
+  const dates = snapshotDates(snaps);
+  const plain = totalReturn([], new Map(), accounts, [], "INR", fxAt, asOf);
+  const real = totalReturn([], new Map(), accounts, [], "INR", fxAt, asOf, undefined, {
+    fxAt: withRateHistory(fxAt, history, "INR", dates, asOf),
+    exact: (d, c) => rateIsExact(history, dates, d, c),
+  });
+  near(plain.value, 1000 * 83.5, 1e-6, "the account's value is today's (balances untouched)");
+  near(real.value, plain.value, 1e-9, "…and the same with past rates");
+  near(plain.xirr ?? NaN, 0, 1e-6, "converted at one rate, $1,000 held in a 0% account reads as a 0% return");
+  const years = (Date.parse(asOf) - Date.parse("2020-01-15")) / (365 * 86_400_000);
+  near(real.xirr ?? NaN, Math.pow(83.5 / 71.4, 1 / years) - 1, 1e-4, "with the 2020 rate it shows the rupee return of holding dollars: (83.5/71.4)^(1/years) − 1");
+  eq(real.approximate, 0, "exact once the rate is known");
+  eq(totalReturn([], new Map(), accounts, [], "INR", fxAt, asOf, undefined, { fxAt, exact: (d, c) => rateIsExact({}, dates, d, c) }).approximate, 1, "and flagged approximate when it isn't");
+
+  // A cross-currency transfer between two of your own included accounts, with no recorded target
+  // amount: the dollar side is credited at the PLAIN lookup's rate (₹71,400 / 83.0 = $860.24), as
+  // balances and net worth credit it. In rupees the two sides must CANCEL (it's your own money moving),
+  // so the arriving side counts as exactly the ₹71,400 that left. By the app's own records you put in
+  // ₹71,400 and now hold $860.24 = ₹71,830: that is the whole return.
+  const accts2: Account[] = [
+    { id: "in", name: "INR bank", type: "bank", currency: "INR", personId: "p", openingBalance: 71400, openingBalanceDate: "2020-01-15" },
+    { id: "us", name: "US bank", type: "bank", currency: "USD", personId: "p" },
+  ];
+  const fx2 = makeFxAt([{ id: "a", date: "2026-06-01", base: "USD", rates: { USD: 1, INR: 83.0 } }, ...snaps], "INR", { base: "INR", rates: { INR: 1, USD: 1 / 83.5 } });
+  const dates2 = snapshotDates([{ date: "2026-06-01" }, ...snaps]);
+  const txns: Transaction[] = [{ id: "t", date: "2020-01-15", type: "transfer", accountId: "in", transferToAccountId: "us", personId: "shared", amount: 71400, currency: "INR", updatedAt: "" }];
+  const t2 = totalReturn([], new Map(), accts2, txns, "INR", fx2, asOf, undefined, {
+    fxAt: withRateHistory(fx2, history, "INR", dates2, asOf),
+    exact: (d, c) => rateIsExact(history, dates2, d, c),
+  });
+  const credit = 71400 / 83.0;
+  near(t2.value, credit * 83.5, 1e-6, "the US account's value is the plain-lookup credit at today's rate (balances unchanged)");
+  near(t2.xirr ?? NaN, Math.pow((credit * 83.5) / 71400, 1 / years) - 1, 1e-4,
+    "the return: (₹71,830 now / ₹71,400 put in)^(1/years) − 1 ≈ 0.09% p.a.; no gain from the two sides being priced differently");
+  // The same transfer FROM a credit card (not counted in the total return) is outside money arriving:
+  // its dollar side is converted on its own, at the day's rate.
+  const fromCard = totalReturn([], new Map(), [{ ...accts2[0]!, type: "creditcard" }, accts2[1]!], txns, "INR", fx2, asOf, undefined, {
+    fxAt: withRateHistory(fx2, history, "INR", dates2, asOf),
+  });
+  near(fromCard.xirr ?? NaN, Math.pow((credit * 83.5) / (credit * 71.4), 1 / years) - 1, 1e-4,
+    "money arriving from an account outside the total return is valued at its own day's rate");
+  eq(t2.approximate, 0, "and nothing is approximate");
+
+  // The arriving side of an included transfer is converted in the LEAVING currency, so that is
+  // the rate whose exactness counts. EUR → USD on 2021-03-01, home INR: without the day's EUR
+  // rate both accounts are approximate (checking the USD side instead would wrongly clear one).
+  const accts3: Account[] = [
+    { id: "eu", name: "EUR bank", type: "bank", currency: "EUR", personId: "p", openingBalance: 1000, openingBalanceDate: "2020-01-15" },
+    { id: "us", name: "US bank", type: "bank", currency: "USD", personId: "p" },
+  ];
+  const fx3 = makeFxAt([{ id: "s", date: "2026-12-01", base: "USD", rates: { USD: 1, INR: 83.5, EUR: 0.95 } }], "INR", { base: "INR", rates: { INR: 1, USD: 1 / 83.5, EUR: 0.95 / 83.5 } });
+  const dates3 = ["2026-12-01"];
+  const txns3: Transaction[] = [{ id: "t3", date: "2021-03-01", type: "transfer", accountId: "eu", transferToAccountId: "us", personId: "shared", amount: 500, currency: "EUR", updatedAt: "" }];
+  const run3 = (h: RateHistory) => totalReturn([], new Map(), accts3, txns3, "INR", fx3, asOf, undefined, {
+    fxAt: withRateHistory(fx3, h, "INR", dates3, asOf),
+    exact: (d, c) => rateIsExact(h, dates3, d, c),
+  });
+  const full3: RateHistory = { "2020-01-15": { INR: 71.4, EUR: 0.9 }, "2021-03-01": { INR: 72.9, EUR: 0.83 } };
+  eq(run3(full3).included, 2, "both accounts are in the total return");
+  eq(run3(full3).approximate, 0, "every rate known: neither account is approximate");
+  eq(run3({ ...full3, "2021-03-01": { INR: 72.9 } }).approximate, 2, "without the day's EUR rate, the USD account (credited in EUR terms) is approximate too");
+  eq(accountRatePoints(accountReturnFlows(accts3, txns3, fx3, asOf), "INR", asOf).map((p) => `${p.date}:${p.currency}`).join(","), "2020-01-15:EUR,2021-03-01:EUR",
+    "and only the EUR side of that transfer is asked for");
+
+  // Flows dated today use the live rate, even on a device with no cached snapshots at all; zero
+  // amounts convert to zero whatever the rate.
+  const noSnaps = (d: string, c: string) => rateIsExact({}, [], d, c);
+  eq(usedFallbackRate([{ date: asOf, amount: 100, currency: "USD" }], "INR", asOf, noSnaps), false, "a flow dated today is never approximate");
+  eq(usedFallbackRate([{ date: "2020-01-15", amount: 0, currency: "USD" }], "INR", asOf, noSnaps), false, "a zero amount is never approximate");
+  eq(usedFallbackRate([{ date: "2020-01-15", amount: 5, currency: "USD" }], "INR", asOf, noSnaps), true, "a past non-zero amount without its rate is");
+  eq(portfolioReturn([{ id: "td", name: "TD", personId: "p", assetClass: "equity", currency: "USD", incomeMode: "accumulating" }],
+    new Map([["td", [ev({ type: "buy", date: asOf, units: 1, price: 100, createdAt: "a" }), ev({ type: "valuation", date: asOf, amount: 100, createdAt: "b" })]]]),
+    "INR", fx3, asOf, noSnaps).approximate, 0, "a holding bought today, on a device with no snapshots, isn't approximate");
+  const both = totalReturn([{ id: "x", name: "X", personId: "p", assetClass: "equity", currency: "USD", incomeMode: "accumulating" }],
+    new Map([["x", [ev({ type: "buy", date: "2010-03-01", units: 1, price: 100 }), ev({ type: "valuation", date: asOf, amount: 120 })]]]),
+    [], [], "INR", fx2, asOf, undefined, { fxAt: fx2, exact: (d, c) => rateIsExact({}, dates2, d, c) });
+  eq(both.approximate, 1, "a holding's approximate count carries into the total return");
 }
 
 section("[portfolio] a holding added TODAY (0-day span) is still counted, not dropped");
@@ -2012,6 +2395,58 @@ section("[fdMaturityStatus] relative maturity wording");
   eq(fdMaturityStatus(0), "Matures today", "today");
   eq(fdMaturityStatus(1), "Matures tomorrow", "tomorrow");
   eq(fdMaturityStatus(12), "Matures in 12 days", "future");
+}
+
+section("[date] whole days between ISO dates, and days added, in UTC");
+{
+  eq(daysBetweenIso("2024-02-28", "2024-03-01"), 2, "2024 is a leap year: Feb 28 to Mar 1 is 2 days");
+  eq(daysBetweenIso("2023-02-28", "2023-03-01"), 1, "2023 isn't: 1 day");
+  eq(daysBetweenIso("2026-12-05", "2026-11-30"), -5, "an earlier date gives a negative count");
+  eq(daysBetweenIso("2026-03-28", "2026-03-30"), 2, "across a clock change (Europe and the US move in March) it is still 2 whole days");
+  eq(daysBetweenIso("2026-12-05T23:59:59.000Z", "2026-12-06"), 1, "only the date part of a timestamp counts");
+  eq(addDaysIso("2024-02-28", 1), "2024-02-29", "into a leap day");
+  eq(addDaysIso("2026-01-03", -7), "2025-12-27", "back across a year end");
+  eq(addDaysIso("2026-12-05T10:00:00Z", 0), "2026-12-05", "a timestamp keeps its date");
+  eq(fdMaturityInfo({ id: "f", name: "f", personId: "p", assetClass: "fd", currency: "INR", incomeMode: "accumulating", fd: { maturityDate: "2026-12-10" } as Holding["fd"] }, "2026-12-05T08:00:00.000Z")?.daysUntil, 5,
+    "an FD's days to maturity from a timestamp: 5 (the date part is used, not a NaN)");
+}
+
+section("[fx-history] live snapshots are sorted once per list");
+{
+  const list = [
+    { id: "b", date: "2026-02-01", base: "USD", rates: { USD: 1 } },
+    { id: "a", date: "2026-01-01", base: "USD", rates: { USD: 1 } },
+  ];
+  const d1 = snapshotDates(list);
+  eq(d1.join(), "2026-01-01,2026-02-01", "dates in order");
+  ok(snapshotDates(list) === d1 && sortedByDate(list) === sortedByDate(list), "the same list gives the same sorted result, not a second sort");
+  eq(sortedByDate(list).map((x) => x.id).join(), "a,b", "the snapshots themselves in date order");
+  eq(list.map((x) => x.id).join(), "b,a", "the store's own list is never reordered");
+  const changed = [...list, { id: "c", date: "2025-12-01", base: "USD", rates: { USD: 1 } }];
+  eq(snapshotDates(changed).join(), "2025-12-01,2026-01-01,2026-02-01", "a new list (the store replaces it on every change) is sorted afresh");
+}
+
+section("[returns] a filtered view reuses the flows already built for every holding");
+{
+  const asOf = "2026-12-05";
+  const h = (id: string): Holding => ({ id, name: id, personId: "p", assetClass: "equity", currency: "USD", incomeMode: "accumulating" });
+  const hs = [h("a"), h("b"), h("c"), h("d")];
+  const evs = new Map<string, HoldingEvent[]>([
+    ["a", [ev({ holdingId: "a", type: "buy", date: "2024-01-01", units: 1, price: 100 }), ev({ holdingId: "a", type: "valuation", date: asOf, amount: 150 })]],
+    ["b", [ev({ holdingId: "b", type: "valuation", date: "2026-01-01", amount: 50 })]], // no cost: has events, not in the return
+    ["c", [ev({ holdingId: "c", type: "buy", date: "2025-06-01", units: 2, price: 10 }), ev({ holdingId: "c", type: "valuation", date: asOf, amount: 30 })]],
+    // d: no events at all
+  ]);
+  const all = holdingNativeFlows(hs, evs, asOf);
+  const pick = [hs[0]!, hs[1]!, hs[3]!];
+  const sub = subsetNativeFlows(all, pick);
+  const direct = holdingNativeFlows(pick, evs, asOf);
+  const shape = (n: typeof sub) => JSON.stringify({ ids: n.included.map((x) => x.holding.id), flows: n.included.map((x) => x.flows), total: n.total, withEvents: [...n.withEvents].sort() });
+  eq(shape(sub), shape(direct), "the same holdings, flows and counts as building them again for the view");
+  eq(sub.total, 2, "two in the view have events (a and b); d has none");
+  eq(sub.included.map((x) => x.holding.id).join(), "a", "only a counts in the view's return: b has no cost, c isn't in the view");
+  const usd = (): FxTable => ({ base: "USD", rates: { USD: 1 } });
+  eq(JSON.stringify(portfolioReturn(pick, evs, "USD", usd, asOf, undefined, sub)), JSON.stringify(portfolioReturn(pick, evs, "USD", usd, asOf)), "and the same return");
 }
 
 done();

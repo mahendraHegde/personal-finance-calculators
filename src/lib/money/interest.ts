@@ -12,7 +12,7 @@
 // timezone-independent. Types are local (structural) so this stays a leaf of the
 // money layer — it imports nothing from features.
 
-import { addMonthsIso } from "../util/date";
+import { addMonthsIso, DAY_MS } from "../util/date";
 
 /** Fixed-deposit compounding. `simple` = no compounding; the rest compound
  *  n×/yr (12/4/2/1). Structurally identical to the portfolio model's FdTerms. */
@@ -34,7 +34,6 @@ const MONTHS_PER_PERIOD: Record<CreditFrequency, number> = {
   annually: 12,
 };
 
-const MS_PER_DAY = 86_400_000;
 const DAYS_PER_YEAR = 365; // actual/365, matching xirr's day count
 
 /**
@@ -59,7 +58,7 @@ export function compoundValue(
     if (Number.isFinite(matMs)) endMs = Math.min(endMs, matMs);
   }
   if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return principal;
-  const years = (endMs - startMs) / (MS_PER_DAY * DAYS_PER_YEAR);
+  const years = (endMs - startMs) / (DAY_MS * DAYS_PER_YEAR);
   if (years <= 0 || !(ratePct > 0)) return principal;
   const r = ratePct / 100;
   const n = PERIODS_PER_YEAR[compounding === "simple" ? "annually" : compounding];
@@ -149,7 +148,7 @@ export function accruedInterest(
   let periodAccrued = 0;
   let prev = startMs;
   for (const p of points) {
-    const days = (p - prev) / MS_PER_DAY;
+    const days = (p - prev) / DAY_MS;
     // No interest is earned while the account is over-drawn — a savings account
     // pays on a positive balance, it doesn't charge negative interest on a debit
     // (an overdraft is a separate, differently-priced product). Accrual resumes

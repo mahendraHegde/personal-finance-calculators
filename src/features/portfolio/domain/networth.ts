@@ -8,9 +8,13 @@ import type { CurrencyCode, FxTable } from "../../../lib/money/currency";
 import { tryConvert } from "../../../lib/money/currency";
 import { accruedInterest, type BalanceDelta } from "../../../lib/money/interest";
 import { xirr, type Cashflow } from "../../../lib/money/xirr";
-import { holdingReturnFlows } from "./holdings";
+import { holdingReturnFlows, usedFallbackRate, type NativeHoldingFlows, type RateExact } from "./holdings";
 import { sharedMembers } from "./choice";
 import type { Account, AccountType, AssetClass, Holding, HoldingEvent, ID, Owner, Transaction } from "../model/types";
+
+/** An account that holds assets: everything but cards and loans. Counted in the total return, and
+ *  the accounts a holding (or a settled FD's money) can sit in. */
+export const isAssetAccount = (a: { readonly type: string }): boolean => a.type !== "creditcard" && a.type !== "liability";
 
 /** How a cash ACCOUNT's positive balance maps into the asset-class allocation
  *  (holdings bring their own `assetClass`). `bank`/`cash`/`brokerage` are liquid
@@ -313,12 +317,109 @@ export interface TotalReturn {
   value: number;
   /** Holdings + accounts that contributed cashflows. */
   included: number;
+  /** Of those, how many had a cashflow converted at a FALLBACK rate (no real rate for its day). */
+  approximate: number;
+}
+
+/** One cashflow of an account in the total return: in the account's currency, unless `via` gives
+ *  the amount and currency to convert instead (the arriving side of an internal transfer). */
+type AccountFlow = Cashflow & { via?: { amount: number; currency: string } };
+
+/** What a flow converts into the home currency: its `via` amount, or its amount in the account's
+ *  currency. One rule for the conversion, its exactness label and the past-rate planner. */
+export const convertedAmount = (cf: AccountFlow, a: Pick<Account, "currency">): { amount: number; currency: string } =>
+  cf.via ?? { amount: cf.amount, currency: a.currency };
+
+/** An included account's native cashflows for the total return, its terminal balance last. */
+export interface AccountFlows {
+  account: Account;
+  flows: AccountFlow[];
+  terminal: number;
+}
+
+/** Each included account's native cashflows, exactly as `totalReturn` converts them. The past-rate
+ *  planner (fx-history `accountRatePoints`) reads the same flows, so the dates and currencies it
+ *  fetches can't drift from the ones converted here. */
+export function accountReturnFlows(
+  accounts: Account[],
+  transactions: Transaction[],
+  fxAt: (date: string) => FxTable,
+  asOf: string,
+  balances?: Map<ID, number>,
+): AccountFlows[] {
+  // Terminal native balances (incl. read-time interest) for every account, crediting
+  // cross-currency transfers at their own date's rate (fxAt) — matching the per-flow
+  // conversion below, so terminal and flows agree. Reuse the caller's map when given.
+  const balNow = balances ?? accountBalances(accounts, transactions, fxAt, asOf);
+  const out: AccountFlows[] = [];
+  const byId = new Map(accounts.map((x) => [x.id, x]));
+  // Group each transaction under every account it touches (source + destination,
+  // deduped so a self-transfer isn't counted twice).
+  const touching = new Map<ID, Transaction[]>();
+  const add = (accId: ID, t: Transaction): void => {
+    const arr = touching.get(accId);
+    if (arr) arr.push(t);
+    else touching.set(accId, [t]);
+  };
+  for (const t of transactions) {
+    add(t.accountId, t);
+    if (t.transferToAccountId && t.transferToAccountId !== t.accountId) add(t.transferToAccountId, t);
+  }
+
+  for (const a of accounts) {
+    if (!isAssetAccount(a)) continue; // ex-liabilities
+    const txns = touching.get(a.id) ?? [];
+    const terminal = balNow.get(a.id) ?? 0;
+    if (terminal === 0 && txns.length === 0 && !a.openingBalance) continue; // empty account
+
+    // Native cashflows: cashflow = −(balance effect). Opening balance + contributions
+    // negative; withdrawals positive; terminal value positive.
+    let earliest: string | undefined;
+    for (const t of txns) if (earliest === undefined || t.date < earliest) earliest = t.date;
+    const openDate = a.openingBalanceDate ?? earliest ?? asOf;
+    // Each flow in the account's currency, unless `via` says to convert it as another amount: the
+    // arriving side of a transfer from another INCLUDED account is converted as minus the leaving
+    // side, in the leaving side's currency, so an internal transfer cancels exactly in the home
+    // currency whatever rate credited it (an unrecorded target amount, a prefill from today's
+    // rate). Converted separately, a mismatch between the two read as a gain or loss that never
+    // happened.
+    const native: AccountFlow[] = [];
+    if (a.openingBalance) native.push({ date: openDate, amount: -a.openingBalance });
+    for (const t of txns) {
+      // Mirror accountBalances' all-or-nothing transfer skip so the flows agree with
+      // the terminal: a transfer with a missing endpoint (or an unconvertible
+      // cross-currency leg) isn't in the balance, so it must not create a phantom
+      // cashflow here (which would otherwise poison the whole XIRR).
+      if (t.type === "transfer") {
+        const toId = t.transferToAccountId;
+        if (!toId || !byId.has(t.accountId)) continue;
+        const dest = byId.get(toId);
+        if (!dest || transferCredit(t, dest, fxAt(t.date)) === null) continue;
+      }
+      const delta = accountTxnDelta(t, a, fxAt(t.date));
+      if (delta === 0) continue;
+      const src = t.type === "transfer" && t.transferToAccountId === a.id && t.accountId !== a.id ? byId.get(t.accountId) : undefined;
+      // Only when the leaving side can be converted at all: a currency with no rate anywhere would
+      // otherwise take this account out of the return with it.
+      const table = fxAt(t.date);
+      const via = src && isAssetAccount(src) ? { amount: -t.amount, currency: src.currency } : undefined;
+      native.push(
+        via && tryConvert(via, table.base, table) !== null ? { date: t.date, amount: -delta, via } : { date: t.date, amount: -delta },
+      );
+    }
+    native.push({ date: asOf, amount: terminal });
+    // Contributes nothing (empty / excluded-only / washed to zero) → skip so it
+    // neither adds a stray zero flow nor inflates `included`.
+    if (native.every((cf) => cf.amount === 0)) continue;
+    out.push({ account: a, flows: native, terminal });
+  }
+  return out;
 }
 
 /**
  * Personal money-weighted rate of return on ALL assets (ex-liabilities): the
  * holding cashflows (reused from `holdingReturnFlows`) PLUS each non-liability
- * account's cashflows — money added (income / opening balance / transfer-in) is a
+ * account's cashflows: money added (income / opening balance / transfer-in) is a
  * contribution (outflow), money removed (expense / transfer-out) a distribution
  * (inflow), and the current balance (incl. read-time interest) a final inflow at
  * `asOf`. One XIRR over the whole series.
@@ -343,67 +444,31 @@ export function totalReturn(
    *  `fxAt`/`asOf` (e.g. the dashboard's `balances`). Passing it avoids a second
    *  full transaction scan + interest pass. Recomputed when omitted. */
   balances?: Map<ID, number>,
+  /** How to convert each cashflow into `base`: a lookup with real past rates (fx-history) and
+   *  whether a conversion was exact. Kept apart from `fxAt` on purpose: `fxAt` also credits
+   *  cross-currency transfers and must match `balances`, which net worth shares. */
+  convert?: { fxAt: (date: string) => FxTable; exact?: RateExact },
+  /** The account flows the caller already built with `accountReturnFlows` and the SAME
+   *  accounts, transactions, `fxAt`, `asOf` and balances (the dashboard shares them with the
+   *  past-rate planner). Built here when omitted. */
+  prebuiltFlows?: AccountFlows[],
+  /** The holdings' `holdingNativeFlows`, when the caller already built them. */
+  prebuiltHoldings?: NativeHoldingFlows,
 ): TotalReturn {
-  const h = holdingReturnFlows(holdings, eventsByHolding, base, fxAt, asOf);
+  const toBaseAt = convert?.fxAt ?? fxAt;
+  const exact = convert?.exact;
+  const h = holdingReturnFlows(holdings, eventsByHolding, base, toBaseAt, asOf, exact, prebuiltHoldings);
   const flows: Cashflow[] = [...h.flows];
   let value = h.value;
   let included = h.included;
+  let approximate = h.approximate;
 
-  // Terminal native balances (incl. read-time interest) for every account, crediting
-  // cross-currency transfers at their own date's rate (fxAt) — matching the per-flow
-  // conversion below, so terminal and flows agree. Reuse the caller's map when given.
-  const balNow = balances ?? accountBalances(accounts, transactions, fxAt, asOf);
-  const byId = new Map(accounts.map((x) => [x.id, x]));
-  // Group each transaction under every account it touches (source + destination,
-  // deduped so a self-transfer isn't counted twice).
-  const touching = new Map<ID, Transaction[]>();
-  const add = (accId: ID, t: Transaction): void => {
-    const arr = touching.get(accId);
-    if (arr) arr.push(t);
-    else touching.set(accId, [t]);
-  };
-  for (const t of transactions) {
-    add(t.accountId, t);
-    if (t.transferToAccountId && t.transferToAccountId !== t.accountId) add(t.transferToAccountId, t);
-  }
-
-  for (const a of accounts) {
-    if (a.type === "creditcard" || a.type === "liability") continue; // ex-liabilities
-    const txns = touching.get(a.id) ?? [];
-    const terminal = balNow.get(a.id) ?? 0;
-    if (terminal === 0 && txns.length === 0 && !a.openingBalance) continue; // empty account
-
-    // Native cashflows: cashflow = −(balance effect). Opening balance + contributions
-    // negative; withdrawals positive; terminal value positive.
-    let earliest: string | undefined;
-    for (const t of txns) if (earliest === undefined || t.date < earliest) earliest = t.date;
-    const openDate = a.openingBalanceDate ?? earliest ?? asOf;
-    const native: Cashflow[] = [];
-    if (a.openingBalance) native.push({ date: openDate, amount: -a.openingBalance });
-    for (const t of txns) {
-      // Mirror accountBalances' all-or-nothing transfer skip so the flows agree with
-      // the terminal: a transfer with a missing endpoint (or an unconvertible
-      // cross-currency leg) isn't in the balance, so it must not create a phantom
-      // cashflow here (which would otherwise poison the whole XIRR).
-      if (t.type === "transfer") {
-        const toId = t.transferToAccountId;
-        if (!toId || !byId.has(t.accountId)) continue;
-        const dest = byId.get(toId);
-        if (!dest || transferCredit(t, dest, fxAt(t.date)) === null) continue;
-      }
-      const delta = accountTxnDelta(t, a, fxAt(t.date));
-      if (delta !== 0) native.push({ date: t.date, amount: -delta });
-    }
-    native.push({ date: asOf, amount: terminal });
-    // Contributes nothing (empty / excluded-only / washed to zero) → skip so it
-    // neither adds a stray zero flow nor inflates `included`.
-    if (native.every((cf) => cf.amount === 0)) continue;
-
+  for (const { account: a, flows: native, terminal } of prebuiltFlows ?? accountReturnFlows(accounts, transactions, fxAt, asOf, balances)) {
     // Convert each to base at its date; skip the WHOLE account if any is unconvertible.
     const accFlows: Cashflow[] = [];
     let convertible = true;
     for (const cf of native) {
-      const b = tryConvert({ amount: cf.amount, currency: a.currency }, base, fxAt(String(cf.date)));
+      const b = tryConvert(convertedAmount(cf, a), base, toBaseAt(String(cf.date)));
       if (b === null || !Number.isFinite(b)) {
         convertible = false;
         break;
@@ -413,10 +478,13 @@ export function totalReturn(
     if (!convertible) continue;
 
     flows.push(...accFlows);
-    const termBase = tryConvert({ amount: terminal, currency: a.currency }, base, fxAt(asOf));
+    const termBase = tryConvert({ amount: terminal, currency: a.currency }, base, toBaseAt(asOf));
     if (termBase !== null && Number.isFinite(termBase)) value += termBase;
     included++;
+    if (exact && usedFallbackRate(native.map((cf) => ({ date: cf.date, ...convertedAmount(cf, a) })), base, asOf, exact)) {
+      approximate++;
+    }
   }
 
-  return { xirr: flows.length >= 2 ? xirr(flows) : null, value, included };
+  return { xirr: flows.length >= 2 ? xirr(flows) : null, value, included, approximate };
 }

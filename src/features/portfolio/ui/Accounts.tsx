@@ -5,6 +5,8 @@
 import { useState } from "react";
 import { newId } from "../../../lib/util/id";
 import { todayIso } from "../../../lib/util/format";
+import { EVM_CHAINS_TEXT } from "../domain/evm";
+import { accountsWithWallet, readerOf, walletChainOf, walletKey } from "../domain/wallets";
 import { usePortfolio } from "../state/context";
 import type { Account, AccountType, Category, InterestFrequency, Person } from "../model/types";
 import { SHARED } from "../model/types";
@@ -65,7 +67,17 @@ export function Accounts() {
 
   const setArchived = (kind: EntityKind, rec: Entity, archived: boolean): Promise<void> => {
     if (kind === "person") return store.savePerson({ ...(rec as Person), archived });
-    if (kind === "account") return store.saveAccount({ ...(rec as Account), archived });
+    if (kind === "account") {
+      // Bringing back an account must not make a second reader of a wallet another account reads.
+      const key = walletKey((rec as Account).wallet);
+      const twin = !archived && key ? readerOf(accountsWithWallet(state.accounts, key, rec.id), state.holdings, key) : undefined;
+      if (twin) {
+        return Promise.reject(
+          new Error(`"${rec.name}" has the same wallet address as "${twin.name}". Remove the address from "${twin.name}" first, so the wallet isn't counted twice.`),
+        );
+      }
+      return store.saveAccount({ ...(rec as Account), archived });
+    }
     return store.saveCategory({ ...(rec as Category), archived });
   };
 
@@ -353,6 +365,38 @@ function AccountForm({ initial, onClose }: { initial?: Account; onClose: () => v
   const [statementDay, setStatementDay] = useState(initial?.autopay ? String(initial.autopay.statementDay) : "");
   const [dueDay, setDueDay] = useState(initial?.autopay ? String(initial.autopay.dueDay) : "");
   const [dueNextMonth, setDueNextMonth] = useState(initial?.autopay?.dueNextMonth ?? false);
+  // A backup edited by hand may hold anything here: only a string is an address.
+  const [walletAddress, setWalletAddress] = useState(typeof initial?.wallet?.address === "string" ? initial.wallet.address : "");
+  // A crypto account may name a wallet to read balances from: Solana, or an EVM address (read on
+  // every supported EVM chain), told apart by its format. Only a well-formed PUBLIC address
+  // saves: anything else (a typo, or worse a seed phrase or key pasted by mistake) blocks Save.
+  const showWallet = type === "crypto" || Boolean(initial?.wallet);
+  const walletTrim = walletAddress.trim();
+  const walletChain = walletChainOf(walletTrim);
+  const wallet = walletChain ? { chain: walletChain, address: walletChain === "evm" ? walletTrim.toLowerCase() : walletTrim } : undefined;
+  const typedKey = walletKey(wallet);
+  const savedKey = walletKey(initial?.wallet);
+  // One account per wallet: two would count the same money twice. Putting a wallet another
+  // account has on this one is refused, naming the account that reads it. A duplicate that
+  // already exists (from a sync, say) doesn't block other edits: it says which one is read.
+  const twins = typedKey ? accountsWithWallet(state.accounts, typedKey, initial?.id) : [];
+  const otherReader = twins.length > 0 ? readerOf(twins, state.holdings, typedKey!) : undefined;
+  const existingDuplicate = twins.length > 0 && typedKey === savedKey && !initial?.archived;
+  const readHere = existingDuplicate && initial ? readerOf(state.accounts, state.holdings, typedKey!)?.id === initial.id : false;
+  const walletError = !showWallet || walletTrim === ""
+    ? undefined
+    : !walletChain
+      ? "That isn't a wallet address. Paste the wallet's public address: a Solana one (32 to 44 letters and digits) or an EVM one (0x then 40 characters). Never a seed phrase or private key."
+      : otherReader && !existingDuplicate
+        ? `The account "${otherReader.name}" already reads this wallet. One account per wallet, so nothing is counted twice.`
+        : undefined;
+  const duplicateNote = !existingDuplicate
+    ? undefined
+    : readHere
+      ? `"${twins.map((a) => a.name).join('", "')}" ${twins.length === 1 ? "has" : "have"} this address too, but this account is the one read. Remove the address there.`
+      : `"${otherReader?.name}" is the account that reads this wallet; this one isn't read. Remove the address here, or there.`;
+  const walletMoved = !!initial?.wallet && typedKey !== null && typedKey !== savedKey;
+  const chainSwitched = walletMoved && walletChain !== initial?.wallet?.chain;
   // Transactions/holdings post amounts in the account's currency (we don't store a
   // bank-converted amount). Changing the currency of an account that already has
   // history would silently REINTERPRET every past amount in the new currency and
@@ -429,6 +473,36 @@ function AccountForm({ initial, onClose }: { initial?: Account; onClose: () => v
           Money already in the account before your first tracked entry. It counts toward the balance and
           net worth, but isn't recorded as income.
         </p>
+
+        {showWallet && (
+          <div>
+            <Field
+              label="Wallet address (optional)"
+              error={walletError}
+              hint={
+                walletChain === "evm"
+                  ? `An EVM address, read on ${EVM_CHAINS_TEXT}: ETH and common tokens on each, and Aave positions. Each one found becomes a holding in this account. The address is sent to public services (blockchain nodes, a price service) to look it up; no key or seed phrase is ever needed.`
+                  : walletChain === "solana"
+                    ? "A Solana address: SOL and common tokens, Jupiter Lend and Kamino positions are looked up. Each one found becomes a holding in this account. The address is sent to those public services to look it up; no key or seed phrase is ever needed."
+                    : `The public address you'd share to receive crypto: a Solana address, or an EVM address (0x...) for ${EVM_CHAINS_TEXT}. On Refresh prices (Investments) the app looks up what it holds, and each token or lending position found becomes a holding in this account. No key or seed phrase is ever needed.`
+              }
+            >
+              <TextInput value={walletAddress} onChange={setWalletAddress} placeholder="Public address" ariaLabel="Wallet address" />
+            </Field>
+            {duplicateNote && !walletError && (
+              <p className="mt-1 text-xs text-amber-700" role="note">
+                {duplicateNote}
+              </p>
+            )}
+            {walletMoved && !walletError && (
+              <p className="mt-1 text-xs text-amber-700" role="note">
+                {chainSwitched
+                  ? "This is a different kind of address: the wallet holdings from the old one can't be read by it, so they stop updating and keep their last value. Stop tracking them, or give the new address its own account to keep both."
+                  : "Changing the address moves this account's wallet holdings to the new wallet: on the next Refresh prices, anything the new wallet doesn't hold drops to 0. To keep both wallets, give the new one its own account."}
+              </p>
+            )}
+          </div>
+        )}
 
         {showInterest && (
           <div className="rounded-lg bg-slate-50 p-3">
@@ -533,7 +607,7 @@ function AccountForm({ initial, onClose }: { initial?: Account; onClose: () => v
             Cancel
           </Button>
           <Button
-            disabled={!name.trim()}
+            disabled={!name.trim() || walletError !== undefined}
             onClick={() => {
               // All the fiddly form→record mapping (number parsing, drop-stray-date,
               // `since` preservation) lives in this pure, unit-tested helper.
@@ -559,6 +633,7 @@ function AccountForm({ initial, onClose }: { initial?: Account; onClose: () => v
                 currency,
                 personId,
                 ...extras,
+                wallet: showWallet && wallet ? wallet : undefined,
               });
               onClose();
             }}

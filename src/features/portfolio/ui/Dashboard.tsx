@@ -9,15 +9,18 @@ import { useMemo, useState } from "react";
 import { formatCompactMoney, formatDate, formatMoney, formatPercent, monthKey, todayIso } from "../../../lib/util/format";
 import { useNavigate } from "./navigation";
 import { tryConvert } from "../../../lib/money/currency";
-import { accountBalancesByPerson, netWorth, sumAccountBalances, totalReturn } from "../domain/networth";
-import { currentHoldingValue, dataQuality, fdMaturityWatch, holdingXirr, portfolioReturn, withFdAccrual } from "../domain/holdings";
+import { accountBalancesByPerson, accountReturnFlows, netWorth, sumAccountBalances, totalReturn, type AccountFlows } from "../domain/networth";
+import { currentHoldingValue, dataQuality, fdMaturityWatch, holdingNativeFlows, holdingXirr, portfolioReturn, withFdAccrual, type NativeHoldingFlows } from "../domain/holdings";
 import { UI } from "../../../config";
 import { categoryTotals, flowSummary, monthlyTotals, type CategoryTotal } from "../domain/transactions";
+import { accountRatePoints, holdingRatePoints, type RateHistory } from "../domain/fx-history";
+import { returnsFx, useRateHistory } from "./useRateHistory";
 import type { PortfolioState } from "../state/store";
 import { usePortfolio } from "../state/context";
-import { Badge, BarTrend, Donut, EmptyState, RevealCard, Select, StatCard } from "./components";
+import { ApproxRatesNote, Badge, BarTrend, Donut, EmptyState, RevealCard, Select, StatCard } from "./components";
 import {
   accountLabelById,
+  approxSub,
   displayFx,
   eventsByHolding,
   fdMaturityStatus,
@@ -28,25 +31,37 @@ import {
   QUALITY_TONE,
 } from "./helpers";
 
-/** The full net-worth-derived view: one set of transaction/holding scans shared
- *  by the net worth, allocation, by-account, and holdings sections. Pure, run
- *  only when at least one of those sections is open. */
-function computeHeavy(state: PortfolioState) {
+/** The one transaction scan (+ interest pass) the net-worth sections, the returns and the
+ *  past-rate planner all share. Derives the totals by summing the per-person breakdown rather
+ *  than scanning twice, and credits a cross-currency transfer at its own date's rate (`fxAt`)
+ *  instead of drifting with today's. */
+function scanState(state: PortfolioState, today: string) {
   const { fx, base } = displayFx(state);
-  const today = todayIso(); // FDs + savings interest accrue their value up to today
   const fxAt = makeFxAt(state.fxRates, base, fx);
-  // Settled/redeemed holdings (archived) are out of the live picture entirely — their
+  const balancesByPerson = accountBalancesByPerson(state.accounts, state.transactions, fxAt, today);
+  return { fx, base, fxAt, balancesByPerson, balances: sumAccountBalances(balancesByPerson), byHolding: eventsByHolding(state) };
+}
+type Scan = ReturnType<typeof scanState>;
+
+/** The full net-worth-derived view, from the shared scan: net worth, allocation, by-account,
+ *  holdings and the returns. Pure, run only when at least one of those sections is open.
+ *  `holdingFlows` is what the returns convert from the active holdings; `accountFlows` is what
+ *  Total return converts from accounts (null when it isn't open). Both are built once and shared
+ *  with the past-rate planner. */
+function computeHeavy(
+  state: PortfolioState,
+  history: RateHistory,
+  scan: Scan,
+  holdingFlows: NativeHoldingFlows,
+  accountFlows: AccountFlows[] | null,
+  today: string,
+) {
+  const { fx, base, fxAt, balancesByPerson, balances, byHolding } = scan;
+  // Settled/redeemed holdings (archived) are out of the live picture entirely: their
   // value has already moved into an account (net worth is preserved by that deposit).
   // netWorth also drops them defensively, but excluding here keeps the exposure /
   // holdings-list / return scans consistent with it in one place.
   const activeHoldings = state.holdings.filter((h) => !h.archived);
-  // One transaction scan (+ interest pass): derive the totals by summing the
-  // per-person breakdown rather than scanning twice. Pass the per-date FX resolver
-  // so a cross-currency transfer is credited at its own date's rate (fixed) instead
-  // of drifting with today's rate.
-  const balancesByPerson = accountBalancesByPerson(state.accounts, state.transactions, fxAt, today);
-  const balances = sumAccountBalances(balancesByPerson);
-  const byHolding = eventsByHolding(state);
   const holdingValues = new Map(
     activeHoldings.map((h) => [h.id, currentHoldingValue(withFdAccrual(h, byHolding.get(h.id) ?? [], today))]),
   );
@@ -116,12 +131,15 @@ function computeHeavy(state: PortfolioState) {
       pct: exposureAssets > 0 ? (e.value / exposureAssets) * 100 : 0,
     }));
 
-  const ret = portfolioReturn(activeHoldings, byHolding, base, fxAt, today);
+  // Returns convert each cashflow at the real rate of its own day (past rates fetched in the
+  // background); balances and net worth above keep the plain lookup, unchanged.
+  const rf = returnsFx(fxAt, history, base, state.fxRates, today);
+  const ret = portfolioReturn(activeHoldings, byHolding, base, rf.fxAt, today, rf.exact, holdingFlows);
   // Personal rate of return on ALL assets ex-liabilities (holdings + accounts,
-  // incl. cash & savings interest) — the blended figure, idle cash counts as drag.
-  // Reuse the `balances` already scanned above (same fxAt + today) so totalReturn
+  // incl. cash & savings interest): the blended figure, idle cash counts as drag.
+  // Reuse the `balances` and account flows already built (same fxAt + today) so totalReturn
   // doesn't repeat the full transaction scan + interest pass.
-  const totalRet = totalReturn(activeHoldings, byHolding, state.accounts, state.transactions, base, fxAt, today, balances);
+  const totalRet = totalReturn(activeHoldings, byHolding, state.accounts, state.transactions, base, fxAt, today, balances, rf, accountFlows ?? undefined, holdingFlows);
 
   return { base, nw, flow, holdings, allocation, people, exposure, ret, totalRet };
 }
@@ -161,7 +179,34 @@ export function Dashboard() {
     isOpen("holdings") ||
     isOpen("return") ||
     isOpen("totalreturn");
-  const heavy = useMemo(() => (needHeavy ? computeHeavy(state) : null), [state, needHeavy]);
+  // Past exchange rates, fetched only once a return is actually on screen.
+  const showReturn = isOpen("return");
+  const showTotalReturn = isOpen("totalreturn");
+  const wantRates = showReturn || showTotalReturn;
+  const scan = useMemo(() => (needHeavy ? scanState(state, today) : null), [state, needHeavy, today]);
+  // What Total return converts from accounts, built once for both the figure and the planner.
+  const accountFlows = useMemo(
+    () => (showTotalReturn && scan ? accountReturnFlows(state.accounts, state.transactions, scan.fxAt, today, scan.balances) : null),
+    [showTotalReturn, scan, state.accounts, state.transactions, today],
+  );
+  // What the returns convert from the active holdings (settled ones are out of the live
+  // picture), built once for the figures and the planner.
+  const holdingFlows = useMemo(
+    () => (scan ? holdingNativeFlows(state.holdings.filter((h) => !h.archived), scan.byHolding, today) : null),
+    [scan, state.holdings, today],
+  );
+  // The past rates to fetch: the dated foreign amounts the open returns convert, read from the
+  // same flows they convert, so exactly those dates are asked for.
+  const ratePoints = useMemo(() => {
+    if (!wantRates || !scan || !holdingFlows) return null;
+    const holdingPoints = holdingRatePoints(holdingFlows.included, scan.base, today);
+    return accountFlows ? [...holdingPoints, ...accountRatePoints(accountFlows, scan.base, today)] : holdingPoints;
+  }, [wantRates, scan, holdingFlows, accountFlows, today]);
+  const rateHistory = useRateHistory(ratePoints, base, state.fxRates, today);
+  const heavy = useMemo(
+    () => (scan && holdingFlows ? computeHeavy(state, rateHistory.history, scan, holdingFlows, accountFlows, today) : null),
+    [state, scan, holdingFlows, rateHistory.history, accountFlows, today],
+  );
 
   // Monthly trend is a separate scan (per-date FX), gated on its own section.
   const showTrend = isOpen("trend");
@@ -292,13 +337,17 @@ export function Dashboard() {
           ) : (
             <div className="space-y-3">
               <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-                <StatCard label="Return p.a." value={formatPercent(heavy.ret.xirr)} sub="money-weighted (XIRR)" />
+                <StatCard label="Return p.a." value={formatPercent(heavy.ret.xirr)} sub={approxSub("money-weighted (XIRR)", heavy.ret.approximate)} />
                 <StatCard label={`Current value (${base})`} value={formatCompactMoney(heavy.ret.value, base)} />
-                <StatCard label="Invested" value={formatCompactMoney(heavy.ret.invested, base)} />
+                <StatCard
+                  label="Invested"
+                  value={formatCompactMoney(heavy.ret.invested, base)}
+                  sub={approxSub("at each buy's rate", heavy.ret.approximate)}
+                />
                 <StatCard
                   label="Gain"
                   value={heavy.ret.absoluteGain === null ? "—" : formatCompactMoney(heavy.ret.absoluteGain, base)}
-                  sub="incl. dividends"
+                  sub={approxSub("incl. dividends", heavy.ret.approximate)}
                 />
               </div>
               <p className="text-xs text-slate-400">
@@ -310,6 +359,7 @@ export function Dashboard() {
                   : ""}
                 . Compare it to your expected inflation to see your real growth.
               </p>
+              <ApproxRatesNote count={heavy.ret.approximate} what={["holding", "holdings"]} fetching={rateHistory.fetching} />
             </div>
           ))}
       </RevealCard>
@@ -329,7 +379,7 @@ export function Dashboard() {
           ) : (
             <div className="space-y-3">
               <div className="grid grid-cols-2 gap-3">
-                <StatCard label="Return p.a." value={formatPercent(heavy.totalRet.xirr)} sub="money-weighted (XIRR)" />
+                <StatCard label="Return p.a." value={formatPercent(heavy.totalRet.xirr)} sub={approxSub("money-weighted (XIRR)", heavy.totalRet.approximate)} />
                 <StatCard
                   label={`Assets (${base})`}
                   value={formatCompactMoney(heavy.totalRet.value, base)}
@@ -341,6 +391,11 @@ export function Dashboard() {
                 savings interest and deposits, in {base}. Idle cash drags this down, so it usually reads
                 lower than the investments-only figure above; that gap is the cost of uninvested cash.
               </p>
+              <ApproxRatesNote
+                count={heavy.totalRet.approximate}
+                what={["holding or account", "holdings or accounts"]}
+                fetching={rateHistory.fetching}
+              />
             </div>
           ))}
       </RevealCard>

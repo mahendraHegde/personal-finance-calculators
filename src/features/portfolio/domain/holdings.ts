@@ -9,6 +9,7 @@ import { xirr } from "../../../lib/money/xirr";
 import { tryConvert } from "../../../lib/money/currency";
 import type { CurrencyCode, FxTable } from "../../../lib/money/currency";
 import { compoundValue } from "../../../lib/money/interest";
+import { daysBetweenIso } from "../../../lib/util/date";
 import type { DataQuality, FdTerms, Holding, HoldingEvent } from "../model/types";
 
 function byDate(a: HoldingEvent, b: HoldingEvent): number {
@@ -111,17 +112,10 @@ export function isClosed(events: HoldingEvent[]): boolean {
   return netUnits(events) === 0 && events.some((e) => e.type === "sell");
 }
 
-/** Days between two ISO (yyyy-mm-dd) dates as whole calendar days, timezone-independent
- *  (both mapped to a UTC day number, so no DST/offset drift). */
-function isoDayNumber(iso: string): number {
-  const [y, m, d] = iso.split("-").map(Number);
-  return Math.floor(Date.UTC(y, (m ?? 1) - 1, d ?? 1) / 86_400_000);
-}
-
 /** A real calendar date in yyyy-mm-dd form: right shape AND survives a round-trip, so
  *  out-of-range parts that Date.UTC would silently roll over ("2027-13-45" → 2028-02-14,
  *  "2027-02-31" → Mar) are rejected rather than accepted as a different day. */
-function isValidIsoDate(iso: string): boolean {
+export function isValidIsoDate(iso: string): boolean {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return false;
   const [y, m, d] = iso.split("-").map(Number);
   const dt = new Date(Date.UTC(y, m - 1, d));
@@ -164,7 +158,7 @@ export function fdMaturityInfo(h: Holding, asOf: string): FdMaturity | null {
   // hand-edited/synced snapshot) would otherwise roll over via Date.UTC ("2027-13-45")
   // or go NaN, quietly misleading the banner/card.
   if (!date || !isValidIsoDate(date)) return null;
-  const daysUntil = isoDayNumber(date) - isoDayNumber(asOf);
+  const daysUntil = daysBetweenIso(asOf, date);
   return { date, daysUntil, matured: daysUntil <= 0 };
 }
 
@@ -398,22 +392,29 @@ export function holdingXirr(
   return xirr(holdingCashflows(events, opts));
 }
 
-/** Total invested (sum of outflows) and absolute gain vs current value. */
-export function holdingPnl(events: HoldingEvent[]): {
+/** Total invested (sum of outflows) and absolute gain vs current value. With `convert`, every
+ *  figure is in another currency, each amount converted at its own date (`at`) and the current
+ *  value at `asOf`: the return's home-currency figures, from this one classification. */
+export function holdingPnl(
+  events: HoldingEvent[],
+  convert?: { at: (amount: number, date: string) => number; asOf: string },
+): {
   invested: number;
   value: number | null;
   income: number;
   absoluteGain: number | null;
 } {
+  const at = convert?.at ?? ((amount: number) => amount);
   let invested = 0;
   let income = 0;
   for (const e of events) {
-    if (e.type === "opening" || e.type === "buy") invested += grossAmount(e) + (e.fee ?? 0);
-    else if (e.type === "sell") income += grossAmount(e) - (e.fee ?? 0);
-    else if (e.type === "dividend") income += e.amount ?? 0;
-    else if (e.type === "adjustment") income += e.amount ?? 0;
+    if (e.type === "opening" || e.type === "buy") invested += at(grossAmount(e) + (e.fee ?? 0), e.date);
+    else if (e.type === "sell") income += at(grossAmount(e) - (e.fee ?? 0), e.date);
+    else if (e.type === "dividend") income += at(e.amount ?? 0, e.date);
+    else if (e.type === "adjustment") income += at(e.amount ?? 0, e.date);
   }
-  const value = currentHoldingValue(events);
+  const nativeValue = currentHoldingValue(events);
+  const value = nativeValue !== null && convert ? at(nativeValue, convert.asOf) : nativeValue;
   const closed = netUnits(events) === 0 && events.some((e) => e.type === "sell");
   // `invested === 0` means NO cost basis was recorded (e.g. a quantity set without
   // a cost) — the basis is UNKNOWN, not zero/free. Gain is then unknowable, so
@@ -433,11 +434,13 @@ export interface PortfolioReturn {
    *  base currency; null when it can't be computed honestly. Includes dividends and
    *  FX moves; EXCLUDES cash/salary (only holdings contribute). */
   xirr: number | null;
-  invested: number; // base
+  invested: number; // base, at each buy's own date
   value: number; // base — current market value of open positions
   absoluteGain: number | null; // base — incl. dividends + realized
   included: number; // holdings that contributed to the return
   total: number; // holdings with any events
+  /** Included holdings whose home-currency figures used a fallback rate somewhere. */
+  approximate: number;
 }
 
 /**
@@ -462,6 +465,85 @@ export interface HoldingReturnFlows {
   gainKnown: boolean;
   included: number;
   total: number;
+  /** Included holdings with at least one cashflow converted at a FALLBACK rate (no real rate for
+   *  its day), so the home-currency figures are approximate. 0 when `exact` isn't given. */
+  approximate: number;
+}
+
+/** Was a `currency` amount on `date` converted at that day's real rate? See fx-history. */
+export type RateExact = (date: string, currency: string) => boolean;
+
+/** Does a return convert this amount at a PAST day's rate: another currency than `base`, not
+ *  zero, dated before `asOf`? The one rule for which amounts need a past rate: the planner asks
+ *  for exactly these (fx-history `holdingRatePoints`, `accountRatePoints`) and the "approx."
+ *  count checks exactly these (`usedFallbackRate`). */
+export function needsPastRate(x: { date: string | number | Date; amount: number; currency: string }, base: string, asOf: string): boolean {
+  return x.currency !== base && x.amount !== 0 && String(x.date) < asOf;
+}
+
+/** Did any amount that needs a past rate get converted into `base` at a FALLBACK rate (no real
+ *  rate for its day)? One rule for holdings and accounts alike. */
+export function usedFallbackRate(
+  amounts: readonly { date: string | number | Date; amount: number; currency: string }[],
+  base: string,
+  asOf: string,
+  exact: RateExact,
+): boolean {
+  return amounts.some((x) => needsPastRate(x, base, asOf) && !(exact(String(x.date), x.currency) && exact(String(x.date), base)));
+}
+
+/** A holding counted in a return, with its native cashflows (in the holding's currency). */
+export interface HoldingFlows {
+  holding: Holding;
+  /** Its events, an FD accrued to `asOf`. */
+  events: HoldingEvent[];
+  flows: Cashflow[];
+}
+
+/** What `holdingNativeFlows` returns: the holdings a return counts, and how many had events. */
+export interface NativeHoldingFlows {
+  included: HoldingFlows[];
+  total: number;
+  /** The ids counted in `total` (holdings with events). */
+  withEvents: ReadonlySet<string>;
+}
+
+/** The holdings a return counts, each with the native cashflows it converts, and how many had
+ *  events at all. The past-rate planner (fx-history `holdingRatePoints`) reads the same flows, so
+ *  it asks for exactly the dates a return converts and none for a holding left out. */
+export function holdingNativeFlows(
+  holdings: readonly Holding[],
+  eventsByHolding: ReadonlyMap<string, readonly HoldingEvent[]>,
+  asOf: string,
+): NativeHoldingFlows {
+  const included: HoldingFlows[] = [];
+  const withEvents = new Set<string>();
+  for (const h of holdings) {
+    const raw = eventsByHolding.get(h.id) ?? [];
+    if (raw.length === 0) continue;
+    // Accrue an FD to `asOf` so it contributes its computed value + return.
+    const events = withFdAccrual(h, [...raw], asOf);
+    withEvents.add(h.id);
+    // Include a holding with a real cost basis AND a known end state (a fresh current
+    // value, or fully closed). We deliberately DON'T gate on the standalone
+    // per-holding XIRR being solvable: a holding bought today at today's price has a
+    // 0-day span (its own IRR is null), yet it's valid and its money + flows belong
+    // in the portfolio: the single xirr() solves once ANY flow in the combined
+    // series has a nonzero span. `invested > 0` excludes value-only holdings; the
+    // value-or-closed check excludes stale open positions.
+    if (!(holdingPnl(events).invested > 0 && (currentHoldingValue(events) !== null || isClosed(events)))) continue;
+    included.push({ holding: h, events, flows: holdingCashflows(events, { asOf }) });
+  }
+  return { included, total: withEvents.size, withEvents };
+}
+
+/** `holdingNativeFlows` for `holdings`, picked out of `all` instead of built again. `holdings`
+ *  must be among the holdings `all` was built from (same events, same `asOf`): a filtered view of
+ *  them, say. */
+export function subsetNativeFlows(all: NativeHoldingFlows, holdings: readonly Holding[]): NativeHoldingFlows {
+  const ids = new Set(holdings.map((h) => h.id));
+  const withEvents = new Set([...all.withEvents].filter((id) => ids.has(id)));
+  return { included: all.included.filter((x) => ids.has(x.holding.id)), total: withEvents.size, withEvents };
 }
 
 export function holdingReturnFlows(
@@ -470,38 +552,26 @@ export function holdingReturnFlows(
   base: CurrencyCode,
   fxAt: (date: string) => FxTable,
   asOf: string,
+  exact?: RateExact,
+  /** The same holdings' `holdingNativeFlows` (same events and `asOf`), when the caller already
+   *  built them for the past-rate planner. Built here when omitted. */
+  prebuilt?: NativeHoldingFlows,
 ): HoldingReturnFlows {
   const flows: Cashflow[] = [];
-  const nowFx = fxAt(asOf);
   let invested = 0;
   let value = 0;
   let gain = 0;
   let gainKnown = false;
   let included = 0;
-  let total = 0;
+  let approximate = 0;
+  const native = prebuilt ?? holdingNativeFlows(holdings, eventsByHolding, asOf);
 
-  for (const h of holdings) {
-    const raw = eventsByHolding.get(h.id) ?? [];
-    if (raw.length === 0) continue;
-    // Accrue an FD to `asOf` so it contributes its computed value + return.
-    const events = withFdAccrual(h, raw, asOf);
-    total++;
-
-    // Include a holding with a real cost basis AND a known end state (a fresh current
-    // value, or fully closed). We deliberately DON'T gate on the standalone
-    // per-holding XIRR being solvable: a holding bought today at today's price has a
-    // 0-day span (its own IRR is null), yet it's valid and its money + flows belong
-    // in the portfolio — the single xirr() below solves once ANY flow in the combined
-    // series has a nonzero span. `invested > 0` excludes value-only holdings; the
-    // value-or-closed check excludes stale open positions.
-    const pnl = holdingPnl(events);
-    if (!(pnl.invested > 0 && (currentHoldingValue(events) !== null || isClosed(events)))) continue;
-
+  for (const { holding: h, events, flows: nativeFlows } of native.included) {
     // Convert every flow at its own date; skip the WHOLE holding if any date lacks a
     // rate (partial flows would corrupt the IRR).
     const holdingFlows: Cashflow[] = [];
     let convertible = true;
-    for (const cf of holdingCashflows(events, { asOf })) {
+    for (const cf of nativeFlows) {
       const b = tryConvert({ amount: cf.amount, currency: h.currency }, base, fxAt(String(cf.date)));
       if (b === null || !Number.isFinite(b)) {
         convertible = false;
@@ -513,19 +583,25 @@ export function holdingReturnFlows(
 
     included++;
     flows.push(...holdingFlows);
-    // Display aggregates cover the SAME set (in base, current rate), so
-    // "invested / value / gain" stays coherent.
-    const toBaseNow = (amt: number): number =>
-      tryConvert({ amount: amt, currency: h.currency }, base, nowFx) ?? 0;
-    invested += toBaseNow(pnl.invested);
-    if (pnl.value !== null) value += toBaseNow(pnl.value);
-    if (pnl.absoluteGain !== null) {
-      gain += toBaseNow(pnl.absoluteGain);
+    // Display aggregates over the SAME set, each amount converted at ITS OWN date like the
+    // flows: invested is what the buys cost in the home currency when they were made, and the
+    // gain therefore includes the currency's move. (Converting the native totals at today's
+    // rate, as this used to, dropped the currency effect from both.) Every date already
+    // converted above, so none of these can fail.
+    const inBase = holdingPnl(events, {
+      at: (amt, date) => tryConvert({ amount: amt, currency: h.currency }, base, fxAt(date)) ?? 0,
+      asOf,
+    });
+    invested += inBase.invested;
+    value += inBase.value ?? 0;
+    if (inBase.absoluteGain !== null) {
+      gain += inBase.absoluteGain;
       gainKnown = true;
     }
+    if (exact && usedFallbackRate(holdingFlows.map((cf) => ({ ...cf, currency: h.currency })), base, asOf, exact)) approximate++;
   }
 
-  return { flows, invested, value, gain, gainKnown, included, total };
+  return { flows, invested, value, gain, gainKnown, included, total: native.total, approximate };
 }
 
 export function portfolioReturn(
@@ -534,8 +610,10 @@ export function portfolioReturn(
   base: CurrencyCode,
   fxAt: (date: string) => FxTable,
   asOf: string,
+  exact?: RateExact,
+  prebuilt?: NativeHoldingFlows,
 ): PortfolioReturn {
-  const r = holdingReturnFlows(holdings, eventsByHolding, base, fxAt, asOf);
+  const r = holdingReturnFlows(holdings, eventsByHolding, base, fxAt, asOf, exact, prebuilt);
   return {
     xirr: r.flows.length >= 2 ? xirr(r.flows) : null,
     invested: r.invested,
@@ -543,5 +621,6 @@ export function portfolioReturn(
     absoluteGain: r.gainKnown ? r.gain : null,
     included: r.included,
     total: r.total,
+    approximate: r.approximate,
   };
 }

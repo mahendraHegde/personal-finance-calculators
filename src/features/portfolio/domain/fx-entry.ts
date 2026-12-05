@@ -2,8 +2,10 @@
 // amount, the rate and the account's charge, where the user may fix EITHER the rate or the
 // charge (a bank rarely charges exactly the live rate) and the other follows.
 
+import { roundCents } from "../../../lib/money/currency";
+
 /** 2 dp, as money is shown and stored. */
-export const roundMoney = (n: number): string => String(Math.round(n * 100) / 100);
+export const roundMoney = (n: number): string => String(roundCents(n));
 
 /** A rate to 8 SIGNIFICANT digits (trailing zeros dropped), not a fixed number of decimals: a
  *  weak currency's rate (INR→USD 0.0107589) and a strong one's (USD→INR 83.123457) both multiply

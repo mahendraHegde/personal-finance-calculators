@@ -11,6 +11,28 @@ import { netUnits } from "./holdings";
  *  a later refresh recognises the edit and won't clobber it. */
 export const AUTO_VALUATION_NOTE = "auto: live price";
 
+/** Marks a value the wallet refresh wrote (followed by what it is made of). Dropped on edit too. */
+export const WALLET_VALUATION_NOTE = "auto: wallet";
+
+/** The id of a holding's automatic value for `date`: one per day, so a later refresh the same day
+ *  replaces it (a value the user adds has a random id and never collides). */
+export const autoValuationId = (holdingId: string, date: string): string => `auto-${holdingId}-${date}`;
+
+/** A value a refresh wrote (live price or wallet), as opposed to one the user entered or edited. */
+export const isAutoMark = (e: Pick<HoldingEvent, "type" | "note">): boolean =>
+  e.type === "valuation" && (e.note === AUTO_VALUATION_NOTE || e.note?.startsWith(WALLET_VALUATION_NOTE) === true);
+
+/** Why a wallet refresh must not write a holding's value for `date`, or null when it may:
+ *  "edited" when the user edited the refresh's own record for that day (into any kind of record),
+ *  "entered" when they entered a value for that day by hand. `events` are the holding's. The plan
+ *  (domain/wallets) and the store's in-lock check (applyWalletRefresh) both decide with this. */
+export function refreshBlockedOn(events: readonly HoldingEvent[], holdingId: string, date: string): "edited" | "entered" | null {
+  const id = autoValuationId(holdingId, date);
+  const own = events.find((e) => e.id === id);
+  if (own && !isAutoMark(own)) return "edited";
+  return events.some((e) => e.type === "valuation" && e.date === date && !isAutoMark(e)) ? "entered" : null;
+}
+
 export interface PricedValuations {
   valuations: HoldingEvent[];
   skipped: Array<{ holding: Holding; reason: string }>;
@@ -49,9 +71,9 @@ export function buildValuations(
     // ids, so no collision). BUT if the user manually edited today's auto mark,
     // EventForm dropped the AUTO_VALUATION_NOTE marker — so DON'T overwrite their
     // correction.
-    const autoId = `auto-${h.id}-${date}`;
+    const autoId = autoValuationId(h.id, date);
     const existing = events.find((e) => e.id === autoId);
-    if (existing && existing.note !== AUTO_VALUATION_NOTE) {
+    if (existing && !isAutoMark(existing)) {
       skipped.push({ holding: h, reason: "today's value was edited manually — not overwritten" });
       continue;
     }

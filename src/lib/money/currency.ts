@@ -5,6 +5,10 @@
 
 export type CurrencyCode = string; // ISO-4217-ish: "USD", "INR", "CLP", …
 
+/** An amount to the cent (2 decimals, which covers every currency this app handles), as money is
+ *  shown and stored. */
+export const roundCents = (n: number): number => Math.round(n * 100) / 100;
+
 export interface Money {
   amount: number;
   currency: CurrencyCode;

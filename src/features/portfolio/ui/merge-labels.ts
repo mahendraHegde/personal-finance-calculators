@@ -118,6 +118,8 @@ const FIELD_LABEL: Record<string, string> = {
   interest: "interest settings",
   autopay: "auto-pay settings",
   fd: "deposit terms",
+  wallet: "wallet address",
+  onchain: "wallet position",
   holdingId: "investment",
   createdAt: "recorded time",
   ref: "reference",

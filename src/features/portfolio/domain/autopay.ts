@@ -13,7 +13,7 @@
 // (NOT the payoff dates), so a due date that lands after the next statement closes
 // (e.g. "pay the 15th of the next month") can't double-pay.
 
-import type { FxTable } from "../../../lib/money/currency";
+import { roundCents, type FxTable } from "../../../lib/money/currency";
 import { isoFromParts } from "../../../lib/util/date";
 import type { Account, AutopayTerms, ID, Transaction } from "../model/types";
 import { SHARED } from "../model/types";
@@ -93,12 +93,6 @@ function closedCycles(terms: AutopayTerms, asOf: string): Cycle[] {
   return out;
 }
 
-/** Round to whole minor units so tiny float residue in the summed balance doesn't
- *  churn the reconcile diff. Two decimals covers the currencies this app handles. */
-function roundAmount(n: number): number {
-  return Math.round(n * 100) / 100;
-}
-
 /**
  * The transfers that SHOULD exist for every card with auto-pay: one per CLOSED
  * billing cycle that owes something, moving that cycle's statement balance from the
@@ -158,7 +152,8 @@ export function desiredAutopayTransfers(
       while (i < deltas.length && deltas[i].date <= close) running += deltas[i++].amt;
       // Amount still owed on this statement = the debt at close, less what earlier
       // cycles' payoffs already covered.
-      const owed = roundAmount(Math.max(0, -(running + priorPaid)));
+      // To the cent, so tiny float residue in the summed balance doesn't churn the reconcile diff.
+      const owed = roundCents(Math.max(0, -(running + priorPaid)));
       if (owed <= 0) continue;
       priorPaid += owed;
       out.push({

@@ -1,0 +1,68 @@
+// The screens' wallet refresh and the Track again / Stop tracking toggle: when a refresh plans and
+// in what order refreshes land decide whether money is counted once, so this is kept out of the
+// React components where it can be tested.
+
+import { createSerial } from "../../../lib/util/serial";
+import { todayIso } from "../../../lib/util/format";
+import { refreshTargets } from "../domain/wallets";
+import type { Holding } from "../model/types";
+import { planWallets } from "../services/wallet-service";
+import type { PortfolioStore } from "../state/store";
+import { eventsByHolding } from "./helpers";
+
+// Wallet refreshes in this tab run one at a time, each planned from the state it starts with: a
+// refresh planned before a Track again / Stop tracking and saved after it would undo it (counting a
+// deposit twice). Wallet reads all time out, so a refresh waiting its turn is never stuck.
+const inTurn = createSerial();
+
+type Planned = Awaited<ReturnType<typeof planWallets>>;
+
+export interface WalletRefreshResult {
+  /** What the read planned, or why it failed; null when there was nothing to read. */
+  wallets: Planned | { failed: string };
+  /** What the store saved. */
+  done: { created: string[]; updated: number };
+}
+
+/** Refresh the wallets (everything, or with `ids` those holdings and the ones linked to them):
+ *  wait for any wallet refresh already running in this tab, then plan from the store as it is
+ *  and save the plan. `opts` stands in for the network and the clock in tests. */
+export function refreshWallets(
+  store: Pick<PortfolioStore, "getState" | "applyWalletRefresh">,
+  ids?: readonly string[],
+  opts: { net?: Parameters<typeof planWallets>[1]; date?: string; nowIso?: string } = {},
+): Promise<WalletRefreshResult> {
+  return inTurn(async () => {
+    const s = store.getState();
+    const wallets = await planWallets(
+      {
+        accounts: s.accounts,
+        holdings: s.holdings,
+        eventsByHolding: eventsByHolding(s),
+        solanaTokens: s.settings.solanaTokens,
+        evmTokens: s.settings.evmTokens,
+        date: opts.date ?? todayIso(),
+        nowIso: opts.nowIso ?? new Date().toISOString(),
+        holdingIds: ids,
+      },
+      opts.net,
+    ).catch((e: unknown) => ({ failed: String(e) }));
+    const done = wallets && "plan" in wallets ? await store.applyWalletRefresh(wallets.plan) : { created: [], updated: 0 };
+    return { wallets, done };
+  });
+}
+
+/** Track again / Stop tracking for a wallet holding. Tracking changes what counts: a position
+ *  tracked again comes back next to the tokens it counts, and one stopped leaves them counted
+ *  nowhere. So this holding and the ones linked to it are refreshed straight after, chosen BEFORE
+ *  the change (a stopped holding isn't read, but its tokens are; one tracked again brings its
+ *  linked holdings in itself), and the totals settle at once. */
+export async function toggleTracking(
+  store: Pick<PortfolioStore, "getState" | "saveHolding">,
+  holding: Holding,
+  refresh: (ids: string[]) => unknown,
+): Promise<void> {
+  const linked = refreshTargets([holding], store.getState().holdings).map((h) => h.id);
+  await store.saveHolding({ ...holding, archived: holding.archived ? undefined : true });
+  await refresh(linked);
+}

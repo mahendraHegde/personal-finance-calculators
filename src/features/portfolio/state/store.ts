@@ -9,6 +9,7 @@ import type { CurrencyCode, FxTable } from "../../../lib/money/currency";
 import { withOverrides } from "../../../lib/fx/fx-service";
 import { newId } from "../../../lib/util/id";
 import { todayIso } from "../../../lib/util/format";
+import { DAY_MS } from "../../../lib/util/date";
 import { Collections, SCHEMA } from "../model/schema";
 import type {
   Account,
@@ -26,7 +27,8 @@ import type {
 } from "../model/types";
 import { createPortfolioRepo, type PortfolioRepo } from "../repo/portfolio-repo";
 import { netUnits } from "../domain/holdings";
-import { AUTO_VALUATION_NOTE } from "../domain/prices";
+import { autoValuationId, isAutoMark, refreshBlockedOn } from "../domain/prices";
+import type { WalletPlan } from "../domain/wallets";
 import { desiredAutopayTransfers, isAutopayTransaction, planAutopayReconcile } from "../domain/autopay";
 import { importEventIdPrefix, type ImportPlan } from "../domain/import/holdings";
 import { importTxnIdPrefix, type TxnImportPlan } from "../domain/import/transactions";
@@ -669,6 +671,81 @@ export class PortfolioStore {
     });
     return persisted;
   }
+  /** Apply a wallet refresh (domain/wallets planWalletRefresh) in ONE atomic commit: the new
+   *  holdings and every value together. Decided against STORAGE inside the lock, not this tab's
+   *  memory: the reads took seconds, and another tab sharing the database (which this tab's memory
+   *  doesn't see until a reload) may meanwhile have created the same holding, stopped tracking
+   *  one, removed the account, or entered or edited today's value. A holding that already exists
+   *  is reused, never rewritten; a value for a holding that is archived or gone, or whose account
+   *  is, is dropped; a day the user entered or edited a value for by hand is left alone. Returns
+   *  the names of the holdings actually created and how many existing ones got a value. */
+  async applyWalletRefresh(plan: Pick<WalletPlan, "create" | "valuations">): Promise<{ created: string[]; updated: number }> {
+    let result: { created: string[]; updated: number } = { created: [], updated: 0 };
+    if (plan.create.length === 0 && plan.valuations.length === 0) return result;
+    await this.commit(async () => {
+      const [storedHoldings, storedAccounts, storedEvents] = await Promise.all([
+        this.repo.holdings.getAll(),
+        this.repo.accounts.getAll(),
+        this.repo.holdingEvents.getAll(),
+      ]);
+      // Each holding's events as storage has them now (another tab may have edited one since).
+      const storedByHolding = new Map<string, HoldingEvent[]>();
+      for (const e of storedEvents) {
+        const list = storedByHolding.get(e.holdingId);
+        if (list) list.push(e);
+        else storedByHolding.set(e.holdingId, [e]);
+      }
+      const liveAccounts = new Set(storedAccounts.filter((a) => !a.archived).map((a) => a.id));
+      const byId = new Map(storedHoldings.map((h) => [h.id, h]));
+      const remap = new Map<string, string | null>(); // planned id → the holding to use, or null to drop
+      const create: Holding[] = [];
+      for (const h of plan.create) {
+        if (!h.onchain || !h.accountId || !liveAccounts.has(h.accountId)) {
+          remap.set(h.id, null);
+          continue;
+        }
+        const same = byId.get(h.id); // created meanwhile (another tab, or a sync from another device)
+        if (same) {
+          remap.set(h.id, same.id); // usable() below drops it if it is archived
+          continue;
+        }
+        byId.set(h.id, h);
+        create.push(h);
+      }
+      const usable = (id: string): Holding | undefined => {
+        const h = byId.get(id);
+        return h && !h.archived && h.accountId !== undefined && liveAccounts.has(h.accountId) ? h : undefined;
+      };
+      const recs: HoldingEvent[] = [];
+      const touched = new Map<string, Holding>();
+      for (const v of plan.valuations) {
+        const target = remap.has(v.holdingId) ? remap.get(v.holdingId) : v.holdingId;
+        const h = target ? usable(target) : undefined;
+        if (!h) continue;
+        if (refreshBlockedOn(storedByHolding.get(h.id) ?? [], h.id, v.date)) continue; // entered or edited by hand that day
+        recs.push({ ...v, id: autoValuationId(h.id, v.date), holdingId: h.id });
+        touched.set(h.id, h);
+      }
+      const createdIds = new Set(create.map((h) => h.id));
+      result = { created: create.map((h) => h.name), updated: recs.filter((e) => !createdIds.has(e.holdingId)).length };
+      // This tab's view: the new holdings, plus any holding another tab created that now gets a
+      // value here (so the value is never shown against a holding this tab doesn't know).
+      const known = new Set(this.state.holdings.map((h) => h.id));
+      const toView = [...create, ...[...touched.values()].filter((h) => !known.has(h.id) && !createdIds.has(h.id))];
+      return {
+        ops: [
+          ...create.map((h): BatchOp => ({ collection: Collections.holdings, op: "put", value: h })),
+          ...recs.map((e): BatchOp => ({ collection: Collections.holdingEvents, op: "put", value: e })),
+        ],
+        patch: {
+          holdings: toView.reduce((list, h) => this.replace(list, h), this.state.holdings),
+          holdingEvents: recs.reduce((list, e) => this.replace(list, e), this.state.holdingEvents),
+        },
+      };
+    });
+    return result;
+  }
+
   /** Reconcile a holding to a known QUANTITY: replace its `opening` event(s) with
    *  a single units-bearing opening (so live pricing can value it as units ×
    *  price). Leaves buys/sells/dividends/valuations intact. One atomic commit. */
@@ -1086,7 +1163,7 @@ export class PortfolioStore {
    *  up). Expired ones (past the TTL) are filtered from the result and swept by
    *  pruneImportBatches on init / next import — undo is a short-term convenience. */
   async listImportBatches(): Promise<ImportBatch[]> {
-    const cutoff = new Date(Date.now() - IMPORT_BATCH_TTL_DAYS * 86_400_000).toISOString();
+    const cutoff = new Date(Date.now() - IMPORT_BATCH_TTL_DAYS * DAY_MS).toISOString();
     const all = await this.adapter.collection<ImportBatch>(Collections.importBatches).getAll();
     return all
       .filter((b) => b.createdAt >= cutoff)
@@ -1099,7 +1176,7 @@ export class PortfolioStore {
    *  on init and after each import; writes DIRECTLY (not via commit) so sweeping this
    *  local-only, stripped collection never bumps the sync version. */
   private async pruneImportBatches(): Promise<void> {
-    const cutoff = new Date(Date.now() - IMPORT_BATCH_TTL_DAYS * 86_400_000).toISOString();
+    const cutoff = new Date(Date.now() - IMPORT_BATCH_TTL_DAYS * DAY_MS).toISOString();
     const all = (await this.adapter.collection<ImportBatch>(Collections.importBatches).getAll()).sort((a, b) =>
       a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0,
     ); // newest first
@@ -1131,12 +1208,11 @@ export class PortfolioStore {
       // (now-being-removed) position. It must NOT keep an import-created holding alive, and
       // it must be cleaned up WITH that holding (a user-edited valuation drops this note, so
       // it counts as real data and is preserved).
-      const isAutoValuation = (e: HoldingEvent): boolean => e.type === "valuation" && e.note === AUTO_VALUATION_NOTE;
       // A created holding is deleted unless a GENUINE user event survives (not the import's
       // rows, not an auto valuation) — so a holding that only got auto-priced still reverts.
       const userRemaining = new Map<string, number>();
       for (const e of this.state.holdingEvents) {
-        if (addedSet.has(e.id) || isAutoValuation(e)) continue;
+        if (addedSet.has(e.id) || isAutoMark(e)) continue;
         userRemaining.set(e.holdingId, (userRemaining.get(e.holdingId) ?? 0) + 1);
       }
       const holdingsToDelete = new Set(
@@ -1301,7 +1377,7 @@ export class PortfolioStore {
   // -- settings & FX -------------------------------------------------------
   // Settings are device-local and excluded from snapshots, so changing them
   // does NOT bump the sync version or mark the document dirty.
-  async saveSettings(patch: Partial<AppSettings>): Promise<void> {
+  async saveSettings(change: Partial<AppSettings> | ((stored: AppSettings) => Partial<AppSettings>)): Promise<void> {
     return this.exclusive(async () => {
       // Deep-merge the nested `drive` object so a partial update (e.g. just the API key)
       // doesn't drop sibling fields (the client id) — rapid paste of both fields would
@@ -1313,6 +1389,10 @@ export class PortfolioStore {
       // the whole Drive config erased, leaving the device quietly local-only after a reload.
       const stored = await this.settingsRow();
       const base = stored ?? this.state.settings;
+      // A change given as a function is worked out from the STORED settings inside the lock, so a
+      // list another tab changed meanwhile (the wallet token lists) isn't replaced by this tab's
+      // older copy.
+      const patch = typeof change === "function" ? change(base) : change;
       const drivePatch: Partial<AppSettings> =
         "drive" in patch
           ? { drive: patch.drive === undefined ? undefined : { ...base.drive, ...patch.drive } }

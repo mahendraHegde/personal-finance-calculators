@@ -343,6 +343,21 @@ export function MultiSelect({
   );
 }
 
+/** The amber note under a return when some foreign-currency amount had no exchange rate for its
+ *  own day, so a later rate stood in. One wording for every screen that shows a return. */
+export function ApproxRatesNote({ count, what, fetching }: { count: number; what: [string, string]; fetching: boolean }) {
+  if (count <= 0) return null;
+  return (
+    <p className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-700" role="status">
+      Approximate: {count} {count === 1 ? what[0] : what[1]} {count === 1 ? "has" : "have"} a past amount in another currency
+      with no exchange rate known for its day, so a later rate stands in and the currency's gain or loss isn't fully counted.
+      {fetching
+        ? " Fetching past rates now…"
+        : " Past rates are fetched automatically when online; a date or currency the rate source doesn't cover stays approximate."}
+    </p>
+  );
+}
+
 export function SectionTitle({ children }: { children: ReactNode }) {
   return <h2 className="mb-3 text-lg font-semibold text-slate-800">{children}</h2>;
 }

@@ -16,6 +16,14 @@ import type { MergePreview } from "../state/sync-controller";
 import type { ImportBatch, SnapshotDoc } from "../model/types";
 import { Badge, Button, Card, Field, Modal, NumberInput, Select, SectionTitle, TextInput } from "./components";
 import { CURRENCY_CHOICES } from "./helpers";
+import { isSolanaAddress } from "../../../lib/solana/address";
+import { isEvmAddress } from "../../../lib/evm/abi";
+import { DEFAULT_SOLANA_TOKENS, trackedSolanaTokens } from "../domain/solana";
+import { DEFAULT_EVM_TOKENS, EVM_CHAIN_LABEL, EVM_CHAINS, EVM_CHAINS_TEXT, EVM_EXPLORER, evmTokenKey, trackedEvmTokens } from "../domain/evm";
+import { walletAccounts } from "../domain/wallets";
+import type { EvmChain } from "../model/types";
+import { lookupMint } from "../services/solana-service";
+import { lookupEvmToken } from "../services/evm-service";
 import { DiffModal } from "./DiffModal";
 import { MergeModal } from "./MergeModal";
 
@@ -247,6 +255,8 @@ export function Settings({
         }
         busy={busy === "fx"}
       />
+
+      <WalletTokensCard />
 
       <Card>
         <SectionTitle>Backup password</SectionTitle>
@@ -624,6 +634,176 @@ function FxSection({ onRefresh, busy }: { onRefresh: () => void; busy: boolean }
         ))}
       </div>
     </Card>
+  );
+}
+
+/** The tokens every wallet is checked for: the built-in lists plus the user's own, per chain.
+ *  Each part only shows once there is a wallet of that kind to check, or a token already added. */
+function WalletTokensCard() {
+  const { state } = usePortfolio();
+  const readers = walletAccounts(state.accounts, state.holdings);
+  const solana = readers.some((a) => a.wallet?.chain === "solana") || (state.settings.solanaTokens ?? []).length > 0;
+  const evm = readers.some((a) => a.wallet?.chain === "evm") || (state.settings.evmTokens ?? []).length > 0;
+  if (!solana && !evm) return null;
+  return (
+    <Card>
+      <SectionTitle>Wallet tokens</SectionTitle>
+      <p className="mb-3 text-xs text-slate-500">
+        Every wallet you've added to an account is checked for these tokens on Refresh prices. A token found with a
+        balance gets its own holding. Lending positions (Jupiter Lend, Kamino, Aave) are found without adding anything
+        here. These lists stay on this device; a token that already has a holding keeps updating on every device.
+      </p>
+      {solana && <SolanaTokens />}
+      {evm && <EvmTokens />}
+    </Card>
+  );
+}
+
+function TokenList({ items, onRemove }: { items: { key: string; symbol: string; detail: string }[]; onRemove: (key: string) => void }) {
+  if (items.length === 0) return null;
+  return (
+    <ul className="mb-3 space-y-1">
+      {items.map((t) => (
+        <li key={t.key} className="flex items-center justify-between gap-2 text-sm">
+          <span className="min-w-0 truncate">
+            <span className="font-medium text-slate-700">{t.symbol}</span> <span className="text-xs text-slate-400">{t.detail}</span>
+          </span>
+          <button className="shrink-0 text-xs text-red-600 hover:underline" onClick={() => onRemove(t.key)}>
+            remove
+          </button>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function SolanaTokens() {
+  const { state, store } = usePortfolio();
+  const custom = state.settings.solanaTokens ?? [];
+  const [mint, setMint] = useState("");
+  const [symbol, setSymbol] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  const add = async (): Promise<void> => {
+    const m = mint.trim();
+    const sym = symbol.trim();
+    setErr(null);
+    if (!isSolanaAddress(m)) return setErr("That isn't a token address. Copy the token's mint address from a block explorer or Jupiter.");
+    if (!sym) return setErr("Give the token a short name, like JUP, so its holding is easy to spot.");
+    if (trackedSolanaTokens(custom, state.holdings).some((t) => t.mint === m)) return setErr("That token is already checked.");
+    setBusy(true);
+    try {
+      const info = await lookupMint(m);
+      if (!info) return setErr("No token found at that address. Check you copied the token's mint address, not a wallet.");
+      // Worked out from the STORED list: another tab's change made meanwhile is kept.
+      await store.saveSettings((stored) => {
+        const now = stored.solanaTokens ?? [];
+        return now.some((t) => t.mint === m) ? {} : { solanaTokens: [...now, { mint: m, symbol: sym, ...(info.program ? { program: info.program } : {}) }] };
+      });
+      setMint("");
+      setSymbol("");
+    } catch {
+      setErr("Couldn't reach the Solana network to check the token. Try again in a moment.");
+    } finally {
+      setBusy(false);
+    }
+  };
+  const remove = (m: string): void => {
+    void store.saveSettings((stored) => ({ solanaTokens: (stored.solanaTokens ?? []).filter((t) => t.mint !== m) }));
+  };
+
+  return (
+    <div className="mb-4">
+      <h4 className="mb-1 text-sm font-medium text-slate-700">Solana</h4>
+      <p className="mb-2 text-xs text-slate-500">
+        <span className="font-medium text-slate-600">Built in:</span> {DEFAULT_SOLANA_TOKENS.map((t) => t.symbol).join(", ")}
+      </p>
+      <TokenList items={custom.map((t) => ({ key: t.mint, symbol: t.symbol, detail: t.mint }))} onRemove={remove} />
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_8rem_auto] sm:items-end">
+        <Field label="Add a token: its mint address" hint="The token's own address (on Solscan or Jupiter it's called the mint or token address).">
+          <TextInput value={mint} onChange={setMint} placeholder="Token mint address" />
+        </Field>
+        <Field label="Short name" hint="How the token is named in its holdings.">
+          <TextInput value={symbol} onChange={setSymbol} placeholder="e.g. JUP" />
+        </Field>
+        <Button onClick={() => void add()} disabled={busy || !mint.trim()}>
+          {busy ? "Checking…" : "Add"}
+        </Button>
+      </div>
+      {err && <p className="mt-2 text-xs text-red-600" role="alert">{err}</p>}
+    </div>
+  );
+}
+
+function EvmTokens() {
+  const { state, store } = usePortfolio();
+  const custom = state.settings.evmTokens ?? [];
+  const [chain, setChain] = useState<EvmChain>("base");
+  const [address, setAddress] = useState("");
+  const [symbol, setSymbol] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  const add = async (): Promise<void> => {
+    const a = address.trim().toLowerCase();
+    setErr(null);
+    if (!isEvmAddress(a)) return setErr("That isn't a token address. Copy the token's contract address (0x then 40 characters) from a block explorer.");
+    if (trackedEvmTokens(custom, state.holdings).some((t) => evmTokenKey(t) === evmTokenKey({ chain, address: a }))) return setErr("That token is already checked.");
+    setBusy(true);
+    try {
+      const info = await lookupEvmToken(chain, a);
+      if (!info) return setErr(`No token found at that address on ${EVM_CHAIN_LABEL[chain]}. Check the network, and that you copied the token's contract address, not a wallet.`);
+      const sym = symbol.trim() || info.symbol?.trim() || "";
+      if (!sym) return setErr("The token doesn't give a name of its own. Give it a short one, so its holding is easy to spot.");
+      await store.saveSettings((stored) => {
+        const now = stored.evmTokens ?? [];
+        return now.some((t) => evmTokenKey(t) === evmTokenKey({ chain, address: a }))
+          ? {}
+          : { evmTokens: [...now, { chain, address: a, symbol: sym, decimals: info.decimals }] };
+      });
+      setAddress("");
+      setSymbol("");
+    } catch {
+      setErr(`Couldn't reach ${EVM_CHAIN_LABEL[chain]} to check the token. Try again in a moment.`);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const remove = (key: string): void => {
+    void store.saveSettings((stored) => ({ evmTokens: (stored.evmTokens ?? []).filter((t) => evmTokenKey(t) !== key) }));
+  };
+
+  return (
+    <div>
+      <h4 className="mb-1 text-sm font-medium text-slate-700">{EVM_CHAINS_TEXT}</h4>
+      {EVM_CHAINS.map((c) => (
+        <p key={c} className="mb-1 text-xs text-slate-500">
+          <span className="font-medium text-slate-600">Built in on {EVM_CHAIN_LABEL[c]}:</span>{" "}
+          {DEFAULT_EVM_TOKENS.filter((t) => t.chain === c).map((t) => t.symbol).join(", ")}
+        </p>
+      ))}
+      <div className="mb-2" />
+      <TokenList
+        items={custom.map((t) => ({ key: evmTokenKey(t), symbol: t.symbol, detail: `${EVM_CHAIN_LABEL[t.chain] ?? t.chain} · ${t.address}` }))}
+        onRemove={remove}
+      />
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-[9rem_1fr_7rem_auto] sm:items-end">
+        <Field label="Network" hint="Where the token lives.">
+          <Select value={chain} onChange={(v) => setChain(v as EvmChain)} options={EVM_CHAINS.map((c) => ({ value: c, label: EVM_CHAIN_LABEL[c] }))} />
+        </Field>
+        <Field label="Add a token: its contract address" hint={`The token's own address, from a block explorer (${EVM_CHAINS.map((c) => EVM_EXPLORER[c]).join(", ")}).`}>
+          <TextInput value={address} onChange={setAddress} placeholder="0x..." />
+        </Field>
+        <Field label="Short name" hint="Optional: the token's own name is used otherwise.">
+          <TextInput value={symbol} onChange={setSymbol} placeholder="e.g. PEPE" />
+        </Field>
+        <Button onClick={() => void add()} disabled={busy || !address.trim()}>
+          {busy ? "Checking…" : "Add"}
+        </Button>
+      </div>
+      {err && <p className="mt-2 text-xs text-red-600" role="alert">{err}</p>}
+    </div>
   );
 }
 

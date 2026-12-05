@@ -78,6 +78,10 @@ export interface Account {
   /** Opt-in auto-pay of this card's statement from another account (credit cards
    *  only). Materialised as managed `transfer` transactions — see AutopayTerms. */
   autopay?: AutopayTerms;
+  /** A crypto wallet whose balances the app reads by its PUBLIC address (never a key or seed
+   *  phrase). Each token or lending position found becomes a holding in this account. An "evm"
+   *  address (stored in lower case) is read on every supported EVM chain (Base, OP Mainnet). */
+  wallet?: { chain: "solana" | "evm"; address: string };
   archived?: boolean;
 }
 /** Categories are shared across income & expense — a transaction's own `type`
@@ -176,6 +180,42 @@ export interface FdTerms {
   maturityDate?: string;
 }
 
+/** A Solana token checked in every Solana wallet. */
+export interface SolanaToken {
+  mint: string;
+  symbol: string;
+  /** Set for tokens on the newer Token-2022 program (their token accounts live elsewhere). */
+  program?: "token-2022";
+}
+
+/** The EVM chains an EVM wallet address is read on. */
+export type EvmChain = "base" | "optimism";
+
+/** An EVM token checked in every EVM wallet, on its own chain. */
+export interface EvmToken {
+  chain: EvmChain;
+  /** The token contract's address in lower case, or "native" for the chain's own ETH. */
+  address: string;
+  symbol: string;
+  decimals: number;
+}
+
+/** Where a wallet holding's value is read from; its wallet is the holding's account
+ *  (`Account.wallet`). Only public identifiers are stored.
+ *  - token: a Solana token balance (SOL counts the wallet's own balance plus wrapped SOL)
+ *  - jupiter-earn: a Jupiter Lend deposit, keyed by its receipt token's mint
+ *  - jupiter-borrow: a Jupiter Lend loan position (collateral minus debt), keyed by its address
+ *  - kamino: a Kamino position (lending, multiply, liquidity, staking...), net of any debt
+ *  - evm-token: a token (or ETH) balance on one EVM chain
+ *  - aave: everything an EVM wallet has in Aave v3 on one chain, supplied minus borrowed */
+export type OnchainLink =
+  | ({ kind: "token" } & SolanaToken)
+  | { kind: "jupiter-earn"; mint: string }
+  | { kind: "jupiter-borrow"; position: string }
+  | { kind: "kamino"; section: string; key: string }
+  | ({ kind: "evm-token" } & EvmToken)
+  | { kind: "aave"; chain: EvmChain };
+
 export interface Holding {
   id: ID;
   name: string;
@@ -191,6 +231,8 @@ export interface Holding {
   priceSource?: PriceSource;
   /** Fixed-deposit terms — when present, the value auto-accrues (see FdTerms). */
   fd?: FdTerms;
+  /** Set on holdings the wallet refresh created: its value comes from this link. */
+  onchain?: OnchainLink;
   archived?: boolean;
 }
 
@@ -354,6 +396,12 @@ export interface AppSettings {
    *  Device-local (stripped from snapshots, preserved across imports); pruned to entries above
    *  `lastSyncedVersion`, which subsumes everything below it. */
   seenSnapshots?: string[];
+  /** Solana tokens the user added to the wallet check, on top of the built-in list.
+   *  Device-local like the rest of settings; a token that already has a holding is checked on
+   *  every device anyway, because the holding carries its mint. */
+  solanaTokens?: SolanaToken[];
+  /** EVM tokens the user added to the wallet check, the same way. */
+  evmTokens?: EvmToken[];
 }
 
 /** The full document serialised into a snapshot/backup file. */

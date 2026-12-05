@@ -10,6 +10,8 @@ import {
   fdMaturityInfo,
   fdValue,
   firstDepositDate,
+  holdingNativeFlows,
+  subsetNativeFlows,
   holdingPnl,
   holdingXirr,
   isClosed,
@@ -27,6 +29,7 @@ import { usePortfolio, useSyncStatus } from "../state/context";
 import { useNavigate } from "./navigation";
 import { createPriceProviders, fetchPrices } from "../services/price-service";
 import type {
+  Account,
   AssetClass,
   FdCompounding,
   FdTerms,
@@ -34,8 +37,12 @@ import type {
   HoldingEvent,
   HoldingEventType,
   IncomeMode,
+  OnchainLink,
   PriceSource,
 } from "../model/types";
+import { SOL_MINT } from "../domain/solana";
+import { EVM_CHAIN_LABEL, isEvmChain, NATIVE } from "../domain/evm";
+import { linkFamily, walletAccounts } from "../domain/wallets";
 import { SHARED } from "../model/types";
 import {
   compileHoldingFilter,
@@ -52,6 +59,7 @@ import {
   Field,
   FiltersButton,
   FiltersPanel,
+  ApproxRatesNote,
   Modal,
   MultiSelect,
   type MultiOption,
@@ -65,6 +73,7 @@ import {
   accountLabel,
   canHoldHoldings,
   accountLabelById,
+  approxSub,
   holdingAccountOptions,
   CURRENCY_CHOICES,
   displayFx,
@@ -77,7 +86,10 @@ import {
   personOptions,
   QUALITY_TONE,
 } from "./helpers";
+import { refreshWallets, toggleTracking } from "./wallet-refresh";
 import { ImportHoldings } from "./ImportHoldings";
+import { returnsFx, useRateHistory } from "./useRateHistory";
+import { holdingRatePoints } from "../domain/fx-history";
 
 /** Maturity text for an FD card: the Dashboard's relative wording plus the date
  *  ("Matures in 14 days (10 Oct 2026)", "Matured 3 days ago (…)") once it's due,
@@ -205,6 +217,18 @@ export function Investments() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [state.fxRates, state.settings],
   );
+  // Real past exchange rates for the blended return (fetched once in the background, then cached
+  // on this device), and the rate lookup the return uses with them.
+  // The dated foreign amounts the return converts, from the same flows it converts. Planned for
+  // every active holding, not just the filtered ones the summary shows: changing a filter then
+  // never starts a fetch, and the rates are there for whichever subset is picked.
+  const activeFlows = useMemo(() => holdingNativeFlows(state.holdings.filter((h) => !h.archived), byHolding, today), [state.holdings, byHolding, today]);
+  const ratePoints = useMemo(() => holdingRatePoints(activeFlows.included, fxCtx.base, today), [activeFlows, fxCtx.base, today]);
+  const rateHistory = useRateHistory(ratePoints, fxCtx.base, state.fxRates, today);
+  const retFx = useMemo(
+    () => returnsFx(fxCtx.fxAt, rateHistory.history, fxCtx.base, state.fxRates, today),
+    [fxCtx, rateHistory.history, state.fxRates, today],
+  );
 
   // Per-holding value / display-currency value / XIRR / quality — computed ONCE per data
   // change. This is the only place the iterative per-holding XIRR runs; sort/search/filter
@@ -320,7 +344,9 @@ export function Investments() {
     // Archived (settled) holdings have no realized-exit event (no lineage tracked), so
     // portfolioReturn would fold in their phantom ongoing accrual as a final inflow and
     // overstate the blend. Exclude them — their money already left the portfolio.
-    const agg = portfolioReturn(filtered.filter((h) => !h.archived), byHolding, fxCtx.base, fxCtx.fxAt, today);
+    const active = filtered.filter((h) => !h.archived);
+    // The flows were built once for every active holding (above); the filtered set reuses them.
+    const agg = portfolioReturn(active, byHolding, fxCtx.base, retFx.fxAt, today, retFx.exact, subsetNativeFlows(activeFlows, active));
     let totalValue = 0;
     let missingFx = 0; // filtered holdings with a value we couldn't convert to base (no FX rate)
     for (const h of filtered) {
@@ -330,7 +356,7 @@ export function Investments() {
       if (r.value !== null && r.baseValue === null) missingFx++;
     }
     return { agg, totalValue, missingFx, base: fxCtx.base };
-  }, [filtered, byHolding, fxCtx, today, rows]);
+  }, [filtered, byHolding, fxCtx, retFx, today, rows, activeFlows]);
 
   const visible = useMemo(() => {
     const bv = (h: Holding): number => rows.get(h.id)?.baseValue ?? -Infinity;
@@ -361,15 +387,18 @@ export function Investments() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [sync, clientId, status.phase],
   );
-  const hasLivePriced = state.holdings.some((h) => h.ticker && h.priceSource);
+  const hasLivePriced = state.holdings.some((h) => h.ticker && h.priceSource) || walletAccounts(state.accounts, state.holdings).length > 0;
   const [refreshing, setRefreshing] = useState(false);
   const [priceResult, setPriceResult] = useState<
-    { updated: number; skipped: { name: string; reason: string }[] } | { error: string } | null
+    | { updated: number; skipped: { name: string; reason: string }[]; found: string[]; problems: string[]; notes: { name: string; reason: string }[] }
+    | { error: string }
+    | null
   >(null);
 
   // Refresh live prices. With no args, refreshes every live-priced holding (the
-  // manual button). Pass `ids` to refresh just those holdings — used to re-value
-  // a single holding right after its quantity/transactions change, so the user
+  // manual button). Pass `ids` to refresh just those holdings: used to re-value
+  // a holding right after its quantity/transactions change, and the holdings
+  // linked to a wallet holding after Track again / Stop tracking, so the user
   // never has to hit the global button. `silent` skips the banner + spinner for
   // those targeted auto-refreshes (the holding's value updating in place IS the
   // feedback).
@@ -384,16 +413,32 @@ export function Investments() {
       // fired right after saving sees the new holding/event immediately.
       const s = store.getState();
       const targets = ids ? s.holdings.filter((h) => ids.includes(h.id)) : s.holdings;
-      if (targets.length === 0) return;
-      const res = await fetchPrices(targets, eventsByHolding(s), providers, s.fx, todayIso());
-      // Report the count the store actually PERSISTED — it may drop valuations
-      // for holdings deleted mid-fetch or positions no longer held, so the fetched
-      // count can over-report.
-      const updated = res.valuations.length > 0 ? await store.addValuations(res.valuations) : 0;
+      // Nothing to price, unless a full refresh has wallets to read (they may hold the first holdings).
+      if (targets.length === 0 && (ids || walletAccounts(s.accounts, s.holdings).length === 0)) return;
+      const byHolding = eventsByHolding(s);
+      // Tickers and wallets are read side by side; one failing doesn't hold up the other.
+      const [{ res, updated }, { wallets, done: walletDone }] = await Promise.all([
+        // Report the count the store actually PERSISTED: it may drop valuations
+        // for holdings deleted mid-fetch or positions no longer held, so the fetched
+        // count can over-report.
+        fetchPrices(targets, byHolding, providers, s.fx, todayIso()).then(async (res) => ({
+          res,
+          updated: res.valuations.length > 0 ? await store.addValuations(res.valuations) : 0,
+        })),
+        // Waits for any wallet refresh already running in this tab, then plans from the state then.
+        refreshWallets(store, ids),
+      ]);
+      const walletPlan = wallets && "plan" in wallets ? wallets : null;
       if (!silent) {
         setPriceResult({
-          updated,
-          skipped: res.skipped.map((sk) => ({ name: sk.holding.name, reason: sk.reason })),
+          updated: updated + walletDone.updated + walletDone.created.length,
+          skipped: [
+            ...res.skipped.map((sk) => ({ name: sk.holding.name, reason: sk.reason })),
+            ...(walletPlan?.plan.skipped ?? []),
+          ],
+          found: walletDone.created,
+          problems: wallets && "failed" in wallets ? [`wallets couldn't be read (${wallets.failed})`] : (walletPlan?.problems ?? []),
+          notes: walletPlan?.plan.notes ?? [],
         });
       }
     } catch (e) {
@@ -436,6 +481,26 @@ export function Investments() {
                   dismiss
                 </button>
               </div>
+              {priceResult.found.length > 0 && (
+                <p className="text-xs text-green-700">
+                  New from your wallets: {priceResult.found.join(", ")}. Each is a holding you can rename or re-class, or
+                  stop tracking from its details.
+                </p>
+              )}
+              {priceResult.problems.length > 0 && (
+                <p className="text-xs text-amber-700">
+                  Wallets: {priceResult.problems.join("; ")}. Those values were left as they were; try again later.
+                </p>
+              )}
+              {priceResult.notes.length > 0 && (
+                <ul className="text-xs text-amber-700">
+                  {priceResult.notes.map((s, i) => (
+                    <li key={i}>
+                      <span className="font-medium">{s.name}</span>: {s.reason}.
+                    </li>
+                  ))}
+                </ul>
+              )}
               {priceResult.skipped.length > 0 && (
                 <ul className="text-xs text-slate-500">
                   {priceResult.skipped.map((s, i) => (
@@ -467,7 +532,7 @@ export function Investments() {
               label="Invested"
               value={formatCompactMoney(summary.agg.invested, summary.base)}
               title={formatMoney(summary.agg.invested, summary.base)}
-              sub="cost basis"
+              sub={approxSub("at each buy's rate", summary.agg.approximate)}
             />
             <StatCard
               label="Total gain"
@@ -484,7 +549,10 @@ export function Investments() {
                     ? "text-emerald-600"
                     : "text-red-600"
               }
-              sub={summary.agg.absoluteGain !== null && summary.agg.invested > 0 ? formatPercent(summary.agg.absoluteGain / summary.agg.invested) : undefined}
+              sub={approxSub(
+                summary.agg.absoluteGain !== null && summary.agg.invested > 0 ? formatPercent(summary.agg.absoluteGain / summary.agg.invested) : undefined,
+                summary.agg.approximate,
+              )}
             />
             <StatCard
               label="Blended XIRR"
@@ -492,9 +560,14 @@ export function Investments() {
               valueClass={
                 summary.agg.xirr === null || summary.agg.xirr === 0 ? "text-slate-800" : summary.agg.xirr > 0 ? "text-emerald-600" : "text-red-600"
               }
-              sub={`${summary.agg.included} of ${summary.agg.total} holdings`}
+              sub={approxSub(`${summary.agg.included} of ${summary.agg.total} holdings`, summary.agg.approximate)}
             />
           </div>
+
+          {/* Foreign-currency returns are in the display currency, converting each buy, sale and
+              dividend at the exchange rate of its own day. Say so when any of those days had no
+              known rate and a later one stood in. */}
+          <ApproxRatesNote count={summary.agg.approximate} what={["holding", "holdings"]} fetching={rateHistory.fetching} />
 
           {/* Honest scoping: return metrics can only cover holdings with a cost basis + a
               price; value-only / unpriced holdings count toward Total value but not returns. */}
@@ -649,7 +722,7 @@ export function Investments() {
                           </div>
                           {maturity && <div className={`mt-0.5 text-xs ${fdMaturityTone(maturity)}`}>{fdMaturityText(maturity)}</div>}
                         </div>
-                        {m?.archived ? <Badge tone="slate">settled</Badge> : <Badge tone={QUALITY_TONE[quality]}>{quality}</Badge>}
+                        {m?.archived ? <Badge tone="slate">{h.onchain ? "not tracked" : "settled"}</Badge> : <Badge tone={QUALITY_TONE[quality]}>{quality}</Badge>}
                       </div>
                       <div className="mt-3 flex items-end justify-between">
                         <div className="text-lg font-semibold text-slate-800">
@@ -696,6 +769,7 @@ export function Investments() {
           events={byHolding.get(detail.id) ?? []}
           onClose={() => setDetailId(null)}
           onLivePriceSaved={() => void refreshPrices([detail.id], { silent: true })}
+          onTrackingChanged={(ids) => refreshPrices(ids, { silent: true })}
           onDelete={() => {
             void store.deleteHolding(detail.id);
             setDetailId(null);
@@ -814,9 +888,13 @@ function HoldingForm({
   //    are valued by units × price — equity, crypto, and debt mutual funds — and
   //    NOT an FD (its value accrues, it has no ticker). Gold / real estate / cash /
   //    other are amount-based: no ticker, no units, just cost + current value.
-  const showFd = assetClass === "debt" || Boolean(initial?.fd);
+  // A wallet holding's value is read from the wallet, never calculated as a fixed deposit.
+  const showFd = !initial?.onchain && (assetClass === "debt" || Boolean(initial?.fd));
+  // A wallet holding's value comes from its wallet, so it takes no ticker; its account (the
+  // wallet) and currency (the USD the values are written in) are fixed for the same reason.
+  const walletLinked = Boolean(initial?.onchain);
   const showLivePricing =
-    (assetClass === "equity" || assetClass === "crypto" || assetClass === "debt") && !fdEnabled;
+    !walletLinked && (assetClass === "equity" || assetClass === "crypto" || assetClass === "debt") && !fdEnabled;
   const livePriced = showLivePricing && Boolean(priceSource && ticker.trim());
   // Enabling FD means it's a debt instrument — auto-select the class so the user
   // doesn't have to set it separately (answers "when I pick FD, choose debt").
@@ -988,17 +1066,19 @@ function HoldingForm({
           <Field label="Owner">
             <Select value={personId} onChange={setPersonId} options={personOptions(state, true, personId)} />
           </Field>
-          <Field label="Account / broker">
+          <Field label="Account / broker" hint={walletLinked ? "Fixed: this holding's value is read from this wallet." : undefined}>
             <Select
               value={accountId}
               onChange={pickAccount}
+              disabled={walletLinked}
               options={[{ value: "", label: "— none —" }, ...accountChoices]}
             />
           </Field>
-          <Field label="Currency">
+          <Field label="Currency" hint={walletLinked ? "Fixed: wallet values are recorded in US dollars." : undefined}>
             <Select
               value={currency}
               onChange={setCurrency}
+              disabled={walletLinked}
               options={CURRENCY_CHOICES.map((c) => ({ value: c, label: c }))}
             />
           </Field>
@@ -1191,17 +1271,52 @@ function HoldingForm({
   );
 }
 
+/** Plain words for where a wallet holding's value comes from. */
+function walletSourceText(l: OnchainLink): string {
+  const chain = (c: unknown): string => (isEvmChain(c) ? EVM_CHAIN_LABEL[c] : "its chain");
+  switch (l.kind) {
+    case "token":
+      return l.mint === SOL_MINT ? "the SOL balance, including wrapped SOL" : `the ${l.symbol} balance`;
+    case "jupiter-earn":
+      return "a Jupiter Lend deposit, at what it can be withdrawn for";
+    case "jupiter-borrow":
+      return "a Jupiter Lend loan: collateral minus what is borrowed";
+    case "kamino":
+      return "a Kamino position, net of anything borrowed";
+    case "evm-token":
+      return l.address === NATIVE ? `the ETH balance on ${chain(l.chain)}` : `the ${l.symbol} balance on ${chain(l.chain)}`;
+    case "aave":
+      return `everything in Aave on ${chain(l.chain)}: what's supplied minus what's borrowed`;
+  }
+}
+
+/** The detail line for a wallet holding: whether Refresh prices reads it, and if not, why. `reader`
+ *  is its account when that account's wallet is the one read. */
+function walletHoldingText(holding: Holding, link: OnchainLink, reader: Account | undefined): string {
+  if (holding.archived) return "Not tracked: Refresh prices leaves this holding alone and it doesn't count in your totals. Track again to resume.";
+  if (!reader) {
+    return "Not read any more: its account has no wallet address now (or is archived, or another account has the same address), so the value stays as last read and still counts. Add the address back to the account, or use Stop tracking.";
+  }
+  if (reader.wallet?.chain !== linkFamily(link)) {
+    return "Not read any more: its account's wallet address was changed to the other kind (Solana or EVM), so this holding from the earlier address isn't read. The value stays as last read and still counts. Put that address on its own account, or use Stop tracking.";
+  }
+  return `Value read from the wallet on each Refresh prices (${walletSourceText(link)}). Add buys here for your cost; the refresh only ever writes today's value. To stop following it, use Stop tracking: a deleted wallet holding comes back on the next refresh while the wallet still holds it.`;
+}
+
 function HoldingDetail({
   holding,
   events,
   onClose,
   onLivePriceSaved,
+  onTrackingChanged,
   onDelete,
 }: {
   holding: Holding;
   events: HoldingEvent[];
   onClose: () => void;
   onLivePriceSaved: () => void;
+  /** After Track again / Stop tracking: refresh these wallet holdings quietly (see toggleTracking). */
+  onTrackingChanged: (ids: string[]) => Promise<void>;
   onDelete: () => void;
 }) {
   const { state, store } = usePortfolio();
@@ -1228,7 +1343,7 @@ function HoldingDetail({
       <div className="space-y-4">
         <div className="grid grid-cols-3 gap-2 text-center">
           <div className="rounded-lg bg-slate-50 p-2">
-            <div className="text-xs text-slate-400">{settled ? "Value (settled)" : "Value"}</div>
+            <div className="text-xs text-slate-400">{settled ? (holding.onchain ? "Value (not tracked)" : "Value (settled)") : "Value"}</div>
             <div className="font-semibold text-slate-800">
               {settled || pnl.value === null ? "—" : formatMoney(pnl.value, holding.currency)}
             </div>
@@ -1295,6 +1410,11 @@ function HoldingDetail({
           {holding.accountId && <> · {accountLabelById(state, holding.accountId)}</>}
           {holding.ticker && <> · {holding.ticker}</>}
           <span className="ml-1">· {holding.currency}</span>
+          {holding.onchain && (
+            <p className="mt-1">
+              {walletHoldingText(holding, holding.onchain, walletAccounts(state.accounts, state.holdings).find((a) => a.id === holding.accountId))}
+            </p>
+          )}
           {(() => {
             if (settled) return null; // a settled FD has no future maturity to advertise
             const m = fdMaturityInfo(holding, todayIso());
@@ -1302,11 +1422,19 @@ function HoldingDetail({
           })()}
         </div>
 
-        <div className="flex justify-between pt-2">
+        <div className="flex flex-wrap justify-between gap-2 pt-2">
           <Button variant="danger" onClick={onDelete}>
             Delete holding
           </Button>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            {holding.onchain && (
+              <Button
+                variant="ghost"
+                onClick={() => void toggleTracking(store, holding, onTrackingChanged)}
+              >
+                {holding.archived ? "Track again" : "Stop tracking"}
+              </Button>
+            )}
             {holding.fd &&
               (holding.archived ? (
                 <span className="text-xs text-slate-400">Settled</span>
@@ -1420,7 +1548,7 @@ function SettleFdModal({
   // visible even if archived, so the default selection always resolves.
   const accounts = state.accounts
     .filter(
-      (a) => a.type !== "creditcard" && a.type !== "liability" && (!a.archived || a.id === holding.accountId),
+      (a) => canHoldHoldings(a) && (!a.archived || a.id === holding.accountId),
     )
     .sort((a, b) => a.name.localeCompare(b.name))
     .map((a) => ({ value: a.id, label: accountLabel(state, a, { currency: true }) }));
