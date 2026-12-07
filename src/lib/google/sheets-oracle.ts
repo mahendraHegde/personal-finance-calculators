@@ -13,8 +13,7 @@
 // OAuth client id. `parseSheetQuotes` is pure so it's unit-testable without a
 // network or a real Sheet.
 
-import type { GoogleAuth } from "./drive-auth";
-import { SignInRequiredError } from "./drive-auth";
+import { googleFetch, type TokenSource } from "./drive-auth";
 
 const SHEETS_API = "https://sheets.googleapis.com/v4/spreadsheets";
 
@@ -58,13 +57,13 @@ export interface OracleSheetStore {
 }
 
 export class SheetsOracle {
-  private readonly auth: GoogleAuth;
+  private readonly auth: TokenSource;
   private readonly store: OracleSheetStore;
   /** Coalesces concurrent first-time creates so two quotes don't each mint a
    *  scratch sheet (which would orphan one in the user's Drive). */
   private creating: Promise<string> | null = null;
 
-  constructor(auth: GoogleAuth, store: OracleSheetStore) {
+  constructor(auth: TokenSource, store: OracleSheetStore) {
     this.auth = auth;
     this.store = store;
   }
@@ -80,16 +79,10 @@ export class SheetsOracle {
     return this.creating;
   }
 
-  private async req(url: string, init: RequestInit = {}): Promise<Response> {
-    const token = await this.auth.getToken();
-    const headers = { ...(init.headers ?? {}), Authorization: `Bearer ${token}` };
-    const res = await fetch(url, { ...init, headers });
-    if (res.status === 401) {
-      // Drop the dead token and fail — never pop a popup in the background.
-      this.auth.invalidate();
-      throw new SignInRequiredError("Google sign-in expired");
-    }
-    return res;
+  /** Timed out like the other price lookups: a request that never answers would otherwise keep
+   *  Refresh prices spinning for the rest of the session. */
+  private req(url: string, init: RequestInit = {}): Promise<Response> {
+    return googleFetch(this.auth, url, init);
   }
 
   private async createSheet(): Promise<string> {

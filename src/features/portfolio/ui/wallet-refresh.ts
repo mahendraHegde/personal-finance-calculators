@@ -1,6 +1,6 @@
-// The screens' wallet refresh and the Track again / Stop tracking toggle: when a refresh plans and
-// in what order refreshes land decide whether money is counted once, so this is kept out of the
-// React components where it can be tested.
+// The screens' wallet refresh, and the changes to what is tracked (Track again / Stop tracking,
+// deleting a wallet holding): when a refresh plans and in what order refreshes land decide whether
+// money is counted once, so this is kept out of the React components where it can be tested.
 
 import { createSerial } from "../../../lib/util/serial";
 import { todayIso } from "../../../lib/util/format";
@@ -52,17 +52,61 @@ export function refreshWallets(
   });
 }
 
+/** A line about one holding or account: which, and what about it. */
+export interface WalletLine {
+  name: string;
+  reason: string;
+}
+
+/** What a wallet refresh has to tell the user: services that couldn't be read, things worth a
+ *  look, and holdings whose value wasn't written. */
+export interface WalletReport {
+  problems: string[];
+  notes: WalletLine[];
+  skipped: WalletLine[];
+}
+
+export const NO_WALLET_NEWS: WalletReport = { problems: [], notes: [], skipped: [] };
+
+/** A refresh that couldn't run at all, as a report. */
+export const walletsUnread = (why: unknown): WalletReport => ({ ...NO_WALLET_NEWS, problems: [`wallets couldn't be read (${String(why)})`] });
+
+/** The report of a refresh (nothing to say when there was nothing to read). */
+export function walletReport(wallets: WalletRefreshResult["wallets"]): WalletReport {
+  if (!wallets) return NO_WALLET_NEWS;
+  if ("failed" in wallets) return walletsUnread(wallets.failed);
+  return { problems: wallets.problems, notes: wallets.plan.notes, skipped: wallets.plan.skipped };
+}
+
+export const hasWalletNews = (r: WalletReport): boolean => r.problems.length + r.notes.length + r.skipped.length > 0;
+
 /** Track again / Stop tracking for a wallet holding. Tracking changes what counts: a position
  *  tracked again comes back next to the tokens it counts, and one stopped leaves them counted
- *  nowhere. So this holding and the ones linked to it are refreshed straight after, chosen BEFORE
- *  the change (a stopped holding isn't read, but its tokens are; one tracked again brings its
- *  linked holdings in itself), and the totals settle at once. */
-export async function toggleTracking(
+ *  nowhere. So this holding and the ones linked to it are refreshed straight after (a stopped
+ *  holding isn't read, but its tokens are; one tracked again brings its linked holdings in
+ *  itself), and the totals settle at once. Gives back what `refresh` did. */
+export async function toggleTracking<R>(
   store: Pick<PortfolioStore, "getState" | "saveHolding">,
+  holding: Holding,
+  refresh: (ids: string[]) => R | Promise<R>,
+): Promise<R> {
+  const linked = refreshTargets([holding], store.getState().holdings).map((h) => h.id);
+  await store.saveHolding({ ...holding, archived: holding.archived ? undefined : true });
+  return refresh(linked);
+}
+
+/** Delete a holding. Deleting a tracked wallet holding changes what counts just as Stop tracking
+ *  does (a position that is gone no longer counts its tokens), so the holdings linked to it are
+ *  refreshed straight after. They are looked up from the holding as passed in, so it makes no
+ *  difference that it is gone by then. Any other holding has none, and nothing is read. */
+export async function deleteHolding(
+  store: Pick<PortfolioStore, "getState" | "deleteHolding">,
   holding: Holding,
   refresh: (ids: string[]) => unknown,
 ): Promise<void> {
-  const linked = refreshTargets([holding], store.getState().holdings).map((h) => h.id);
-  await store.saveHolding({ ...holding, archived: holding.archived ? undefined : true });
-  await refresh(linked);
+  const linked = refreshTargets([holding], store.getState().holdings)
+    .map((h) => h.id)
+    .filter((id) => id !== holding.id);
+  await store.deleteHolding(holding.id);
+  if (linked.length > 0) await refresh(linked);
 }

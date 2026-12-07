@@ -86,7 +86,18 @@ import {
   personOptions,
   QUALITY_TONE,
 } from "./helpers";
-import { refreshWallets, toggleTracking } from "./wallet-refresh";
+import { createLatestOnly } from "../../../lib/util/latest";
+import { humanError } from "./sync-readings";
+import {
+  deleteHolding,
+  hasWalletNews,
+  refreshWallets,
+  toggleTracking,
+  walletReport,
+  walletsUnread,
+  type WalletLine,
+  type WalletReport,
+} from "./wallet-refresh";
 import { ImportHoldings } from "./ImportHoldings";
 import { returnsFx, useRateHistory } from "./useRateHistory";
 import { holdingRatePoints } from "../domain/fx-history";
@@ -389,69 +400,75 @@ export function Investments() {
   );
   const hasLivePriced = state.holdings.some((h) => h.ticker && h.priceSource) || walletAccounts(state.accounts, state.holdings).length > 0;
   const [refreshing, setRefreshing] = useState(false);
-  const [priceResult, setPriceResult] = useState<
-    | { updated: number; skipped: { name: string; reason: string }[]; found: string[]; problems: string[]; notes: { name: string; reason: string }[] }
-    | { error: string }
-    | null
-  >(null);
+  const [priceResult, setPriceResult] = useState<PriceResult | null>(null);
+  // The wallet part of the banner comes from whichever refresh STARTED last among those that
+  // report: a manual refresh, or the one that follows a change to what is tracked. Advice worked
+  // out before such a change ("stop tracking this token, its position counts it") is wrong after
+  // it, so an older refresh that finishes later never puts its own back.
+  const [walletNews, setWalletNews] = useState<WalletReport | null>(null);
+  const [newsDesk] = useState(() => createLatestOnly<WalletReport>(setWalletNews));
 
-  // Refresh live prices. With no args, refreshes every live-priced holding (the
-  // manual button). Pass `ids` to refresh just those holdings: used to re-value
-  // a holding right after its quantity/transactions change, and the holdings
-  // linked to a wallet holding after Track again / Stop tracking, so the user
-  // never has to hit the global button. `silent` skips the banner + spinner for
-  // those targeted auto-refreshes (the holding's value updating in place IS the
-  // feedback).
-  const refreshPrices = async (ids?: string[], opts?: { silent?: boolean }): Promise<void> => {
-    const silent = opts?.silent ?? false;
-    if (!silent) {
-      setRefreshing(true);
-      setPriceResult(null);
-    }
+  /** Read live prices and wallets and save what was found: for every holding, or with `ids` just
+   *  those (wallet holdings bring the ones linked to them). Null when there is nothing to read. */
+  const readPrices = async (ids?: string[]) => {
+    // Read LIVE store state (not the render-closure `state`) so a refresh
+    // fired right after saving sees the new holding/event immediately.
+    const s = store.getState();
+    const targets = ids ? s.holdings.filter((h) => ids.includes(h.id)) : s.holdings;
+    // Nothing to price, unless a full refresh has wallets to read (they may hold the first holdings).
+    if (targets.length === 0 && (ids || walletAccounts(s.accounts, s.holdings).length === 0)) return null;
+    const byHolding = eventsByHolding(s);
+    // Tickers and wallets are read side by side; one failing doesn't hold up the other.
+    const [tickers, wallets] = await Promise.all([
+      // Report the count the store actually PERSISTED: it may drop valuations
+      // for holdings deleted mid-fetch or positions no longer held, so the fetched
+      // count can over-report.
+      fetchPrices(targets, byHolding, providers, s.fx, todayIso()).then(async (res) => ({
+        skipped: res.skipped.map((sk) => ({ name: sk.holding.name, reason: sk.reason })),
+        updated: res.valuations.length > 0 ? await store.addValuations(res.valuations) : 0,
+      })),
+      // Waits for any wallet refresh already running in this tab, then plans from the state then.
+      refreshWallets(store, ids),
+    ]);
+    return { tickers, wallets };
+  };
+
+  // The Refresh prices button: everything, with a spinner and a banner saying what happened.
+  const refreshPrices = async (): Promise<void> => {
+    setRefreshing(true);
+    setPriceResult(null);
+    const tellWallets = newsDesk.begin();
     try {
-      // Read LIVE store state (not the render-closure `state`) so a refresh
-      // fired right after saving sees the new holding/event immediately.
-      const s = store.getState();
-      const targets = ids ? s.holdings.filter((h) => ids.includes(h.id)) : s.holdings;
-      // Nothing to price, unless a full refresh has wallets to read (they may hold the first holdings).
-      if (targets.length === 0 && (ids || walletAccounts(s.accounts, s.holdings).length === 0)) return;
-      const byHolding = eventsByHolding(s);
-      // Tickers and wallets are read side by side; one failing doesn't hold up the other.
-      const [{ res, updated }, { wallets, done: walletDone }] = await Promise.all([
-        // Report the count the store actually PERSISTED: it may drop valuations
-        // for holdings deleted mid-fetch or positions no longer held, so the fetched
-        // count can over-report.
-        fetchPrices(targets, byHolding, providers, s.fx, todayIso()).then(async (res) => ({
-          res,
-          updated: res.valuations.length > 0 ? await store.addValuations(res.valuations) : 0,
-        })),
-        // Waits for any wallet refresh already running in this tab, then plans from the state then.
-        refreshWallets(store, ids),
-      ]);
-      const walletPlan = wallets && "plan" in wallets ? wallets : null;
-      if (!silent) {
-        setPriceResult({
-          updated: updated + walletDone.updated + walletDone.created.length,
-          skipped: [
-            ...res.skipped.map((sk) => ({ name: sk.holding.name, reason: sk.reason })),
-            ...(walletPlan?.plan.skipped ?? []),
-          ],
-          found: walletDone.created,
-          problems: wallets && "failed" in wallets ? [`wallets couldn't be read (${wallets.failed})`] : (walletPlan?.problems ?? []),
-          notes: walletPlan?.plan.notes ?? [],
-        });
-      }
+      const run = await readPrices();
+      if (!run) return;
+      const { created, updated } = run.wallets.done;
+      setPriceResult({ updated: run.tickers.updated + updated + created.length, skipped: run.tickers.skipped, found: created });
+      tellWallets(walletReport(run.wallets.wallets));
     } catch (e) {
-      if (!silent) setPriceResult({ error: String(e) });
+      setPriceResult({ error: String(e) });
     } finally {
-      if (!silent) setRefreshing(false);
+      setRefreshing(false);
     }
   };
 
-  // Re-value one holding after its events change (add/edit/delete a transaction).
-  // Waits for the write to persist, then refetches just that holding's price.
-  const revalueHolding = (id: string) => (p: Promise<unknown>): void => {
-    void p.then(() => refreshPrices([id], { silent: true }));
+  // Re-value holdings right after their own records change (a transaction added, edited or
+  // removed), so the user never has to hit the global button. Quiet: the value updating in place
+  // IS the feedback.
+  const revalue = (ids: string[]): Promise<void> =>
+    readPrices(ids).then(
+      () => undefined,
+      () => undefined,
+    );
+
+  // After Track again / Stop tracking / deleting a wallet holding. What counts has changed, so the
+  // holdings linked to it are read again at once, and that read's report replaces any wallet
+  // advice on screen: quiet when all went well, but never silent about a read that failed (the
+  // money would then be counted twice, or nowhere, with nothing saying so).
+  const settleTracking = async (ids: string[]): Promise<WalletReport> => {
+    const tellWallets = newsDesk.begin();
+    const report = await readPrices(ids).then((run) => walletReport(run?.wallets.wallets ?? null), walletsUnread);
+    tellWallets(report);
+    return report;
   };
 
   return (
@@ -466,54 +483,14 @@ export function Investments() {
         <Button onClick={() => setShowHoldingForm(true)}>+ Add holding</Button>
       </div>
 
-      {priceResult && (
-        <div className="rounded-lg border border-slate-200 bg-white p-3 text-sm">
-          {"error" in priceResult ? (
-            <span className="text-red-600">Price refresh failed: {priceResult.error}</span>
-          ) : (
-            <div className="space-y-1">
-              <div className="flex items-center justify-between">
-                <span className="text-slate-700">
-                  Updated <b>{priceResult.updated}</b>
-                  {priceResult.skipped.length > 0 && <> · skipped {priceResult.skipped.length}</>}
-                </span>
-                <button onClick={() => setPriceResult(null)} className="text-xs text-slate-400 hover:underline">
-                  dismiss
-                </button>
-              </div>
-              {priceResult.found.length > 0 && (
-                <p className="text-xs text-green-700">
-                  New from your wallets: {priceResult.found.join(", ")}. Each is a holding you can rename or re-class, or
-                  stop tracking from its details.
-                </p>
-              )}
-              {priceResult.problems.length > 0 && (
-                <p className="text-xs text-amber-700">
-                  Wallets: {priceResult.problems.join("; ")}. Those values were left as they were; try again later.
-                </p>
-              )}
-              {priceResult.notes.length > 0 && (
-                <ul className="text-xs text-amber-700">
-                  {priceResult.notes.map((s, i) => (
-                    <li key={i}>
-                      <span className="font-medium">{s.name}</span>: {s.reason}.
-                    </li>
-                  ))}
-                </ul>
-              )}
-              {priceResult.skipped.length > 0 && (
-                <ul className="text-xs text-slate-500">
-                  {priceResult.skipped.map((s, i) => (
-                    <li key={i}>
-                      <span className="text-slate-600">{s.name}</span> — {s.reason}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          )}
-        </div>
-      )}
+      <RefreshBanner
+        result={priceResult}
+        wallets={walletNews}
+        onDismiss={() => {
+          setPriceResult(null);
+          setWalletNews(null);
+        }}
+      />
 
       {state.holdings.length === 0 ? (
         <EmptyState>No holdings yet. Add your existing investments with their cost basis.</EmptyState>
@@ -768,10 +745,12 @@ export function Investments() {
           holding={detail}
           events={byHolding.get(detail.id) ?? []}
           onClose={() => setDetailId(null)}
-          onLivePriceSaved={() => void refreshPrices([detail.id], { silent: true })}
-          onTrackingChanged={(ids) => refreshPrices(ids, { silent: true })}
-          onDelete={() => {
-            void store.deleteHolding(detail.id);
+          onLivePriceSaved={() => void revalue([detail.id])}
+          onTrackingChanged={settleTracking}
+          // Closed only once the holding is gone: a delete that wasn't saved leaves the dialog
+          // open, with somewhere to say so. The linked holdings are read again in the background.
+          onDelete={async () => {
+            await deleteHolding(store, detail, (ids) => void settleTracking(ids));
             setDetailId(null);
           }}
         />
@@ -783,7 +762,8 @@ export function Investments() {
           incomeMode={addForHolding.incomeMode}
           onClose={() => setAddFor(null)}
           onSave={(ev) => {
-            revalueHolding(addForHolding.id)(store.saveHoldingEvent(ev));
+            // Once the write has persisted, refetch just that holding's price.
+            void store.saveHoldingEvent(ev).then(() => revalue([addForHolding.id]));
             setAddFor(null);
           }}
         />
@@ -1303,6 +1283,83 @@ function walletHoldingText(holding: Holding, link: OnchainLink, reader: Account 
   return `Value read from the wallet on each Refresh prices (${walletSourceText(link)}). Add buys here for your cost; the refresh only ever writes today's value. To stop following it, use Stop tracking: a deleted wallet holding comes back on the next refresh while the wallet still holds it.`;
 }
 
+/** What the Refresh prices button did: how many values were saved, which ticker holdings were
+ *  skipped and why, and the holdings found new in a wallet. Or why it failed outright. */
+type PriceResult = { updated: number; skipped: WalletLine[]; found: string[] } | { error: string };
+
+/** The result of the last refresh. Its wallet part (`wallets`) can also stand alone: a change to
+ *  what is tracked reads the wallets again without the button being pressed. */
+function RefreshBanner({
+  result,
+  wallets,
+  onDismiss,
+}: {
+  result: PriceResult | null;
+  wallets: WalletReport | null;
+  onDismiss: () => void;
+}) {
+  const news = wallets && hasWalletNews(wallets) ? wallets : null;
+  if (!result && !news) return null;
+  if (result && "error" in result) {
+    return (
+      <div className="rounded-lg border border-slate-200 bg-white p-3 text-sm">
+        <span className="text-red-600">Price refresh failed: {result.error}</span>
+      </div>
+    );
+  }
+  const skipped = [...(result?.skipped ?? []), ...(news?.skipped ?? [])];
+  return (
+    <div className="rounded-lg border border-slate-200 bg-white p-3 text-sm">
+      <div className="space-y-1">
+        <div className="flex items-center justify-between gap-3">
+          <span className="text-slate-700">
+            {result ? (
+              <>
+                Updated <b>{result.updated}</b>
+                {skipped.length > 0 && <> · skipped {skipped.length}</>}
+              </>
+            ) : (
+              "Wallet holdings checked again after your change"
+            )}
+          </span>
+          <button onClick={onDismiss} className="shrink-0 text-xs text-slate-400 hover:underline">
+            dismiss
+          </button>
+        </div>
+        {result && result.found.length > 0 && (
+          <p className="text-xs text-green-700">
+            New from your wallets: {result.found.join(", ")}. Each is a holding you can rename or re-class, or stop
+            tracking from its details.
+          </p>
+        )}
+        {news && news.problems.length > 0 && (
+          <p className="text-xs text-amber-700">
+            Wallets: {news.problems.join("; ")}. Those values were left as they were; try again later.
+          </p>
+        )}
+        {news && news.notes.length > 0 && (
+          <ul className="text-xs text-amber-700">
+            {news.notes.map((n, i) => (
+              <li key={i}>
+                <span className="font-medium">{n.name}</span>: {n.reason}.
+              </li>
+            ))}
+          </ul>
+        )}
+        {skipped.length > 0 && (
+          <ul className="text-xs text-slate-500">
+            {skipped.map((sk, i) => (
+              <li key={i}>
+                <span className="text-slate-600">{sk.name}</span>: {sk.reason}
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function HoldingDetail({
   holding,
   events,
@@ -1315,9 +1372,11 @@ function HoldingDetail({
   events: HoldingEvent[];
   onClose: () => void;
   onLivePriceSaved: () => void;
-  /** After Track again / Stop tracking: refresh these wallet holdings quietly (see toggleTracking). */
-  onTrackingChanged: (ids: string[]) => Promise<void>;
-  onDelete: () => void;
+  /** After Track again / Stop tracking: read these wallet holdings again (see toggleTracking), and
+   *  say what that read couldn't do. */
+  onTrackingChanged: (ids: string[]) => Promise<WalletReport>;
+  /** Delete this holding. Rejects when the delete wasn't saved. */
+  onDelete: () => Promise<void>;
 }) {
   const { state, store } = usePortfolio();
   const [adding, setAdding] = useState(false);
@@ -1325,6 +1384,24 @@ function HoldingDetail({
   const [showQuantity, setShowQuantity] = useState(false);
   const [editing, setEditing] = useState(false); // edit holding PROPERTIES via the form
   const [settling, setSettling] = useState(false); // FD settle/redeem flow
+  // What the last Track again / Stop tracking or Delete left to say: the change wasn't saved, or
+  // the wallet couldn't be read straight after it (the totals are then off until the next refresh).
+  const [trackingNote, setTrackingNote] = useState<string | null>(null);
+  const remove = (): void => {
+    setTrackingNote(null);
+    onDelete().catch((e: unknown) => setTrackingNote(`This holding wasn't deleted: ${humanError(e)}`));
+  };
+  const changeTracking = (): void => {
+    setTrackingNote(null);
+    toggleTracking(store, holding, onTrackingChanged).then(
+      (report) => {
+        if (report.problems.length > 0) {
+          setTrackingNote("Saved, but the wallet couldn't be read just now, so your totals may be off until the next Refresh prices.");
+        }
+      },
+      (e: unknown) => setTrackingNote(`That change wasn't saved: ${humanError(e)}`),
+    );
+  };
   // Accrue an FD to today for value/return; the event LIST still shows raw events
   // (the synthetic FD valuation is a read-time estimate, not a real ledger entry).
   const accrued = withFdAccrual(holding, events, todayIso());
@@ -1422,16 +1499,18 @@ function HoldingDetail({
           })()}
         </div>
 
+        {trackingNote && (
+          <p className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800" role="status">
+            {trackingNote}
+          </p>
+        )}
         <div className="flex flex-wrap justify-between gap-2 pt-2">
-          <Button variant="danger" onClick={onDelete}>
+          <Button variant="danger" onClick={remove}>
             Delete holding
           </Button>
           <div className="flex flex-wrap items-center justify-end gap-2">
             {holding.onchain && (
-              <Button
-                variant="ghost"
-                onClick={() => void toggleTracking(store, holding, onTrackingChanged)}
-              >
+              <Button variant="ghost" onClick={changeTracking}>
                 {holding.archived ? "Track again" : "Stop tracking"}
               </Button>
             )}

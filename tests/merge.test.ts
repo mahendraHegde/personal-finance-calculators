@@ -151,15 +151,28 @@ import { createMemoryStorage } from "../src/lib/storage/memory-adapter";
 import { SCHEMA } from "../src/features/portfolio/model/schema";
 import { createPortfolioStore, pruneSeen } from "../src/features/portfolio/state/store";
 import { SyncController } from "../src/features/portfolio/state/sync-controller";
-import type { SnapshotDoc, Transaction } from "../src/features/portfolio/model/types";
+import type { AppSettings, SnapshotDoc, Transaction } from "../src/features/portfolio/model/types";
 import type { SnapshotMeta } from "../src/lib/sync/types";
-import { readLastCheck, humanError, syncSituation, refundsCheckSlot, SYNC_TONE_COLOR } from "../src/features/portfolio/ui/sync-readings";
+import { accountSwitchSummary, readLastCheck, humanError, syncSituation, refundsCheckSlot, SYNC_TONE_COLOR } from "../src/features/portfolio/ui/sync-readings";
+import type { SyncStatus } from "../src/features/portfolio/state/sync-controller";
 import { SignInRequiredError } from "../src/lib/google/drive-auth";
 
 const tx = (id: string, over: Partial<Transaction> = {}): Transaction => ({
   id, date: "2026-01-01", type: "expense", accountId: "A1", personId: "p1",
   amount: 100, currency: "INR", updatedAt: "2026-01-01T00:00:00.000Z", ...over,
 });
+
+/** The tests below put a stub provider or engine straight into a controller, in place of the
+ *  ones the app builds for the folder the device is on. The app notes which folder, and which
+ *  stay in it, it built them for; a tab whose note says "no folder", on a device that has one, is
+ *  out of date, and catches up (rebuilding from real settings, which drops the stub) before it
+ *  looks at anything. So a hand-made stub is given the note the app would have made. */
+function builtForItsFolder(controller: SyncController): void {
+  const c = controller as unknown as { store: { getState: () => { settings: AppSettings } }; engineFolderId: string | null; engineJoinedAt: number };
+  const { settings } = c.store.getState();
+  c.engineFolderId = settings.drive?.folderId ?? null;
+  c.engineJoinedAt = settings.joinedAtVersion ?? 0;
+}
 
 /** A store with one account and the given transactions, plus a synced watermark. */
 async function deviceWith(txns: Transaction[], lastSynced: number) {
@@ -367,6 +380,7 @@ section("[merge/controller] a superseded snapshot from the same device does not 
     { id: "f2", name: "b", version: 5, author: "me", deviceId: "phone", savedAt: "2026-01-02T00:00:00Z", schemaVersion: SCHEMA.version },
   ];
   // Minimal engine stand-in: previewMerge only needs list() + getSessionFileId().
+  builtForItsFolder(controller);
   (controller as unknown as { engine: unknown }).engine = {
     list: async () => files,
     getSessionFileId: () => null,
@@ -395,6 +409,7 @@ section("[merge/controller] a genuinely unmerged OTHER device keeps the guard ar
     { id: "f2", name: "b", version: 5, author: "me", deviceId: "phone", savedAt: "2026-01-02T00:00:00Z", schemaVersion: SCHEMA.version },
     { id: "f3", name: "c", version: 6, author: "me", deviceId: "tablet", savedAt: "2026-01-03T00:00:00Z", schemaVersion: SCHEMA.version },
   ];
+  builtForItsFolder(controller);
   (controller as unknown as { engine: unknown }).engine = {
     list: async () => files,
     getSessionFileId: () => null,
@@ -573,6 +588,33 @@ section("[merge] unincorporatedFiles: which snapshots may still hold data we've 
   );
 }
 
+section("[merge] our own id excuses only what we wrote since joining this folder");
+{
+  // A device leaves a folder at version 6, loads another folder's data, and comes back: it joins
+  // again at version 9. The file it wrote here at 6 carries its id, but the data it holds now does
+  // not descend from it, so that file is read like a stranger's.
+  const f = (id: string, version: number, deviceId: string) => ({ id, name: id, version, deviceId, author: "me", savedAt: "2026-01-01T00:00:00Z", schemaVersion: SCHEMA.version });
+  const none = new Set<string>();
+  const back = { deviceId: "mine", since: 9, version: 12 };
+  eq(unincorporatedFiles([f("before", 6, "mine")], 0, none, back).map((x) => x.id).join(","), "before", "what we wrote here before leaving is a hazard again");
+  eq(unincorporatedFiles([f("edge", 8, "mine")], 0, none, back).length, 1, "…right up to the version just below the one we came back at");
+  eq(unincorporatedFiles([f("first", 9, "mine")], 0, none, back).length, 0, "the first file of this stay is ours");
+  eq(unincorporatedFiles([f("later", 12, "mine")], 0, none, back).length, 0, "…and so is everything up to the version we have reached");
+  eq(unincorporatedFiles([f("twin", 13, "mine")], 0, none, back).length, 1, "beyond it is still a cloned profile");
+  eq(unincorporatedFiles([f("before", 6, "mine")], 0, new Set(["before@6"]), back).length, 0, "once that earlier file has been reviewed, it is cleared like any other");
+  // Our newest file there is from this stay: the earlier one is then an older file of the same
+  // device, and a device's newer full snapshot is the one to judge.
+  eq(unincorporatedFiles([f("before", 6, "mine"), f("later", 10, "mine")], 0, none, back).length, 0, "with a file of this stay above it, the earlier one is superseded by it");
+  eq(unincorporatedFiles([f("before", 6, "mine")], 0, none, { deviceId: "mine", version: 12 }).length, 0, "a device that never left (no 'since') keeps the plain rule");
+  eq(unincorporatedFiles([f("before", 6, "mine")], 0, none, { deviceId: "mine", since: 0, version: 12 }).length, 0, "…and so does one whose only stay began at nothing");
+
+  const ctx = (since?: number) => ({ own: { deviceId: "mine", since, version: 12 }, seen: new Set(["read-it@6"]) });
+  eq(baselineClaim({ id: "before", version: 6, deviceId: "mine" }, ctx(9)), "must-read", "a new baseline may not claim our file from an earlier stay unread");
+  eq(baselineClaim({ id: "first", version: 9, deviceId: "mine" }, ctx(9)), "own", "…but may claim one from this stay");
+  eq(baselineClaim({ id: "read-it", version: 6, deviceId: "mine" }, ctx(9)), "seen", "…and an earlier one it has read since");
+  eq(baselineClaim({ id: "before", version: 6, deviceId: "mine" }, ctx()), "own", "with no earlier stay, our file is ours");
+}
+
 section("[store] pruneSeen keeps the seen-log small and truthful");
 {
   eq(pruneSeen(["f1@3", "f2@5"], 4).join(","), "f2@5", "entries strictly below the watermark are subsumed and dropped");
@@ -612,6 +654,7 @@ section("[merge/controller] THREE devices converge: successive merges add up to 
   // commitMerge calls refreshPhase(), which rebuilds the engine from settings (none here) —
   // so the stub is re-attached before each use rather than assigned once.
   const attach = (): void => {
+    builtForItsFolder(controller);
     (controller as unknown as { engine: unknown }).engine = {
       list: async () => files,
       getSessionFileId: () => null,
@@ -664,6 +707,7 @@ section("[merge/controller] a version COLLISION acknowledges only the file actua
   const controller = new SyncController(store);
   const meta = (id: string, version: number, deviceId: string) => ({ id, name: id, version, deviceId, author: "me", savedAt: "2026-01-04T00:00:00Z", schemaVersion: SCHEMA.version });
   const files = [meta("mine", 4, "this-device"), meta("sibling", 4, "other-device")];
+  builtForItsFolder(controller);
   (controller as unknown as { engine: unknown }).engine = {
     list: async () => files,
     getSessionFileId: () => "mine",
@@ -1290,6 +1334,7 @@ function withFolder(store: Awaited<ReturnType<typeof deviceWith>>, files: Snapsh
     c.engine = opts.locked ? null : engine;
     c.provider = { list: async () => files };
     c.codec = opts.locked ? null : {};
+    builtForItsFolder(controller);
   };
   inject();
   return { controller, inject };
@@ -1389,6 +1434,7 @@ section("[startup] nothing to check when no folder is configured");
   const store = await deviceWith([tx("local-1")], 3);
   let listed = false;
   const controller = new SyncController(store);
+  builtForItsFolder(controller);
   (controller as unknown as { provider: unknown }).provider = {
     list: async () => {
       listed = true;
@@ -1407,6 +1453,7 @@ section("[startup] an unreachable folder lets the user work locally");
   await store.saveSettings({ drive: { folderId: "F1", folderName: "Family" } });
   const controller = new SyncController(store);
   const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown };
+  builtForItsFolder(controller);
   c.provider = { list: async () => { throw new Error("offline"); } };
   c.engine = { list: async () => { throw new Error("offline"); }, getSessionFileId: () => null };
   c.codec = {};
@@ -1450,6 +1497,7 @@ section("[startup] a failed check must not wedge autosave for the session");
   await store.saveSettings({ drive: { folderId: "F1", folderName: "Family" } });
   const controller = new SyncController(store);
   const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown };
+  builtForItsFolder(controller);
   c.provider = { list: async () => { throw new Error("offline"); } };
   c.engine = { list: async () => { throw new Error("offline"); }, getSessionFileId: () => null };
   c.codec = {};
@@ -1527,6 +1575,7 @@ section("[startup] the timeout stops the work, not just the answer");
     return v;
   };
   const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown };
+  builtForItsFolder(controller);
   c.engine = {
     list: async () => slow(files),
     getSessionFileId: () => null,
@@ -1557,6 +1606,7 @@ section("[startup] a write that lands AFTER the timeout is announced, not silent
   const controller = new SyncController(store);
   let listCalls = 0;
   const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown };
+  builtForItsFolder(controller);
   c.engine = {
     // Calls 1 (the gate's own count) and 2 (checkRemote's) are fast, so the apply decision is
     // reached and passes. Call 3 is applyRemote's internal re-listing — slow, so the race times
@@ -1643,6 +1693,7 @@ section("[startup] a dead run's timer can never speak over a later success");
   await store.saveSettings({ drive: { folderId: "F1", folderName: "Family" } });
   const controller = new SyncController(store);
   const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown };
+  builtForItsFolder(controller);
   // Run 1 REJECTS (offline).
   c.provider = { list: async () => { throw new Error("offline"); } };
   c.engine = { list: async () => { throw new Error("offline"); }, getSessionFileId: () => null };
@@ -1670,6 +1721,7 @@ section("[startup] a successful listing clears the offline flag, even with nothi
   await store.saveSettings({ drive: { folderId: "F1", folderName: "Family" } });
   const controller = new SyncController(store);
   const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown };
+  builtForItsFolder(controller);
   c.provider = { list: async () => { throw new Error("offline"); } };
   c.engine = { list: async () => { throw new Error("offline"); }, getSessionFileId: () => null };
   c.codec = {};
@@ -1697,6 +1749,7 @@ section("[startup] a successful apply never leaves a 'you are behind' claim stan
   const controller = new SyncController(store);
   let calls = 0;
   const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown };
+  builtForItsFolder(controller);
   c.engine = {
     // Calls 1-2 succeed (the gate's count, then checkRemote); call 3 — applyRemote's own
     // re-listing — fails, as a rate-limit or a drop mid-write would.
@@ -1730,6 +1783,7 @@ section("[startup] the count after a merge excludes the file just merged");
   };
   const controller = new SyncController(store);
   const inject = (): void => {
+    builtForItsFolder(controller);
     (controller as unknown as { engine: unknown }).engine = {
       list: async () => files,
       getSessionFileId: () => null,
@@ -1753,6 +1807,7 @@ section("[sync] a raw error never reaches the banner, only the tooltip");
   await store.saveSettings({ drive: { folderId: "F1", folderName: "Family" } });
   const controller = new SyncController(store);
   const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown };
+  builtForItsFolder(controller);
   c.provider = { list: async () => files0 };
   const files0: SnapshotMeta[] = [];
   c.engine = { list: async () => { throw new TypeError("Failed to fetch"); }, getSessionFileId: () => null };
@@ -1793,6 +1848,7 @@ section("[startup] an automatic apply still reports the OTHER files left to load
     const controller = new SyncController(store);
     let calls = 0;
     const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown };
+    builtForItsFolder(controller);
     c.engine = {
       list: async () => {
         calls += 1;
@@ -1818,6 +1874,7 @@ section("[sync] a successful push clears the offline flag");
   await store.saveSettings({ drive: { folderId: "F1", folderName: "Family" } });
   const controller = new SyncController(store);
   const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown };
+  builtForItsFolder(controller);
   c.provider = { list: async () => { throw new Error("offline"); } };
   c.engine = { list: async () => { throw new Error("offline"); }, getSessionFileId: () => null };
   c.codec = {};
@@ -1851,6 +1908,7 @@ section("[startup] the count is recomputed AFTER the write, not carried over fro
   const controller = new SyncController(store);
   let calls = 0;
   const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown };
+  builtForItsFolder(controller);
   c.engine = {
     // checkRemote's listing succeeds; applyRemote's own re-listing fails, which forces the
     // watermark to be HELD — the only state where the resurrected file still counts (otherwise
@@ -1885,6 +1943,7 @@ section("[startup] a decode failure is not reported as an unreachable folder");
   const files = [meta("fileB", 9, "tablet")];
   const controller = new SyncController(store);
   const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown };
+  builtForItsFolder(controller);
   c.engine = {
     list: async () => files,
     getSessionFileId: () => null,
@@ -1909,6 +1968,7 @@ section("[sync] a successful push records what the folder held afterwards");
   await store.saveTransaction(tx("to-push")); // dirty, so runSync actually pushes
   const controller = new SyncController(store);
   const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown; sessionVerified: boolean; keyringEnsured: boolean };
+  builtForItsFolder(controller);
   let pushed = 0;
   c.engine = {
     list: async () => [],
@@ -1941,6 +2001,7 @@ section("[startup] a merge is stamped with the moment its listing was taken, not
     fileB: { schemaVersion: SCHEMA.version, version: 5, data: { transactions: [tx("from-B")] } as never },
   };
   const stamped = new SyncController(store);
+  builtForItsFolder(stamped);
   (stamped as unknown as { engine: unknown }).engine = {
     list: async () => files,
     getSessionFileId: () => null,
@@ -1964,6 +2025,7 @@ section("[sync] a push that loses the race still records what the other device p
   await store.saveTransaction(tx("to-push")); // dirty, so runSync actually pushes
   const controller = new SyncController(store);
   const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown; sessionVerified: boolean; keyringEnsured: boolean };
+  builtForItsFolder(controller);
   let listed = 0;
   let pushedVersion = 0;
   c.engine = {
@@ -1998,6 +2060,7 @@ section("[sync] a successful push dates the pill from the listing taken AFTER it
   await store.saveTransaction(tx("to-push"));
   const controller = new SyncController(store);
   const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown; sessionVerified: boolean; keyringEnsured: boolean };
+  builtForItsFolder(controller);
   let pushedAt = "";
   c.engine = {
     list: async () => [],
@@ -2034,6 +2097,7 @@ section("[startup] a dropped download and an unreadable snapshot get different s
   const run = async (thrown: unknown): Promise<string> => {
     const controller = new SyncController(await build());
     const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown };
+    builtForItsFolder(controller);
     c.engine = { list: async () => files, getSessionFileId: () => null, loadFile: async () => { throw thrown; } };
     c.provider = { list: async () => files, download: async () => new Uint8Array() };
     c.codec = {};
@@ -2055,6 +2119,7 @@ section("[startup] an apply is never started once the run has been abandoned");
   const files = [meta("fileB", 9, "tablet")];
   const controller = new SyncController(store);
   const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown };
+  builtForItsFolder(controller);
   c.engine = {
     list: async () => files,
     getSessionFileId: () => null,
@@ -2109,6 +2174,7 @@ section("[startup] a listing that SUCCEEDED is not retracted by a slow download"
   const files = [meta("fileB", 9, "tablet")];
   const controller = new SyncController(store);
   const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown };
+  builtForItsFolder(controller);
   c.engine = {
     list: async () => files, // the folder answers immediately…
     getSessionFileId: () => null,
@@ -2131,6 +2197,7 @@ section("[startup] a sign-in that expires mid-download doesn't erase the count e
   const files = [meta("fileB", 9, "tablet")];
   const controller = new SyncController(store);
   const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown };
+  builtForItsFolder(controller);
   c.engine = {
     list: async () => files,
     getSessionFileId: () => null,
@@ -2151,6 +2218,7 @@ section("[startup] a folder we never reached IS reported as unreachable");
   await store.saveSettings({ drive: { folderId: "F1", folderName: "Family" } });
   const controller = new SyncController(store);
   const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown };
+  builtForItsFolder(controller);
   c.engine = { list: async () => { throw new TypeError("Failed to fetch"); }, getSessionFileId: () => null };
   c.provider = { list: async () => { throw new TypeError("Failed to fetch"); } };
   c.codec = {};
@@ -2171,6 +2239,7 @@ section("[startup] a dead run cannot republish its count over what the user has 
   const files = [meta("fileB", 9, "tablet")];
   const controller = new SyncController(store);
   const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown };
+  builtForItsFolder(controller);
   let release: (() => void) | null = null;
   c.engine = {
     list: async () => files,
@@ -2201,6 +2270,7 @@ section("[startup] a problem carries its own diagnostic, and both retire togethe
   const files = [meta("fileB", 9, "tablet")];
   const controller = new SyncController(store);
   const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown };
+  builtForItsFolder(controller);
   let broken = true;
   const doc = await peerDoc(store, 9, (t) => [...t, tx("from-B")]);
   c.engine = {
@@ -2230,6 +2300,7 @@ section("[sync] a diagnostic never outlives the message it explains");
   await store.saveTransaction(tx("to-push"));
   const controller = new SyncController(store);
   const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown; sessionVerified: boolean; keyringEnsured: boolean };
+  builtForItsFolder(controller);
   let offline = true;
   c.engine = {
     list: async () => { if (offline) throw new TypeError("Failed to fetch"); return []; },
@@ -2324,6 +2395,7 @@ section("[pull] a listing the caller has been holding keeps the caller's timesta
   const old = [meta("fileB", 9, "tablet")];
   const controller = new SyncController(store);
   const c = controller as unknown as { engine: unknown; codec: unknown };
+  builtForItsFolder(controller);
   c.engine = {
     list: async () => { throw new TypeError("Failed to fetch"); }, // the in-apply re-listing blips
     getSessionFileId: () => null,
@@ -2347,6 +2419,7 @@ section("[startup] a session that starts with no folder still gets a check for t
   await store.saveSettings({ drive: { folderId: "F1", folderName: "Family" } });
   const files = [meta("fileB", 9, "tablet")];
   const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown };
+  builtForItsFolder(controller);
   c.engine = { list: async () => files, getSessionFileId: () => null, loadFile: async () => { throw new Error("x"); } };
   c.provider = { list: async () => files, download: async () => new Uint8Array() };
   c.codec = {};
@@ -2368,6 +2441,7 @@ section("[merge] our OWN deviceId is excused only up to the version this databas
     const files = [meta("twin", peerVersion, mine)]; // same deviceId, different database
     const controller = new SyncController(store);
     const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown };
+    builtForItsFolder(controller);
     c.engine = { list: async () => files, getSessionFileId: () => null, loadFile: async () => { throw new Error("x"); } };
     c.provider = { list: async () => files, download: async () => new Uint8Array() };
     c.codec = {};
@@ -2468,6 +2542,7 @@ section("[startup] a failure BEFORE we look is not blamed on the folder");
   await store.saveSettings({ drive: { folderId: "F1", folderName: "Family" } });
   const controller = new SyncController(store);
   const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown; store: { persistedSyncState: () => Promise<unknown> } };
+  builtForItsFolder(controller);
   c.engine = { list: async () => [], getSessionFileId: () => null };
   c.provider = { list: async () => [] };
   c.codec = {};
@@ -2486,6 +2561,7 @@ section("[startup] a deadline reached before we even look claims nothing either"
   await store.saveSettings({ drive: { folderId: "F1", folderName: "Family" } });
   const controller = new SyncController(store);
   const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown; store: { persistedSyncState: () => Promise<unknown> } };
+  builtForItsFolder(controller);
   c.engine = { list: async () => [], getSessionFileId: () => null };
   c.provider = { list: async () => [] };
   c.codec = {};
@@ -2509,6 +2585,7 @@ section("[startup] the auto-applied write is refused if the user has typed since
   const files = [meta("fileB", 9, "tablet")];
   const controller = new SyncController(store);
   const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown };
+  builtForItsFolder(controller);
   let release: (() => void) | null = null;
   c.engine = {
     list: async () => files,
@@ -2570,6 +2647,7 @@ section("[pull] the post-write count comes from OUR listing, not the one the cal
   const stale = { files: [fileB, meta("fileC", 12, "phone")], at: "2026-01-01T14:05:00.000Z" };
   const controller = new SyncController(store);
   const c = controller as unknown as { engine: unknown; codec: unknown };
+  builtForItsFolder(controller);
   c.engine = {
     list: async () => [fileB], // fileC was pruned away in the meantime
     getSessionFileId: () => null,
@@ -2592,6 +2670,7 @@ section("[pull] a listing is dated when the folder answers, not when the downloa
   const files = [meta("fileB", 9, "tablet")];
   const controller = new SyncController(store);
   const c = controller as unknown as { engine: unknown; codec: unknown };
+  builtForItsFolder(controller);
   let downloadStarted = "";
   c.engine = {
     list: async () => files,
@@ -2625,6 +2704,7 @@ section("[pull] the newest FILES are recounted against the newest STATE");
   const fileC = meta("fileC", 12, "phone"); // published while the dialog sat open
   const controller = new SyncController(store);
   const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown };
+  builtForItsFolder(controller);
   let listing = [fileB, fileC];
   c.engine = {
     list: async () => { if (listing.length === 0) throw new TypeError("Failed to fetch"); return listing; },
@@ -2655,6 +2735,7 @@ section("[pull] the PUBLISHED timestamp is the listing's, not the download's");
   const files = [meta("fileB", 9, "tablet")];
   const controller = new SyncController(store);
   const c = controller as unknown as { engine: unknown; codec: unknown };
+  builtForItsFolder(controller);
   c.engine = {
     list: async () => files,
     getSessionFileId: () => null,
@@ -2709,6 +2790,7 @@ section("[sync] a merge is not followed by a nag about the file it just merged")
   };
   const controller = new SyncController(store);
   const c = controller as unknown as { engine: unknown; codec: unknown };
+  builtForItsFolder(controller);
   c.engine = {
     list: async () => files,
     getSessionFileId: () => null,
@@ -2765,31 +2847,43 @@ section("[sync] a folder change is NOTICED, whoever makes it");
 
 section("[sync] a folder switch can't be walked past by a look taken mid-switch");
 {
-  // `connectFolder` writes the settings row and THEN awaits network work before repointing the
-  // engine. A debounced autosave landing in that window lists the OLD folder — and if the label
-  // came from the settings row, that listing got filed under the NEW folder, after which the
-  // guard, having already advanced, never fired again: the old folder's count kept driving the UI
-  // for the rest of the session.
+  // A look at the folder can be under way when the folder changes: it asked the OLD folder for its
+  // listing, and the answer arrives after the settings row names the NEW one. If the label came
+  // from the settings row, that listing got filed under the NEW folder, after which the guard,
+  // having already advanced, never fired again: the old folder's count kept driving the UI for
+  // the rest of the session.
+  //
+  // (A look that STARTS after the row has changed no longer goes through the old engine at all:
+  // it catches up first. See "[google/tabs]" in google.test.ts. So the window left is a look
+  // already in flight, which is what this holds open. Locked, so the look is a listing only.)
   const store = await deviceWith([tx("local-1")], 3);
   await store.saveSettings({ drive: { folderId: "OLD", folderName: "Old" } });
   const controller = new SyncController(store);
-  const c = controller as unknown as {
-    engine: unknown; provider: unknown; codec: unknown; engineFolderId: string | null; refreshPhase: () => void;
-  };
+  const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown; engineFolderId: string | null };
   const files = [meta("fileB", 9, "tablet")];
-  c.engine = { list: async () => files, getSessionFileId: () => null, loadFile: async () => { throw new Error("x"); } };
-  c.provider = { list: async () => files, download: async () => new Uint8Array() };
-  c.codec = {};
-  c.engineFolderId = "OLD";
-  await controller.startupCheck();
-  eq(seen(controller).behind, 1, "one file waiting in the old folder");
-  // The picker has written the new folder, but the engine still talks to the old one.
+  let release = (): void => {};
+  const held = new Promise<void>((r) => (release = r));
+  let asked = 0;
+  c.engine = null;
+  c.codec = null;
+  c.provider = {
+    list: async () => {
+      asked++;
+      await held;
+      return files;
+    },
+  };
+  c.engineFolderId = "OLD"; // what `rebuildEngine` records: the folder this tab talks to
+  const look = controller.startupCheck();
+  await new Promise((r) => setTimeout(r, 0));
+  eq(asked, 1, "(a look is under way, waiting for the old folder's listing)");
+  // The picker writes the new folder while that listing is still out.
   await store.saveSettings({ drive: { folderId: "NEW", folderName: "New" } });
-  await controller.startupCheck(); // an autosave-shaped look, still through the OLD engine
-  eq(seen(controller).behind, 1, "…and this look is still about the OLD folder");
+  release();
+  eq((await look).kind, "locked-behind", "the look finishes with what the old folder showed");
+  eq(seen(controller).behind, 1, "…and it is still about the OLD folder");
   // Now the switch completes.
   c.engineFolderId = "NEW";
-  c.engine = { list: async () => [], getSessionFileId: () => null };
   c.provider = { list: async () => [] };
   (controller as unknown as { forgetOtherFolder: () => void }).forgetOtherFolder();
   eq(controller.getStatus().lastCheck, undefined, "the switch is noticed, not swallowed by the mid-switch look");
@@ -2984,6 +3078,7 @@ section("[provenance] a malformed or overreaching claim is not trusted");
   docs.E = { schemaVersion: SCHEMA.version, version: 20, data: { transactions: [tx("t-E")] } as never };
   const files = [meta("A", 3, "devA"), meta("B", 6, "devB"), meta("C", 9, "devC"), meta("D", 12, "devD"), meta("E", 20, "devE")];
   const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown };
+  builtForItsFolder(controller);
   const injectE = (): void => {
     inject();
     c.engine = { list: async () => files, getSessionFileId: () => null, loadFile: async (m: { id: string }) => ({ doc: docs[m.id], meta: files.find((f) => f.id === m.id) }) };
@@ -3045,6 +3140,7 @@ section("[provenance] log entries that are not keys, or name files newer than th
   const files = [meta("A", 3, "devA"), meta("B", 6, "devB"), meta("C", 9, "devC"), meta("D", 12, "devD"), meta("E", 20, "devE")];
   docs.E = { schemaVersion: SCHEMA.version, version: 20, data: { transactions: [tx("t-E")] } as never };
   const c = controller as unknown as { engine: unknown; provider: unknown };
+  builtForItsFolder(controller);
   inject();
   c.engine = { list: async () => files, getSessionFileId: () => null, loadFile: async (m: { id: string }) => ({ doc: docs[m.id], meta: files.find((f) => f.id === m.id) }) };
   c.provider = { list: async () => files };
@@ -3059,6 +3155,7 @@ section("[provenance] a partial merge still records what the merged snapshot hel
   const { store, docs, controller, inject } = await fourDeviceFolder({ watermark: 9, seen: ["C@9"] });
   const files = [meta("A", 3, "devA"), meta("B", 6, "devB"), meta("C", 9, "devC"), meta("D", 12, "devD"), meta("E", 20, "devE")];
   const c = controller as unknown as { engine: unknown; provider: unknown };
+  builtForItsFolder(controller);
   const injectE = (): void => {
     inject();
     c.engine = { list: async () => files, getSessionFileId: () => null, loadFile: async (m: { id: string }) => ({ doc: docs[m.id], meta: files.find((f) => f.id === m.id) }) };
@@ -3093,6 +3190,7 @@ section("[provenance] an overreaching watermark does not shrink the dialog's cou
   // what D's claim leaves outstanding.
   const files = [meta("A", 3, "devA"), meta("B", 6, "devB"), meta("C", 9, "devC"), meta("D", 12, "devD"), meta("E", 20, "devE")];
   const c = controller as unknown as { engine: unknown; provider: unknown };
+  builtForItsFolder(controller);
   inject();
   c.engine = { list: async () => files, getSessionFileId: () => null, loadFile: async () => ({ doc: docs.D, meta: files[3] }) };
   c.provider = { list: async () => files };
@@ -3239,6 +3337,7 @@ section("[provenance] Sync now publishes the document WITH provenance");
   const controller = new SyncController(store);
   let pushed: SnapshotDoc | undefined;
   const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown };
+  builtForItsFolder(controller);
   c.engine = {
     list: async () => [],
     getSessionFileId: () => null,
@@ -3267,6 +3366,73 @@ section("[provenance] what is published carries the author's log, read with the 
   eq(doc.incorporated?.watermark, 9, "the watermark is the stored one");
   ok(doc.incorporated?.seen.includes("peer@9") ?? false, "…and the seen-log travels with it");
   eq((await store.exportDocument()).incorporated, undefined, "a backup export carries none");
+}
+
+section("[ui] Reconnect is done where the notice stands, and says what the last attempt ran into");
+{
+  const wrong = "You picked a@example.com, but sync on this device uses b@example.com. Nothing was synced. Tap Reconnect and choose b@example.com.";
+  // Every unlocked notice that offers Reconnect acts in place (one tap opens Google's window)
+  // rather than sending the user to Settings to find a second button.
+  const cases: Array<[string, SyncStatus]> = [
+    ["a failed sync", { phase: "error", needsAuth: true, message: "Google sign-in expired." }],
+    ["disconnected and behind", { phase: "ready", needsAuth: true, lastCheck: { at: "T", behind: 2 } }],
+    ["disconnected", { phase: "ready", needsAuth: true }],
+  ];
+  for (const [label, status] of cases) {
+    const plain = syncSituation(status).notices[0]!;
+    eq(plain.action.kind, "reconnect", `${label}: the button reconnects right there`);
+    eq(plain.action.label, "Reconnect", `${label}: …and is labelled Reconnect`);
+    ok(!plain.text.includes("a@example.com"), `${label}: with nothing gone wrong, no account is named`);
+    const after = syncSituation({ ...status, authProblem: wrong }).notices[0]!;
+    ok(after.text.includes(wrong), `${label}: after a wrong pick, the notice says which account was picked and which to pick`);
+    eq(after.action.kind, "reconnect", `${label}: …and still offers Reconnect`);
+  }
+  const both = syncSituation({ phase: "ready", needsAuth: true, lastCheck: { at: "T", behind: 2 }, authProblem: wrong }).notices[0]!;
+  ok(both.text.includes("2 snapshots"), "behind as well: the notice still says how much is waiting");
+  // An explanation left over from an attempt that has since succeeded is never shown.
+  const stale = syncSituation({ phase: "ready", needsAuth: false, authProblem: wrong, lastCheck: { at: "T", behind: 0 } });
+  eq(stale.notices.length, 0, "once reconnected, a leftover explanation shows nothing");
+  const conflict = "Another device synced at the same time. Pull latest to reconcile.";
+  const later = syncSituation({ phase: "error", needsAuth: false, authProblem: wrong, message: conflict }).notices[0]!;
+  eq(later.text, conflict, "a later, different sync problem is told in its own words, not by the leftover sign-in explanation");
+  eq(later.action.kind, "settings", "…and isn't offered Reconnect, which wouldn't fix it");
+  eq(syncSituation({ phase: "locked", needsAuth: true, authProblem: wrong }).notices[0]!.action.kind, "settings", "a locked device is still sent to unlock first");
+}
+
+section("[ui] another device moved its sync: said once, quietly, and it never hides a real problem");
+{
+  const moved = { at: "2026-12-06T09:00:00.000Z", deviceId: "phone", to: "a@example.com" };
+  const opts = { formatDate: (iso: string) => `<${iso.slice(0, 10)}>` };
+  const calm = syncSituation({ phase: "ready", lastCheck: { at: "T", behind: 0 }, moved }, opts);
+  eq(calm.notices.length, 1, "on an otherwise settled device it is the one notice");
+  const note = calm.notices[0]!;
+  eq(note.key, "moved", "it is its own notice");
+  eq(note.tone, "slate", "…in the quiet tone: nothing is wrong with this device");
+  ok(note.text.includes("a@example.com") && note.text.includes("<2026-12-06>"), `it says where the other device went, and when: "${note.text}"`);
+  ok(note.text.includes("Use a different Google account"), "…and names the way to follow it");
+  eq(note.action.kind, "dismiss-moved", "its button only dismisses it");
+  eq(calm.pill.tone, "ok", "the status pill is unaffected");
+  const busy = syncSituation({ phase: "ready", needsAuth: true, lastCheck: { at: "T", behind: 2 }, moved }, opts);
+  eq(busy.notices[0]!.action.kind, "reconnect", "with a real problem standing, that comes first");
+  eq(busy.notices.at(-1)!.key, "moved", "…and the note goes last");
+  eq(syncSituation({ phase: "ready", lastCheck: { at: "T", behind: 0 } }, opts).notices.length, 0, "no note, no notice");
+}
+
+section("[ui] what the account switch says when it is done");
+{
+  const done = (noteLeft: boolean | null, kind: "up-to-date" | "applied" | "locked-behind" | "unavailable", needsPassword = false) =>
+    accountSwitchSummary("a@example.com", { noteLeft, needsPassword, check: { kind } });
+  eq(done(true, "up-to-date"), "This device now syncs as a@example.com.", "a clean switch says who the device syncs as, and no more");
+  eq(done(null, "applied"), "This device now syncs as a@example.com.", "…the same when the folder stayed");
+  ok(/password/.test(done(true, "locked-behind")) && done(true, "locked-behind").includes("I already have one"), "a folder with its own password: where to type it");
+  // A folder that holds another password and no data yet lists as up to date. Sync waits for the
+  // password all the same, and saying only "now syncs as" would leave the user waiting for nothing.
+  ok(done(true, "up-to-date", true).includes("I already have one"), "…also when the look at the folder found nothing behind that password");
+  ok(done(true, "unavailable", true).includes("I already have one") && /couldn't be looked at/.test(done(true, "unavailable", true)), "…and when the folder couldn't be looked at: both are said");
+  eq((done(true, "locked-behind", true).match(/I already have one/g) ?? []).length, 1, "the password is asked for once, however it was found out");
+  ok(/couldn't be looked at/.test(done(true, "unavailable")), "a folder that couldn't be checked yet is said to be unchecked");
+  ok(/No note could be left/.test(done(false, "up-to-date")), "a note that couldn't be left is admitted, so the other devices aren't assumed told");
+  ok(!/No note/.test(done(null, "up-to-date")), "…and not mentioned when none was called for");
 }
 
 done();

@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { humanError, syncSituation, SYNC_TONE_COLOR } from "./sync-readings";
 import { fetchUsdRates } from "../../../lib/fx/fx-service";
+import { preloadGoogleSignIn, SignInRequiredError } from "../../../lib/google/drive-auth";
 import { diffDatasets, type DatasetDiff } from "../../../lib/sync/diff";
 import { conflictKey } from "../../../lib/sync/merge";
 import type { Keyed } from "../../../lib/sync/diff";
@@ -24,6 +25,7 @@ import { walletAccounts } from "../domain/wallets";
 import type { EvmChain } from "../model/types";
 import { lookupMint } from "../services/solana-service";
 import { lookupEvmToken } from "../services/evm-service";
+import { AccountSwitchModal } from "./AccountSwitchModal";
 import { DiffModal } from "./DiffModal";
 import { MergeModal } from "./MergeModal";
 
@@ -83,7 +85,9 @@ export function Settings({
   const [busy, setBusy] = useState<string | null>(null);
   // Messages carry a tone: a merge SUCCESS must not appear in the same amber banner used
   // for thrown errors (it read as a warning).
-  const [msg, setMsg] = useState<{ text: string; tone: "info" | "error" } | null>(null);
+  // `untilSignedIn`: the message says Google signed the app out, so it goes once the app is signed
+  // in again, however that came about (the Reconnect in the banner works from every screen).
+  const [msg, setMsg] = useState<{ text: string; tone: "info" | "error"; untilSignedIn?: boolean } | null>(null);
   const [pending, setPending] = useState<PendingLoad | null>(null);
   const [restoreBytes, setRestoreBytes] = useState<Uint8Array | null>(null);
   /** A previewed merge awaiting the user's conflict choices. Carries the version
@@ -168,7 +172,7 @@ export function Settings({
     try {
       await fn();
     } catch (e) {
-      setMsg({ text: humanError(e), tone: "error" });
+      setMsg({ text: humanError(e), tone: "error", untilSignedIn: e instanceof SignInRequiredError });
     } finally {
       setBusy(null);
     }
@@ -222,10 +226,29 @@ export function Settings({
   };
 
   const drive = state.settings.drive ?? {};
+  // Google's sign-in script is fetched once a client id is there, and never before: a device
+  // that doesn't sync asks Google for nothing. The first Connect tap then finds it loaded, and a
+  // browser only opens Google's window from a tap that doesn't first wait on a download.
+  const hasClientId = Boolean(drive.clientId);
+  useEffect(() => {
+    if (hasClientId) preloadGoogleSignIn();
+  }, [hasClientId]);
+  const [switching, setSwitching] = useState(false);
+  // Google signs the app out about every hour. Offered when the app has said so, and when an
+  // account is remembered but has no token just now (someone who only uses Google for prices is
+  // never told by sync). Not while locked: the banner asks for the unlock first.
+  const offerReconnect = status.phase !== "locked" && (status.needsAuth === true || (drive.account !== undefined && !sync.signedIn()));
+  // Called from the tap itself: Google's window only opens from one. A sign-in that doesn't work
+  // is shown by the banner at the top of every screen (the controller records why), and a device
+  // found behind goes straight to the review.
+  const reconnect = (): void =>
+    void run("reconnect", async () => {
+      if ((await sync.reconnect()).kind === "review") openPullReview();
+    });
 
   return (
     <div className="space-y-6">
-      {msg && (
+      {msg && !(msg.untilSignedIn && sync.signedIn()) && (
         <div
           className={`rounded-lg p-3 text-sm ${
             msg.tone === "error" ? "bg-amber-50 text-amber-800" : "bg-blue-50 text-slate-700"
@@ -342,6 +365,31 @@ export function Settings({
           </Button>
           {drive.folderName && <span className="text-xs text-slate-500">Folder: {drive.folderName}</span>}
         </div>
+        {(drive.account || offerReconnect) && (
+          <div className="mt-3 rounded-lg bg-slate-50 p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="min-w-0 text-sm text-slate-700">
+                {drive.account ? (
+                  <>
+                    Google account: <b className="break-all">{drive.account.email}</b>
+                  </>
+                ) : (
+                  "Google is signed out."
+                )}
+              </span>
+              {offerReconnect && (
+                <Button disabled={busy !== null} onClick={reconnect}>
+                  Reconnect Google
+                </Button>
+              )}
+            </div>
+            <p className="mt-1 text-xs text-slate-500">
+              {drive.account
+                ? "Sync on this device only ever uses this account. Google signs the app out about every hour; Reconnect is one tap, and picking another account there by mistake is refused before anything syncs."
+                : "Reconnect to carry on syncing. The account you connect is then remembered, so another one can't be used by mistake."}
+            </p>
+          </div>
+        )}
         <p className="mt-2 text-xs text-slate-400">
           Connecting Drive also enables the <b>Google Finance</b> live-price source for stocks, ETFs
           and funds (it uses your own Sheet). For that, enable the <b>Google Sheets API</b> in the
@@ -355,7 +403,7 @@ export function Settings({
               Folder connected.{" "}
               {status.phase === "locked"
                 ? "Unlock your vault above to enable sync."
-                : "Set a passphrase above to enable encrypted sync."}
+                : "Set a password above to turn on encrypted sync. If this folder already has one, type it and choose “I already have one”."}
             </p>
           )}
         {/* Keep Sync/Pull available on "error" too, so a transient Drive failure
@@ -366,13 +414,6 @@ export function Settings({
             <Button disabled={busy !== null} onClick={() => run("sync", () => sync.syncNow())}>
               Sync now
             </Button>
-            {/* Only for a sign-in/token failure — NOT a conflict/data-loss error
-                (which needs Pull latest, and Reconnect can't resolve). */}
-            {status.needsAuth && (
-              <Button disabled={busy !== null} onClick={() => run("reconnect", () => sync.reconnect())}>
-                Reconnect Google
-              </Button>
-            )}
             <Button
               variant="ghost"
               disabled={busy !== null}
@@ -382,7 +423,19 @@ export function Settings({
             </Button>
           </div>
         )}
+        {/* The only way to change the account, and deliberately not a button: Reconnect is the
+            everyday action, and this must not be reached for by mistake. */}
+        {drive.account && (
+          <button
+            onClick={() => setSwitching(true)}
+            className="mt-2 inline-flex min-h-11 items-center text-left text-xs text-slate-500 underline hover:text-slate-700"
+          >
+            Use a different Google account…
+          </button>
+        )}
       </Card>
+
+      {switching && <AccountSwitchModal onClose={() => setSwitching(false)} onReview={openPullReview} />}
 
       {pending && (
         <DiffModal
@@ -719,7 +772,14 @@ function SolanaTokens() {
       <p className="mb-2 text-xs text-slate-500">
         <span className="font-medium text-slate-600">Built in:</span> {DEFAULT_SOLANA_TOKENS.map((t) => t.symbol).join(", ")}
       </p>
-      <TokenList items={custom.map((t) => ({ key: t.mint, symbol: t.symbol, detail: t.mint }))} onRemove={remove} />
+      {/* A token the user added that is built in now is checked once either way: listing it again
+          below would read as a second, different token. */}
+      <TokenList
+        items={custom
+          .filter((t) => !DEFAULT_SOLANA_TOKENS.some((d) => d.mint === t.mint))
+          .map((t) => ({ key: t.mint, symbol: t.symbol, detail: t.mint }))}
+        onRemove={remove}
+      />
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_8rem_auto] sm:items-end">
         <Field label="Add a token: its mint address" hint="The token's own address (on Solscan or Jupiter it's called the mint or token address).">
           <TextInput value={mint} onChange={setMint} placeholder="Token mint address" />
@@ -785,7 +845,9 @@ function EvmTokens() {
       ))}
       <div className="mb-2" />
       <TokenList
-        items={custom.map((t) => ({ key: evmTokenKey(t), symbol: t.symbol, detail: `${EVM_CHAIN_LABEL[t.chain] ?? t.chain} · ${t.address}` }))}
+        items={custom
+          .filter((t) => !DEFAULT_EVM_TOKENS.some((d) => evmTokenKey(d) === evmTokenKey(t)))
+          .map((t) => ({ key: evmTokenKey(t), symbol: t.symbol, detail: `${EVM_CHAIN_LABEL[t.chain] ?? t.chain} · ${t.address}` }))}
         onRemove={remove}
       />
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-[9rem_1fr_7rem_auto] sm:items-end">
@@ -904,8 +966,8 @@ function VaultSection() {
       <div className="space-y-3">
         {lifecycle}
         {err && <p className="text-sm text-red-600">{err}</p>}
-        <div className="flex gap-2">
-          <div className="flex-1">
+        <div className="flex flex-wrap gap-2">
+          <div className="min-w-0 flex-1 basis-full sm:basis-0">
             <TextInput value={pass} onChange={setPass} type="password" placeholder="Choose a password" />
           </div>
           <Button disabled={!pass || busy} onClick={() => void act(() => sync.setupVault(pass))}>

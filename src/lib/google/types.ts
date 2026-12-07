@@ -2,8 +2,10 @@
 // so we avoid pulling in @types packages and keep eslint happy (no `any`).
 
 export interface TokenResponse {
-  access_token: string;
-  expires_in: number;
+  access_token?: string;
+  /** The token's lifetime in seconds. Google's reference doesn't give its type, so it is read as
+   *  either a number or text (see `lifetimeMs`). */
+  expires_in?: number | string;
   error?: string;
 }
 
@@ -18,7 +20,9 @@ export interface TokenError {
 export interface TokenClient {
   callback: (resp: TokenResponse) => void;
   error_callback?: (err: TokenError) => void;
-  requestAccessToken: (opts?: { prompt?: string }) => void;
+  /** `login_hint` (an address) pre-selects that account: "When successful, account selection is
+   *  skipped." */
+  requestAccessToken: (opts?: { prompt?: string; login_hint?: string }) => void;
 }
 
 export interface GoogleAccountsOAuth2 {

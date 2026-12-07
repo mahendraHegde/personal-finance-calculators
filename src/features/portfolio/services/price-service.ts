@@ -13,6 +13,7 @@ import type { PriceProvider, PriceProviderRegistry } from "../../../lib/prices/t
 import { coinGeckoProvider } from "../../../lib/prices/coingecko";
 import { mfApiProvider } from "../../../lib/prices/mfapi";
 import { googleFinanceProvider, type GoogleFinanceOracle } from "../../../lib/prices/googlefinance";
+import { SignInRequiredError } from "../../../lib/google/drive-auth";
 import { buildValuations } from "../domain/prices";
 import type { Holding, HoldingEvent } from "../model/types";
 
@@ -73,8 +74,11 @@ export async function fetchPrices(
       try {
         const quotes = await provider.quote(hs.map((h) => ({ ticker: h.ticker!.trim() })));
         quoteByTicker = new Map(quotes.map((q) => [q.ticker, { price: q.price, currency: q.currency }]));
-      } catch {
-        for (const h of hs) skipped.push({ holding: h, reason: `${provider.label} unavailable` });
+      } catch (e) {
+        // A source that needs Google says so: "unavailable" sent the user to check a network that
+        // was fine, when the fix is one tap on Reconnect.
+        const reason = e instanceof SignInRequiredError ? `${provider.label} needs Google reconnected (Settings, Google Drive sync)` : `${provider.label} unavailable`;
+        for (const h of hs) skipped.push({ holding: h, reason });
         return;
       }
       for (const h of hs) {

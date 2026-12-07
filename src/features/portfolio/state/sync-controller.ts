@@ -14,10 +14,10 @@ import {
   planMerge,
   snapshotKey,
   unincorporatedFiles,
+  type OwnFiles,
   type ConflictChoice,
   type MergePlan,
 } from "../../../lib/sync/merge";
-import type { VersionFingerprint } from "./store";
 
 /** A previewed merge: the plan the user reviews, plus the version bookkeeping the commit
  *  needs (see previewMerge). Passed back to commitMerge unchanged. */
@@ -67,13 +67,15 @@ import {
   type Keyring,
 } from "../../../lib/crypto/keyring";
 import { clearVaultKey, loadVaultKey, saveVaultKey } from "../../../lib/crypto/keystore";
-import { GoogleAuth, pickFolder, SignInRequiredError } from "../../../lib/google/drive-auth";
-import { DriveSyncProvider } from "../../../lib/google/drive-provider";
+import { GoogleAuth, pickFolder, SignInRequiredError, type AuthDeps, type Grant, type TokenSource } from "../../../lib/google/drive-auth";
+import { canOpen, WrongAccountError, type GoogleAccount } from "../../../lib/google/drive-identity";
+import { DriveSyncProvider, folderHasSyncData, parseMoveNotice, type MoveNotice } from "../../../lib/google/drive-provider";
 import { SheetsOracle } from "../../../lib/google/sheets-oracle";
+import { isNetworkFailure } from "../../../lib/util/http";
 import { newId } from "../../../lib/util/id";
 import { SCHEMA } from "../model/schema";
-import type { SnapshotDoc, SnapshotProvenance } from "../model/types";
-import type { PortfolioStore } from "./store";
+import type { AppSettings, SnapshotDoc, SnapshotProvenance } from "../model/types";
+import { sameStay, stayIn, SyncTargetChangedError, type PortfolioStore, type SyncStay, type SyncTargetIds, type VersionFingerprint } from "./store";
 import { SYNC } from "../../../config";
 
 /** Known plaintext encrypted under the vault key so a passphrase can be proven
@@ -94,6 +96,9 @@ interface SessionResume {
    *  across password changes. A password change must NOT reset the session file
    *  (same DEK → same snapshots), so we track the dekId, not the KDF salt. */
   dekId: string | null;
+  /** The stay in that folder the file was written in (`AppSettings.joinedAtVersion`; absent in a
+   *  record from before stays were told apart, which means the only one there had been). */
+  joinedAt?: number;
   fileId: string | null;
 }
 function readSessionResume(): SessionResume | null {
@@ -109,6 +114,10 @@ function writeSessionResume(s: SessionResume): void {
 }
 
 export type SyncPhase = "no-vault" | "locked" | "no-folder" | "ready" | "syncing" | "error";
+
+/** How far ahead of this device's clock a "sync moved" note may be dated and still be believed:
+ *  clocks differ by minutes, not by days. */
+const MOVE_NOTE_CLOCK_SLACK_MS = 24 * 3600_000;
 
 /** The CLAUSE for each recurring failure, in one place. The surfaces compose it differently (a
  *  banner explains what happens next, a tooltip is a fragment), but a user who hits the same
@@ -151,7 +160,52 @@ export interface SyncStatus {
    *  and leaving the diagnostic behind re-attached "decrypt failed: bad MAC" to whatever notice
    *  showed next. A diagnostic that can outlive its sentence will. */
   problem?: { text: string; detail?: string };
+  /** Why the last attempt to connect Google didn't work, as a sentence to show beside Reconnect
+   *  (another account was picked, the window was blocked). It explains a need to reconnect and
+   *  lasts no longer than that need: cleared when the next attempt starts, and whenever
+   *  `needsAuth` goes (see `set`), however the device came to be signed in again. */
+  authProblem?: string;
+  /** True while the folder is looked at again after a reconnect or a change of account: the shell
+   *  holds editing back for it, exactly as it does on start. */
+  rechecking?: boolean;
+  /** A note another device left in this folder: it syncs somewhere else now. */
+  moved?: MoveNotice;
 }
+
+/** The pieces of Google the controller builds or calls itself. They default to the real thing;
+ *  tests pass their own. */
+export interface SyncDeps {
+  auth?: (clientId: string, deps: Pick<AuthDeps, "account">) => GoogleAuth;
+  provider?: (auth: GoogleAuth, folderId: string) => DriveSyncProvider;
+  pickFolder?: typeof pickFolder;
+  fetchImpl?: typeof fetch;
+}
+
+/** What a device syncs with: the Google account and the folder, when it has one of each. */
+export interface SyncTarget {
+  account?: GoogleAccount;
+  folder?: { id: string; name: string };
+}
+
+/** Does a change that names `folder` take a device out of the folder it syncs with (`from`)?
+ *  Picking that same folder again, for another account, is not a move: nothing is left behind, so
+ *  no note is left there either. One rule for the switch itself and for what the dialog says the
+ *  switch will do. */
+export function leavesFolder(from: SyncTarget, folder: { id: string } | undefined): boolean {
+  return folder !== undefined && from.folder !== undefined && from.folder.id !== folder.id;
+}
+
+/** What choosing another Google account would mean for this device, worked out before anything
+ *  changes. `grant` is that account's token, not in use until the switch is confirmed. `from` is
+ *  what the device synced with when that was worked out: it is what the confirm step shows as
+ *  "now", and the switch is refused if it is no longer so by then. */
+export type AccountChoice =
+  /** The account this device already syncs with. */
+  | { kind: "same"; account: GoogleAccount }
+  /** It can sync where this device does now (it can open the folder, or none is connected yet). */
+  | { kind: "keeps-folder"; grant: Grant; from: SyncTarget }
+  /** It can't open the current folder: one has to be picked in its own Drive. */
+  | { kind: "needs-folder"; grant: Grant; from: SyncTarget };
 
 /** Outcome of the startup check, so the shell knows whether to let the user in.
  *
@@ -180,15 +234,71 @@ export type StartupCheck =
   /** Couldn't reach the folder (offline, sign-in expired, timeout). Work continues locally. */
   | { kind: "unavailable" };
 
+/** A settings change that is made only while the device, as STORED, is on `stay`: worked out
+ *  inside the settings write's own lock, and refused there (`SyncTargetChangedError`) when
+ *  another tab has moved the device since. `undefined`: the device had no folder when the change
+ *  was worked out, and the change is refused once it has one. */
+function onlyOn(stay: SyncStay | undefined, patch: Partial<AppSettings>): (stored: AppSettings) => Partial<AppSettings> {
+  return (stored) => {
+    if (!sameStay(stayIn(stored), stay)) throw new SyncTargetChangedError();
+    return patch;
+  };
+}
+
+/** A sync found that this device's key is not the folder's, and the device has let go of it: the
+ *  folder's password is needed now. Not a sync that failed and is worth trying again. */
+class KeyNotThisFoldersError extends Error {}
+
+/** What one push works against from its first look at the folder to its last write: the stay its
+ *  engine was built for, the account it signs in as, and the key it seals with. `stay` is
+ *  undefined only for an engine that was handed in without a folder (tests), and then there is
+ *  nothing to compare. */
+interface PushTarget {
+  stay: SyncStay | undefined;
+  accountId: string | null;
+  /** The key the push seals with, by the id its password file gives it. Another tab can reset
+   *  the folder's password while this one waits on Google: what this push would publish then is
+   *  sealed with a key the folder no longer uses. */
+  dekId: string | null;
+}
+
+/** Said by the change-account steps to a device that has no key for the folder it is leaving. */
+const LEAVING_WITHOUT_PASSWORD =
+  "This device doesn't have the current folder's password right now, so it can't save its latest changes there or load what your other devices saved. Enter that folder's password first (Backup password).";
+
+/** Said when a device's key turns out not to be the key of the folder it syncs with: it was
+ *  pointed at a folder under another password, or the folder's password was reset elsewhere. One
+ *  sentence, true of both, wherever that is found out. */
+const NOT_THIS_FOLDERS_PASSWORD =
+  "This folder is protected with a different password from the one this device has. Enter the folder's current password to sync with it.";
+
+/** Where one password step reads and writes from its first look to its last write: the folder
+ *  (through `provider`; null when the device has none, or isn't signed in) and the stay in it.
+ *  Taken once, when the step begins. A step waits on Google and on a slow key derivation, and
+ *  this tab can be pointed at another folder meanwhile (it catches up with a move made in another
+ *  tab, and `this.provider` is that folder's from then on). A password file read from one folder
+ *  and recorded on the device, or uploaded, for another locks that folder's devices out. */
+interface VaultTarget {
+  provider: DriveSyncProvider | null;
+  stay: SyncStay | undefined;
+}
+
 /** The persisted bookkeeping the hazard rule reads. */
-type SyncFacts = { lastSyncedVersion: number; localVersion: number; seenSnapshots: string[]; deviceId: string };
+type SyncFacts = {
+  lastSyncedVersion: number;
+  localVersion: number;
+  seenSnapshots: string[];
+  deviceId: string;
+  joinedAtVersion: number;
+};
 
 /** How far our OWN deviceId is excused. A file carrying our id is ours unless it sits above the
  *  version this database has actually reached — a cloned profile keeps the id while the data
- *  diverges, so the exemption has to be bounded. Written once: the hazard rule and the v1 adopt
- *  path both ask for it, and a bound that differs between them is a guard that stops guarding. */
-function ownBound(sync: SyncFacts): { deviceId: string; version: number } {
-  return { deviceId: sync.deviceId, version: Math.max(sync.localVersion, sync.lastSyncedVersion) };
+ *  diverges, or below the version it had when it joined this folder, which makes it a file from
+ *  an earlier stay here (see `OwnFiles`). Written once: the hazard rule and the v1 adopt path
+ *  both ask for it, and a bound that differs between them is a guard that stops guarding. */
+function ownBound(sync: SyncFacts): OwnFiles {
+  return { deviceId: sync.deviceId, since: sync.joinedAtVersion, version: Math.max(sync.localVersion, sync.lastSyncedVersion) };
 }
 
 /** A decoded snapshot's provenance, or undefined when it has none (older builds) or it is not
@@ -307,11 +417,16 @@ export interface RemoteCheck {
 
 export class SyncController {
   private readonly store: PortfolioStore;
+  private readonly deps: SyncDeps;
   private auth: GoogleAuth | null = null;
   private clientId: string | null = null;
   private provider: DriveSyncProvider | null = null;
   private engine: SyncEngine<SnapshotDoc> | null = null;
   private engineFolderId: string | null = null;
+  /** The stay in that folder the engine was built for (`AppSettings.joinedAtVersion`). A device
+   *  that leaves a folder and comes back is on a new stay: what it wrote there before is no longer
+   *  its session's file to overwrite or to overlook. */
+  private engineJoinedAt = 0;
   // Identify the engine's vault by its DEK id (not the codec object, not the KDF
   // salt), so a lock→unlock OR a password change (which re-wraps the SAME DEK
   // under a new salt) is recognised as the same vault and keeps the same session
@@ -326,21 +441,45 @@ export class SyncController {
   // we can embed it in self-contained backups and re-wrap it on a password change
   // without re-reading the keystore. Cleared on lock.
   private dek: CryptoKey | null = null;
+  /** Which key `dek` is: the `dekId` of the password file on the device's record when this tab
+   *  took the key up. Tabs share that record, not memory, so it can come to name another key (or
+   *  none) while this tab still holds this one: see `catchUp`. */
+  private dekId: string | null = null;
+
+  /** Take up a key, or let go of the one held (`null`): the key, the codec that seals with it and
+   *  which key it is always change together, here. Only this tab's memory: what the device has on
+   *  record, and the key the browser keeps, are written by whoever changes them. */
+  private hold(dek: CryptoKey | null, dekId: string | null = null): void {
+    this.dek = dek;
+    this.codec = dek ? createDekCodec<SnapshotDoc>(dek) : null;
+    this.dekId = dek ? dekId : null;
+  }
   private readonly sessionStartIso: string;
   private status: SyncStatus = { phase: "no-vault" };
   private listeners = new Set<() => void>();
   private autosaveTimer: ReturnType<typeof setTimeout> | null = null;
   private autosaveDebounceMs: number = SYNC.AUTOSAVE_DEBOUNCE_MS;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
-  /** Whether this session's key has been proven to decrypt the folder's data. */
+  /** Whether this session's key has been checked against the folder's newest snapshot, when the
+   *  folder has one it can be checked against (see `runSync`). */
   private sessionVerified = false;
+  /** Whether this tab's key is KNOWN to be the folder's: it opened one of the folder's snapshots,
+   *  or the folder was started afresh under it here. Not the same as `sessionVerified`, which is
+   *  also true of a folder with no snapshot to check against, and that is exactly where a
+   *  password file from another folder would otherwise be put (see `ensureRemoteKeyring`). */
+  private keyProven = false;
+  /** Counts the folders and keys this tab has been built for. What a sync learns while it waits
+   *  on Google (the three facts above and `keyringEnsured`) is about the folder and key it began
+   *  with, so it is recorded only if this hasn't moved on meanwhile (see `learned`). */
+  private builtFor = 0;
   /** Whether we've confirmed (this session, since the last DEK change) that the
    *  folder holds a keyring for our current DEK — so we never publish a v2 snapshot
    *  under a DEK the folder has no keyring for. Reset whenever the DEK changes. */
   private keyringEnsured = false;
 
-  constructor(store: PortfolioStore) {
+  constructor(store: PortfolioStore, deps: SyncDeps = {}) {
     this.store = store;
+    this.deps = deps;
     // Resume this tab's sync session across refreshes via sessionStorage (which
     // survives a reload but clears on tab close) → ONE snapshot file per tab
     // session instead of a new file on every refresh. Seed the engine-tracking
@@ -350,27 +489,41 @@ export class SyncController {
     this.sessionStartIso = resumed?.startIso ?? new Date().toISOString();
     if (resumed) {
       this.engineFolderId = resumed.folderId;
+      this.engineJoinedAt = resumed.joinedAt ?? 0;
       this.engineDekId = resumed.dekId;
       this.stashedSessionFileId = resumed.fileId;
     }
     this.persistSession(); // pin the startIso for this tab session immediately
   }
 
-  /** Persist this tab session's (startIso, folder, vault, file id) so a refresh
-   *  resumes the same Drive file. Scoped by folder + dekId so it never resumes a
-   *  file under a different vault/folder. sessionStorage failures are ignored. */
+  /** Persist this tab session's (startIso, folder, stay, vault, file id) so a refresh
+   *  resumes the same Drive file. Scoped by folder + stay + dekId so it never resumes a
+   *  file under a different vault/folder, or one from an earlier stay in the same folder.
+   *  sessionStorage failures are ignored. */
   private persistSession(): void {
     try {
       const settings = this.store.getState().settings;
+      const dekId = settings.vaultKeyring?.dekId ?? null;
+      // The file id is only ever written beside the folder, stay and vault it belongs to. A tab
+      // that starts after the device was moved (by another tab, or away and back while this one
+      // was closed) still holds the id it resumed, and the settings already name the new stay:
+      // written together, the next reload would take an earlier stay's file for this stay's own.
+      const current = this.onEngineStay(settings) && dekId === this.engineDekId;
       writeSessionResume({
         startIso: this.sessionStartIso,
         folderId: settings.drive?.folderId ?? null,
-        dekId: settings.vaultKeyring?.dekId ?? null,
-        fileId: this.engine?.getSessionFileId() ?? this.stashedSessionFileId,
+        joinedAt: settings.joinedAtVersion ?? 0,
+        dekId,
+        fileId: current ? (this.engine?.getSessionFileId() ?? this.stashedSessionFileId) : null,
       });
     } catch {
       /* sessionStorage unavailable (e.g. private mode) — lose only the resume */
     }
+  }
+
+  /** Do `settings` name the folder, and the stay in it, that this tab's session file is for? */
+  private onEngineStay(settings: AppSettings): boolean {
+    return (settings.drive?.folderId ?? null) === this.engineFolderId && (settings.joinedAtVersion ?? 0) === this.engineJoinedAt;
   }
 
   subscribe = (cb: () => void): (() => void) => {
@@ -385,6 +538,11 @@ export class SyncController {
     // conflict/ready state and show a misleading Reconnect button.
     const next: SyncStatus = { ...this.status, ...status };
     if (status.phase !== undefined && status.needsAuth === undefined) next.needsAuth = false;
+    // The explanation of a Reconnect that didn't work goes with the need to reconnect, whichever
+    // way that need ended (Reconnect, a folder pick, a change of account, another tab's sign-in).
+    // Kept past it, it is what the banner would say the next time the sign-in runs out, about an
+    // attempt long over.
+    if (!next.needsAuth) next.authProblem = undefined;
     // `detail` is the raw text behind whatever sentence is CURRENT. A new message that doesn't
     // bring its own diagnostic clears it, so an old one can never be read as the explanation of a
     // later, unrelated failure.
@@ -403,9 +561,9 @@ export class SyncController {
    *  newest-first (version, then id — same order every device/prune uses) and skip
    *  any that don't validate (corrupt or a future format), so one bad high-version
    *  keyring can't make the whole folder read as keyring-less. Null if none parse. */
-  private async remoteKeyring(): Promise<Keyring | null> {
-    if (!this.provider) return null;
-    const metas = await this.provider.listKeyrings();
+  private async remoteKeyring(provider: DriveSyncProvider | null): Promise<Keyring | null> {
+    if (!provider) return null;
+    const metas = await provider.listKeyrings();
     metas.sort(compareKeyringNewestFirst); // newest first (version, then id)
     for (const m of metas) {
       // download() is OUTSIDE the try: a TRANSPORT error (401/5xx/network) must
@@ -413,7 +571,7 @@ export class SyncController {
       // changePassword abort) rather than silently returning an older/absent
       // keyring, which could fork a DEK or reject the correct password. Only a
       // PARSE failure (corrupt / future format) is skipped to try the next one.
-      const bytes = await this.provider.download(m.id);
+      const bytes = await provider.download(m.id);
       try {
         return parseKeyring(bytes);
       } catch {
@@ -428,11 +586,11 @@ export class SyncController {
    *  our DEK. Gate keyring PUSHES on this so we never stamp our keyring onto a
    *  folder whose data belongs to a different vault (which would hijack it and lock
    *  its devices out). A v1 / foreign / undecryptable latest → false. */
-  private async dekDecodesFolder(): Promise<boolean> {
-    if (!this.provider || !this.codec) return false;
-    const latest = latestSnapshot(await this.provider.list());
+  private async dekDecodesFolder(provider: DriveSyncProvider | null): Promise<boolean> {
+    if (!provider || !this.codec) return false;
+    const latest = latestSnapshot(await provider.list());
     if (!latest) return true; // empty folder — safe to seed
-    const bytes = await this.provider.download(latest.id);
+    const bytes = await provider.download(latest.id);
     if (encryptedFormat(bytes) !== "pfdb-v2") return false; // v1 / not-yet-migrated / foreign
     try {
       await this.codec.decode(bytes);
@@ -447,22 +605,31 @@ export class SyncController {
    *  visible. Minting a fresh DEK over such a folder would fork it and lock out the
    *  devices that hold the real DEK, so the fresh-mint paths refuse when this is true
    *  and no keyring is available. Transport errors propagate (never fork on a blip). */
-  private async folderHasV2Snapshots(): Promise<boolean> {
-    if (!this.provider) return false;
-    const latest = latestSnapshot(await this.provider.list());
+  private async folderHasV2Snapshots(provider: DriveSyncProvider | null): Promise<boolean> {
+    if (!provider) return false;
+    const latest = latestSnapshot(await provider.list());
     if (!latest) return false; // empty folder — safe to seed a fresh vault
-    return encryptedFormat(await this.provider.download(latest.id)) === "pfdb-v2";
+    return encryptedFormat(await provider.download(latest.id)) === "pfdb-v2";
   }
 
   /** Set the passphrase (first-time on this device). Joins an existing folder
    *  vault if one is present, else mints a fresh one. */
   async setupVault(passphrase: string): Promise<void> {
     await this.openVault(passphrase, true);
+    this.passwordGiven();
   }
 
   /** Unlock a configured (locked) vault, or join a folder that already has one. */
   async unlock(passphrase: string): Promise<void> {
     await this.openVault(passphrase, false);
+    this.passwordGiven();
+  }
+
+  /** A sync asked for the folder's password (it let go of this device's key), and a password has
+   *  now been accepted: the request comes off the screen, instead of standing there until the
+   *  next look at the folder. */
+  private passwordGiven(): void {
+    if (this.status.problem?.text === NOT_THIS_FOLDERS_PASSWORD) this.set({ problem: undefined });
   }
 
   /** The unified open path: adopt the authoritative keyring (local vs remote, by
@@ -470,13 +637,14 @@ export class SyncController {
    *  `allowCreate`) mint a fresh vault. A wrong passphrase throws before anything
    *  is committed. */
   private async openVault(passphrase: string, allowCreate: boolean): Promise<void> {
-    this.rebuildProvider();
+    await this.caughtUp(); // the folder whose password this is: the one the device syncs with as stored
+    const at = this.vaultTarget();
     const local = this.store.getState().settings.vaultKeyring ?? null;
     let remote: Keyring | null = null;
     let remoteErrored = false;
-    if (this.provider) {
+    if (at.provider) {
       try {
-        remote = await this.remoteKeyring();
+        remote = await this.remoteKeyring(at.provider);
       } catch {
         remoteErrored = true; // transient — never mint a fresh vault on a network blip
       }
@@ -502,16 +670,23 @@ export class SyncController {
       chosen = remote;
     } else {
       chosen = local;
-      recoverPush = local !== null && this.provider !== null && !remoteErrored;
+      recoverPush = local !== null && at.provider !== null && !remoteErrored;
     }
     if (chosen) {
-      const dek = await this.unwrapOrThrow(passphrase, chosen);
-      await this.adoptKeyring(chosen, dek);
+      const dek = await this.unwrapOrThrow(passphrase, chosen).catch((e: unknown) => {
+        // The folder's password file is what is being opened, and this device has none for that
+        // key (none at all, or one for another key): say whose password is asked for. "Not the
+        // password your data was protected with" is untrue of a device that was pointed at
+        // somebody else's folder and typed the password it has always had.
+        if (remote && (!local || remote.dekId !== local.dekId)) throw new Error("Incorrect password. This shared folder already has a password, and that isn't it: enter the folder's.");
+        throw e;
+      });
+      await this.adoptKeyring(chosen, dek, at.stay);
       // Only recover-push our keyring if our DEK actually decodes the folder's data
       // — never stamp it onto an unrelated/foreign folder (that would hijack it and
       // lock its own devices out). Empty or our-DEK folder → safe.
-      if (recoverPush && (await this.dekDecodesFolder().catch(() => false))) {
-        await this.pushKeyring(chosen).catch(() => {});
+      if (recoverPush && (await this.dekDecodesFolder(at.provider).catch(() => false))) {
+        await this.pushKeyring(chosen, at.provider).catch(() => {});
       }
       this.refreshPhase();
       return;
@@ -522,18 +697,18 @@ export class SyncController {
     // folder, locking out every other device. remoteKdfV1 returns null ONLY when the
     // folder genuinely has no v1 snapshot (empty, or already v2).
     let legacyKdf = this.store.getState().settings.vaultKdf ?? null;
-    if (!legacyKdf && this.provider && !remoteErrored) {
-      legacyKdf = await this.remoteKdfV1();
+    if (!legacyKdf && at.provider && !remoteErrored) {
+      legacyKdf = await this.remoteKdfV1(at.provider);
     }
     if (legacyKdf) {
-      await this.migrateFromV1(passphrase, legacyKdf);
+      await this.migrateFromV1(passphrase, legacyKdf, at);
       return;
     }
     if (remoteErrored) {
       throw new Error("Couldn't reach Google Drive to check this folder's vault — try again.");
     }
     if (!allowCreate) throw new Error("No password set yet — turn on protection first.");
-    await this.createFreshVault(passphrase);
+    await this.createFreshVault(passphrase, at);
   }
 
   /** Derive the KEK and unwrap the keyring's DEK, or throw a clear wrong-password
@@ -548,37 +723,63 @@ export class SyncController {
   }
 
   /** Commit a keyring + its DEK as this device's active vault (keystore + local
-   *  cache + codec). Clears superseded legacy fields. */
-  private async adoptKeyring(keyring: Keyring, dek: CryptoKey): Promise<void> {
-    this.dek = dek;
-    this.codec = createDekCodec<SnapshotDoc>(dek);
-    this.keyringEnsured = false; // new DEK/keyring → re-confirm the folder carries it
+   *  cache + codec). Clears superseded legacy fields.
+   *
+   *  Only while the device, as stored, is still on `stay`: the folder the keyring was worked out
+   *  for, as the step that ends here found the device when it began (its `VaultTarget`). Every
+   *  such step waits on Google and on a slow key derivation first, and another tab can move the
+   *  device meanwhile and unlock the folder it moved to. Adopted then, this would leave the device holding one folder's key and
+   *  password file while it syncs with another, and its next sync could put that password file
+   *  there, over the one every other device in that folder unlocks with. So: looked at before
+   *  anything changes, and again inside the settings write itself. A refusal there (a move in
+   *  the instant between the two) takes the key back out, and the device is simply locked. */
+  private async adoptKeyring(keyring: Keyring, dek: CryptoKey, stay: SyncStay | undefined): Promise<void> {
+    await this.stillOn(stay);
     await saveVaultKey(dek);
-    await this.store.saveSettings({ vaultKeyring: keyring, vaultKdf: undefined, vaultCheck: undefined });
+    try {
+      await this.store.saveSettings(onlyOn(stay, { vaultKeyring: keyring, vaultKdf: undefined, vaultCheck: undefined }));
+    } catch (e) {
+      // The device was moved in that very moment: the key just put away is a folder's it has left.
+      if (e instanceof SyncTargetChangedError) await clearVaultKey();
+      throw e;
+    }
+    // Held only now, when the device's record names it: a key this tab holds is always one the
+    // record named at the time, which is what `catchUp` goes by.
+    this.hold(dek, keyring.dekId);
+    this.keyringEnsured = false; // new DEK/keyring → re-confirm the folder carries it
   }
 
-  /** Upload a keyring to the folder (+ prune old keyrings). */
-  private async pushKeyring(keyring: Keyring): Promise<void> {
-    if (!this.provider) return;
-    await this.provider.putKeyring(keyring.version, keyring.dekId, encodeKeyring(keyring));
-    void this.provider.pruneKeyrings(SYNC.KEYRING_KEEP).catch(() => {});
+  /** Upload a keyring to the folder `provider` talks to (+ prune old keyrings). */
+  private async pushKeyring(keyring: Keyring, provider: DriveSyncProvider | null): Promise<void> {
+    if (!provider) return;
+    await provider.putKeyring(keyring.version, keyring.dekId, encodeKeyring(keyring));
+    void provider.pruneKeyrings(SYNC.KEYRING_KEEP).catch(() => {});
   }
 
   /** Guarantee the folder holds a keyring for our CURRENT DEK before we write any
    *  v2 snapshot under it — otherwise other devices couldn't recover the DEK to
    *  read what we push (and could fork a second DEK). Also self-heals a deleted /
    *  older / different-DEK remote keyring. Runs once per session per DEK. Network
-   *  errors propagate to runSync's catch (which retries). We only call this after
-   *  runSync's sessionVerified backstop has confirmed our DEK decodes the folder's
-   *  latest data, so publishing our keyring here is always for the folder's true
-   *  data key. */
-  private async ensureRemoteKeyring(): Promise<void> {
-    if (this.keyringEnsured || !this.provider) return;
+   *  errors propagate to runSync's catch (which retries). The check in `runSync` that comes
+   *  first proves our key only when the folder had a snapshot to try it on. Where it had none,
+   *  the rule at the end of this method decides whether our password file may go up. */
+  private async ensureRemoteKeyring(
+    on: PushTarget,
+    push: { provider: DriveSyncProvider | null; built: number; proven: boolean; hasSnapshots: boolean; prove: () => Promise<boolean> },
+  ): Promise<void> {
+    // One folder from the read to the write (the push's own), whatever this tab is pointed at meanwhile.
+    const { provider, built } = push;
+    if (this.keyringEnsured || !provider) return;
     const local = this.store.getState().settings.vaultKeyring;
     if (!local) return;
-    const remote = await this.remoteKeyring(); // the folder's (version,id) WINNER keyring
+    const remote = await this.remoteKeyring(provider); // the folder's (version,id) WINNER keyring
+    // `on` is what the push is for. If the device has been pointed elsewhere since the push began
+    // (by this tab or another: the stored record says so either way), stop here, before anything
+    // is decided or written: what follows compares our keyring with a folder's and may put ours
+    // there, and that must never be a folder the push didn't check, or one the device has left.
+    const stored = await this.storedRecord(on);
     if (remote && remote.dekId === local.dekId && remote.version >= local.version) {
-      this.keyringEnsured = true; // folder already carries a current keyring for our DEK
+      this.learned(built, () => (this.keyringEnsured = true)); // folder already carries a current keyring for our DEK
       return;
     }
     // The AUTHORITATIVE (newest by version,id) keyring uses a DIFFERENT DEK at >= our
@@ -597,24 +798,49 @@ export class SyncController {
     // DEK can't decode the reset's baseline) and is the documented, non-destructive
     // change-vs-reset bound.
     if (remote && remote.dekId !== local.dekId && remote.version >= local.version) {
-      await this.dropLocalVault();
-      throw new Error(
-        "The vault was changed on another device — reload and unlock with the current password.",
-      );
+      await this.dropLocalVault(stored.stay);
+      throw new KeyNotThisFoldersError(NOT_THIS_FOLDERS_PASSWORD);
     }
-    // Missing, or an older keyring (same DEK we must re-assert after a deletion, or a
-    // superseded different DEK where WE are the newer authoritative one) → publish ours.
-    await this.pushKeyring(local);
-    this.keyringEnsured = true;
+    // What is left puts OUR password file into the folder: it has none, or an older one. That is
+    // right when the older one is for our key (re-asserted after a password change or a deletion),
+    // when the folder holds nothing at all (it is being seeded), and when our key is KNOWN to be
+    // the folder's (`proven`: we started the folder afresh, or our key opens its data).
+    //
+    // It is wrong for a folder that is somebody else's, and the version numbers can't tell: a
+    // device that has changed its password once outranks a folder whose password was never
+    // changed. The comparison made when the device is pointed at a folder
+    // (`reconcileVaultWithFolder`) normally settles this first, but it gives up quietly when
+    // Google doesn't answer, and the check of our key against the folder's newest snapshot has
+    // nothing to check when the folder has no snapshot, or only ones from before password files.
+    // So here, where the write is, a folder under another key (or with data and no password
+    // file) that our key was never shown to open is treated as the comparison would have treated
+    // it: this device's key is not this folder's, and the folder's password is asked for.
+    const foreign = remote ? remote.dekId !== local.dekId : push.hasSnapshots;
+    if (foreign && !push.proven) {
+      // Not shown yet is not the same as not so. A tab that started the folder while it was
+      // empty, or checked its key before anyone else had written there, has had no cause to try
+      // its key on the folder's data. So it is tried now, on the newest snapshot from anyone
+      // else, before the key is given up: letting go of the folder's own key over a password file
+      // that somebody deleted would leave the folder without one.
+      const opens = push.hasSnapshots && (await push.prove());
+      const now = await this.storedRecord(on); // after that wait, as after every other
+      if (!opens) {
+        await this.dropLocalVault(now.stay);
+        throw new KeyNotThisFoldersError(NOT_THIS_FOLDERS_PASSWORD);
+      }
+      this.learned(built, () => (this.keyProven = true));
+    }
+    await this.pushKeyring(local, provider);
+    this.learned(built, () => (this.keyringEnsured = true));
   }
 
   /** After minting a fresh vault, converge a concurrent first-mint race: if another
    *  device won the mint (a keyring with a DIFFERENT dekId now outranks ours),
    *  adopt ITS DEK — safe because the folder is shared under the SAME password, so
    *  the same passphrase unwraps it. Returns true if we adopted a foreign winner. */
-  private async reconcileMintRace(passphrase: string, minted: Keyring): Promise<boolean> {
-    if (!this.provider) return false;
-    const remote = await this.remoteKeyring().catch(() => null);
+  private async reconcileMintRace(passphrase: string, minted: Keyring, at: VaultTarget): Promise<boolean> {
+    if (!at.provider) return false;
+    const remote = await this.remoteKeyring(at.provider).catch(() => null);
     if (!remote || remote.dekId === minted.dekId) return false;
     // Another device won the mint. If it used the SAME shared password, our passphrase
     // unwraps its DEK and we adopt it. If it used a DIFFERENT password, give a clear
@@ -626,7 +852,7 @@ export class SyncController {
         "This folder was just set up with a different password on another device — use that password, or pick a different folder.",
       );
     }
-    await this.adoptKeyring(remote, dek);
+    await this.adoptKeyring(remote, dek, at.stay);
     return true;
   }
 
@@ -646,41 +872,41 @@ export class SyncController {
    *  passphrase); if the keyring is missing/invisible but the folder still has v2
    *  data, it refuses (rather than superseding real data and locking out the devices
    *  that hold the real DEK). */
-  private async createFreshVault(passphrase: string): Promise<void> {
-    if (this.provider) {
+  private async createFreshVault(passphrase: string, at: VaultTarget): Promise<void> {
+    if (at.provider) {
       // TOCTOU re-check. Let a TRANSPORT error PROPAGATE (no catch→null) — forking a
       // DEK because a Drive read blipped would lock out every other device.
-      const existing = await this.remoteKeyring();
+      const existing = await this.remoteKeyring(at.provider);
       if (existing) {
         const dek = await this.unwrapOrThrow(passphrase, existing).catch(() => null);
         if (!dek) {
           throw new Error("This folder is already protected with a different password — enter that one.");
         }
-        await this.adoptKeyring(existing, dek);
+        await this.adoptKeyring(existing, dek, at.stay);
         this.refreshPhase();
         return;
       }
       // No visible keyring, but the folder already has v2 data → an established vault
       // whose keyring is deleted or not yet propagated. Do NOT mint over it.
-      if (await this.folderHasV2Snapshots()) {
+      if (await this.folderHasV2Snapshots(at.provider)) {
         throw new Error(
           "This folder is already encrypted but its key isn't available yet — try unlocking again in a moment.",
         );
       }
     }
-    const keyring = await this.mintKeyring(passphrase, newSalt(), 1);
-    await this.pushKeyring(keyring).catch(() => {});
-    await this.reconcileMintRace(passphrase, keyring); // converge a concurrent first-mint
+    const keyring = await this.mintKeyring(passphrase, newSalt(), 1, at.stay);
+    await this.pushKeyring(keyring, at.provider).catch(() => {});
+    await this.reconcileMintRace(passphrase, keyring, at); // converge a concurrent first-mint
     this.refreshPhase();
   }
 
-  /** Build + adopt a keyring wrapping a FRESH DEK (new dekId). */
-  private async mintKeyring(passphrase: string, kdf: KdfParams, version: number): Promise<Keyring> {
+  /** Build + adopt a keyring wrapping a FRESH DEK (new dekId), for the device on `stay`. */
+  private async mintKeyring(passphrase: string, kdf: KdfParams, version: number, stay: SyncStay | undefined): Promise<Keyring> {
     const dek = await generateDek();
     const kek = await deriveKey(passphrase, kdf);
     const wrappedDEK = await wrapDek(kek, dek);
     const keyring: Keyring = { format: KEYRING_FORMAT, version, dekId: newId(), kdf, wrappedDEK };
-    await this.adoptKeyring(keyring, dek);
+    await this.adoptKeyring(keyring, dek, stay);
     return keyring;
   }
 
@@ -689,16 +915,18 @@ export class SyncController {
    *  this device is behind (so a fresh/behind device can join instead of
    *  deadlocking or publishing an empty baseline over the folder), then mints a DEK,
    *  writes the keyring, and republishes the current state as the first v2 snapshot. */
-  private async migrateFromV1(passphrase: string, legacyKdf: KdfParams): Promise<void> {
+  private async migrateFromV1(passphrase: string, legacyKdf: KdfParams, at: VaultTarget): Promise<void> {
+    // Everything below is read from, and worked out for, this folder on this stay.
+    const { provider, stay } = at;
     const v1key = await deriveKey(passphrase, legacyKdf);
     const v1codec = createEncryptedCodec<SnapshotDoc>(v1key, legacyKdf);
 
-    if (!this.provider) {
+    if (!provider) {
       // No folder — verify against the local sentinel, then mint locally.
-      if (!(await this.verifyLegacy(v1key, legacyKdf))) {
+      if (!(await this.verifyLegacy(v1key, legacyKdf, null))) {
         throw new Error("Incorrect password — this isn't the password your data was protected with.");
       }
-      await this.mintKeyring(passphrase, legacyKdf, 1);
+      await this.mintKeyring(passphrase, legacyKdf, 1, stay);
       this.refreshPhase();
       return;
     }
@@ -706,25 +934,25 @@ export class SyncController {
     // A device may have migrated the folder since we listed — adopt its keyring.
     // Let a transport error PROPAGATE (no catch→null): a blip that hid an existing
     // keyring would let us fork a fresh DEK below.
-    const already = await this.remoteKeyring();
+    const already = await this.remoteKeyring(provider);
     if (already) {
       const dek = await this.unwrapOrThrow(passphrase, already).catch(() => null);
       if (!dek) {
         throw new Error("This folder was re-protected with a different password — enter that one.");
       }
-      await this.adoptKeyring(already, dek);
+      await this.adoptKeyring(already, dek, stay);
       this.refreshPhase();
       return;
     }
 
     // Verify the passphrase by decoding the folder's latest v1 snapshot, and CAPTURE
     // its data so a behind/fresh device can adopt it.
-    const metas = await this.provider.list();
+    const metas = await provider.list();
     const guardMax = metas.reduce((m, x) => Math.max(m, x.version), 0);
     const latest = latestSnapshot(metas);
     let folderDoc: SnapshotDoc | null = null;
     if (latest) {
-      const bytes = await this.provider.download(latest.id);
+      const bytes = await provider.download(latest.id);
       const fmt = encryptedFormat(bytes);
       if (fmt === "pfdb-v1") {
         try {
@@ -743,7 +971,7 @@ export class SyncController {
         );
       }
     }
-    if (!folderDoc && !(await this.verifyLegacy(v1key, legacyKdf))) {
+    if (!folderDoc && !(await this.verifyLegacy(v1key, legacyKdf, provider))) {
       throw new Error("Incorrect password — this isn't the password your data was protected with.");
     }
 
@@ -784,6 +1012,7 @@ export class SyncController {
       await this.store.applyDocument(folderDoc, {
         seenSnapshotKey: latest ? snapshotKey(latest) : undefined,
         expect: preAdopt,
+        stay,
       }); // adopt the folder's latest v1 data → now current
       adoptedLatest = true;
     }
@@ -814,47 +1043,48 @@ export class SyncController {
     const incorporated: string[] = adoptedLatest && latest ? [snapshotKey(latest)] : [];
     const unreadable: { key: string; reason: "format" | "error" }[] = [];
     let mustAccountCount = 0;
-    if (this.provider) {
-      const stored = await this.store.persistedSyncState();
-      const seenAlready = new Set(stored.seenSnapshots);
-      const own = ownBound(stored); // the same bound the hazard rule applies, not a second copy
-      // The SAME rule as the push guard, asked for rather than restated: two copies of "what
-      // counts as unread" is how the migration guard and the push guard came to disagree.
-      const hazards = this.hazards(metas, { ...stored, lastSyncedVersion: preAdopt.lastSyncedVersion });
-      const mustAccount = [
-        ...new Map(
-          [...metas.filter((m) => m.version === guardMax), ...hazards].map((m) => [m.id, m]),
-        ).values(),
-      ].filter((m) => !(adoptedLatest && m.id === latest?.id));
-      mustAccountCount = mustAccount.length + (adoptedLatest && latest ? 1 : 0);
-      for (const file of mustAccount) {
-        const key = snapshotKey(file);
-        if (baselineClaim(file, { own, seen: seenAlready }) !== "must-read") {
-          incorporated.push(key); // ours (same database), or already incorporated
+    const stored = await this.store.persistedSyncState();
+    const seenAlready = new Set(stored.seenSnapshots);
+    const own = ownBound(stored); // the same bound the hazard rule applies, not a second copy
+    // The SAME rule as the push guard, asked for rather than restated: two copies of "what
+    // counts as unread" is how the migration guard and the push guard came to disagree.
+    const hazards = this.hazards(metas, { ...stored, lastSyncedVersion: preAdopt.lastSyncedVersion });
+    const mustAccount = [
+      ...new Map(
+        [...metas.filter((m) => m.version === guardMax), ...hazards].map((m) => [m.id, m]),
+      ).values(),
+    ].filter((m) => !(adoptedLatest && m.id === latest?.id));
+    mustAccountCount = mustAccount.length + (adoptedLatest && latest ? 1 : 0);
+    for (const file of mustAccount) {
+      const key = snapshotKey(file);
+      if (baselineClaim(file, { own, seen: seenAlready }) !== "must-read") {
+        incorporated.push(key); // ours (same database), or already incorporated
+        continue;
+      }
+      try {
+        const bytes = await provider.download(file.id);
+        if (encryptedFormat(bytes) !== "pfdb-v1") {
+          unreadable.push({ key, reason: "format" }); // not ours to read → leave it guarded
           continue;
         }
-        try {
-          const bytes = await this.provider.download(file.id);
-          if (encryptedFormat(bytes) !== "pfdb-v1") {
-            unreadable.push({ key, reason: "format" }); // not ours to read → leave it guarded
-            continue;
-          }
-          const doc = await v1codec.decode(bytes);
-          // Fingerprint WITH the data, and revalidated inside the write lock: this is a full
-          // replace, so a write landing between the read and the write (another tab, an autopay
-          // reconcile) would otherwise be absent from the plan and invisible to the check —
-          // deleted silently.
-          const { doc: local, fingerprint } = await this.store.exportWithFingerprint();
-          const merged = applyChoices(planMerge(local.data, doc.data), {});
-          await this.store.applyDocument(
-            { schemaVersion: local.schemaVersion, version: Math.max(local.version, doc.version), data: merged },
-            { dirty: true, seenSnapshotKey: key, expect: fingerprint },
-          );
-          incorporated.push(key);
-        } catch {
-          // Undecodable, unreachable, or raced by a concurrent write → don't claim it.
-          unreadable.push({ key, reason: "error" });
-        }
+        const doc = await v1codec.decode(bytes);
+        // Fingerprint WITH the data, and revalidated inside the write lock: this is a full
+        // replace, so a write landing between the read and the write (another tab, an autopay
+        // reconcile) would otherwise be absent from the plan and invisible to the check:
+        // deleted silently.
+        const { doc: local, fingerprint } = await this.store.exportWithFingerprint();
+        const merged = applyChoices(planMerge(local.data, doc.data), {});
+        await this.store.applyDocument(
+          { schemaVersion: local.schemaVersion, version: Math.max(local.version, doc.version), data: merged },
+          { dirty: true, seenSnapshotKey: key, expect: fingerprint, stay },
+        );
+        incorporated.push(key);
+      } catch (e) {
+        // The device was pointed at another folder meanwhile. That ends the upgrade, and it is
+        // said as what it is: below, it would be told as a snapshot that couldn't be read.
+        if (e instanceof SyncTargetChangedError) throw e;
+        // Undecodable, unreachable, or raced by a concurrent write → don't claim it.
+        unreadable.push({ key, reason: "error" });
       }
     }
 
@@ -877,11 +1107,11 @@ export class SyncController {
     }
 
     // Reuse the legacy salt for the KEK (no need to change it) — the DEK is fresh.
-    const minted = await this.mintKeyring(passphrase, legacyKdf, 1);
-    await this.pushKeyring(minted);
+    const minted = await this.mintKeyring(passphrase, legacyKdf, 1, stay);
+    await this.pushKeyring(minted, provider);
     // A device that migrated concurrently may have won — adopt its DEK and let it
     // publish the baseline (never fork a second DEK for the folder).
-    if (await this.reconcileMintRace(passphrase, minted)) {
+    if (await this.reconcileMintRace(passphrase, minted, at)) {
       this.refreshPhase();
       return;
     }
@@ -892,16 +1122,16 @@ export class SyncController {
     // (not a fresh one) — so a snapshot that landed afterwards, or a sibling we couldn't decode,
     // is left to runSync's own guard rather than silently superseded. Our own files, and
     // everything strictly below the floor, need no key.
-    await this.publishBaseline(guardMax, incorporated);
+    await this.publishBaseline(stay, guardMax, incorporated);
   }
 
   /** Verify a legacy v1 key against the latest v1 snapshot (or the local sentinel).
    *  True when there is genuinely nothing to verify against (brand-new). */
-  private async verifyLegacy(key: CryptoKey, kdf: KdfParams): Promise<boolean> {
-    if (this.provider) {
-      const latest = latestSnapshot(await this.provider.list());
+  private async verifyLegacy(key: CryptoKey, kdf: KdfParams, provider: DriveSyncProvider | null): Promise<boolean> {
+    if (provider) {
+      const latest = latestSnapshot(await provider.list());
       if (latest) {
-        const bytes = await this.provider.download(latest.id);
+        const bytes = await provider.download(latest.id);
         if (encryptedFormat(bytes) === "pfdb-v1") {
           try {
             await createEncryptedCodec<SnapshotDoc>(key, kdf).decode(bytes);
@@ -934,29 +1164,36 @@ export class SyncController {
    *  `floor`: when the caller already validated the folder's max version (e.g.
    *  migration's current-device guard), pass it so a snapshot that lands AFTER that
    *  check isn't silently marked superseded — runSync's own pull-before-push guard
-   *  then catches it. Omit (deliberate reset) to supersede everything now present. */
-  private async publishBaseline(floor?: number, supersededKeys?: readonly string[]): Promise<void> {
+   *  then catches it. Omit (deliberate reset) to supersede everything now present.
+   *
+   *  `stay`: the folder, and the stay in it, that the caller worked all this out for. A baseline
+   *  declares what is in a folder superseded by this device's data, so it is only ever made for
+   *  that one: not for a folder this tab has been pointed at since (the engine built here would
+   *  be for it), and not recorded once the device has left (the store refuses that). */
+  private async publishBaseline(stay: SyncStay | undefined, floor?: number, supersededKeys?: readonly string[]): Promise<void> {
     this.refreshPhase(); // engine now seals with the (new) DEK; new dekId → fresh session file
-    if (!this.engine || !this.provider) return; // no folder → local IS the source of truth
+    const engine = this.engine;
+    if (!engine || !this.provider) return; // no folder → local IS the source of truth
+    if (!sameStay(this.recordsFor(), stay)) throw new SyncTargetChangedError();
     this.sessionVerified = true; // our DEK is authoritative for this new baseline
+    this.keyProven = true; // the folder is started afresh under it, here
     let max = floor;
     let keys = supersededKeys;
     if (max === undefined) {
       // No caller-validated floor → this listing defines both the floor AND what is superseded.
-      const metas = await this.engine.list();
+      const metas = await engine.list();
       max = metas.reduce((m, x) => Math.max(m, x.version), 0);
       keys = metas.map(snapshotKey);
     }
     // The keys matter as much as the floor: since a file AT the watermark counts as a hazard,
     // a baseline that recorded only the number could never be published.
-    await this.store.bumpVersionAbove(max, keys ?? []);
+    await this.store.bumpVersionAbove(max, keys ?? [], stay);
     await this.syncNow();
   }
 
   async lock(): Promise<void> {
     await clearVaultKey();
-    this.codec = null;
-    this.dek = null;
+    this.hold(null);
     this.keyringEnsured = false;
     this.refreshPhase(); // also tears down the engine (no codec → no engine)
   }
@@ -968,15 +1205,20 @@ export class SyncController {
    *  Drive client id, where nothing else refreshes the phase on boot — shows "locked"
    *  (or "no-vault"), not the misleading setup screen for a vault that exists. */
   async restoreFromKeystore(): Promise<boolean> {
-    const hasVault = this.store.getState().settings.vaultKeyring !== undefined;
-    const stored = hasVault ? await loadVaultKey() : null;
-    if (stored) {
-      this.dek = stored.key;
-      this.codec = createDekCodec<SnapshotDoc>(stored.key);
-      this.keyringEnsured = false; // re-confirm the folder carries our keyring on next sync
-    }
+    const restored = await this.takeKeyFromBrowser();
     this.refreshPhase(); // derive phase from settings: ready (codec) / locked / no-vault
-    return stored !== null;
+    return restored;
+  }
+
+  /** Take up the key the browser keeps for the password file on record, if it keeps one. Says
+   *  whether it did. */
+  private async takeKeyFromBrowser(): Promise<boolean> {
+    const onRecord = this.store.getState().settings.vaultKeyring;
+    const stored = onRecord ? await loadVaultKey() : null;
+    if (!onRecord || !stored) return false;
+    this.hold(stored.key, onRecord.dekId);
+    this.keyringEnsured = false; // re-confirm the folder carries our keyring on next sync
+    return true;
   }
 
   /** Change the password while UNLOCKED (also the forgot-password recovery path,
@@ -985,14 +1227,22 @@ export class SyncController {
    *  rewritten — every old file stays readable, and other devices keep syncing
    *  (they just need the new password at their next unlock). */
   async changePassword(newPassphrase: string): Promise<void> {
-    if (!this.dek) throw new Error("Unlock first to change the password.");
-    this.rebuildProvider();
+    // The new password file goes to the folder the device syncs with as stored, never to one
+    // another tab has since moved it away from.
+    await this.caughtUp();
+    const dek = this.dek;
+    if (!dek) throw new Error("Unlock first to change the password.");
+    // That folder to the end, whatever this tab is pointed at while the steps below wait. And the
+    // new password is recorded on the device only while the device is still on it (`onlyOn`):
+    // recorded after a move, it would be the old folder's password file on a device that syncs
+    // with another folder, and could be put there by its next sync.
+    const { provider, stay } = this.vaultTarget();
     const local = this.store.getState().settings.vaultKeyring;
     if (!local) throw new Error("No vault to change — set a password first.");
     let baseVer = local.version;
-    if (this.provider) {
+    if (provider) {
       // Let a network error propagate (abort) rather than publishing blind.
-      const remote = await this.remoteKeyring();
+      const remote = await this.remoteKeyring(provider);
       if (remote) {
         // If the folder's DEK was rotated on another device (a reset), our held DEK
         // is stale — re-wrapping it would enshrine the WRONG DEK as the folder's
@@ -1008,7 +1258,7 @@ export class SyncController {
     }
     const kdf = newSalt();
     const kek = await deriveKey(newPassphrase, kdf);
-    const wrappedDEK = await wrapDek(kek, this.dek);
+    const wrappedDEK = await wrapDek(kek, dek);
     // SAME dekId — this is a re-wrap of the existing DEK, not a new vault.
     const keyring: Keyring = {
       format: KEYRING_FORMAT,
@@ -1022,10 +1272,10 @@ export class SyncController {
     // Drive upload below fails transiently, the NEXT sync's ensureRemoteKeyring still
     // re-verifies and repairs the folder's keyring (rather than skipping it and
     // leaving Drive on the old keyring while this device is on the new password).
-    await this.store.saveSettings({ vaultKeyring: keyring });
+    await this.store.saveSettings(onlyOn(stay, { vaultKeyring: keyring }));
     this.keyringEnsured = false;
-    if (this.provider) {
-      const res = await this.provider.putKeyring(keyring.version, keyring.dekId, encodeKeyring(keyring));
+    if (provider) {
+      const res = await provider.putKeyring(keyring.version, keyring.dekId, encodeKeyring(keyring));
       // TOCTOU: another device may have changed the password at the same version.
       // Both wrap the SAME DEK, so no data is at risk; the folder just converges to
       // one winning keyring. Adopt the authoritative latest so this device agrees
@@ -1033,7 +1283,7 @@ export class SyncController {
       // Seed with the file we just wrote, so read-after-write lag returning an empty
       // list can't throw, and use the shared newest-keyring order so this agrees
       // with getLatestKeyring/prune on who won.
-      const all = await this.provider.listKeyrings();
+      const all = await provider.listKeyrings();
       // Concurrent DESTRUCTIVE RESET detection: a same-or-higher-version keyring with a
       // DIFFERENT dekId (visible cheaply via the mirrored appProperty) means the folder's
       // DEK is being rotated. Our old-DEK keyring must NOT stay authoritative over the
@@ -1042,28 +1292,28 @@ export class SyncController {
       // enough here). Drop and require re-unlock; the reset device re-lifts its keyring
       // above ours via ensureRemoteKeyring on its NEXT sync (not inside resetPassword).
       if (all.some((k) => k.id !== res.id && k.version >= res.version && k.dekId && k.dekId !== local.dekId)) {
-        void this.provider.pruneKeyrings(SYNC.KEYRING_KEEP).catch(() => {});
-        await this.dropLocalVault();
+        void provider.pruneKeyrings(SYNC.KEYRING_KEEP).catch(() => {});
+        await this.dropLocalVault(stay);
         throw new Error(
           "The vault was reset on another device — reload and unlock with the new password.",
         );
       }
       const winner = newestKeyring([res, ...all]) ?? res;
       if (winner.id !== res.id) {
-        void this.provider.pruneKeyrings(SYNC.KEYRING_KEEP).catch(() => {});
-        const remoteWinner = await this.remoteKeyring().catch(() => null);
+        void provider.pruneKeyrings(SYNC.KEYRING_KEEP).catch(() => {});
+        const remoteWinner = await this.remoteKeyring(provider).catch(() => null);
         if (remoteWinner && remoteWinner.dekId !== local.dekId) {
           // A concurrent RESET rotated the DEK — our held DEK is now stale. Drop the
           // local vault (clears dek/codec/keyring) so state can't desync; the user
           // re-unlocks for the folder's current DEK.
-          await this.dropLocalVault();
+          await this.dropLocalVault(stay);
           throw new Error(
             "The vault was reset on another device — reload and unlock with the new password.",
           );
         }
         // Concurrent SAME-DEK change: our DEK is still correct; adopt the winner's
         // keyring so this device agrees on the current password, then report it.
-        if (remoteWinner) await this.store.saveSettings({ vaultKeyring: remoteWinner });
+        if (remoteWinner) await this.store.saveSettings(onlyOn(stay, { vaultKeyring: remoteWinner }));
         this.refreshPhase();
         throw new Error(
           "The password was also changed on another device at the same time — that one won. Use it (or change again).",
@@ -1076,7 +1326,7 @@ export class SyncController {
       // dekDecodesFolder() here: it returns false for a merely v1 latest (the
       // documented interrupted-migration window) too, which would spuriously drop a
       // perfectly valid same-DEK password change and show a false "vault was reset".
-      void this.provider.pruneKeyrings(SYNC.KEYRING_KEEP).catch(() => {});
+      void provider.pruneKeyrings(SYNC.KEYRING_KEEP).catch(() => {});
     }
     this.refreshPhase();
   }
@@ -1088,14 +1338,9 @@ export class SyncController {
    *  old password). Guarded so it can only run when THIS device holds the folder's
    *  latest, so it can never orphan newer shared data. No local data is lost. */
   async resetPassword(newPassphrase: string): Promise<void> {
-    this.rebuildProvider();
-    if (!this.dek) {
-      const stored = this.store.getState().settings.vaultKeyring ? await loadVaultKey() : null;
-      if (stored) {
-        this.dek = stored.key;
-        this.codec = createDekCodec<SnapshotDoc>(stored.key);
-      }
-    }
+    await this.caughtUp(); // as in `changePassword`
+    const at = this.vaultTarget(); // the fresh start below is for this folder, on this stay
+    if (!this.dek) await this.takeKeyFromBrowser();
     if (this.dek) {
       await this.changePassword(newPassphrase);
       return;
@@ -1106,8 +1351,8 @@ export class SyncController {
     // stale) local state would ORPHAN newer shared data (data loss). Behind → refuse
     // and point the user at a non-destructive recovery. Let a transport error
     // propagate (never reset blind).
-    if (this.provider) {
-      const folderMax = (await this.provider.list()).reduce((m, x) => Math.max(m, x.version), 0);
+    if (at.provider) {
+      const folderMax = (await at.provider.list()).reduce((m, x) => Math.max(m, x.version), 0);
       // Stored watermark: a sibling tab may have pulled since this tab loaded, and refusing a
       // reset on a stale reading sends the user down a recovery path they don't need.
       if (folderMax > (await this.store.persistedSyncState()).lastSyncedVersion) {
@@ -1120,13 +1365,13 @@ export class SyncController {
     }
     // Fresh vault from local data (old-DEK files become unreadable, but no local data lost).
     let baseVer = this.store.getState().settings.vaultKeyring?.version ?? 0;
-    if (this.provider) {
-      const remote = await this.remoteKeyring().catch(() => null);
+    if (at.provider) {
+      const remote = await this.remoteKeyring(at.provider).catch(() => null);
       if (remote) baseVer = Math.max(baseVer, remote.version);
     }
-    const keyring = await this.mintKeyring(newPassphrase, newSalt(), baseVer + 1);
-    await this.pushKeyring(keyring).catch(() => {});
-    await this.publishBaseline();
+    const keyring = await this.mintKeyring(newPassphrase, newSalt(), baseVer + 1, at.stay);
+    await this.pushKeyring(keyring, at.provider).catch(() => {});
+    await this.publishBaseline(at.stay);
   }
 
   // -- drive ---------------------------------------------------------------
@@ -1137,63 +1382,441 @@ export class SyncController {
     // Reuse the existing auth (and its session) if the client id is unchanged —
     // recreating it would reset the session file and create a duplicate.
     if (!this.auth || this.clientId !== clientId) {
-      this.auth = new GoogleAuth(clientId);
+      const make = this.deps.auth ?? ((id, deps) => new GoogleAuth(id, deps));
+      this.auth = make(clientId, { account: () => this.syncAccount() });
       this.clientId = clientId;
+      // Ready before the first tap, so Reconnect can open Google's window inside it.
+      void this.auth.warmUp();
     }
     this.refreshPhase();
+  }
+
+  /** The Google account this device syncs with, once one is remembered. */
+  syncAccount(): GoogleAccount | undefined {
+    return this.store.getState().settings.drive?.account;
+  }
+
+  /** Can sync and the price sheet reach Google right now, without the user doing anything? */
+  signedIn(): boolean {
+    return this.auth?.signedIn() ?? false;
+  }
+
+  /** Google's sign-in for this device. Everything that opens Google's window needs it. */
+  private needAuth(): GoogleAuth {
+    if (!this.auth) throw new Error("configure the Drive client id first");
+    return this.auth;
+  }
+
+  /** What this tab has the device syncing with, by id. As fresh as its last `caughtUp`. */
+  private targetIds(): SyncTargetIds {
+    const drive = this.store.getState().settings.drive;
+    return { folderId: drive?.folderId, accountId: drive?.account?.id };
   }
 
   /** A GOOGLEFINANCE price oracle bound to this session's OAuth, or null when
    *  Drive isn't configured (no client id yet). The sheet id is persisted in
    *  device-local settings via the store. */
   priceOracle(): SheetsOracle | null {
-    if (!this.auth) return null;
-    return new SheetsOracle(this.auth, {
+    const auth = this.auth;
+    if (!auth) return null;
+    // The sheet is not a sync operation, so nothing else brings this tab up to date before it
+    // asks for a token: it does so itself, and is then given the token of the account the device
+    // syncs with as stored, not of one another tab has since moved it away from.
+    const tokens: TokenSource = {
+      getToken: async () => {
+        await this.caughtUp();
+        return auth.getToken();
+      },
+      invalidate: (token) => auth.invalidate(token),
+    };
+    return new SheetsOracle(tokens, {
       getSheetId: () => this.store.getState().settings.priceSheetId,
       setSheetId: (id) => this.store.saveSettings({ priceSheetId: id }),
     });
   }
 
+  /** May `grant`'s account sync on this device? Returns when it may, remembering it the first
+   *  time; throws when it may not, and its token is then never used for anything.
+   *
+   *   - An account is remembered: only that one. Picking another in Google's window is the
+   *     mistake this exists for. That account reads the folder as EMPTY (it never opened it), and
+   *     an empty folder is one this app is willing to start a new copy in.
+   *   - None is remembered but a folder is connected (sync was set up before accounts were
+   *     remembered): the folder vouches. An account that can open it is in; one that can't is the
+   *     wrong one. Not being able to ASK is neither, and remembers nothing.
+   *   - Neither: the first account connected is the one remembered.
+   *
+   *  Judged against what is STORED, not what this tab last saw: another tab may have changed the
+   *  account or the folder since, and an answer about the old ones would let in the account the
+   *  device has just left. So the tab catches up first, and the write at the end goes through
+   *  only if the stored row still says what was judged (`pointSyncAt`).
+   *
+   *  Changing the account on purpose is `switchAccount`, a separate and deliberate flow. */
+  private async admit(grant: Grant): Promise<void> {
+    await this.caughtUp();
+    const drive = this.store.getState().settings.drive;
+    const known = drive?.account;
+    const picked = grant.account;
+    if (known) {
+      if (known.id !== picked.id) {
+        throw new WrongAccountError(
+          `You picked ${picked.email}, but sync on this device uses ${known.email}. Nothing was synced. Tap Reconnect and choose ${known.email}.`,
+        );
+      }
+    } else if (drive?.folderId) {
+      const opens = await canOpen(grant.token, drive.folderId, this.deps.fetchImpl);
+      const folder = drive.folderName ? `"${drive.folderName}"` : "this device's sync folder";
+      if (opens === "no") {
+        throw new WrongAccountError(
+          `${picked.email} can't open ${folder}. Nothing was synced. Tap Reconnect and choose the Google account you set sync up with. If this is that account, open Settings and pick the folder again.`,
+        );
+      }
+      if (opens === "unknown") {
+        throw new Error(`Couldn't check ${picked.email} against ${folder} just now. Nothing was synced. Check your connection and tap Reconnect again.`);
+      }
+    }
+    // Also for the account already known, and even when nothing differs: its address is what
+    // Reconnect pre-selects, and can change while the account stays the same; and this write is
+    // where the stored row is held against what was just judged, in the write's own lock.
+    await this.store.pointSyncAt({ account: picked }, { folderId: drive?.folderId, accountId: known?.id });
+  }
+
+  /** Change what this device syncs with: the folder, the account, or both, with the token for it
+   *  when there is a new one. One step, which no push or pull can run through the middle of, and
+   *  which is refused when the device no longer syncs with `from` (what the change was decided
+   *  against: another tab got there first).
+   *
+   *  A DIFFERENT folder is one this device has never read: the store starts its sync record again
+   *  in the same write that names the folder (`pointSyncAt`), so the old folder's watermark is
+   *  never paired with the new one. */
+  private retarget(to: SyncTarget, from: SyncTargetIds, grant?: Grant): Promise<void> {
+    return this.serialize(async () => {
+      await this.store.pointSyncAt(to, from);
+      // Only now: a token is used for the account the settings name, so they go first.
+      if (grant) this.auth?.keep(grant);
+      await this.reconcileVaultWithFolder();
+      this.refreshPhase();
+      if (to.folder) void this.withdrawMoveNotices();
+    });
+  }
+
+  /** Google's folder picker, opened as `token`'s account. */
+  private openPicker(apiKey: string, token: string): Promise<{ id: string; name: string } | null> {
+    return (this.deps.pickFolder ?? pickFolder)(apiKey, token);
+  }
+
   /** Interactive: consent + folder picker. Returns the chosen folder. */
   async connectFolder(apiKey: string): Promise<{ id: string; name: string } | null> {
-    if (!this.auth) throw new Error("configure the Drive client id first");
-    const token = await this.auth.getToken(true);
-    const folder = await pickFolder(apiKey, token);
+    const auth = this.needAuth();
+    let token: string;
+    // A grant that isn't in use yet. With a folder connected but no account remembered, it is the
+    // folder picked next that says this account may sync here, so until then nothing is kept:
+    // cancelling the picker leaves the device exactly as it was.
+    let pending: Grant | undefined;
+    if (auth.signedIn()) {
+      await this.caughtUp(); // the picker must open as the account the device syncs with as stored
+      token = await auth.getToken();
+    } else {
+      // Straight to Google's window, before anything is awaited: a browser opens it only from the tap.
+      const grant = await auth.request({ hint: this.syncAccount()?.email });
+      await this.caughtUp();
+      const drive = this.store.getState().settings.drive;
+      if (drive?.account || !drive?.folderId) {
+        await this.admit(grant);
+        auth.keep(grant);
+      } else {
+        pending = grant;
+      }
+      token = grant.token;
+    }
+    // The folder is picked as this account, for a device that syncs with this folder. If another
+    // tab changes either while the picker is open, the pick is for a device that no longer exists.
+    const from = this.targetIds();
+    const folder = await this.openPicker(apiKey, token);
     if (!folder) return null;
-    await this.store.saveSettings({ drive: { folderId: folder.id, folderName: folder.name } });
-    await this.reconcileVaultWithFolder();
-    this.refreshPhase();
+    await this.retarget({ folder, account: pending?.account }, from, pending);
     return folder;
   }
 
-  /** Explicit user re-auth (opens the consent popup) WITHOUT re-picking the folder
-   *  — for when the stored token expired or was revoked and background sync started
-   *  failing. Refreshes the token, then resyncs any pending changes. */
-  async reconnect(): Promise<void> {
-    if (!this.auth) throw new Error("configure the Drive client id first");
-    await this.auth.getToken(true); // interactive popup — user-initiated
+  /** Reconnect, in one tap, WITHOUT re-picking the folder: for when the token ran out (about
+   *  every hour) or was revoked. Google's window opens on the remembered account, so there is no
+   *  chooser to mis-pick in; whichever account comes back is checked before its token is used for
+   *  anything (`admit`); then the folder is looked at again.
+   *
+   *  Doesn't throw for a sign-in that didn't work: why goes into the status, where the banner
+   *  shows it beside the Reconnect button on every screen. */
+  async reconnect(): Promise<StartupCheck> {
+    const auth = this.needAuth();
+    this.set({ authProblem: undefined });
+    const hinted = this.syncAccount();
+    try {
+      // Straight to Google's window, before anything is awaited: a browser opens it only from the tap.
+      const grant = await auth.request({ hint: hinted?.email });
+      await this.caughtUp();
+      const now = this.syncAccount();
+      if (hinted && now && hinted.id !== now.id && grant.account.id === hinted.id) {
+        // The window was opened on the account this tab remembered, and answered as it, but
+        // another tab has since moved the device to a different one. Nobody picked the wrong
+        // account: the answer is dropped without complaint. If the other tab's sign-in reaches
+        // this one there is nothing left to do; if not, the next tap asks for the right account.
+        if (!auth.signedIn()) {
+          throw new Error(`Sync on this device now uses ${now.email}: that was changed in another tab. Tap Reconnect again to sign in as ${now.email}.`);
+        }
+      } else {
+        await this.admit(grant);
+        auth.keep(grant);
+      }
+    } catch (e) {
+      // The stored row moved between the check and the write (another tab, in that instant). The
+      // store's own sentence is worded for a dialog; here it is read beside the Reconnect button.
+      const why =
+        e instanceof SyncTargetChangedError
+          ? "Sync on this device was changed in another tab while you were signing in. Nothing was synced. Tap Reconnect again."
+          : e instanceof Error
+            ? e.message
+            : String(e);
+      this.set({ needsAuth: true, authProblem: why });
+      return { kind: "unavailable" };
+    }
+    return this.resume();
+  }
+
+  /** Pick sync back up once a usable token is in place. The folder is looked at again FIRST: a
+   *  device that was signed out may have fallen behind (and its last look may have failed for want
+   *  of a token, leaving "couldn't reach the folder" on screen). Only when nothing there needs
+   *  reviewing is this device's waiting work published. */
+  private async resume(): Promise<StartupCheck> {
     this.refreshPhase();
-    if (this.engine && this.store.getState().dirty) await this.syncNow();
+    this.set({ rechecking: true });
+    let check: StartupCheck;
+    try {
+      check = await this.startupCheck();
+    } finally {
+      this.set({ rechecking: false });
+    }
+    if ((check.kind === "up-to-date" || check.kind === "applied") && this.engine && this.store.getState().dirty) {
+      await this.syncNow().catch(() => {}); // however it ends, the status says so
+    }
+    return check;
+  }
+
+  // -- changing the Google account, on purpose --------------------------------
+  // Reconnect never changes the account. This is the one way to, in steps the UI walks through:
+  // `readyToLeave` (is the current folder settled?), `chooseAccount` (which account, and what
+  // would that mean?), `pickFolderFor` (where, when the new account can't open the current
+  // folder), `switchAccount` (do it). Nothing changes before the last one, and nothing of the
+  // user's is ever deleted from either account.
+
+  /** `readyToLeave` for a device with no key for the folder it is leaving. If it has never synced
+   *  with this folder, nothing of its own is there and it has loaded nothing from it: nothing is
+   *  left half-way. If it has, it let go of its key since (the folder's password was changed
+   *  elsewhere), and it can neither save what it has waiting nor load what the others saved. */
+  private async settledWithoutKey(): Promise<{ ok: true } | { ok: false; why: string }> {
+    if ((await this.store.persistedSyncState()).lastSyncedVersion === 0) return { ok: true };
+    return { ok: false, why: LEAVING_WITHOUT_PASSWORD };
+  }
+
+  /** Before leaving the current folder: has this device saved everything to it, and loaded
+   *  everything from it? Whatever isn't settled now stays on one side only after the switch. */
+  async readyToLeave(): Promise<{ ok: true } | { ok: false; why: string }> {
+    await this.caughtUp(); // the folder being left is the one the device syncs with as stored
+    const { drive } = this.store.getState().settings;
+    if (!drive?.folderId) return { ok: true }; // no folder: nothing to leave
+    if (this.status.phase === "no-vault") return this.settledWithoutKey();
+    if (this.status.phase === "locked") {
+      return { ok: false, why: "This device is locked. Unlock it first (Backup password), so it can save its latest changes to the current folder." };
+    }
+    try {
+      await this.syncNow(); // lists the folder, and publishes what this device has waiting
+    } catch (e) {
+      // The sync found this device's key is not the folder's, and let go of it: the folder was
+      // reached, and the device is now one with no key for it.
+      if (e instanceof KeyNotThisFoldersError) return this.settledWithoutKey();
+      // Signed out, or holding a token Google has stopped accepting before this device expected.
+      if (e instanceof SignInRequiredError) {
+        const who = drive.account?.email ?? "its current Google account";
+        return {
+          ok: false,
+          why: `This device isn't connected as ${who} right now. Close this and tap Reconnect first, so it can save its latest changes to the current folder and leave a note for your other devices.`,
+        };
+      }
+      return { ok: false, why: "Couldn't reach the current folder just now, so this device's latest changes may not be saved there." };
+    }
+    const check = this.status.lastCheck;
+    const behind = check && "behind" in check ? check.behind : 0;
+    if (behind > 0) {
+      return {
+        ok: false,
+        why: `${behind} snapshot${behind === 1 ? "" : "s"} from your other devices ${behind === 1 ? "hasn't" : "haven't"} been loaded on this device yet. Close this, tap Pull latest, then come back.`,
+      };
+    }
+    if (this.status.phase === "error") return { ok: false, why: this.status.message ?? "Sync has a problem that needs sorting out first." };
+    if (this.store.getState().dirty) return { ok: false, why: "This device still has changes that aren't saved to the current folder." };
+    return { ok: true };
+  }
+
+  /** Ask which Google account to use instead (always with Google's chooser), and say what
+   *  choosing it would mean. Nothing changes, and the token it comes with is not put to use. */
+  async chooseAccount(): Promise<AccountChoice> {
+    const auth = this.needAuth();
+    // Straight to Google's window, before anything is awaited: a browser opens it only from the tap.
+    const grant = await auth.request({ choose: true });
+    await this.caughtUp(); // what choosing it means is worked out against what is stored
+    const drive = this.store.getState().settings.drive;
+    if (drive?.account?.id === grant.account.id) return { kind: "same", account: grant.account };
+    const from: SyncTarget = {
+      account: drive?.account,
+      folder: drive?.folderId ? { id: drive.folderId, name: drive.folderName ?? "" } : undefined,
+    };
+    if (!from.folder) return { kind: "keeps-folder", grant, from };
+    const opens = await canOpen(grant.token, from.folder.id, this.deps.fetchImpl);
+    if (opens === "unknown") {
+      throw new Error("Couldn't check whether that account can open the current sync folder. Nothing changed. Check your connection and try again.");
+    }
+    return { kind: opens === "yes" ? "keeps-folder" : "needs-folder", grant, from };
+  }
+
+  /** Pick the folder a newly chosen account will sync with, and say whether it already holds
+   *  synced data (asked as that account, of the folder it picked). Nothing changes. */
+  async pickFolderFor(grant: Grant, apiKey: string): Promise<{ id: string; name: string; hasData: boolean } | null> {
+    const folder = await this.openPicker(apiKey, grant.token);
+    if (!folder) return null;
+    return { ...folder, hasData: await folderHasSyncData(grant.token, folder.id, this.deps.fetchImpl) };
+  }
+
+  /** Carry out a switch the user has confirmed: from now on this device syncs as the chosen
+   *  account, with `folder` when one was picked for it. `choice` is what `chooseAccount` returned:
+   *  if the device no longer syncs with what the choice was worked out against (`choice.from`,
+   *  which is what the user was shown), nothing changes and this throws.
+   *
+   *  When the folder changes, the old one first gets a note for the devices that still sync
+   *  there, while this device can still write to it (`noteLeft`: false when it couldn't, null
+   *  when the folder stays and no note is called for). The new folder is then treated as never
+   *  read: an empty one is seeded with this device's data under the same password, and one that
+   *  already has data is offered for review before anything is loaded or published.
+   *  `needsPassword`: this device could sync before the switch and can't now, because the new
+   *  folder is protected with a password of its own. */
+  async switchAccount(
+    choice: { grant: Grant; from: SyncTarget },
+    folder?: { id: string; name: string },
+  ): Promise<{ noteLeft: boolean | null; needsPassword: boolean; check: StartupCheck }> {
+    const { grant, from } = choice;
+    const fromIds: SyncTargetIds = { folderId: from.folder?.id, accountId: from.account?.id };
+    // Looked at before the note is left, and again inside the write that makes the change.
+    await this.caughtUp();
+    const now = this.targetIds();
+    if (now.folderId !== fromIds.folderId || now.accountId !== fromIds.accountId) throw new SyncTargetChangedError();
+    const unlocked = this.codec !== null;
+    const leaving = leavesFolder(from, folder) ? this.provider : null;
+    const noteId = leaving ? await this.leaveMoveNotice(leaving, grant.account.email) : null;
+    try {
+      await this.retarget({ folder, account: grant.account }, fromIds, grant);
+    } catch (e) {
+      // The note says this device moved to the chosen account. Unless it did after all (it now
+      // syncs with the folder picked for that account), the note is taken back: the others must
+      // not be told of a move that wasn't made, wherever else the device has gone meanwhile.
+      if (leaving && noteId && (await this.store.persistedSyncState()).folderId !== folder?.id) {
+        await leaving.remove(noteId).catch(() => {});
+      }
+      throw e;
+    }
+    const check = await this.resume();
+    return { noteLeft: leaving ? noteId !== null : null, needsPassword: unlocked && this.codec === null, check };
+  }
+
+  /** Tell the devices that still sync with the folder `provider` talks to that this one is
+   *  leaving it. Best effort: signed out of the old account, or offline, the switch still goes
+   *  ahead. Returns the note's file id, or null when none could be left. */
+  private async leaveMoveNotice(provider: DriveSyncProvider, to: string): Promise<string | null> {
+    const { deviceId } = this.store.getState().settings;
+    try {
+      return await provider.putMoveNotice({ at: this.nowIso(), deviceId, to });
+    } catch {
+      return null;
+    }
+  }
+
+  /** This device syncs with the folder it has just been pointed at, so a note it once left there
+   *  saying it had moved away is no longer true: left in place, it would send the other devices
+   *  after it. Only ever its own notes, and best effort, like leaving one. */
+  private async withdrawMoveNotices(): Promise<void> {
+    const provider = this.provider;
+    if (!provider) return;
+    try {
+      const { deviceId } = this.store.getState().settings;
+      for (const { id } of await provider.listMoveNotices()) {
+        if (parseMoveNotice(await provider.download(id))?.deviceId === deviceId) await provider.remove(id);
+      }
+    } catch {
+      /* the note stays; nothing else depends on it */
+    }
+  }
+
+  /** Has another device left a note in this folder that it syncs elsewhere now? The newest one
+   *  not dismissed here goes into the status. Beside the point of the check that calls it, so any
+   *  failure is silence. */
+  private async lookForMoveNotice(): Promise<void> {
+    const provider = this.provider;
+    if (!provider) return;
+    try {
+      const { drive, deviceId } = this.store.getState().settings;
+      const dismissed = drive?.moveNoticeSeen ?? "";
+      // A note dated ahead of this device's clock (by more than clocks differ) tells of no move
+      // that has happened, and "Got it" on it would hide every real note until that date.
+      const latest = Date.parse(this.nowIso()) + MOVE_NOTE_CLOCK_SLACK_MS;
+      const notes = (await provider.listMoveNotices()).filter((note) => Date.parse(note.at) <= latest);
+      // Newest first, and only a few: one note is all that is ever shown.
+      for (const { id, at } of notes.slice(0, 5)) {
+        if (at <= dismissed) return; // this one, and so every older one, was dismissed
+        const notice = parseMoveNotice(await provider.download(id));
+        if (!notice || notice.deviceId === deviceId) continue; // unreadable, or this device's own
+        // `at` as the folder lists it: that is what the notes are ordered by, so it is what
+        // dismissing this one has to remember.
+        if (this.provider === provider) this.set({ moved: { ...notice, at } });
+        return;
+      }
+    } catch {
+      /* not worth a word */
+    }
+  }
+
+  /** The user has read the note: don't show it, or any older one, on this device again.
+   *
+   *  Remembered for the folder the note was in, which is the one this tab is built for: a note is
+   *  taken off the status whenever the tab is pointed at another folder
+   *  (`forgetFolderObservations`). If another tab has moved the device since, there is nothing to
+   *  remember: recorded against the folder it is on now, this note's date would hide every older
+   *  note there, none of which was ever shown. */
+  async dismissMoveNotice(): Promise<void> {
+    const at = this.status.moved?.at;
+    const stay = this.recordsFor();
+    this.set({ moved: undefined });
+    if (!at) return;
+    await this.store.saveSettings(onlyOn(stay, { drive: { moveNoticeSeen: at } })).catch((e: unknown) => {
+      if (!(e instanceof SyncTargetChangedError)) throw e;
+    });
   }
 
   /** If the connected folder's vault uses a DIFFERENT DEK than ours (its keyring's
    *  dekId differs), our key can't decrypt the folder — drop the local vault so the
    *  user unlocks for THIS folder rather than writing forked snapshots under the
    *  wrong key. Falls back to the legacy salt comparison for a not-yet-migrated
-   *  folder. Safe to call on startup and after a folder change. */
+   *  folder. Safe to call on startup and after a folder change. Ends with
+   *  `SyncTargetChangedError`, having dropped nothing, when the device has been pointed at another
+   *  folder since this tab last heard: what is found here is about a folder it has left. */
   async reconcileVaultWithFolder(): Promise<void> {
-    this.rebuildProvider();
-    if (!this.provider) return;
+    const { provider, stay } = this.vaultTarget();
+    if (!provider) return;
     const local = this.store.getState().settings.vaultKeyring;
     if (local) {
       let remote: Keyring | null;
       try {
-        remote = await this.remoteKeyring();
+        remote = await this.remoteKeyring(provider);
       } catch {
         return; // transient — the pre-push backstop still prevents poisoning
       }
       if (remote) {
-        if (remote.dekId !== local.dekId) await this.dropLocalVault();
+        if (remote.dekId !== local.dekId) await this.dropLocalVault(stay);
         return;
       }
       // No keyring on the folder. If its latest snapshot is nonetheless a LEGACY v1
@@ -1203,14 +1826,14 @@ export class SyncController {
       // v1 data, or a clean adopt), rather than later stamping our keyring and
       // overwriting that folder's data. (A v2 latest with a deleted keyring is OUR
       // data — leave it; openVault/ensureRemoteKeyring recover it. Empty folder: fine.)
+      let legacyLatest: boolean;
       try {
-        const latest = latestSnapshot(await this.provider.list());
-        if (latest && encryptedFormat(await this.provider.download(latest.id)) === "pfdb-v1") {
-          await this.dropLocalVault();
-        }
+        const latest = latestSnapshot(await provider.list());
+        legacyLatest = !!latest && encryptedFormat(await provider.download(latest.id)) === "pfdb-v1";
       } catch {
-        // transient — leave the vault; the pre-push guards still prevent poisoning
+        return; // transient: leave the vault; the pre-push guards still prevent poisoning
       }
+      if (legacyLatest) await this.dropLocalVault(stay);
       return;
     }
     // Legacy (pre-envelope) vault: compare KDF salts as before.
@@ -1218,36 +1841,53 @@ export class SyncController {
     if (!localKdf) return;
     let remote: KdfParams | null;
     try {
-      remote = await this.remoteKdfV1();
+      remote = await this.remoteKdfV1(provider);
     } catch {
       return;
     }
-    if (remote && remote.salt !== localKdf.salt) await this.dropLocalVault();
+    if (remote && remote.salt !== localKdf.salt) await this.dropLocalVault(stay);
   }
 
   /** Forget this device's vault (key + cached keyring + codec) so the user must
-   *  unlock for the current folder. */
-  private async dropLocalVault(): Promise<void> {
-    await this.store.saveSettings({ vaultKeyring: undefined, vaultKdf: undefined, vaultCheck: undefined });
+   *  unlock for the current folder.
+   *
+   *  Only while the device, as stored, is still on `stay`, the folder whose password file said
+   *  this device's key isn't its key. Once another tab has moved the device, the password file
+   *  on record is the new folder's, and dropping it would lock the device out of a folder that
+   *  nothing was found wrong with (`SyncTargetChangedError`, and nothing is dropped). */
+  private async dropLocalVault(stay: SyncStay | undefined): Promise<void> {
+    await this.store.saveSettings(onlyOn(stay, { vaultKeyring: undefined, vaultKdf: undefined, vaultCheck: undefined }));
     await clearVaultKey();
-    this.codec = null;
-    this.dek = null;
+    this.hold(null);
     this.refreshPhase();
   }
 
   /** Provider needs only auth + folder (no vault) — so it can fetch the salt
    *  for a fresh-device unlock. */
   private rebuildProvider(): void {
-    const folderId = this.store.getState().settings.drive?.folderId;
-    this.provider = this.auth && folderId ? new DriveSyncProvider(this.auth, folderId) : null;
+    const stay = stayIn(this.store.getState().settings);
+    const make = this.deps.provider ?? ((auth, id) => new DriveSyncProvider(auth, id));
+    this.provider = this.auth && stay ? make(this.auth, stay.folderId) : null;
+  }
+
+  /** Where a password step that begins now reads and writes (see `VaultTarget`). After `caughtUp`
+   *  that is the folder the device syncs with as stored. Without it, it is the one this tab last
+   *  heard of, and the step's writes to the device are refused if the device has left it. */
+  private vaultTarget(): VaultTarget {
+    this.rebuildProvider();
+    return { provider: this.provider, stay: stayIn(this.store.getState().settings) };
   }
 
   /** Engine needs provider + codec (it encrypts). Preserves the session file
-   *  across rebuilds ONLY while the folder is unchanged — re-picking a folder
-   *  must start a fresh file in the NEW folder, not keep mutating the old one. */
+   *  across rebuilds ONLY while the folder and the stay in it are unchanged: re-picking a
+   *  folder must start a fresh file in the NEW folder, not keep mutating the old one, and a
+   *  device back in a folder it left must not take up the file it wrote there before: that file
+   *  may be the only copy of what the folder held, and this device's data has been elsewhere. */
   private rebuildEngine(): void {
     const { settings } = this.store.getState();
     const folderId = settings.drive?.folderId ?? null;
+    const joinedAt = settings.joinedAtVersion ?? 0;
+    const stayUnchanged = this.onEngineStay(settings);
     // Identify the vault by its DEK id, NOT the codec object and NOT the KDF salt.
     // The DEK encrypts the snapshots and is stable across password changes, so a
     // lock→unlock OR a password change (same DEK, new salt) keeps the SAME session
@@ -1257,15 +1897,27 @@ export class SyncController {
     const dekId = this.codec ? (settings.vaultKeyring?.dekId ?? null) : null;
     // When locked (codec null → dekId null) we compare against the LAST ACTIVE
     // dekId, so a later unlock with the same DEK still matches and resumes.
-    const sameTarget =
-      this.codec !== null && folderId === this.engineFolderId && dekId === this.engineDekId;
+    const sameTarget = this.codec !== null && stayUnchanged && dekId === this.engineDekId;
     // Stash the live session id whenever an engine exists, so it survives the
     // codec-null gap during a lock.
     if (this.engine) this.stashedSessionFileId = this.engine.getSessionFileId();
+    // Not across a stay, locked or not: a stash that outlived one came back as "this session's
+    // file" once the device returned, and that file was then skipped by every look. And not
+    // across a change of key: the app starts by taking the key up BEFORE it has a folder to talk
+    // to, so the key alone has to clear it here, or the next rebuild (same stay, and by then the
+    // same key) resumes the file written under the old key and overwrites it in place.
+    if (!stayUnchanged || (dekId !== null && dekId !== this.engineDekId)) this.stashedSessionFileId = null;
     const prevSession = sameTarget ? this.stashedSessionFileId : null;
     this.engineFolderId = folderId;
+    this.engineJoinedAt = joinedAt;
     if (dekId !== null) this.engineDekId = dekId; // keep prior dekId while locked
-    if (!sameTarget) this.sessionVerified = false; // new vault/folder — re-verify before push
+    if (!sameTarget) {
+      // New vault/folder: re-verify before push, and re-confirm that THIS folder holds our
+      // keyring. Left set after a folder change, a newly seeded folder got snapshots but no
+      // keyring, so no other device could open it.
+      this.unverified();
+      this.builtFor++;
+    }
     if (!this.provider || !this.codec) {
       this.engine = null;
       return;
@@ -1279,6 +1931,20 @@ export class SyncController {
       schemaVersion: SCHEMA.version,
     });
     if (prevSession) this.engine.setSessionFileId(prevSession);
+  }
+
+  /** Nothing is known (any more) about this tab's key and the folder it is pointed at. */
+  private unverified(): void {
+    this.sessionVerified = false;
+    this.keyProven = false;
+    this.keyringEnsured = false;
+  }
+
+  /** Record (`mark`) something a sync learned about the folder and key it began with, when
+   *  `builtFor` stood at `built`. If the tab has been built for another folder or key since, what
+   *  was learned is about the old one, and marking it would vouch for the new one unchecked. */
+  private learned(built: number, mark: () => void): void {
+    if (built === this.builtFor) mark();
   }
 
   private refreshPhase(): void {
@@ -1304,6 +1970,91 @@ export class SyncController {
   }
 
   // -- push / pull ---------------------------------------------------------
+
+  /** The folder this tab's engine reads and writes, and the stay in it the engine was built for:
+   *  what any sync bookkeeping this tab records is about, and where anything it publishes goes.
+   *  The store refuses both once the device has been pointed elsewhere (or has been away and come
+   *  back) meanwhile. Undefined until an engine has been built for a folder. */
+  private recordsFor(): SyncStay | undefined {
+    return this.engineFolderId === null ? undefined : { folderId: this.engineFolderId, joinedAt: this.engineJoinedAt };
+  }
+
+  /** The stay each document this tab loaded was read on. A review stays open for as long as the
+   *  user likes, and the device can be pointed at another folder meanwhile (and this tab can have
+   *  caught up with that): what the document says is still about the folder it came from, as the
+   *  device stood in it then, so that is what its write names. Kept beside the document rather
+   *  than handed along with it, so nothing between the read and the write can drop it. */
+  private readonly readFrom = new WeakMap<SnapshotDoc, SyncStay>();
+
+  /** The stay a write of `doc` is about: the one it was read on, else the one this tab is on. */
+  private stayOf(doc: SnapshotDoc): SyncStay | undefined {
+    return this.readFrom.get(doc) ?? this.recordsFor();
+  }
+
+  /** The sync record as STORED, for a push that began on `on`.
+   *
+   *  Tabs share that record but not memory. While this tab waits on Google, another tab can point
+   *  the device at a different folder or account, and load that folder's data. From then on the
+   *  record (and the data) is about something this push never looked at. So every read of the
+   *  record after a wait goes through here, and the push ends there (`SyncTargetChangedError`)
+   *  rather than decide from one folder's listing and another folder's record, or write to Drive
+   *  for a device that has left. The same goes for the KEY on record: once another tab has reset
+   *  the folder's password, this push's key is no longer the folder's, and nothing more is
+   *  sealed with it. */
+  private async storedRecord(on: PushTarget): Promise<Awaited<ReturnType<PortfolioStore["persistedSyncState"]>>> {
+    const stored = await this.store.persistedSyncState();
+    const moved = !sameStay(stored.stay, on.stay) || stored.accountId !== on.accountId || stored.dekId !== on.dekId;
+    if (on.stay !== undefined && moved) throw new SyncTargetChangedError();
+    return stored;
+  }
+
+  /** Refuse (`SyncTargetChangedError`) to go on with work that is about `stay` once the device,
+   *  as stored, is no longer on it. `undefined`: the device had no folder when the work began,
+   *  and the work is refused once it has one. */
+  private async stillOn(stay: SyncStay | undefined): Promise<void> {
+    if (!sameStay((await this.store.persistedSyncState()).stay, stay)) throw new SyncTargetChangedError();
+  }
+
+  /** Tabs share the settings row but not memory. When another tab has pointed this device at a
+   *  different folder, this tab's engine still talks to the old one, while the shared sync record
+   *  is now about the new one: read together, the old folder's listing and the new folder's
+   *  watermark would decide a push. The same goes for the account: this tab would go on deciding
+   *  which Google account may sync here, and whose token to use, from one the device has left. So
+   *  before any look at the folder, and before any decision about an account, this tab catches
+   *  up and works against what the device syncs with as STORED.
+   *
+   *  The same goes for the KEY. This tab's key opened the folder the device was on. A tab that
+   *  moves the device to a folder under another password changes the password file on record (it
+   *  drops it, or unlocks for the new folder), and this tab would go on sealing with the old key:
+   *  its next sync would put a snapshot into the new folder that nobody there can open. So a key
+   *  the record no longer names is let go of, and the one the browser keeps for the record (the
+   *  other tab's unlock put it there) is taken up instead. Without one, this tab is locked and
+   *  asks for the password, like the tab that made the move.
+   *
+   *  Always through `caughtUp`, inside `serialize`: a push or a pull that is waiting on the
+   *  network must finish against the folder it started on, not have its engine changed
+   *  underneath it. */
+  private async catchUp(): Promise<void> {
+    const stored = await this.store.persistedSyncState();
+    // A tab that was built for no folder is up to date only while the device has none: once
+    // another tab has connected one, this tab's "no folder" is as out of date as an old folder.
+    const engineCurrent =
+      this.engineFolderId === stored.folderId && (stored.folderId === null || this.engineJoinedAt === stored.joinedAtVersion);
+    const keyCurrent = this.dek === null || this.dekId === stored.dekId;
+    if (engineCurrent && keyCurrent && (this.syncAccount()?.id ?? null) === stored.accountId) return;
+    await this.store.adoptStored();
+    if (!keyCurrent) {
+      this.hold(null);
+      await this.takeKeyFromBrowser().catch(() => {}); // not there, or unreadable: locked
+    }
+    this.refreshPhase();
+  }
+
+  /** Catch up (see `catchUp`), once whatever sync operation is running has finished. */
+  private caughtUp(): Promise<void> {
+    return this.serialize(() => this.catchUp());
+  }
+
   private inFlightSync: Promise<void> | null = null;
   /** Serializes sync OPERATIONS (a push and a pull-apply) so they never run
    *  interleaved — a pull's applyDocument must not land mid-push, and vice
@@ -1330,21 +2081,42 @@ export class SyncController {
   }
 
   private async runSync(): Promise<void> {
-    if (!this.engine) throw new Error("sync not ready");
+    await this.catchUp();
+    // ONE folder, one stay in it and one account for the whole push. The engine and what it was
+    // built for are taken together, here, and the engine is not asked for again below: this tab
+    // can be pointed at another folder while the push waits (a settings write brings another
+    // tab's pick in, and the next phase refresh rebuilds the engine), and the upload must still
+    // go to the folder whose listing it was checked against.
+    //
+    // The DEVICE can be pointed elsewhere while the push waits, too, by a tab this one hears
+    // nothing from, and that tab can load the other folder's data. So after every wait on Google
+    // the stored record is read again and must still say `on` (see `storedRecord`), and the
+    // document is exported under the same condition, in the lock that reads it. What is left is
+    // a change that lands while the upload itself is at Google: that upload is the data the
+    // device held while it was on this folder, which is what belongs there, and the record of it
+    // is refused.
+    const engine = this.engine;
+    if (!engine) throw new Error("sync not ready");
+    const provider = this.provider;
+    const built = this.builtFor;
+    const on: PushTarget = { stay: this.recordsFor(), accountId: this.syncAccount()?.id ?? null, dekId: this.dekId };
     this.set({ phase: "syncing" });
     try {
       const deviceId = this.store.getState().settings.deviceId;
-      const metas = await this.engine.list();
+      const metas = await engine.list();
+      const listed = await this.storedRecord(on);
       // Validate a resumed session file (from sessionStorage across a refresh, or
       // a prior session): drop it unless it still exists AND belongs to THIS
-      // device. This stops us updating a file that was pruned/deleted (404) OR —
-      // if sessionStorage was tampered/stale — overwriting another device's file
-      // under our key. Dropping it makes the next push CREATE a fresh file.
-      let sessionFileId = this.engine.getSessionFileId();
+      // device AND was written on this stay in the folder (a second net under the
+      // one in `rebuildEngine`). This stops us updating a file that was pruned/deleted
+      // (404) OR, if sessionStorage was tampered/stale, overwriting another device's
+      // file under our key, or a file of ours that may be the only copy of what the
+      // folder held before we left it. Dropping it makes the next push CREATE a fresh file.
+      let sessionFileId = engine.getSessionFileId();
       if (sessionFileId) {
         const own = metas.find((m) => m.id === sessionFileId);
-        if (!own || own.deviceId !== deviceId) {
-          this.engine.setSessionFileId(null);
+        if (!own || own.deviceId !== deviceId || own.version < listed.joinedAtVersion) {
+          engine.setSessionFileId(null);
           sessionFileId = null;
         }
       }
@@ -1366,7 +2138,7 @@ export class SyncController {
       const others = metas.filter((m) => m.id !== sessionFileId);
       // Record the listing HERE, immediately: it is the observation, and the checks below (vault
       // verification, keyring repair) can throw without making it any less true.
-      this.observed(this.newListing(metas), await this.store.persistedSyncState(), [sessionFileId]);
+      this.observed(this.newListing(metas), listed, [sessionFileId]);
 
       // Was the vault ROTATED under us by another tab? Tabs share the settings row, and a
       // settings write now (correctly) reads that row — so this tab's `state.settings` can hold
@@ -1380,10 +2152,7 @@ export class SyncController {
       // row moved on without us: force the verification below to run, which fails against the
       // folder's new baseline and asks for the passphrase instead of publishing.
       const storedDekId = this.store.getState().settings.vaultKeyring?.dekId ?? null;
-      if (this.codec && storedDekId !== null && storedDekId !== this.engineDekId) {
-        this.sessionVerified = false;
-        this.keyringEnsured = false;
-      }
+      if (this.codec && storedDekId !== null && storedDekId !== this.engineDekId) this.unverified();
 
       // Backstop: never push under a key that can't decrypt the folder's
       // existing data (guards against any stale/mismatched codec slipping
@@ -1393,22 +2162,48 @@ export class SyncController {
       // wedge a folder whose migration was interrupted (keyring written, v2 baseline
       // not). Skipping it here lets this session PUBLISH the v2 baseline (completing
       // the migration), still protected by the data-loss version guard below.
-      if (!this.sessionVerified && this.provider && this.codec && others.length > 0) {
-        const latest = latestSnapshot(others)!; // others.length > 0 guaranteed above
-        const bytes = await this.provider.download(latest.id);
-        if (encryptedFormat(bytes) === "pfdb-v2") {
-          try {
-            await this.codec.decode(bytes);
-          } catch {
-            this.set({
-              phase: "error",
-              message: "Vault doesn't match this folder — re-enter the passphrase for it.",
-            });
-            return;
+      let proven = this.keyProven;
+      const codec = this.codec;
+      /** This tab's key, tried on the newest snapshot from anyone but this session. "unknown":
+       *  there is none it can be tried on (none at all, or one from before password files). */
+      const tryKey = async (): Promise<"opens" | "fails" | "unknown"> => {
+        const latest = latestSnapshot(others);
+        if (!latest || !provider || !codec) return "unknown";
+        const bytes = await provider.download(latest.id);
+        if (encryptedFormat(bytes) !== "pfdb-v2") return "unknown";
+        return codec.decode(bytes).then(
+          () => "opens" as const,
+          () => "fails" as const,
+        );
+      };
+      if (!this.sessionVerified) {
+        const tried = await tryKey();
+        if (tried === "fails") {
+          // Whose key is the odd one out? The folder's password file says. If it is for another
+          // key, this device's key is not this folder's (it was pointed here and the comparison
+          // made then got no answer, or the password was reset on another device): the device
+          // lets go of its key and is asked for the folder's password, exactly as that comparison
+          // would have done. Left in "error" instead, there is no password field to type it into.
+          // If Google doesn't answer, nothing is decided: the sync fails as any other request
+          // does, the key is kept, and the question is asked again when the sync is tried again.
+          const remote = provider ? await this.remoteKeyring(provider) : null;
+          const stored = await this.storedRecord(on);
+          if (remote && remote.dekId !== on.dekId) {
+            await this.dropLocalVault(stored.stay);
+            throw new KeyNotThisFoldersError(NOT_THIS_FOLDERS_PASSWORD);
           }
+          // The folder's password file is for this device's key, or the folder has none: as far
+          // as the folder says, the key is right, and this snapshot is one it doesn't open (a
+          // damaged file, or one left under an older key). Nothing is published over it.
+          this.set({ phase: "error", message: "Vault doesn't match this folder: re-enter the password for it." });
+          return;
         }
+        if (tried === "opens") proven = true; // our key opens this folder's data
       }
-      this.sessionVerified = true;
+      this.learned(built, () => {
+        this.sessionVerified = true;
+        this.keyProven = proven;
+      });
 
       // Self-heal: guarantee the folder holds a keyring for our DEK BEFORE we write
       // a snapshot under it — otherwise a device that joins couldn't recover the DEK
@@ -1417,7 +2212,13 @@ export class SyncController {
       // there are no local edits. Safe here: we only reach this point after the
       // sessionVerified backstop confirmed our DEK decodes the folder's latest data.
       // A network failure throws → caught below → retried.
-      await this.ensureRemoteKeyring();
+      await this.ensureRemoteKeyring(on, {
+        provider,
+        built,
+        proven,
+        hasSnapshots: others.length > 0,
+        prove: async () => (await tryKey()) === "opens",
+      });
 
       // Nothing local to contribute AND the folder already has data → no-op.
       // (This stops a fresh device from publishing its empty/old state over
@@ -1454,7 +2255,7 @@ export class SyncController {
       // that tab already incorporated, the guard refuses, and since that path returns without
       // scheduling a retry (autosave is gated on `phase === "ready"`) this tab silently stops
       // syncing until a reload. The same staleness once made our OWN file look like a clone.
-      const sync = await this.store.persistedSyncState();
+      const sync = await this.storedRecord(on);
       const unmerged = this.hazards(others, sync);
       if (unmerged.length > 0) {
         this.set({
@@ -1466,11 +2267,12 @@ export class SyncController {
 
       // Lift our version above everything already in the folder so we don't mint
       // a colliding version number (ours included, to stay unambiguous).
-      await this.store.reconcileVersion(remoteMax);
+      await this.store.reconcileVersion(remoteMax, on.stay);
 
       // With provenance, so a device loading this file knows which older files it already holds.
-      const doc = await this.store.exportForPublish();
-      const meta = await this.engine.push(doc, this.sessionStartIso, new Date().toISOString());
+      // Only while the device is still on this stay: see the top of this method.
+      const doc = await this.store.exportForPublish(on.stay);
+      const meta = await engine.push(doc, this.sessionStartIso, new Date().toISOString());
 
       // TOCTOU guard: the pre-push list() and the push() aren't atomic on Drive,
       // so ANOTHER WRITER (another device, or another tab on this profile) could
@@ -1481,13 +2283,13 @@ export class SyncController {
       // stops us from believing we won. Exclude THIS session's prior file AND the
       // file we just wrote (persistSession hasn't recorded meta.id as our session
       // yet) so they never self-trigger.
-      const after = (await this.engine.list()).filter(
+      const after = (await engine.list()).filter(
         (m) => m.id !== sessionFileId && m.id !== meta.id,
       );
       if (after.some((m) => m.version >= meta.version)) {
         // `after` proves another device just published — record it, or the notice stays silent
         // about a file we now know is unread.
-        this.observed(this.newListing(after), await this.store.persistedSyncState(), [sessionFileId, meta.id]);
+        this.observed(this.newListing(after), await this.storedRecord(on), [sessionFileId, meta.id]);
         this.set({
           phase: "error",
           message: "Sync conflict — another device synced at the same time. Pull latest to reconcile.",
@@ -1498,9 +2300,9 @@ export class SyncController {
       // Prune the acknowledgement log to files the folder still holds — otherwise it is bounded
       // only by a cap, and past the cap the oldest acknowledgement is dropped and the guard can
       // never clear. `after` is the post-push listing (our own files are exempt by deviceId).
-      await this.store.markSynced(meta.version, after.map(snapshotKey));
+      await this.store.markSynced(meta.version, after.map(snapshotKey), on.stay);
       // Measure the post-push listing rather than asserting "we are level" — same rule, one place.
-      this.observed(this.newListing(after), await this.store.persistedSyncState(), [sessionFileId, meta.id]);
+      this.observed(this.newListing(after), await this.storedRecord(on), [sessionFileId, meta.id]);
       // Record this session's file id (only now, on confirmed success) so a
       // refresh resumes it rather than minting a new file.
       this.persistSession();
@@ -1509,11 +2311,18 @@ export class SyncController {
       // THIS device's own superseded files (never a foreign device's, which may
       // hold unmerged edits), and never the file we just wrote (meta.id).
       // Fire-and-forget — a pruning failure must not affect the successful sync.
-      void this.engine.prune(SYNC.SNAPSHOT_KEEP, meta.id, deviceId).catch(() => {});
+      void engine.prune(SYNC.SNAPSHOT_KEEP, meta.id, deviceId).catch(() => {});
       // An edit that landed during the push leaves the store dirty — pick it up.
       this.scheduleAutosave();
     } catch (e) {
-      // A THROWN error here is a transport/unexpected failure (the intentional
+      // The device has let go of its key (`dropLocalVault`), which already put the phase where
+      // the password is asked for. Marked "error" over that, the form it is typed into would stay
+      // hidden until a reload, and trying again would change nothing. The reason is shown as it is.
+      if (e instanceof KeyNotThisFoldersError) {
+        this.set({ problem: { text: e.message } });
+        throw e;
+      }
+      // Any other THROWN error here is a transport/unexpected failure (the intentional
       // data-loss guard and conflict path use `return`, not throw).
       const authNeeded = e instanceof SignInRequiredError;
       this.set({
@@ -1558,7 +2367,17 @@ export class SyncController {
    *  existing, reviewed pieces (`hazards`, `checkRemote`, `applyRemote`); it adds no sync rules.
    *
    *  Never pushes: publishing local work stays with the guarded autosave path. */
-  async startupCheck(timeoutMs = 8000): Promise<StartupCheck> {
+  startupCheck(timeoutMs = 8000): Promise<StartupCheck> {
+    // One at a time. The shell already chains its own runs (start, then unlock); a reconnect or a
+    // change of account asks for another look from here, and two looks that interleave publish
+    // late writes that contradict each other.
+    const run = this.checks.then(() => this.lookOnStart(timeoutMs));
+    this.checks = run.catch(() => undefined);
+    return run;
+  }
+  private checks: Promise<unknown> = Promise.resolve();
+
+  private async lookOnStart(timeoutMs: number): Promise<StartupCheck> {
     const settings = this.store.getState().settings;
     if (!settings.drive?.folderId || !this.provider) return { kind: "no-folder" }; // local-only
     /** Record a listing and report what it showed.
@@ -1592,16 +2411,20 @@ export class SyncController {
     let looked = false;
 
     const run = async (): Promise<StartupCheck> => {
+      await this.caughtUp();
+      if (!this.provider) return { kind: "no-folder" }; // caught up with a tab that has none
       const sync = await this.store.persistedSyncState();
       // A locked vault can still LIST — file metadata isn't encrypted — so we can tell the user
       // they're behind even though nothing can be decoded until they unlock.
       if (!this.codec || !this.engine) {
         looked = true;
         const metas = await this.provider!.list();
+        void this.lookForMoveNotice();
         return note(this.newListing(metas), sync) > 0 ? { kind: "locked-behind" } : { kind: "up-to-date" };
       }
       looked = true;
       const metas = await this.engine.list();
+      void this.lookForMoveNotice();
       if (note(this.newListing(metas), sync, [this.engine.getSessionFileId()]) === 0) {
         return { kind: "up-to-date" };
       }
@@ -1621,7 +2444,7 @@ export class SyncController {
         if (!abandoned) {
           // A dropped connection mid-download and an unreadable snapshot are different problems
           // and deserve different sentences; only the second is the snapshot's fault.
-          const dropped = e instanceof TypeError;
+          const dropped = isNetworkFailure(e);
           this.set({
             problem: {
               text: dropped
@@ -1767,7 +2590,7 @@ export class SyncController {
    *  on reporting a count, and a "checked at", for a folder we no longer sync with. */
   private forgetFolderObservations(): void {
     this.lastListing = null;
-    this.set({ lastCheck: undefined, problem: undefined });
+    this.set({ lastCheck: undefined, problem: undefined, moved: undefined });
   }
 
   /** The folder our published observations describe, so a change of folder can be NOTICED rather
@@ -1826,7 +2649,12 @@ export class SyncController {
   async checkRemote(
     record: Recorder = (l, sync, ignore) => this.observed(l, sync, ignore),
   ): Promise<RemoteCheck | null> {
-    if (!this.engine) throw new Error("sync not ready");
+    await this.caughtUp();
+    // The engine and its stay, taken together: everything read below is from that one folder,
+    // and the document is remembered as read on that stay (see `readFrom`).
+    const engine = this.engine;
+    const from = this.recordsFor();
+    if (!engine) throw new Error("sync not ready");
     let loaded;
     let outstandingOthers = 0;
     let listing: Listing | null = null;
@@ -1836,24 +2664,25 @@ export class SyncController {
       // the max; always loading the max made that file unreachable — merging the max changed
       // nothing, it stayed outstanding, and the guard refused forever. Falls back to the max
       // once nothing is outstanding (the plain catch-up / acknowledge case).
-      const metas = await this.engine.list();
+      const metas = await engine.list();
       // Created as the folder ANSWERS, not after the download that follows it. A download that
       // then fails consumes this sequence without recording it — gaps are fine, only the ORDER of
       // the listings that do get recorded matters.
       const seen = this.newListing(metas);
       const sync = await this.store.persistedSyncState(); // stored, not this tab's memory
-      const unmerged = this.hazards(metas, sync, [this.engine?.getSessionFileId()]);
+      const unmerged = this.hazards(metas, sync, [engine.getSessionFileId()]);
       const target = latestSnapshot(unmerged.length > 0 ? unmerged : metas);
-      loaded = target ? await this.engine.loadFile(target) : null;
+      loaded = target ? await engine.loadFile(target) : null;
+      if (loaded && from !== undefined) this.readFrom.set(loaded.doc, from);
       // Everything that would remain unread after loading `target`, counting what the target
       // itself already holds (its provenance). Without that, loading a file that contains every
       // other device's data still reported all of them outstanding.
       outstandingOthers =
         target && loaded
-          ? this.hazards(metas, afterReplace(sync, provenanceFor(loaded.doc, target, metas)), [this.engine?.getSessionFileId(), target.id]).length
+          ? this.hazards(metas, afterReplace(sync, provenanceFor(loaded.doc, target, metas)), [engine.getSessionFileId(), target.id]).length
           : 0;
       listing = seen;
-      record(seen, sync, [this.engine?.getSessionFileId()]);
+      record(seen, sync, [engine.getSessionFileId()]);
     } catch (e) {
       // If the latest is a legacy v1 file, another device hasn't finished the
       // encryption upgrade — our DEK-only codec can't decode it. Its edit isn't lost
@@ -2023,6 +2852,7 @@ export class SyncController {
           seenRemoteVersion: preview.seenRemoteVersion ?? undefined,
           seenSnapshotKey: preview.seenKey ?? undefined,
           inherit: preview.inherit,
+          stay: this.stayOf(preview.doc),
           // Compare-and-apply against PERSISTED state, inside the same lock as the write.
           // Checking here rather than out in this method is what makes it airtight: the write
           // is a full replace, and a check performed before `exportDocument` can't see a write
@@ -2092,6 +2922,7 @@ export class SyncController {
         inherit,
         // Compare-and-apply: this is a full replace and the review window is unbounded.
         expect,
+        stay: this.stayOf(doc),
       }); // also records the synced version
       // Re-derive the phase: a prior conflict / data-loss-guard / vault-mismatch
       // left phase="error", which gates out scheduleAutosave — so without this a
@@ -2129,11 +2960,11 @@ export class SyncController {
   /** Read the KDF salt from the latest LEGACY (pfdb-v1) snapshot header without a
    *  key — for detecting/migrating a pre-envelope folder. Ignores v2 snapshots
    *  (they carry no per-file KDF). */
-  async remoteKdfV1(): Promise<KdfParams | null> {
-    if (!this.provider) return null;
-    const latest = latestSnapshot(await this.provider.list());
+  private async remoteKdfV1(provider: DriveSyncProvider | null): Promise<KdfParams | null> {
+    if (!provider) return null;
+    const latest = latestSnapshot(await provider.list());
     if (!latest) return null;
-    const bytes = await this.provider.download(latest.id);
+    const bytes = await provider.download(latest.id);
     if (encryptedFormat(bytes) !== "pfdb-v1") return null;
     const header = JSON.parse(bytesToUtf8(bytes)) as { kdf?: KdfParams };
     return header.kdf ?? null;
@@ -2149,6 +2980,9 @@ export class SyncController {
    *  its KDF) is embedded, so a fresh device can restore with just the passphrase.
    *  No vault → portable plaintext. */
   async exportBackup(): Promise<Uint8Array> {
+    // The file carries the password file on record beside data sealed with this tab's key: they
+    // have to be the same key, or the backup opens with no password at all.
+    await this.caughtUp();
     const doc = await this.store.exportDocument();
     const { vaultKeyring, vaultKdf } = this.store.getState().settings;
     // A vault is configured (envelope keyring OR a legacy v1 salt) — never silently
@@ -2172,20 +3006,21 @@ export class SyncController {
    *  and we never rotate/hijack it or lock its devices out); fall back to the
    *  backup's own DEK / a freshly minted one only when there's no folder keyring or
    *  the restore passphrase can't unwrap it. */
-  private async adoptForRestore(passphrase: string, fallback: () => Promise<void>): Promise<void> {
-    this.rebuildProvider();
-    if (this.provider) {
-      const remote = await this.remoteKeyring().catch(() => null);
+  private async adoptForRestore(passphrase: string, fallback: (stay: SyncStay | undefined) => Promise<void>): Promise<void> {
+    await this.caughtUp(); // the folder whose password file is looked for: the one the device syncs with as stored
+    const at = this.vaultTarget();
+    if (at.provider) {
+      const remote = await this.remoteKeyring(at.provider).catch(() => null);
       if (remote) {
         const dek = await this.unwrapOrThrow(passphrase, remote).catch(() => null);
         if (dek) {
-          await this.adoptKeyring(remote, dek);
+          await this.adoptKeyring(remote, dek, at.stay);
           this.refreshPhase();
           return;
         }
       }
     }
-    await fallback();
+    await fallback(at.stay);
     this.refreshPhase();
   }
 
@@ -2244,7 +3079,7 @@ export class SyncController {
         wrappedDEK: embedded.wrappedDEK,
       };
       const adopt = (): Promise<void> =>
-        this.adoptForRestore(passphrase, () => this.adoptKeyring(keyring, dek));
+        this.adoptForRestore(passphrase, (stay) => this.adoptKeyring(keyring, dek, stay));
       return { doc, adopt };
     }
     // Legacy pfdb-v1 backup: derive the direct key from the file's own KDF.
@@ -2256,8 +3091,8 @@ export class SyncController {
     // Adopt the folder's keyring if present; else mint a fresh v2 keyring from this
     // passphrase + the file's salt.
     const adopt = (): Promise<void> =>
-      this.adoptForRestore(passphrase, async () => {
-        await this.mintKeyring(passphrase, kdf, 1);
+      this.adoptForRestore(passphrase, async (stay) => {
+        await this.mintKeyring(passphrase, kdf, 1, stay);
       });
     return { doc, adopt };
   }

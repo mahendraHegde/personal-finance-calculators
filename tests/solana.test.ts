@@ -32,7 +32,7 @@ import { createPacer, nextSlot } from "../src/lib/util/pacer";
 import { createMemoryStorage } from "../src/lib/storage/memory-adapter";
 import { SCHEMA } from "../src/features/portfolio/model/schema";
 import { createPortfolioStore } from "../src/features/portfolio/state/store";
-import { refreshWallets, toggleTracking } from "../src/features/portfolio/ui/wallet-refresh";
+import { deleteHolding, hasWalletNews, NO_WALLET_NEWS, refreshWallets, toggleTracking, walletReport, walletsUnread } from "../src/features/portfolio/ui/wallet-refresh";
 import { currentHoldingValue } from "../src/features/portfolio/domain/holdings";
 import type { Account, Holding, HoldingEvent, SolanaToken } from "../src/features/portfolio/model/types";
 import { done, eq, near, ok, section } from "./_harness";
@@ -1061,6 +1061,163 @@ section("[solana] store: a value entered by hand in another tab is never superse
   await tabA.applyWalletRefresh(found(520, "2026-12-06", tabA.getState().holdings));
   const kept = (await createPortfolioStore(db)).getState().holdingEvents.find((e) => e.id === `auto-${hid}-2026-12-06`);
   ok(kept?.type === "dividend" && kept.amount === 7, "a record the user edited under the refresh's id is never overwritten, whatever its kind");
+}
+
+section("[solana] a share token whose own balance can't be read is settled by the position that counts it");
+{
+  // Track again while the node is down: Jupiter Earn answers and names its share token, but the
+  // token's own balance can't be read. The share token used to keep its last value next to the
+  // Earn holding's, counting the same money twice until the next full refresh.
+  const RCPT = base58Encode(new Uint8Array(32).fill(15));
+  const share = tok("jlZ", RCPT);
+  const shareH = hold("hR", share);
+  const earnLink = { kind: "jupiter-earn" as const, mint: RCPT };
+  const earnH = hold("hE", earnLink);
+  const earnPos = { link: earnLink, name: "Jupiter Earn Z", valueUsd: 100, detail: "", receipts: [`token:${RCPT}`] };
+  const amounts = (p: ReturnType<typeof planWalletRefresh>) => new Map(p.valuations.map((e) => [e.holdingId, e.amount]));
+  const before = () => new Map([valued("hE", 90), valued("hR", 100)]);
+
+  const p1 = planWalletRefresh([read({ positions: [earnPos], answered: new Set(["jupiter-earn"]) })], [acct()], [earnH, shareH], before(), DATE, NOW);
+  ok(amounts(p1).get("hE") === 100 && amounts(p1).get("hR") === 0, "Earn read, the token's balance not: Earn is valued and the share token set to 0, so the $100 counts once");
+  ok(p1.notes.some((x) => x.name === "hR" && x.reason.includes("already counts")), "…and the user is told why it reads 0");
+  ok(!p1.skipped.some((x) => x.name === "hR"), "…not that it couldn't be read");
+  const p1only = planWalletRefresh([read({ positions: [earnPos], answered: new Set(["jupiter-earn"]) })], [acct()], [earnH, shareH], before(), DATE, NOW, new Set(["hE"]));
+  ok(amounts(p1only).get("hE") === 100 && amounts(p1only).get("hR") === 0, "the same when only the Earn holding is refreshed (what Track again does)");
+
+  // Everything below must leave the share token's value alone: a 0 written on a guess would
+  // drop money from the totals.
+  const p2 = planWalletRefresh([read({ positions: [], answered: new Set() })], [acct()], [earnH, shareH], before(), DATE, NOW);
+  ok(p2.valuations.length === 0 && p2.skipped.some((x) => x.name === "hR" && x.reason.includes("couldn't be read")), "neither could be read: nothing is written, and it says so");
+  const p3 = planWalletRefresh([read({ positions: [earnPos], answered: new Set() })], [acct()], [earnH, shareH], before(), DATE, NOW);
+  ok(!p3.valuations.some((e) => e.holdingId === "hR") && p3.skipped.some((x) => x.name === "hR" && x.reason.includes("couldn't be read")), "a position from a service that didn't answer is not believed: the token keeps its value");
+  const p4 = planWalletRefresh([read({ positions: [earnPos], answered: new Set(["jupiter-earn"]) })], [acct()], [{ ...earnH, archived: true }, shareH], before(), DATE, NOW);
+  ok(!p4.valuations.some((e) => e.holdingId === "hR") && p4.skipped.some((x) => x.name === "hR" && x.reason.includes("couldn't be read")), "Earn stopped by the user counts nothing: the token keeps its value");
+  const p5 = planWalletRefresh([read({ positions: [{ ...earnPos, valueUsd: null }], answered: new Set(["jupiter-earn"]) })], [acct()], [shareH], new Map([valued("hR", 100)]), DATE, NOW);
+  ok(!p5.valuations.some((e) => e.holdingId === "hR") && p5.create.length === 0, "Earn has no price, so no holding of its own: the token's $100 is the only count of the money and stays");
+  const sol = tok("SOL", SOL_MINT);
+  const pool = { link: { kind: "kamino" as const, section: "liquidity" as const, key: "S1" }, name: "Kamino Liquidity X", valueUsd: 10, detail: "", receipts: [`token:${SOL_MINT}`] };
+  const p6 = planWalletRefresh([read({ positions: [pool], answered: new Set(["kamino:liquidity"]) })], [acct()], [hold("hSol", sol), hold("hKL", pool.link)], new Map([valued("hSol", 40), valued("hKL", 10)]), DATE, NOW);
+  ok(!p6.valuations.some((e) => e.holdingId === "hSol") && p6.skipped.some((x) => x.name === "hSol" && x.reason.includes("couldn't be read")), "a built-in token (SOL) some position names is a real balance: never set to 0 unread");
+}
+
+section("[solana] a share token with no current value reads 0 once its position counts it");
+{
+  // A buy recorded after the last value makes that value stale, so the holding shows a dash rather
+  // than a figure. For a share token another holding counts, the honest figure is 0.
+  const RCPT = base58Encode(new Uint8Array(32).fill(16));
+  const share = tok("jlQ", RCPT);
+  const shareH = hold("hR", share);
+  const earnLink = { kind: "jupiter-earn" as const, mint: RCPT };
+  const earnH = hold("hE", earnLink);
+  const both = read({
+    positions: [{ link: share, name: "jlQ", valueUsd: 100, detail: "" }, { link: earnLink, name: "Jupiter Earn Q", valueUsd: 100, detail: "", receipts: [`token:${RCPT}`] }],
+    answered: new Set([`token:${RCPT}`, "jupiter-earn"]),
+  });
+  const plan = (shareEvents: HoldingEvent[]) => planWalletRefresh([both], [acct()], [earnH, shareH], new Map([valued("hE", 100), ["hR", shareEvents]]), DATE, NOW);
+  const zero = valued("hR", 0)[1];
+  const buy: HoldingEvent = { id: "b1", holdingId: "hR", date: "2026-12-03", type: "buy", units: 5, amount: 5 };
+  eq(currentHoldingValue([...zero, buy]), null, "(a buy after the last value leaves the holding with no current value)");
+  eq(plan([...zero, buy]).valuations.find((e) => e.holdingId === "hR")?.amount, 0, "the refresh writes 0 again, so it reads $0 rather than a blank");
+  ok(!plan(zero).valuations.some((e) => e.holdingId === "hR"), "one already at 0 isn't written again every refresh");
+  const sell: HoldingEvent = { id: "s1", holdingId: "hR", date: "2026-12-04", type: "sell", units: 5, amount: 5 };
+  ok(!plan([...zero, buy, sell]).valuations.some((e) => e.holdingId === "hR"), "nor one whose buys and sells net to nothing (it already shows as sold)");
+}
+
+section("[solana] changing what is tracked while a service is down: counted once when it can be known, and said when it can't");
+{
+  const RCPT = base58Encode(new Uint8Array(32).fill(17));
+  const shareAta = await associatedTokenAddress(W1, RCPT);
+  const earnRow = [{ token: { address: RCPT, asset: { symbol: "USDC", decimals: 6, price: "1" } }, ownerAddress: W1, shares: "100000000", underlyingAssets: "100000000" }];
+  const network = (down: string[] = []) =>
+    stubNet({ lamports: { [W1]: 0 }, tokens: { [shareAta]: { owner: W1, mint: RCPT, amount: "100000000", decimals: 6 } }, prices: { [RCPT]: 1 }, earn: earnRow, borrow: [], kamino: { [W1]: KAMINO_EMPTY }, down });
+  const setup = async (earnArchived: boolean, earn: number, share: number) => {
+    const store = await createPortfolioStore(createMemoryStorage(SCHEMA));
+    await store.savePerson({ id: "p1", name: "A" });
+    await store.saveAccount(acct());
+    await store.saveHolding(hold("hE", { kind: "jupiter-earn", mint: RCPT }, earnArchived ? { archived: true } : {}));
+    await store.saveHolding(hold("hR", tok("jlY", RCPT)));
+    await store.saveHolding(hold("plain", undefined, { assetClass: "equity" }));
+    await store.saveHoldingEvent({ id: "e0", holdingId: "hE", date: "2026-12-01", type: "valuation", amount: earn, note: WALLET_VALUATION_NOTE });
+    await store.saveHoldingEvent({ id: "r0", holdingId: "hR", date: "2026-12-01", type: "valuation", amount: share, note: WALLET_VALUATION_NOTE });
+    return store;
+  };
+  type Store = Awaited<ReturnType<typeof setup>>;
+  const holdingOf = (store: Store, id: string) => store.getState().holdings.find((h) => h.id === id)!;
+  const counted = (store: Store) => {
+    const s = store.getState();
+    return s.holdings.filter((h) => !h.archived).reduce((sum, h) => sum + (currentHoldingValue(s.holdingEvents.filter((e) => e.holdingId === h.id)) ?? 0), 0);
+  };
+
+  // Track again with the node down: Earn (stopped at an old $90) comes back; its share token,
+  // valued at $100 on its own meanwhile, can't be read.
+  {
+    const store = await setup(true, 90, 100);
+    const net = await network([SOLANA_RPC]);
+    const result = await toggleTracking(store, holdingOf(store, "hE"), (ids) => refreshWallets(store, ids, { net, date: DATE, nowIso: NOW }));
+    eq(counted(store), 100, "Track again with the token service down: $100 counted once, not $200");
+    const report = walletReport(result.wallets);
+    ok(report.problems.length > 0 && hasWalletNews(report), `the refresh it started is handed back, and reports what couldn't be read: "${report.problems.join("; ")}"`);
+  }
+  // Stop tracking with the node down: Earn stops counting, and the share token (at 0) can't be
+  // read to take the money over. Nothing can be known, so nothing is written, and it is SAID.
+  {
+    const store = await setup(false, 100, 0);
+    const net = await network([SOLANA_RPC]);
+    const result = await toggleTracking(store, holdingOf(store, "hE"), (ids) => refreshWallets(store, ids, { net, date: DATE, nowIso: NOW }));
+    eq(counted(store), 0, "Stop tracking with the token service down: the token can't take the $100 over yet");
+    ok(walletReport(result.wallets).problems.length > 0, "…and the report says a service couldn't be read, so the screen can warn that totals may be off");
+    await refreshWallets(store, undefined, { net: await network(), date: DATE, nowIso: NOW });
+    eq(counted(store), 100, "the next refresh that can read it counts the $100 again");
+  }
+  // A change that isn't saved starts no refresh, and the failure reaches the caller.
+  {
+    const store = await setup(false, 100, 0);
+    let refreshed = false;
+    const failing = { getState: () => store.getState(), saveHolding: async () => { throw new Error("database is full"); } };
+    const outcome = await toggleTracking(failing, holdingOf(store, "hE"), () => void (refreshed = true)).then(() => "saved", (e: unknown) => String(e));
+    ok(outcome.includes("database is full") && !refreshed, "a tracking change that fails to save is reported to the caller, and nothing is refreshed");
+  }
+
+  // Deleting a wallet holding changes what counts, just as Stop tracking does.
+  {
+    const store = await setup(false, 100, 0);
+    const asked: string[] = [];
+    const net = await network();
+    await deleteHolding(store, holdingOf(store, "hE"), async (ids) => {
+      asked.push([...ids].sort().join());
+      await refreshWallets(store, ids, { net, date: DATE, nowIso: NOW });
+    });
+    ok(!store.getState().holdings.some((h) => h.id === "hE"), "(the Earn holding is deleted)");
+    eq(asked.join("|"), "hR", "deleting the Earn holding refreshes its share token's holding, and not the holding that is gone");
+    eq(counted(store), 100, "…which takes the $100 over at once, instead of the money vanishing until the next refresh");
+  }
+  {
+    const store = await setup(false, 0, 100);
+    const asked: string[] = [];
+    await deleteHolding(store, holdingOf(store, "plain"), (ids) => void asked.push(ids.join()));
+    ok(!store.getState().holdings.some((h) => h.id === "plain") && asked.length === 0, "deleting a holding that isn't a wallet holding reads nothing");
+    const failing = { getState: () => store.getState(), deleteHolding: async () => { throw new Error("database is full"); } };
+    const outcome = await deleteHolding(failing, holdingOf(store, "hE"), (ids) => void asked.push(ids.join())).then(() => "deleted", (e: unknown) => String(e));
+    ok(outcome.includes("database is full") && asked.length === 0, "a delete that fails is reported, and nothing is refreshed for it");
+  }
+}
+
+section("[wallets] what a refresh has to tell the user");
+{
+  ok(!hasWalletNews(NO_WALLET_NEWS), "nothing to say is nothing to show");
+  ok(!hasWalletNews(walletReport(null)), "no wallets to read: nothing to say");
+  const failed = walletReport({ failed: "TypeError: Failed to fetch" });
+  ok(hasWalletNews(failed) && failed.problems.length === 1 && failed.problems[0]!.includes("couldn't be read"), `a refresh that couldn't run at all is one problem: "${failed.problems[0]}"`);
+  eq(JSON.stringify(walletsUnread("x")), JSON.stringify(walletReport({ failed: "x" })), "…worded the same wherever it comes from");
+  const line = { name: "SOL", reason: "why" };
+  const empty = { create: [], valuations: [], skipped: [], notes: [] };
+  const planned = (over: { problems?: string[]; notes?: typeof line[]; skipped?: typeof line[] }) =>
+    walletReport({ plan: { ...empty, notes: over.notes ?? [], skipped: over.skipped ?? [] }, problems: over.problems ?? [] } as unknown as Parameters<typeof walletReport>[0]);
+  ok(!hasWalletNews(planned({})), "a clean refresh has nothing to say");
+  ok(hasWalletNews(planned({ problems: ["Jupiter couldn't be read"] })), "a service that couldn't be read is news");
+  ok(hasWalletNews(planned({ notes: [line] })), "…so is something worth a look");
+  ok(hasWalletNews(planned({ skipped: [line] })), "…and a holding whose value wasn't written");
+  eq(JSON.stringify(planned({ problems: ["p"], notes: [line], skipped: [line] })), JSON.stringify({ problems: ["p"], notes: [line], skipped: [line] }), "the report carries each of the three through unchanged");
 }
 
 done();

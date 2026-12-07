@@ -9,6 +9,13 @@ export const FETCH_TIMEOUT_MS = 15_000;
 
 export const sleep = (ms: number): Promise<void> => new Promise<void>((r) => setTimeout(r, ms));
 
+/** Did `e` come from the network rather than from an answer: the request never left (`fetch`
+ *  throws a `TypeError`), or nothing came back before its time ran out? One test for both, so a
+ *  request that was given up on is described like one that was dropped, not as a bad answer. */
+export function isNetworkFailure(e: unknown): boolean {
+  return e instanceof TypeError || (e instanceof DOMException && (e.name === "TimeoutError" || e.name === "AbortError"));
+}
+
 /** A plain object (not null, not a list): the first check on any field of an untrusted answer. */
 export const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 

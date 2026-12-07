@@ -8,6 +8,8 @@
 // tolerate individual failures (a bad code just omits that quote). Parsing is a
 // pure function for unit testing.
 
+import { FETCH_TIMEOUT_MS } from "../util/http";
+import { timeoutSignal } from "../util/timeout-signal";
 import type { PriceProvider, PriceQuery, PriceQuote } from "./types";
 
 export const MFAPI_ENDPOINT = "https://api.mfapi.in/mf";
@@ -43,7 +45,10 @@ export function mfApiProvider(fetchImpl: typeof fetch = fetch): PriceProvider {
       const results = await Promise.all(
         codes.map(async (code): Promise<PriceQuote | null> => {
           try {
-            const res = await fetchImpl(`${MFAPI_ENDPOINT}/${encodeURIComponent(code)}/latest`);
+            // Timed out, so one scheme that never answers can't hold the others' prices back.
+            const res = await fetchImpl(`${MFAPI_ENDPOINT}/${encodeURIComponent(code)}/latest`, {
+              signal: timeoutSignal(FETCH_TIMEOUT_MS),
+            });
             if (!res.ok) return null;
             return parseMfApiLatest(await res.json(), code);
           } catch {

@@ -4,11 +4,18 @@
 
 import type { SnapshotMeta, SyncProvider } from "../sync/types";
 import { compareKeyringNewestFirst } from "../crypto/keyring";
-import type { GoogleAuth } from "./drive-auth";
-import { SignInRequiredError } from "./drive-auth";
+import { getJson, isRecord } from "../util/http";
+import { googleFetch, type TokenSource } from "./drive-auth";
+import { bearer } from "./drive-identity";
 
 const FILES = "https://www.googleapis.com/drive/v3/files";
 const UPLOAD = "https://www.googleapis.com/upload/drive/v3/files";
+
+// How long one Drive request may take before it is given up on. A list or a delete answers in a
+// second or two. A snapshot going up or coming down on a slow phone connection can take minutes,
+// and cutting that off early would mean it never syncs at all.
+const QUICK_MS = 30_000;
+const TRANSFER_MS = 5 * 60_000;
 
 // Tag every snapshot with this appProperty and query by it (not by filename) —
 // a user/Drive-app rename of a file must not hide it from "latest" detection.
@@ -17,6 +24,23 @@ const APP_TAG_VALUE = "portfolio";
 // The keyring files (envelope encryption) live in the SAME folder but under a
 // distinct tag so the snapshot query never returns them, and vice versa.
 const KEYRING_TAG_VALUE = "portfolio-keyring";
+// A note that a device has moved its sync to another account or folder, left for the devices that
+// still sync here. Its own tag again, so neither listing above ever returns it.
+const MOVED_TAG_VALUE = "portfolio-moved";
+
+/** The Drive query clause for "this app's files of one kind" (see the tags above). */
+const tagged = (value: string): string => `appProperties has { key='${APP_TAG_KEY}' and value='${value}' }`;
+
+/** A device's note that it now syncs somewhere else. Written by one device, read by the others:
+ *  everything in it comes from a file anyone with the folder could have edited. */
+export interface MoveNotice {
+  /** When, as an ISO timestamp. */
+  at: string;
+  /** The device that moved, so it never reads its own note back as news. */
+  deviceId: string;
+  /** The Google account it moved to. */
+  to: string;
+}
 
 interface DriveFile {
   id: string;
@@ -61,29 +85,65 @@ function fileToMeta(f: DriveFile): SnapshotMeta {
   };
 }
 
+/** Is `at` a timestamp exactly as this app writes one (`toISOString`)? Notes are ordered, and
+ *  dismissed, by comparing these as text, and that is the order of time for this one form only.
+ *  Anything else in that place (it is a file property anyone with the folder can edit) would be
+ *  shown as "Invalid Date" and, once dismissed, could outrank every genuine note after it. */
+function isTimestamp(at: string): boolean {
+  const ms = Date.parse(at);
+  return Number.isFinite(ms) && new Date(ms).toISOString() === at;
+}
+
+/** Read a note's file. Null when it isn't one: the text is cut short too, since it is shown. */
+export function parseMoveNotice(bytes: Uint8Array): MoveNotice | null {
+  try {
+    const v: unknown = JSON.parse(new TextDecoder().decode(bytes));
+    if (!isRecord(v)) return null;
+    const text = (x: unknown): string => (typeof x === "string" ? x.slice(0, 120) : "");
+    const notice: MoveNotice = { at: text(v.at), deviceId: text(v.deviceId), to: text(v.to) };
+    return notice.to !== "" && Number.isFinite(Date.parse(notice.at)) ? notice : null;
+  } catch {
+    return null;
+  }
+}
+
+/** How many pages with no file on them `folderHasSyncData` reads before it gives up: far more
+ *  than Drive sends, and an end to a listing that keeps promising one more page. */
+const MAX_EMPTY_PAGES = 50;
+
+/** Does `folderId` already hold this app's sync files (snapshots or keyrings), as `token`'s
+ *  account sees it? Throws when Drive can't be asked: "no" is only ever an answer, never a guess. */
+export async function folderHasSyncData(token: string, folderId: string, fetchImpl: typeof fetch = fetch): Promise<boolean> {
+  const q = encodeURIComponent(`'${folderId}' in parents and (${tagged(APP_TAG_VALUE)} or ${tagged(KEYRING_TAG_VALUE)}) and trashed = false`);
+  // Every page until one has a file: Drive may answer a filtered list with an EMPTY page and a
+  // token for the next one, and "no files on the first page" read as "an empty folder" would
+  // promise a fresh start in a folder that holds somebody's data.
+  let pageToken = "";
+  for (let asked = 0; asked < MAX_EMPTY_PAGES; asked++) {
+    const page = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : "";
+    const body = await getJson(fetchImpl, `${FILES}?q=${q}&fields=nextPageToken,files(id)&pageSize=10${page}`, { headers: bearer(token) });
+    if (isRecord(body) && Array.isArray(body.files) && body.files.length > 0) return true;
+    pageToken = isRecord(body) && typeof body.nextPageToken === "string" ? body.nextPageToken : "";
+    if (!pageToken) return false;
+  }
+  // Still no answer: neither "empty" nor "has data" may be made of it.
+  throw new Error("Drive didn't finish listing the folder");
+}
+
 export class DriveSyncProvider implements SyncProvider {
-  private readonly auth: GoogleAuth;
+  private readonly auth: TokenSource;
   private readonly folderId: string;
 
-  constructor(auth: GoogleAuth, folderId: string) {
+  constructor(auth: TokenSource, folderId: string) {
     this.auth = auth;
     this.folderId = folderId;
   }
 
-  private async req(url: string, init: RequestInit = {}): Promise<Response> {
-    const token = await this.auth.getToken();
-    const res = await fetch(url, {
-      ...init,
-      headers: { ...(init.headers ?? {}), Authorization: `Bearer ${token}` },
-    });
-    if (res.status === 401) {
-      // Token revoked/expired server-side. Drop it and fail — do NOT open a popup
-      // in the background (that's the every-refresh-chooser bug + Windows popup
-      // failures). The user reconnects explicitly (Settings → Reconnect Google).
-      this.auth.invalidate();
-      throw new SignInRequiredError("Google sign-in expired — reconnect in Settings");
-    }
-    return res;
+  /** A token Google refuses is dropped and the request fails: never a popup in the background
+   *  (that was the chooser on every refresh, and the popup failures on Windows). The user
+   *  reconnects with a tap (the Reconnect button in the banner or in Settings). */
+  private req(url: string, init: RequestInit = {}, timeoutMs: number = QUICK_MS): Promise<Response> {
+    return googleFetch(this.auth, url, init, timeoutMs);
   }
 
   /** Page through ALL files in the folder carrying the given app tag — over years
@@ -91,9 +151,7 @@ export class DriveSyncProvider implements SyncProvider {
    *  file. Shared by snapshot listing and keyring listing. */
   private async queryFiles(tagValue: string): Promise<DriveFile[]> {
     const q = encodeURIComponent(
-      `'${this.folderId}' in parents and ` +
-        `appProperties has { key='${APP_TAG_KEY}' and value='${tagValue}' } and ` +
-        `trashed = false`,
+      `'${this.folderId}' in parents and ${tagged(tagValue)} and trashed = false`,
     );
     const files: DriveFile[] = [];
     let pageToken: string | undefined;
@@ -172,8 +230,38 @@ export class DriveSyncProvider implements SyncProvider {
     }
   }
 
+  // -- "sync moved" notes ---------------------------------------------------
+
+  /** Leave a note in this folder that a device has moved its sync elsewhere, and return the
+   *  note's file id. The details go in the file's body: an app property holds 124 bytes at most,
+   *  less than an address can be. */
+  async putMoveNotice(notice: MoveNotice): Promise<string> {
+    const metadata = {
+      name: `pf-sync-moved-${notice.at}.json`,
+      parents: [this.folderId],
+      appProperties: { [APP_TAG_KEY]: MOVED_TAG_VALUE, at: notice.at },
+    };
+    const { body, boundary } = this.multipart(metadata, new TextEncoder().encode(JSON.stringify(notice)));
+    const res = await this.req(`${UPLOAD}?uploadType=multipart&fields=id`, {
+      method: "POST",
+      headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
+      body,
+    });
+    if (!res.ok) throw new Error(`Drive note create failed: ${res.status}`);
+    return ((await res.json()) as { id: string }).id;
+  }
+
+  /** The notes in this folder (file id and when), newest first. A note whose listed time isn't
+   *  one (see `isTimestamp`) is left out: it can't be placed among the others. */
+  async listMoveNotices(): Promise<{ id: string; at: string }[]> {
+    return (await this.queryFiles(MOVED_TAG_VALUE))
+      .map((f) => ({ id: f.id, at: f.appProperties?.at ?? "" }))
+      .filter((note) => isTimestamp(note.at))
+      .sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
+  }
+
   async download(id: string): Promise<Uint8Array> {
-    const res = await this.req(`${FILES}/${id}?alt=media`);
+    const res = await this.req(`${FILES}/${id}?alt=media`, {}, TRANSFER_MS);
     if (!res.ok) throw new Error(`Drive download failed: ${res.status}`);
     return new Uint8Array(await res.arrayBuffer());
   }
@@ -200,11 +288,11 @@ export class DriveSyncProvider implements SyncProvider {
       appProperties: { ...metaToProps(meta), [APP_TAG_KEY]: APP_TAG_VALUE },
     };
     const { body, boundary } = this.multipart(metadata, data);
-    const res = await this.req(`${UPLOAD}?uploadType=multipart&fields=id,name,appProperties`, {
-      method: "POST",
-      headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
-      body,
-    });
+    const res = await this.req(
+      `${UPLOAD}?uploadType=multipart&fields=id,name,appProperties`,
+      { method: "POST", headers: { "Content-Type": `multipart/related; boundary=${boundary}` }, body },
+      TRANSFER_MS,
+    );
     if (!res.ok) throw new Error(`Drive create failed: ${res.status}`);
     return fileToMeta((await res.json()) as DriveFile);
   }
@@ -212,11 +300,11 @@ export class DriveSyncProvider implements SyncProvider {
   async update(id: string, meta: Partial<SnapshotMeta>, data: Uint8Array): Promise<void> {
     const metadata = { appProperties: metaToProps(meta) };
     const { body, boundary } = this.multipart(metadata, data);
-    const res = await this.req(`${UPLOAD}/${id}?uploadType=multipart`, {
-      method: "PATCH",
-      headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
-      body,
-    });
+    const res = await this.req(
+      `${UPLOAD}/${id}?uploadType=multipart`,
+      { method: "PATCH", headers: { "Content-Type": `multipart/related; boundary=${boundary}` }, body },
+      TRANSFER_MS,
+    );
     if (!res.ok) throw new Error(`Drive update failed: ${res.status}`);
   }
 

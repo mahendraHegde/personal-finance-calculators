@@ -18,7 +18,7 @@ future calculator we add.
 | **Storage** | IndexedDB. The adapter supports keyset pagination, but the app currently **loads each collection fully into memory** and filters/sorts/aggregates there — a family's data is tiny (even decades is a few thousand rows). On-disk pagination + secondary indexes are a **deferred** optimization (see *Indexes* below). No SQLite. |
 | **Pluggable** | Domain depends only on a generic `StorageAdapter` interface → swap IndexedDB for SQLite/etc. later with zero domain changes |
 | **IDs** | UUIDs on every record (stable across devices/merges) |
-| **Sync** | Google Drive API, OAuth **client ID only — never a secret** (PKCE/token flow), scope **`drive.file` + Picker** (pick the shared folder once; avoids restricted-scope verification) |
+| **Sync** | Google Drive API, OAuth **client ID only, never a secret** (Google Identity Services token flow, i.e. the implicit grant: an access token for about an hour and no refresh token, so the user reconnects with one tap when it runs out), scope **`drive.file` + Picker** (pick the shared folder once; avoids restricted-scope verification) |
 | **Sync model** | Immutable per-session snapshots in one shared folder ("the folder is the database") |
 | **File creation** | Created **on first edit**, not on app open. View-only sessions write nothing. |
 | **Within a session** | Auto-save (debounced) **updates that one session file**; past sessions' files are never touched (immutable across sessions) |

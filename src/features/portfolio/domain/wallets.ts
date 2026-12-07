@@ -272,8 +272,9 @@ export function refreshTargets(targets: readonly Holding[], holdings: readonly H
  * A token another position already counts (an Aave deposit token, a Jupiter Earn share) is never
  * valued twice: its holding is set to 0 once that position has a holding, and it is neither
  * valued nor added while a tracked position that could count it can't be read (it can't be told
- * apart from a plain token then). A position the user stopped tracking counts nothing, so its
- * tokens are plain balances again.
+ * apart from a plain token then). A position that was read settles its receipt even when the
+ * token's own balance couldn't be read. A position the user stopped tracking counts nothing, so
+ * its tokens are plain balances again.
  */
 export function planWalletRefresh(
   reads: readonly WalletRead[],
@@ -425,18 +426,23 @@ export function planWalletRefresh(
     for (const [k, h] of active) {
       if (seen.has(k) || (only && !only.has(h.id))) continue;
       if (!read.complete.has(sourceOf(h.onchain!))) {
-        plan.skipped.push({ name: h.name, reason: "couldn't be read this time; value left as it was" });
+        // Its own balance couldn't be read, but a position that was read says it is held as this
+        // token: the money is counted there whatever the balance is, so it is settled like a
+        // receipt that was read (left alone, it would count the same money a second time).
+        const parent = receipts.get(k);
+        if (parent && read.answered.has(sourceOf(parent.link))) counted.push({ h, parent });
+        else plan.skipped.push({ name: h.name, reason: "couldn't be read this time; value left as it was" });
         continue;
       }
       if (!settledAtZero(h)) value(h, 0, "none left in the wallet");
     }
     // A receipt's holding: 0 once its parent position has a holding that counts the money (else
-    // it keeps its last value, the only place the money is counted).
+    // it keeps its last value, the only place the money is counted). Written whenever it doesn't
+    // already show 0, so a receipt whose value went blank (a buy was just added) reads 0 again.
     for (const { h, parent } of counted) {
       const pk = linkKey(parent.link);
       const parentHolding = active.get(pk) ?? plan.create.find((c) => c.accountId === account.id && linkKey(c.onchain!) === pk);
-      const v = currentHoldingValue(eventsOf(h.id));
-      if (parentHolding && v !== null && v !== 0) {
+      if (parentHolding && !settledAtZero(h)) {
         if (value(h, 0, `counted in ${parentHolding.name}`)) {
           plan.notes.push({ name: h.name, reason: `is a token ${parentHolding.name} already counts, so it's set to 0 here. Stop tracking it` });
         }

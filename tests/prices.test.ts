@@ -3,8 +3,9 @@
 // providers (no network) — covering FX conversion, per-provider failure
 // isolation, and every skip reason.
 
-import { parseCoinGecko } from "../src/lib/prices/coingecko";
-import { parseMfApiLatest } from "../src/lib/prices/mfapi";
+import { coinGeckoProvider, parseCoinGecko } from "../src/lib/prices/coingecko";
+import { mfApiProvider, parseMfApiLatest } from "../src/lib/prices/mfapi";
+import { SignInRequiredError } from "../src/lib/google/drive-auth";
 import { parseSheetQuotes } from "../src/lib/google/sheets-oracle";
 import type { PriceProvider, PriceProviderRegistry } from "../src/lib/prices/types";
 import { buildValuations } from "../src/features/portfolio/domain/prices";
@@ -308,6 +309,41 @@ section("[createPriceProviders] Google Finance present only with an oracle");
   const oracle = { quote: async () => [] };
   const withGf = createPriceProviders({ googleFinance: oracle });
   ok(withGf.has("googlefinance"), "oracle → googlefinance registered");
+}
+
+section("[prices] a price lookup that never answers is cut off");
+{
+  // Without a timeout one stalled request kept "Refreshing…" on screen for the rest of the session.
+  const signals: unknown[] = [];
+  const answering = (body: unknown): typeof fetch => async (_url, init) => {
+    signals.push(init?.signal);
+    return { ok: true, status: 200, json: async () => body } as unknown as Response;
+  };
+  const coins = await coinGeckoProvider(answering({ bitcoin: { usd: 65000 } })).quote([{ ticker: "bitcoin" }]);
+  eq(coins[0]?.price, 65000, "(CoinGecko's answer is read)");
+  ok(signals[0] instanceof AbortSignal, "a CoinGecko request carries a signal that cuts it off");
+  const navs = await mfApiProvider(answering({ data: [{ date: "05-12-2026", nav: "130.5" }] })).quote([{ ticker: "118550" }, { ticker: "120503" }]);
+  eq(navs.length, 2, "(mfapi's answers are read)");
+  ok(signals.length === 3 && signals.slice(1).every((s) => s instanceof AbortSignal), "…and so does every mfapi request, one per fund");
+  // What being cut off does: CoinGecko's lookup fails as a whole, one fund's costs only that fund.
+  const stalled: typeof fetch = async (url, init) => {
+    if (String(url).includes("120503") || String(url).includes("coingecko")) throw new DOMException("The operation timed out.", "TimeoutError");
+    return answering({ data: [{ date: "05-12-2026", nav: "130.5" }] })(url, init);
+  };
+  ok((await coinGeckoProvider(stalled).quote([{ ticker: "bitcoin" }]).then(() => "", (e: unknown) => String(e))).includes("timed out"), "a CoinGecko lookup that is cut off fails, so the refresh can finish and say so");
+  eq((await mfApiProvider(stalled).quote([{ ticker: "118550" }, { ticker: "120503" }])).map((q) => q.ticker).join(), "118550", "one fund that never answers doesn't hold back the others");
+}
+
+section("[fetchPrices] a source that needs Google says to reconnect, not that it is unavailable");
+{
+  const sheet = holding({ id: "s", ticker: "NSE:INFY", priceSource: "googlefinance" });
+  const coin = holding({ id: "c", ticker: "bitcoin", priceSource: "coingecko" });
+  const events = new Map([["s", [buy("s", 1, 1)]], ["c", [buy("c", 1, 1)]]]);
+  const signedOut: PriceProvider = { id: "googlefinance", label: "Google Finance", quote: async () => { throw new SignInRequiredError(); } };
+  const { skipped } = await fetchPrices([sheet, coin], events, new Map([["googlefinance", signedOut], ["coingecko", throwingProvider("coingecko")]]), FX, "2026-06-28");
+  const reason = (id: string) => skipped.find((s) => s.holding.id === id)?.reason ?? "";
+  ok(/reconnect/i.test(reason("s")) && reason("s").includes("Settings"), `signed out of Google: "${reason("s")}"`);
+  ok(/unavailable/.test(reason("c")) && !/reconnect/i.test(reason("c")), `any other failure is still "unavailable": "${reason("c")}"`);
 }
 
 done();

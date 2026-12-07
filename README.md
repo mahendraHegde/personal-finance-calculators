@@ -54,6 +54,22 @@ in the app's **Settings** and pick a folder. No client secret is used (a static 
 See `docs/PLAN.md` for the full design, and `docs/MIGRATION_HISTORY.md` for the encryption model
 (envelope encryption / keyring) and how data-format migrations are handled.
 
+**Staying signed in to Google.** A static site can't hold a long-lived Google sign-in, so Google
+signs the app out about every hour and the app shows **Reconnect**. That is one tap: Google's window
+opens on the account this device syncs with and closes by itself. Each device remembers that
+account, and a different one picked by mistake is refused before anything is read or written
+(another account sees the folder as empty, which would otherwise look like a fresh start). To move
+a device to another Google account on purpose, use **Settings → Google Drive sync → Use a different
+Google account…**. It checks that the current folder is up to date, asks for the new account and,
+when that account can't open the current folder, for a folder of its own, and changes nothing until
+you confirm. A folder that already has synced data is reviewed before anything is loaded. Nothing is
+deleted from either account, and the old folder gets a note so your other devices know this one
+moved.
+
+The sign-in token stays in this browser (localStorage) for at most an hour. On GitHub Pages every
+project of one account shares the `<account>.github.io` origin, and with it that storage, so host
+only projects you trust under the same account (or use a custom domain).
+
 ## Getting Started
 
 ### Prerequisites

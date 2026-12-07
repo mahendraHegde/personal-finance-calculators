@@ -6,6 +6,7 @@ import type { LucideIcon } from "lucide-react";
 import { PortfolioProvider } from "../state/PortfolioProvider";
 import { usePortfolio, useSyncStatus } from "../state/context";
 import {
+  asksForFoldersPassword,
   refundsCheckSlot,
   syncSituation,
   type SyncActionKind,
@@ -85,12 +86,17 @@ function SyncNotice({
   onDismissApplied: () => void;
   dismissedApplied: number | null;
 }) {
+  const { sync } = usePortfolio();
   const { notices } = useSituation(dismissedApplied);
   if (notices.length === 0) return null;
   const handlers: Record<SyncActionKind, () => void> = {
     settings: onSettings,
     review: onReview,
+    // Called from the tap itself (Google's window only opens from one). A sign-in that doesn't
+    // work comes back as a sentence in this same notice; a device found behind goes to review.
+    reconnect: () => void sync.reconnect().then((check) => check.kind === "review" && onReview()),
     "dismiss-applied": onDismissApplied,
+    "dismiss-moved": () => void sync.dismissMoveNotice(),
   };
   return (
     <>
@@ -155,7 +161,7 @@ function NoEncryptionBanner({ onFix }: { onFix: () => void }) {
   const status = useSyncStatus();
   // Only when NO password is set at all. (A "locked" vault IS encrypted — it just needs
   // unlocking — so it must not show this "not encrypted" warning.)
-  if (status.phase !== "no-vault") return null;
+  if (status.phase !== "no-vault" || asksForFoldersPassword(status)) return null;
   return (
     // Same component as the sync notices: the two used to be separate copies of one row, and this
     // diff caught itself applying the same responsive + tap-target change to both by hand.
@@ -182,12 +188,15 @@ function Shell({ onGating }: { onGating?: (gating: boolean) => void }) {
   // otherwise interleave two checks whose late writes contradict each other.
   const chain = useRef<Promise<unknown>>(Promise.resolve());
   useEffect(() => {
-    if (status.phase === "no-vault") return;
-    const locked = status.phase === "locked";
-    // The slot records what has actually COMPLETED, so a failed locked run doesn't consume the
+    // A device with no key at all can list the folder as a locked one can (it was pointed at a
+    // folder under another password and let go of its key, say), and that look is what tells it
+    // files are waiting behind the folder's password. With no folder the look ends at once and
+    // gives the slot back.
+    const keyless = status.phase === "locked" || status.phase === "no-vault";
+    // The slot records what has actually COMPLETED, so a failed keyless run doesn't consume the
     // full-check slot it never performed.
-    if (done.current === "full" || (done.current === "locked" && locked)) return;
-    const claim = locked ? "locked" : "full";
+    if (done.current === "full" || (done.current === "locked" && keyless)) return;
+    const claim = keyless ? "locked" : "full";
     done.current = claim;
     setInFlight((n) => n + 1);
     chain.current = chain.current
@@ -211,7 +220,9 @@ function Shell({ onGating }: { onGating?: (gating: boolean) => void }) {
       .finally(() => setInFlight((n) => Math.max(0, n - 1)));
   }, [sync, status.phase]);
 
-  const checking = inFlight > 0;
+  // Also while the folder is looked at again after a reconnect or a change of account: a device
+  // that was signed out may be behind, and that has to be known before the next edit, as on start.
+  const checking = inFlight > 0 || status.rechecking === true;
   useEffect(() => {
     onGating?.(checking);
   }, [onGating, checking]);

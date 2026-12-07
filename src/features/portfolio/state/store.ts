@@ -33,6 +33,7 @@ import { desiredAutopayTransfers, isAutopayTransaction, planAutopayReconcile } f
 import { importEventIdPrefix, type ImportPlan } from "../domain/import/holdings";
 import { importTxnIdPrefix, type TxnImportPlan } from "../domain/import/transactions";
 import { SHARED } from "../model/types";
+import type { GoogleAccount } from "../../../lib/google/drive-identity";
 
 export interface PortfolioState {
   ready: boolean;
@@ -51,6 +52,43 @@ export interface PortfolioState {
 }
 
 const USD_ONLY: FxTable = { base: "USD", rates: { USD: 1 } };
+
+/** Something was about to be written from what one folder or account showed, on a device that
+ *  (as stored) syncs with another by now: another tab changed that meanwhile. What was learned
+ *  about the old one must not be recorded against the new one, and a choice made for the old one
+ *  must not be carried out on the new one, so nothing is written. Its message is ready to show. */
+export class SyncTargetChangedError extends Error {
+  constructor() {
+    super("Sync on this device was changed in another tab meanwhile, so nothing was changed here. Close this and try again.");
+    this.name = "SyncTargetChangedError";
+  }
+}
+
+/** What a device syncs with, by id: the folder and the Google account (`undefined`: none). */
+export interface SyncTargetIds {
+  folderId: string | undefined;
+  accountId: string | undefined;
+}
+
+/** One stay in one folder, which is what a device's sync record is about, and what a tab's push
+ *  or pull is working against. Leaving a folder and coming back starts another stay
+ *  (`AppSettings.joinedAtVersion`): the record starts again, and the data may be another
+ *  folder's by then, so the folder id alone does not say "nothing has changed since". */
+export interface SyncStay {
+  folderId: string;
+  joinedAt: number;
+}
+
+/** The folder, and the stay in it, that `settings` have the device on (undefined: no folder). */
+export function stayIn(settings: AppSettings): SyncStay | undefined {
+  const folderId = settings.drive?.folderId;
+  return folderId ? { folderId, joinedAt: settings.joinedAtVersion ?? 0 } : undefined;
+}
+
+/** Is `a` the same stay in the same folder as `b`? (Both undefined: no folder on either side.) */
+export function sameStay(a: SyncStay | undefined, b: SyncStay | undefined): boolean {
+  return a?.folderId === b?.folderId && a?.joinedAt === b?.joinedAt;
+}
 
 /** The PERSISTED version bookkeeping — the only fingerprint that a second tab's writes are
  *  visible in (tabs share the database, not in-memory state). Used for compare-and-apply. */
@@ -1476,11 +1514,19 @@ export class PortfolioStore {
    *
    *  The watermark and seen-log are read in the SAME lock as the data. Read separately, a sibling
    *  tab's replace landing in between would leave the snapshot claiming files its rows no longer
-   *  hold, and every device that loads it would skip those files unread. */
-  async exportForPublish(): Promise<SnapshotDoc> {
+   *  hold, and every device that loads it would skip those files unread.
+   *
+   *  `stay` is the folder, and the stay in it, that the caller is about to upload this to. It is
+   *  checked in that same lock, and nothing is handed out when the device (as stored) is no longer
+   *  on it: `SyncTargetChangedError`. A push waits on the network between its checks and its
+   *  upload, and another tab can point the device at another folder and load that folder's data
+   *  in the meantime. Exported then, the document would be the NEW folder's rows, with the new
+   *  folder's watermark, on their way into the folder the device had left. */
+  async exportForPublish(stay?: SyncStay): Promise<SnapshotDoc> {
     return this.exclusive(async () => {
-      const data = this.stripLocal(await this.adapter.exportAll());
       const row = await this.settingsRow();
+      this.assertSyncsWith(row, stay);
+      const data = this.stripLocal(await this.adapter.exportAll());
       return {
         schemaVersion: SCHEMA.version,
         version: this.versionFloorFrom(row),
@@ -1544,10 +1590,15 @@ export class PortfolioStore {
        *  can't see (a) writes that land during this method's own multi-transaction export, or
        *  (b) ANY write from a second tab, which shares the database but not this tab's state. */
       expect?: VersionFingerprint;
+      /** PULL or MERGE: the folder `doc` was read from, and the stay in it. The write is abandoned
+       *  unless the device (as stored) is still on it: see `SyncTargetChangedError`. Not passed
+       *  for a backup restore, which comes from no folder and records nothing about one. */
+      stay?: SyncStay;
     } = {},
   ): Promise<void> {
     return this.exclusive(async () => {
       const storedRow = await this.settingsRow();
+      this.assertSyncsWith(storedRow, opts.stay);
       if (opts.expect) {
         // Compare PERSISTED-to-PERSISTED. The in-memory `state.version` is derived and can
         // legitimately differ from the stored row (e.g. `saveSettings` moves the synced
@@ -1706,15 +1757,52 @@ export class PortfolioStore {
     lastSyncedVersion: number;
     seenSnapshots: string[];
     deviceId: string;
+    /** The version this device had when it started syncing with that folder (0: it has only ever
+     *  synced with one). See `AppSettings.joinedAtVersion`. */
+    joinedAtVersion: number;
+    /** The folder all of the above is about (null: none connected). */
+    folderId: string | null;
+    /** That folder and `joinedAtVersion` as one value, for comparing with what a tab works on. */
+    stay: SyncStay | undefined;
+    /** The Google account the device syncs with (null: none remembered). */
+    accountId: string | null;
+    /** Which key the password file on record wraps (null: none on record). */
+    dekId: string | null;
   }> {
     const row = await this.settingsRow();
     const mem = this.state.settings;
+    const { drive, joinedAtVersion } = row ?? mem;
     return {
       localVersion: row?.localVersion ?? mem.localVersion,
       lastSyncedVersion: row?.lastSyncedVersion ?? mem.lastSyncedVersion,
       seenSnapshots: row?.seenSnapshots ?? mem.seenSnapshots ?? [],
       deviceId: row?.deviceId ?? mem.deviceId,
+      joinedAtVersion: joinedAtVersion ?? 0,
+      folderId: drive?.folderId ?? null,
+      stay: stayIn(row ?? mem),
+      accountId: drive?.account?.id ?? null,
+      dekId: (row ?? mem).vaultKeyring?.dekId ?? null,
     };
+  }
+
+  /** Refuse to go on with work begun on `stay` when the device, as STORED, is on another one: a
+   *  different folder, or the same folder after having been away. Called inside the caller's own
+   *  lock, so the answer can't go stale before the write (or the export) it guards. `undefined`:
+   *  the caller isn't working from a folder (a backup restore). */
+  private assertSyncsWith(stored: AppSettings | undefined, stay: SyncStay | undefined): void {
+    if (stay !== undefined && !sameStay(stayIn(stored ?? this.state.settings), stay)) throw new SyncTargetChangedError();
+  }
+
+  /** Take the settings and version bookkeeping as STORED into this tab's memory. Tabs share the
+   *  database but not memory, so this is how a tab catches up with what another one changed (the
+   *  folder the device syncs with, say) without waiting for a write of its own. */
+  async adoptStored(): Promise<void> {
+    return this.exclusive(async () => {
+      const stored = await this.settingsRow();
+      if (!stored) return;
+      const version = this.versionFloorFrom(stored);
+      this.emit({ settings: stored, fx: this.computeFx(this.state.fxRates, stored), version, dirty: version > stored.lastSyncedVersion });
+    });
   }
 
   /** The version bookkeeping as STORED (not as held in memory). Reading it from the database
@@ -1734,10 +1822,12 @@ export class PortfolioStore {
 
   /** Ensure the working version is strictly above what's already on the remote,
    *  so a push from a device that forked at the same version doesn't reuse an
-   *  already-used version number (which latestSnapshot can't disambiguate). */
-  async reconcileVersion(remoteMaxVersion: number): Promise<void> {
+   *  already-used version number (which latestSnapshot can't disambiguate). `stay`: the one
+   *  `remoteMaxVersion` was read from (see `assertSyncsWith`). */
+  async reconcileVersion(remoteMaxVersion: number, stay?: SyncStay): Promise<void> {
     return this.exclusive(async () => {
       const stored = await this.settingsRow();
+      this.assertSyncsWith(stored, stay);
       if (this.versionFloorFrom(stored) > remoteMaxVersion) return;
       const version = remoteMaxVersion + 1;
       const settings = await this.nextSettings({ localVersion: version }, { stored });
@@ -1757,9 +1847,10 @@ export class PortfolioStore {
    *  local data — either a current device (migration: nothing unseen is dropped) or
    *  a deliberate forgotten-password reset (old-key snapshots are unrecoverable
    *  anyway). It is NOT a normal sync path. */
-  async bumpVersionAbove(floor: number, supersededKeys: readonly string[] = []): Promise<void> {
+  async bumpVersionAbove(floor: number, supersededKeys: readonly string[] = [], stay?: SyncStay): Promise<void> {
     return this.exclusive(async () => {
       const stored = await this.settingsRow();
+      this.assertSyncsWith(stored, stay); // `floor` is that folder's, as read on that stay
       const version = Math.max(this.versionFloorFrom(stored), floor) + 1;
       // Record the files this baseline supersedes. Setting only the watermark isn't enough any
       // more: a file AT the watermark is a hazard unless it's ours or recorded, so a migrated
@@ -1775,12 +1866,70 @@ export class PortfolioStore {
     });
   }
 
+  /** Point this device's sync at a folder, an account, or both, in ONE write.
+   *
+   *  `from` is what the caller decided this against (the account it checked, the folder that
+   *  vouched for it, the pair the user confirmed leaving). Tabs share the stored row but not
+   *  memory, so the row is compared here, inside the write's own lock, and when it no longer says
+   *  so nothing is written: `SyncTargetChangedError`.
+   *
+   *  A folder other than the one it synced with is a folder this device has never read, so the
+   *  sync record starts again in the same write: nothing there counts as already loaded, whatever
+   *  it holds is offered for review before this device publishes to it, and an empty one is simply
+   *  seeded. The data stays as it is and the device counts as having work to publish.
+   *
+   *  "Never read" includes what this device itself wrote there on an earlier stay: the data it
+   *  holds now may have come from another folder since. So the version moves up by one and is
+   *  recorded as `joinedAtVersion`: everything this device writes to the folder from now on is at
+   *  or above it, everything it wrote anywhere before is below, and only the former counts as its
+   *  own (see `OwnFiles`). A device with no data yet (version 0) has written nothing anywhere and
+   *  has nothing to publish, so its version is left alone.
+   *
+   *  Without the reset a folder change kept the old folder's watermark: every file below it in the
+   *  new folder looked superseded, and this device would publish over data it had never seen.
+   *  One write, so there is no moment at which the new folder is paired with the old record, and
+   *  none at which another tab's bookkeeping for the old folder can land in between (after this,
+   *  such a write is refused too). */
+  async pointSyncAt(to: { folder?: { id: string; name: string }; account?: GoogleAccount }, from?: SyncTargetIds): Promise<void> {
+    return this.exclusive(async () => {
+      const stored = await this.settingsRow();
+      const base = stored ?? this.state.settings;
+      if (from && (base.drive?.folderId !== from.folderId || base.drive?.account?.id !== from.accountId)) {
+        throw new SyncTargetChangedError();
+      }
+      const moved = to.folder !== undefined && base.drive?.folderId !== to.folder.id;
+      const drive = {
+        ...base.drive,
+        ...(to.folder ? { folderId: to.folder.id, folderName: to.folder.name } : {}),
+        ...(to.account ? { account: to.account } : {}),
+      };
+      if (!moved) {
+        const settings = await this.nextSettings({ drive }, { stored });
+        await this.adapter.collection<AppSettings>(Collections.settings).put(settings);
+        this.emit({ settings });
+        return;
+      }
+      const reached = this.versionFloorFrom(stored);
+      const version = reached > 0 ? reached + 1 : 0;
+      // "Got it" on a note is about the folder the note was in. Carried to another folder it
+      // would hide every note there that is older than it, none of which was ever shown.
+      delete drive.moveNoticeSeen;
+      const settings = await this.nextSettings(
+        { drive, joinedAtVersion: reached + 1, localVersion: version, lastSyncedVersion: 0, seenSnapshots: [] },
+        { stored },
+      );
+      await this.adapter.collection<AppSettings>(Collections.settings).put(settings);
+      this.emit({ settings, version, dirty: version > 0 });
+    });
+  }
+
   /** Record that `pushedVersion` was uploaded. We do NOT regress the working
    *  version, and we only clear `dirty` if no edit raced ahead during the push
    *  — otherwise autosave reschedules and the latest edit still gets pushed. */
-  async markSynced(pushedVersion: number, presentKeys?: readonly string[]): Promise<void> {
+  async markSynced(pushedVersion: number, presentKeys?: readonly string[], stay?: SyncStay): Promise<void> {
     return this.exclusive(async () => {
       const stored = await this.settingsRow();
+      this.assertSyncsWith(stored, stay); // the push went to that folder, on that stay
       const settings = await this.nextSettings({
         lastSyncedVersion: pushedVersion,
         // Everything BELOW the version we just published is subsumed by it. Entries AT it are

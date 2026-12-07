@@ -4,6 +4,7 @@
 import type { CurrencyCode } from "../../../lib/money/currency";
 import type { Entity } from "../../../lib/storage/types";
 import type { Keyring } from "../../../lib/crypto/keyring";
+import type { GoogleAccount } from "../../../lib/google/drive-identity";
 
 export type ID = string;
 
@@ -350,7 +351,24 @@ export interface AppSettings {
     apiKey?: string;
     folderId?: string;
     folderName?: string;
+    /** The Google account this device syncs with: Drive's id for it, and its address. Remembered
+     *  so that picking another account in Google's window is noticed before anything syncs (the
+     *  folder reads as empty to an account that never opened it). Absent until the first
+     *  connection after accounts started being remembered. */
+    account?: GoogleAccount;
+    /** When the newest "a device moved its sync elsewhere" note dismissed here was written (as
+     *  that note says, an ISO time), so it and every older one aren't shown again. A time and not
+     *  the note's id: a note is taken away when its device comes back, and the ones before it
+     *  must stay dismissed. */
+    moveNoticeSeen?: string;
   };
+  /** The version this device's data had when it started syncing with its current folder (set by
+   *  `PortfolioStore.pointSyncAt`, which moves the version up to it). Everything this device
+   *  writes there from then on is at or above it, and everything it wrote anywhere before is
+   *  below: so its own snapshots count as held by its data only from this version up, and a
+   *  session's snapshot file is its own only within one such stay. Absent: it has only ever
+   *  synced with one folder. Part of the sync record, like the three fields that follow. */
+  joinedAtVersion?: number;
   /** Highest snapshot version this device has loaded/written. */
   lastSyncedVersion: number;
   /** Working version counter, PERSISTED on every edit so a reload before a push

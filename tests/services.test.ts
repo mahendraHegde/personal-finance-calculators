@@ -37,6 +37,7 @@ import { timeoutSignal } from "../src/lib/util/timeout-signal";
 import { FETCH_TIMEOUT_MS } from "../src/lib/util/http";
 import { createPacer } from "../src/lib/util/pacer";
 import { createSerial } from "../src/lib/util/serial";
+import { createLatestOnly } from "../src/lib/util/latest";
 import {
   clusterPairs,
   fetchMissingRates,
@@ -893,6 +894,27 @@ section("[serial] one job at a time, in order; a failed job doesn't hold up the 
   await new Promise((r) => setTimeout(r, 0));
   ok(started, "an idle queue starts the next job straight away");
   await d;
+}
+
+section("[latest] of several jobs that overlap, only the newest gets to say how it went");
+{
+  // The screen has ONE place for "how the last wallet check went". A slow check that finishes
+  // after a newer one started would otherwise put its out-of-date news there.
+  const shown: Array<string | null> = [];
+  const desk = createLatestOnly<string>((v) => shown.push(v));
+  const first = desk.begin();
+  eq(JSON.stringify(shown), "[null]", "starting a job clears what the last one said");
+  first("first done");
+  eq(shown.at(-1), "first done", "a job with nothing newer behind it reports");
+  const slow = desk.begin();
+  const quick = desk.begin();
+  slow("slow done");
+  eq(shown.at(-1), null, "a job overtaken by a newer one says nothing");
+  quick("quick done");
+  eq(shown.at(-1), "quick done", "the newest one reports");
+  slow("slow, again");
+  eq(shown.at(-1), "quick done", "…and stays, however late the older one speaks up");
+  eq(shown.filter((v) => v !== null).join("|"), "first done|quick done", "nothing out of date was ever shown");
 }
 
 done();

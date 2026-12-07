@@ -241,12 +241,36 @@ export function conflictKey(c: Pick<MergeConflict, "collection" | "id">): string
  *  same version number, and "seen v5" must never be read as "seen everyone's v5". */
 export const snapshotKey = (f: { id: string; version: number }): string => `${f.id}@${f.version}`;
 
+/** Which snapshots carrying this device's id are known to be in its own data.
+ *
+ *  The id alone isn't enough, in either direction:
+ *   - `version`, what its database has reached. A CLONED profile copies the id while its data
+ *     diverges, and would then be excused forever. A file we really wrote cannot exceed our own
+ *     version, so bounding by it keeps every legitimate case (a prior session's file, a crash
+ *     before `markSynced`) and still flags a diverged twin.
+ *   - `since`, the version it had when it started syncing with this folder (absent: it has never
+ *     synced with another). A device that leaves a folder, loads another folder's data and comes
+ *     back finds its own earlier files there, and what it holds now does not descend from them:
+ *     excusing them let it publish the other folder's data over this one with no review. */
+export interface OwnFiles {
+  deviceId: string;
+  version: number;
+  since?: number;
+}
+
+/** Is `file` one this device wrote from the data it holds now? Written once: the hazard rule and
+ *  the baseline claim both ask, and a bound that differs between them is a guard that stops
+ *  guarding. */
+function isOwn(file: { version: number; deviceId: string }, own: OwnFiles): boolean {
+  return file.deviceId === own.deviceId && file.version >= (own.since ?? 0) && file.version <= own.version;
+}
+
 /** Files that may still hold records this device has never incorporated.
  *
  *  Subsumption rules, each independently sound:
  *   - version STRICTLY below `watermark` — superseded by what we've synced;
  *   - key in `seen` — this device pulled or merged that exact file@version;
- *   - `deviceId` is ours — we wrote it, from this same database;
+ *   - it is our `own`: we wrote it, from this same database, since we joined this folder;
  *   - not its own device's top version — snapshots are FULL documents, so a device's newer
  *     file contains everything its older one did (same device ⇒ same database ⇒ later export).
  *
@@ -263,11 +287,7 @@ export function unincorporatedFiles<T extends { id: string; version: number; dev
   others: readonly T[],
   watermark: number,
   seen: ReadonlySet<string>,
-  /** This device's id AND the version its database has reached. The id alone isn't enough: a
-   *  CLONED profile copies the id while its data diverges, and would then be excused forever. A
-   *  file we really wrote cannot exceed our own version, so bounding by it keeps every legitimate
-   *  case (a prior session's file, a crash before `markSynced`) and still flags a diverged twin. */
-  own?: { deviceId: string; version: number },
+  own?: OwnFiles,
 ): T[] {
   const topByDevice = new Map<string, number>();
   for (const f of others) {
@@ -277,7 +297,7 @@ export function unincorporatedFiles<T extends { id: string; version: number; dev
     (f) =>
       f.version === topByDevice.get(f.deviceId) &&
       f.version >= watermark &&
-      !(own && f.deviceId === own.deviceId && f.version <= own.version) &&
+      !(own && isOwn(f, own)) &&
       !seen.has(snapshotKey(f)),
   );
 }
@@ -287,17 +307,18 @@ export function unincorporatedFiles<T extends { id: string; version: number; dev
  *  A new baseline (the v1→v2 migration, a password reset) declares every version up to its floor
  *  superseded, so each file AT that floor must be accounted for or its rows are published over
  *  silently. Only two cases are free:
- *   - `own` — our own device wrote it, from this same database, so our export can't lack its rows;
+ *   - `own`: our own device wrote it, from this same database, so our export can't lack its rows
+ *     (see `OwnFiles` for what that takes);
  *   - `seen` — we already pulled or merged that exact file@version.
  *  Everything else must be DECODED and unioned in first; if that fails, it stays unclaimed and the
  *  ordinary push guard keeps protecting it. A blocked push beats a silent overwrite. */
 export function baselineClaim(
   file: { id: string; version: number; deviceId: string },
-  ctx: { own: { deviceId: string; version: number }; seen: ReadonlySet<string> },
+  ctx: { own: OwnFiles; seen: ReadonlySet<string> },
 ): "own" | "seen" | "must-read" {
-  // Same version bound as `unincorporatedFiles`: our id on a file BEYOND our own version means a
-  // cloned profile, not us, so it must be read like any stranger's.
-  if (file.deviceId === ctx.own.deviceId && file.version <= ctx.own.version) return "own";
+  // The same bounds as `unincorporatedFiles`: our id on a file beyond our own version (a cloned
+  // profile) or from before we joined this folder must be read like any stranger's.
+  if (isOwn(file, ctx.own)) return "own";
   if (ctx.seen.has(snapshotKey(file))) return "seen";
   return "must-read";
 }

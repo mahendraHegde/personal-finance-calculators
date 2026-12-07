@@ -7,6 +7,8 @@
 // ids are unambiguous, symbols collide. Parsing is split out as a pure function
 // so it's unit-testable without network.
 
+import { FETCH_TIMEOUT_MS } from "../util/http";
+import { timeoutSignal } from "../util/timeout-signal";
 import type { PriceProvider, PriceQuery, PriceQuote } from "./types";
 
 export const COINGECKO_ENDPOINT = "https://api.coingecko.com/api/v3/simple/price";
@@ -35,7 +37,9 @@ export function coinGeckoProvider(fetchImpl: typeof fetch = fetch): PriceProvide
       const ids = [...new Set(queries.map((q) => q.ticker.trim()).filter(Boolean))];
       if (ids.length === 0) return [];
       const url = `${COINGECKO_ENDPOINT}?ids=${encodeURIComponent(ids.join(","))}&vs_currencies=usd`;
-      const res = await fetchImpl(url);
+      // Timed out like every other lookup: a stalled request would otherwise keep the whole
+      // refresh (and its spinner) waiting for the rest of the session.
+      const res = await fetchImpl(url, { signal: timeoutSignal(FETCH_TIMEOUT_MS) });
       if (!res.ok) throw new Error(`CoinGecko fetch failed: ${res.status}`);
       return parseCoinGecko(await res.json(), ids);
     },

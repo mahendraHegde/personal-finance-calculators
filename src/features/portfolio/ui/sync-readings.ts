@@ -5,8 +5,9 @@
 // and two of them (a banner pair that always co-occurred, a next step that dead-ended once the
 // vault re-locked) were live bugs in the rules themselves.
 
-import { SYNC_TEXT, type StartupCheck, type SyncStatus } from "../state/sync-controller";
+import { leavesFolder, SYNC_TEXT, type StartupCheck, type SyncStatus, type SyncTarget } from "../state/sync-controller";
 import { SignInRequiredError } from "../../../lib/google/drive-auth";
+import { isNetworkFailure } from "../../../lib/util/http";
 import type { BadgeTone } from "./components";
 
 /** The three readings of `lastCheck`, for `syncSituation` below (which is what the components
@@ -30,13 +31,29 @@ export function humanError(e: unknown): string {
   // Deliberately says nothing about WHICH service: this is the funnel for every failure in
   // Settings, including refreshing exchange rates and restoring a backup, and a `TypeError` from
   // `fetch` means "the request never left" whatever the subsystem.
-  if (e instanceof TypeError)
+  if (isNetworkFailure(e))
     return "Couldn't reach the network just now — check your connection and try again.";
   if (e instanceof SignInRequiredError) return `${SYNC_TEXT.authExpired} — reconnect Google to resume syncing.`;
+  // A file the password in use can't open: a snapshot in the shared folder, or a backup being
+  // restored. Browsers give that failure no message at all (Chrome) or a developer's one, and an
+  // empty box is the worst answer there is. The Backup password card has a field to type in only
+  // while this device holds no password, and that can change while this message is on screen, so
+  // the button that brings the field up is named as the fallback and not as the first step.
+  if (typeof e === "object" && e !== null && (e as { name?: unknown }).name === "OperationError")
+    return "The password in use doesn't open that file. For a backup, type the password it was saved with. For the shared folder, its password may have been changed on another device: enter the current one under Backup password. If there is no box to type it in there, tap “Require password again” first.";
   // `e.message` for ANY Error: the class name is never part of it, so this covers every subclass.
   // Stripping a literal "Error:" prefix only worked for the base class.
   if (e instanceof Error) return e.message;
   return String(e);
+}
+
+/** A device with no key, on a folder that asks for one: files are waiting there, or a sync
+ *  stopped because the folder is under another password. The password to type is the folder's,
+ *  so "no backup password set: set a password" beside that would be the wrong advice. */
+export function asksForFoldersPassword(status: SyncStatus): boolean {
+  if (status.phase !== "no-vault") return false;
+  const check = status.lastCheck;
+  return status.problem !== undefined || (!!check && "behind" in check && check.behind > 0);
 }
 
 /** Does this outcome give back the shell's one-check-per-app-start slot?
@@ -65,12 +82,67 @@ function agree(n: number, one: string, many: string): string {
   return n === 1 ? one : many;
 }
 
+/** What a change of Google account will do, as the confirm step lists it before anything
+ *  changes. `from` is what the device syncs with now; `picked` is the folder chosen for the new
+ *  account, when it had to choose one. A picked folder may be the very folder the device already
+ *  syncs with (shared with the new account, which hadn't opened it in this app yet): then nothing
+ *  moves, and the list must not promise a review or a note. */
+export function accountSwitchPlan(from: SyncTarget, picked?: { id: string; hasData: boolean }): string[] {
+  const lines: string[] = [];
+  if (!picked) {
+    lines.push(
+      from.folder
+        ? "That account can open the same folder, so sync carries on there."
+        : "No folder is connected yet. Pick one afterwards with Connect & pick folder.",
+    );
+  } else if (picked.id === from.folder?.id) {
+    lines.push("That is the folder this device already syncs with, so sync carries on there.");
+  } else if (picked.hasData) {
+    lines.push(
+      "The new folder already has synced data. Nothing is overwritten: this device shows you what differs and asks before loading or merging. If that folder has its own password, you'll be asked for it.",
+    );
+  } else {
+    lines.push("The new folder is empty. This device uploads its data there, protected by the same password.");
+  }
+  if (leavesFolder(from, picked)) {
+    lines.push("Your other devices keep syncing with the old folder until you switch them too. They'll see a note that this one moved.");
+  }
+  lines.push("None of your data is deleted from either Google account.");
+  return lines;
+}
+
+/** What to tell the user once a change of Google account has gone through: who the device syncs
+ *  as now, and whatever is still theirs to do. (A switch that ends in a review opens the review
+ *  instead, so that outcome has no sentence here.) */
+export function accountSwitchSummary(
+  email: string,
+  outcome: { noteLeft: boolean | null; needsPassword: boolean; check: StartupCheck },
+): string {
+  const parts = [`This device now syncs as ${email}.`];
+  // Whatever the look at the folder could tell without the password: a folder under another
+  // password may hold nothing but that password yet, and syncing waits for it all the same.
+  if (outcome.needsPassword || outcome.check.kind === "locked-behind") {
+    parts.push("That folder is protected with its own password. Type it under Backup password and choose “I already have one” to load its data.");
+  }
+  if (outcome.check.kind === "unavailable") {
+    parts.push("The new folder couldn't be looked at just now. Sync will check it before publishing anything there.");
+  }
+  if (outcome.noteLeft === false) {
+    parts.push("No note could be left in the old folder, so your other devices won't be told. They keep syncing there until you switch them too.");
+  }
+  return parts.join(" ");
+}
+
 /** What the user is asked to do. The shell binds these to its handlers; keeping them as names
  *  rather than callbacks is what lets two notices be compared for "same action". */
-export type SyncActionKind = "settings" | "review" | "dismiss-applied";
+export type SyncActionKind = "settings" | "review" | "reconnect" | "dismiss-applied" | "dismiss-moved";
+
+/** Reconnect is done where the notice stands, in one tap: the button opens Google's window itself
+ *  rather than sending the user to Settings to find another button. */
+const RECONNECT: { label: string; kind: SyncActionKind } = { label: "Reconnect", kind: "reconnect" };
 
 export interface SyncNoticeSpec {
-  key: "problem" | "applied" | "next";
+  key: "problem" | "applied" | "next" | "moved";
   /** Matches the pill's meaning for the same fact — a red pill over an amber banner saying the
    *  same sentence reads as two different severities for one problem. */
   tone: "red" | "amber" | "slate" | "green";
@@ -110,11 +182,17 @@ export interface SyncSituation {
  *  as two problems. */
 export function syncSituation(
   status: SyncStatus,
-  opts: { dismissedApplied?: number | null; formatTime?: (iso: string) => string } = {},
+  opts: {
+    dismissedApplied?: number | null;
+    formatTime?: (iso: string) => string;
+    formatDate?: (iso: string) => string;
+  } = {},
 ): SyncSituation {
   const { behind, unreachable, checkedAt } = readLastCheck(status.lastCheck);
   const formatTime =
     opts.formatTime ?? ((iso) => new Date(iso).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }));
+  const formatDate =
+    opts.formatDate ?? ((iso) => new Date(iso).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" }));
   const locked = status.phase === "locked";
 
   // ---- the one banner that says what is WRONG, if anything is.
@@ -123,10 +201,10 @@ export function syncSituation(
     primary = {
       key: "problem",
       tone: "red",
-      text: status.message,
-      action: status.needsAuth
-        ? { label: "Reconnect", kind: "settings" }
-        : { label: "Open sync", kind: "settings" },
+      // What the last Reconnect ran into (another account was picked, the window was blocked) says
+      // more than "sign-in expired", which the user already knew when they tapped it.
+      text: status.needsAuth && status.authProblem ? status.authProblem : status.message,
+      action: status.needsAuth ? RECONNECT : { label: "Open sync", kind: "settings" },
       title: status.detail,
     };
   } else if (status.problem) {
@@ -140,7 +218,12 @@ export function syncSituation(
       // Locked, "Try again" would reach `checkRemote`, which cannot decode anything and throws a
       // developer string. Same rule as the two branches below — applied here too, not just where
       // it happened to bite first.
-      action: locked ? { label: "Unlock", kind: "settings" } : { label: "Try again", kind: "review" },
+      // The same goes for a device with no key at all, where the password form is the way on.
+      action: locked
+        ? { label: "Unlock", kind: "settings" }
+        : status.phase === "no-vault"
+          ? { label: "Enter password", kind: "settings" }
+          : { label: "Try again", kind: "review" },
       title: status.problem.detail,
     };
   }
@@ -161,6 +244,17 @@ export function syncSituation(
       text: `${count(behind)} from your other devices ${agree(behind, "is", "are")} waiting. Unlock to load ${agree(behind, "it", "them")} — editing before that means merging later.`,
       action: { label: "Unlock", kind: "settings" },
     };
+  } else if (status.phase === "no-vault" && behind > 0) {
+    // No key on this device at all (it was just pointed at a folder under another password, say).
+    // "Review now" can decode nothing here either, and ends in the same developer string as it
+    // would for a locked device. What unblocks it is that folder's password.
+    about = "behind";
+    next = {
+      key: "next",
+      tone: "amber",
+      text: `${count(behind)} from your other devices ${agree(behind, "is", "are")} waiting in the shared folder. Enter that folder's password under Backup password (choose “I already have one”) to load ${agree(behind, "it", "them")}.`,
+      action: { label: "Enter password", kind: "settings" },
+    };
   } else if (behind > 0 && status.needsAuth) {
     // Being behind used to outrank being disconnected, so an expired sign-in went unnamed whenever
     // there was also something to load — and "Review now" was offered to a session that cannot
@@ -171,8 +265,10 @@ export function syncSituation(
     next = {
       key: "next",
       tone: "amber",
-      text: `Sync is disconnected. ${SYNC_TEXT.authExpired}, and ${count(behind)} from your other devices ${agree(behind, "hasn't", "haven't")} been loaded here yet.`,
-      action: { label: "Reconnect", kind: "settings" },
+      text: status.authProblem
+        ? `${status.authProblem} ${count(behind)} from your other devices ${agree(behind, "hasn't", "haven't")} been loaded here yet.`
+        : `Sync is disconnected. ${SYNC_TEXT.authExpired}, and ${count(behind)} from your other devices ${agree(behind, "hasn't", "haven't")} been loaded here yet.`,
+      action: RECONNECT,
     };
   } else if (behind > 0) {
     about = "behind";
@@ -186,8 +282,8 @@ export function syncSituation(
     about = "transport";
     next = locked
       ? {
-          // Settings shows no Reconnect control while locked (that row needs ready/syncing/error),
-          // so naming it would send the user to a screen that can't do it.
+          // Settings offers no Reconnect while locked (the unlock has to come first), so naming
+          // it would send the user to a screen that can't do it.
           key: "next",
           tone: "amber",
           text: "Sync is disconnected and this device is locked. Unlock to reconnect — until then your changes are saved on this device only.",
@@ -196,8 +292,8 @@ export function syncSituation(
       : {
           key: "next",
           tone: "amber",
-          text: `Sync is disconnected. ${SYNC_TEXT.authExpired}. Your changes are saved on this device only.`,
-          action: { label: "Reconnect", kind: "settings" },
+          text: status.authProblem ?? `Sync is disconnected. ${SYNC_TEXT.authExpired}. Your changes are saved on this device only.`,
+          action: RECONNECT,
         };
   } else if (unreachable) {
     about = "transport";
@@ -243,6 +339,16 @@ export function syncSituation(
     });
   }
   if (next) notices.push(next);
+  // Last and quiet: nothing is wrong with this device, and nothing here stops working. It is news
+  // about ANOTHER device, which the user may well have moved on purpose.
+  if (status.moved) {
+    notices.push({
+      key: "moved",
+      tone: "slate",
+      text: `One of your devices moved its sync to ${status.moved.to} on ${formatDate(status.moved.at)}. This device still syncs with the old folder, so the two no longer share changes. To follow it, open Settings and choose "Use a different Google account".`,
+      action: { label: "Got it", kind: "dismiss-moved" },
+    });
+  }
 
   // ---- the pill, from the SAME facts. Its tooltip is the standing banner's diagnostic, never
   // whatever `message` a long-finished operation left behind.

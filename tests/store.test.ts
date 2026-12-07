@@ -2,9 +2,17 @@
 
 import { createMemoryStorage } from "../src/lib/storage/memory-adapter";
 import { SCHEMA } from "../src/features/portfolio/model/schema";
-import { createPortfolioStore } from "../src/features/portfolio/state/store";
+import { createPortfolioStore, SyncTargetChangedError, type PortfolioStore, type SyncStay } from "../src/features/portfolio/state/store";
 import type { SnapshotDoc } from "../src/features/portfolio/model/types";
 import { done, eq, ok, section } from "./_harness";
+
+/** The folder, and the stay in it, that the device is on as stored: what a tab's push or pull
+ *  names as the thing it is working against. */
+const stay = async (store: PortfolioStore): Promise<SyncStay> => {
+  const { folderId, joinedAtVersion } = await store.persistedSyncState();
+  if (folderId === null) throw new Error("(test) the device syncs with no folder");
+  return { folderId, joinedAt: joinedAtVersion };
+};
 
 const emptyDoc = (version: number): SnapshotDoc => ({
   schemaVersion: 1,
@@ -640,6 +648,232 @@ section("[store] mergeCategories guards are atomic (self, missing, into-own-subc
   await rejects(() => store.mergeCategories("a", "bsub"), "merge (source has subcats) into a subcategory target throws");
   eq(store.getState().categories.length, 4, "no category added/removed by failed merges");
   eq(store.getState().categories.find((c) => c.id === "asub")?.parentId, "a", "asub still under 'a' (atomic — no partial write)");
+}
+
+section("[store] pointing sync at another folder starts the sync record again, in the same write");
+{
+  // The record (how far this device has read its folder) is about ONE folder. Carried over to
+  // another, it makes that folder's files look already read, and the device publishes over them.
+  const db = createMemoryStorage(SCHEMA);
+  const store = await createPortfolioStore(db);
+  const stored = async () => (await createPortfolioStore(db)).getState().settings; // what a reload would find
+  await store.saveSettings({ drive: { clientId: "c1", apiKey: "k1" } });
+  await store.savePerson({ id: "p1", name: "Asha" });
+  eq(store.getState().settings.lastSyncedVersion, 0, "(a device that has never synced has read nothing)");
+
+  await store.pointSyncAt({ folder: { id: "F1", name: "Family" }, account: { id: "id-b", email: "b@example.com" } });
+  const first = await stored();
+  eq(first.drive?.folderId, "F1", "the first folder is recorded");
+  eq(first.drive?.account?.email, "b@example.com", "…with the account");
+  ok(first.drive?.clientId === "c1" && first.drive.apiKey === "k1", "…next to the Drive settings already there");
+  ok(store.getState().dirty, "a device with data still has it to publish");
+
+  // Synced with F1 for a while.
+  const v = store.getState().version;
+  await store.markSynced(v, ["fileA@3"], await stay(store));
+  await store.applyDocument({ ...emptyDoc(v + 5), data: { ...emptyDoc(0).data, people: [{ id: "p1", name: "Asha" }] } }, { seenSnapshotKey: `peer@${v + 5}`, stay: await stay(store) });
+  const synced = await stored();
+  ok(synced.lastSyncedVersion === v + 5 && (synced.seenSnapshots ?? []).length > 0 && !store.getState().dirty, "(synced: a watermark, files recorded as read, nothing waiting)");
+
+  await store.pointSyncAt({ folder: { id: "F1", name: "Family (renamed)" } });
+  ok((await stored()).lastSyncedVersion === v + 5 && (await stored()).drive?.folderName === "Family (renamed)", "picking the SAME folder again keeps the record");
+  await store.pointSyncAt({ account: { id: "id-a", email: "a@example.com" } });
+  ok((await stored()).lastSyncedVersion === v + 5 && (await stored()).drive?.account?.id === "id-a" && (await stored()).drive?.folderId === "F1", "a change of account alone keeps it too");
+  ok(!store.getState().dirty, "…and neither makes the device publish again");
+
+  const before = store.getState().version;
+  await store.pointSyncAt({ folder: { id: "F2", name: "New home" } });
+  const moved = await stored();
+  eq(moved.drive?.folderId, "F2", "a different folder is recorded");
+  eq(moved.lastSyncedVersion, 0, "…and nothing in it counts as read");
+  eq((moved.seenSnapshots ?? []).length, 0, "…no file either");
+  // The version moves up by exactly one and is recorded as where this stay began: whatever the
+  // device writes to F2 is at or above it, and everything it wrote to F1 is below.
+  eq(store.getState().version, before + 1, "the data's version moves up by one");
+  eq(moved.localVersion, before + 1, "…in storage as in memory");
+  eq(moved.joinedAtVersion, before + 1, "…and that is recorded as the version the device joined the folder at");
+  ok(store.getState().dirty, "the device has everything to publish again");
+  eq((await store.persistedSyncState()).folderId, "F2", "the stored record says which folder it is about");
+  eq((await store.persistedSyncState()).joinedAtVersion, before + 1, "…and since which version");
+
+  // Back to F1: a later stay, so a later starting point than anything written on the first one.
+  await store.pointSyncAt({ folder: { id: "F1", name: "Family" } });
+  eq((await stored()).joinedAtVersion, before + 2, "coming back to a folder starts a new stay there");
+  ok((await stored()).lastSyncedVersion === 0 && ((await stored()).seenSnapshots ?? []).length === 0, "…with nothing counted as read");
+
+  const fresh = await createPortfolioStore(createMemoryStorage(SCHEMA));
+  eq((await fresh.persistedSyncState()).joinedAtVersion, 0, "(a device that has never been pointed anywhere has no starting point)");
+  await fresh.pointSyncAt({ folder: { id: "F1", name: "Family" } });
+  ok(!fresh.getState().dirty && fresh.getState().version === 0, "an empty device pointed at its first folder has nothing to publish");
+  eq((await fresh.persistedSyncState()).joinedAtVersion, 1, "…and whatever it writes later counts from its first version");
+}
+
+section("[store] a change of folder or account is refused when the device no longer syncs with what it was decided against");
+{
+  // Tabs share the stored row, not memory. A decision made in one tab (this account may sync
+  // here; move from this folder to that one) is about what that tab saw; if another tab has
+  // changed it since, carrying the decision out would apply it to something nobody looked at.
+  const db = createMemoryStorage(SCHEMA);
+  const tabA = await createPortfolioStore(db);
+  await tabA.savePerson({ id: "p1", name: "Asha" });
+  const b = { id: "id-b", email: "b@example.com" };
+  const a = { id: "id-a", email: "a@example.com" };
+  await tabA.pointSyncAt({ folder: { id: "F1", name: "Family" }, account: b });
+  await tabA.markSynced(tabA.getState().version, ["x@1"], await stay(tabA));
+  const tabB = await createPortfolioStore(db); // sees b + F1, and goes on seeing it
+  const row = async () => {
+    const s = (await createPortfolioStore(db)).getState().settings;
+    return `${s.drive?.account?.id}+${s.drive?.folderId}:${s.lastSyncedVersion}:${s.joinedAtVersion}`;
+  };
+  const refused = async (label: string, write: () => Promise<unknown>): Promise<void> => {
+    const was = await row();
+    const e = await write().then(() => null, (err: unknown) => err);
+    ok(e instanceof SyncTargetChangedError, `${label}: refused`);
+    eq(await row(), was, `${label}: nothing written`);
+  };
+
+  // Decided against what is stored: goes through.
+  await tabB.pointSyncAt({ account: { id: "id-b", email: "b.new@example.com" } }, { folderId: "F1", accountId: "id-b" });
+  eq((await createPortfolioStore(db)).getState().settings.drive?.account?.email, "b.new@example.com", "a write decided against what is stored goes through");
+
+  // Tab A switches the device to account a.
+  await tabA.pointSyncAt({ account: a }, { folderId: "F1", accountId: "id-b" });
+  await refused("remembering b again, decided when b was the account", () => tabB.pointSyncAt({ account: b }, { folderId: "F1", accountId: "id-b" }));
+  await refused("a first account, decided when none was remembered", () => tabB.pointSyncAt({ account: b }, { folderId: "F1", accountId: undefined }));
+  await refused("a move decided against another folder", () => tabB.pointSyncAt({ folder: { id: "F9", name: "Nine" } }, { folderId: "F0", accountId: "id-a" }));
+  await refused("a move decided when no folder was connected", () => tabB.pointSyncAt({ folder: { id: "F9", name: "Nine" } }, { folderId: undefined, accountId: "id-a" }));
+
+  // "Is this another folder?" is asked of the stored row too, not of the tab's memory.
+  await tabA.pointSyncAt({ folder: { id: "F2", name: "New home" } });
+  const inF2 = await row();
+  eq(tabB.getState().settings.drive?.folderId, "F1", "(tab B still remembers F1)");
+  await tabB.pointSyncAt({ folder: { id: "F2", name: "New home" } });
+  eq(await row(), inF2, "naming the folder the device already syncs with starts nothing again, whatever the tab remembered");
+  await tabA.markSynced(tabA.getState().version, ["y@2"], await stay(tabA));
+  const tabC = await createPortfolioStore(db); // remembers F2
+  await tabA.pointSyncAt({ folder: { id: "F3", name: "Third" } });
+  await tabC.pointSyncAt({ folder: { id: "F2", name: "New home" } });
+  const back = (await createPortfolioStore(db)).getState().settings;
+  ok(back.drive?.folderId === "F2" && back.lastSyncedVersion === 0, "naming a folder the device has left is a move, even from a tab that remembers still being there");
+}
+
+section("[store] a tab that hasn't heard of a folder change can't record the old folder's sync against the new one");
+{
+  const db = createMemoryStorage(SCHEMA);
+  const tabA = await createPortfolioStore(db);
+  await tabA.savePerson({ id: "p1", name: "Asha" });
+  await tabA.pointSyncAt({ folder: { id: "F1", name: "Family" } });
+  const inF1 = await stay(tabA);
+  await tabA.markSynced(tabA.getState().version, [], inF1);
+  const tabB = await createPortfolioStore(db); // opened while the device syncs with F1
+  await tabA.pointSyncAt({ folder: { id: "F2", name: "New home" } });
+  const record = async () => {
+    const r = await tabA.persistedSyncState();
+    return `${r.folderId}:${r.lastSyncedVersion}:${r.seenSnapshots.join()}`;
+  };
+  const reset = await record();
+  eq(reset, "F2:0:", "(tab A pointed the device at F2: the record starts again)");
+  const refused = async (label: string, write: () => Promise<unknown>): Promise<void> => {
+    const e = await write().then(() => null, (err: unknown) => err);
+    ok(e instanceof SyncTargetChangedError, `${label}: refused`);
+    eq(await record(), reset, `${label}: and the record for the new folder is untouched`);
+  };
+  // Tab B finishes what it had started against F1.
+  await refused("marking a push to the old folder as synced", () => tabB.markSynced(99, ["old@99"], inF1));
+  await refused("loading a snapshot from the old folder", () => tabB.applyDocument(emptyDoc(99), { seenSnapshotKey: "old@99", stay: inF1 }));
+  await refused("merging a snapshot from the old folder", () => tabB.applyDocument(emptyDoc(99), { dirty: true, seenRemoteVersion: 99, seenSnapshotKey: "old@99", stay: inF1 }));
+  await refused("a new baseline for the old folder", () => tabB.bumpVersionAbove(99, ["old@99"], inF1));
+  // A push that has not uploaded yet stops before it does: the document it would publish is what
+  // the device holds NOW, which may be the new folder's rows.
+  const versionWas = (await tabA.persistedSyncState()).localVersion;
+  await refused("lifting the version above the old folder's files", () => tabB.reconcileVersion(99, inF1));
+  eq((await tabA.persistedSyncState()).localVersion, versionWas, "…the version included");
+  await refused("exporting the data to publish it to the old folder", () => tabB.exportForPublish(inF1));
+  eq((await createPortfolioStore(db)).getState().people.length, 1, "none of them replaced the data either");
+  ok(/changed in another tab/.test(new SyncTargetChangedError().message), "the refusal reads as a sentence to show");
+
+  // The same writes for the folder the device does sync with go through, from either tab.
+  await tabB.markSynced(tabA.getState().version, [], await stay(tabA));
+  eq((await tabA.persistedSyncState()).lastSyncedVersion, tabA.getState().version, "a push to the current folder is recorded");
+  // A backup restore comes from no folder, and is never refused on these grounds.
+  await tabB.applyDocument({ ...emptyDoc(1), data: { ...emptyDoc(0).data, people: [{ id: "p9", name: "Restored" }] } }, { dirty: true });
+  eq((await createPortfolioStore(db)).getState().people[0]?.id, "p9", "a backup restore names no folder and still applies");
+
+  // Catching up: a tab takes what is stored into its own memory, the version and whether there
+  // is anything to publish included.
+  const latest = await createPortfolioStore(db); // the restore above moved the version on
+  await latest.markSynced(latest.getState().version, [], await stay(latest));
+  const tabC = await createPortfolioStore(db);
+  const settled = tabC.getState().version;
+  ok(!tabC.getState().dirty, "(a tab opened on a settled device has nothing to publish)");
+  await tabA.pointSyncAt({ folder: { id: "F3", name: "Third" } });
+  eq(tabC.getState().settings.drive?.folderId, "F2", "(a tab's memory doesn't follow another tab's change by itself)");
+  ok(!tabC.getState().dirty && tabC.getState().version === settled, "(…nor does its version, or its idea of what is waiting)");
+  await tabC.adoptStored();
+  eq(tabC.getState().settings.drive?.folderId, "F3", "after catching up it has the new folder");
+  eq(tabC.getState().version, settled + 1, "…and the version the device is at");
+  ok(tabC.getState().dirty, "…and knows the device has everything to publish to it");
+}
+
+section("[store] a stay is a folder AND a number: two folders can share the number");
+{
+  // A device with no data yet stays at version 0 through every move, so its stays are all numbered
+  // alike. Work begun in one folder is still not work for the next.
+  const tab = await createPortfolioStore(createMemoryStorage(SCHEMA));
+  await tab.pointSyncAt({ folder: { id: "F1", name: "Family" } });
+  const inF1 = await stay(tab);
+  await tab.pointSyncAt({ folder: { id: "F2", name: "Elsewhere" } });
+  const inF2 = await stay(tab);
+  ok(inF1.folderId !== inF2.folderId && inF1.joinedAt === inF2.joinedAt, "(an empty device: another folder, the same number)");
+  const e = await tab.markSynced(5, [], inF1).then(() => null, (err: unknown) => err);
+  ok(e instanceof SyncTargetChangedError, "a push begun in the first folder is not recorded against the second");
+  eq((await tab.persistedSyncState()).lastSyncedVersion, 0, "…whose record is untouched");
+}
+
+section("[store] work begun in a folder can't be finished there once the device has been away and come back");
+{
+  // Away and back is another stay: the record started again, and the data may be the other
+  // folder's by now. Judged by the folder id alone, a tab that slept through both moves could
+  // record its old push as "synced" (and every unread file in the folder would look read), or
+  // publish what the device holds now into the file it wrote there before.
+  const db = createMemoryStorage(SCHEMA);
+  const tabA = await createPortfolioStore(db);
+  await tabA.savePerson({ id: "p1", name: "Asha" });
+  await tabA.pointSyncAt({ folder: { id: "F1", name: "Family" } });
+  const first = await stay(tabA);
+  await tabA.markSynced(tabA.getState().version, [], first);
+  const tabB = await createPortfolioStore(db); // begins its work on the first stay
+  await tabA.pointSyncAt({ folder: { id: "F2", name: "Elsewhere" } });
+  await tabA.pointSyncAt({ folder: { id: "F1", name: "Family" } });
+  const second = await stay(tabA);
+  ok(second.folderId === first.folderId && second.joinedAt > first.joinedAt, "(the same folder, a later stay)");
+  const record = async () => {
+    const r = await tabA.persistedSyncState();
+    return `${r.folderId}@${r.joinedAtVersion}:${r.localVersion}:${r.lastSyncedVersion}:${r.seenSnapshots.join()}`;
+  };
+  const back = await record();
+  const refused = async (label: string, work: () => Promise<unknown>): Promise<void> => {
+    const e = await work().then(() => null, (err: unknown) => err);
+    ok(e instanceof SyncTargetChangedError, `${label}: refused`);
+    eq(await record(), back, `${label}: and the record of the new stay is untouched`);
+  };
+  await refused("marking a push from the first stay as synced", () => tabB.markSynced(99, ["old@99"], first));
+  await refused("loading a snapshot read on the first stay", () => tabB.applyDocument(emptyDoc(99), { seenSnapshotKey: "old@99", stay: first }));
+  await refused("a new baseline worked out on the first stay", () => tabB.bumpVersionAbove(99, ["old@99"], first));
+  await refused("lifting the version for a push begun on the first stay", () => tabB.reconcileVersion(99, first));
+  await refused("exporting the data for a push begun on the first stay", () => tabB.exportForPublish(first));
+  eq((await createPortfolioStore(db)).getState().people.length, 1, "the data is as it was");
+
+  // The stay the device is on now: the same work goes through, from a tab that never heard of it.
+  const doc = await tabB.exportForPublish(second);
+  eq((doc.data.people ?? []).length, 1, "a push for the stay the device is on gets its document");
+  eq(doc.incorporated?.watermark, 0, "…which says nothing in the folder has been read on this stay");
+  await tabB.reconcileVersion(40, second);
+  eq((await tabA.persistedSyncState()).localVersion, 41, "…and may lift the version above the folder's files");
+  await tabB.markSynced(41, [], second);
+  eq((await tabA.persistedSyncState()).lastSyncedVersion, 41, "…and record its push");
+  // Work that names no folder (a backup, a look at the data) is never refused on these grounds.
+  eq((await tabB.exportForPublish()).version, 41, "an export that is for no folder is given as before");
 }
 
 done();
