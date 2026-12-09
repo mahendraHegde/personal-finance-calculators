@@ -7,6 +7,7 @@ import { newId } from "../../../lib/util/id";
 import {
   currentHoldingValue,
   dataQuality,
+  eventsInOrder,
   fdMaturityInfo,
   fdValue,
   firstDepositDate,
@@ -49,7 +50,9 @@ import {
   effectiveHoldingFilter,
   holdingSecondaryCount,
   NO_ACCOUNT,
+  sortHoldings,
   type HoldingFilter,
+  type HoldingSort,
 } from "../domain/holding-filter";
 import {
   Badge,
@@ -81,6 +84,7 @@ import {
   fdMaturityStatus,
   INTEREST_FREQUENCY_OPTIONS,
   makeFxAt,
+  missingRateNote,
   ownerLabel,
   peopleChoices,
   personOptions,
@@ -200,6 +204,16 @@ function LivePriceFields({
 }
 // `opening` is created by the legacy-onboarding flow, not added manually here.
 const EVENT_TYPES: HoldingEventType[] = ["buy", "sell", "dividend", "valuation", "adjustment"];
+// A Record, so a new order can't be added without a label.
+const SORT_LABELS: Record<HoldingSort, string> = {
+  "value-desc": "Sort: Highest value",
+  "value-asc": "Sort: Lowest value",
+  "return-desc": "Sort: Best return",
+  "return-asc": "Sort: Worst return",
+  name: "Sort: Name",
+  type: "Sort: Type",
+};
+const SORT_OPTIONS = Object.entries(SORT_LABELS).map(([value, label]) => ({ value, label }));
 const EVENT_TYPE_LABELS: Record<HoldingEventType, string> = {
   buy: "Buy",
   sell: "Sell",
@@ -285,7 +299,7 @@ export function Investments() {
   const [hFilter, setHFilter] = useState<HoldingFilter>({});
   const [showFilters, setShowFilters] = useState(false);
   const [statusFilter, setStatusFilter] = useState<"active" | "closed" | "all">("active"); // default: hide fully-exited positions
-  const [sortBy, setSortBy] = useState<"value" | "xirr" | "name" | "type">("value");
+  const [sortBy, setSortBy] = useState<HoldingSort>("value-desc");
 
   // Distinct currencies across holdings — drives the currency filter (only shown when
   // there's more than one, like the account/owner filters).
@@ -369,22 +383,10 @@ export function Investments() {
     return { agg, totalValue, missingFx, base: fxCtx.base };
   }, [filtered, byHolding, fxCtx, retFx, today, rows, activeFlows]);
 
-  const visible = useMemo(() => {
-    const bv = (h: Holding): number => rows.get(h.id)?.baseValue ?? -Infinity;
-    const xr = (h: Holding): number => rows.get(h.id)?.xirr ?? -Infinity;
-    return [...filtered].sort((a, b) => {
-      switch (sortBy) {
-        case "name":
-          return a.name.localeCompare(b.name);
-        case "xirr":
-          return xr(b) - xr(a);
-        case "type":
-          return a.assetClass.localeCompare(b.assetClass) || a.name.localeCompare(b.name);
-        default:
-          return bv(b) - bv(a); // value (display currency), high → low
-      }
-    });
-  }, [filtered, rows, sortBy]);
+  // Value is in the display currency at today's rate and return is the card's XIRR. A holding
+  // without the figure sorted on comes last either way: one showing a dash, or one whose
+  // currency has no exchange rate (the note above the list says how many).
+  const visible = useMemo(() => sortHoldings(filtered, sortBy, (h) => rows.get(h.id)), [filtered, rows, sortBy]);
   const detail = state.holdings.find((h) => h.id === detailId) ?? null;
   const addForHolding = state.holdings.find((h) => h.id === addFor) ?? null;
 
@@ -557,8 +559,7 @@ export function Investments() {
           )}
           {summary.missingFx > 0 && (
             <p className="-mt-1 text-xs text-amber-700">
-              {summary.missingFx} holding{summary.missingFx === 1 ? "" : "s"} excluded from totals — no exchange rate for their currency.
-              Add one under Settings to include them.
+              {missingRateNote(summary.missingFx, sortBy)}
             </p>
           )}
 
@@ -587,16 +588,12 @@ export function Investments() {
                 ]}
               />
             </div>
-            <div className="sm:w-40">
+            <div className="sm:w-48">
               <Select
                 value={sortBy}
-                onChange={(v) => setSortBy(v as "value" | "xirr" | "name" | "type")}
-                options={[
-                  { value: "value", label: "Sort: Value" },
-                  { value: "xirr", label: "Sort: Return" },
-                  { value: "name", label: "Sort: Name" },
-                  { value: "type", label: "Sort: Type" },
-                ]}
+                onChange={(v) => setSortBy(v as HoldingSort)}
+                options={SORT_OPTIONS}
+                ariaLabel="Order of the holdings"
               />
             </div>
             {hasSecondary && (
@@ -1382,6 +1379,7 @@ function HoldingDetail({
   const [adding, setAdding] = useState(false);
   const [editEvent, setEditEvent] = useState<HoldingEvent | null>(null);
   const [showQuantity, setShowQuantity] = useState(false);
+  const [newestFirst, setNewestFirst] = useState(true); // the history list's order
   const [editing, setEditing] = useState(false); // edit holding PROPERTIES via the form
   const [settling, setSettling] = useState(false); // FD settle/redeem flow
   // What the last Track again / Stop tracking or Delete left to say: the change wasn't saved, or
@@ -1412,7 +1410,7 @@ function HoldingDetail({
   // still-accruing FD estimate. `pnl.value` stays intact for the Settle modal, which
   // only opens while the FD is still active.
   const settled = !!holding.archived;
-  const sorted = [...events].sort((a, b) => (a.date < b.date ? 1 : -1));
+  const sorted = eventsInOrder(events, newestFirst);
   const existingOpening = events.find((e) => e.type === "opening");
 
   return (
@@ -1436,9 +1434,22 @@ function HoldingDetail({
         </div>
 
         <div>
-          <div className="mb-2 flex items-center justify-between">
-            <span className="text-sm font-medium text-slate-600">Transaction history</span>
-            <Button variant="ghost" onClick={() => setAdding(true)}>
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <span className="flex flex-wrap items-baseline gap-x-2 text-sm font-medium text-slate-600">
+              Transaction history
+              {sorted.length > 1 && (
+                // Shows the order in use; a tap flips it.
+                <button
+                  type="button"
+                  onClick={() => setNewestFirst((n) => !n)}
+                  aria-label={newestFirst ? "Newest first. Tap to show oldest first" : "Oldest first. Tap to show newest first"}
+                  className="-my-1 py-1 text-xs font-normal text-blue-600 hover:underline"
+                >
+                  {newestFirst ? "Newest first" : "Oldest first"} ⇅
+                </button>
+              )}
+            </span>
+            <Button variant="ghost" className="shrink-0 whitespace-nowrap" onClick={() => setAdding(true)}>
               + Add transaction
             </Button>
           </div>

@@ -1,9 +1,10 @@
-// The Investments tab's multi-select filters, as pure functions so they can be tested
-// without a renderer.
+// The Investments tab's multi-select filters and sort orders, as pure functions so they can be
+// tested without a renderer.
 
 import type { Account, Holding } from "../model/types";
 import { SHARED } from "../model/types";
 import { effectiveChoice, NO_ACCOUNT, picker, type Choice } from "./choice";
+import { missingLast, rankable } from "../../../lib/util/sort";
 
 export { NO_ACCOUNT };
 
@@ -70,4 +71,46 @@ export function compileHoldingFilter(
     if (currency && !currency(h.currency)) return false;
     return true;
   };
+}
+
+/** The orders the Investments list can be shown in. */
+export type HoldingSort = "value-desc" | "value-asc" | "return-desc" | "return-asc" | "name" | "type";
+
+/** Whether an order ranks by value (in the display currency). */
+export const isValueOrder = (order: HoldingSort): boolean => order === "value-desc" || order === "value-asc";
+
+/** What a holding is ranked by, from the tab's per-holding figures: its value in the display
+ *  currency and its since-inception XIRR. A null value: no price, a closed or settled holding
+ *  (the card shows a dash), or a value in a currency with no exchange rate (the card shows the
+ *  value in its own currency, but there is nothing to compare it with). A null XIRR: no cost on
+ *  record, a return that can't be worked out, or a settled holding; a sold-out holding keeps the
+ *  return it made. */
+export interface HoldingRank {
+  baseValue: number | null;
+  xirr: number | null;
+}
+
+/** By name the way a person reads it ("Fund 2" before "Fund 10", case ignored), then by id so
+ *  two holdings with the same name keep one order on every render. */
+function byName(a: Holding, b: Holding): number {
+  return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
+
+/** The holdings in the order picked. Value and return go either way, and holdings without that
+ *  figure always come last, in name order, so "lowest first" opens on real figures and not on a
+ *  run of dashes. Equal figures go by name. Type groups by asset class, by name within each. */
+export function sortHoldings(
+  holdings: readonly Holding[],
+  order: HoldingSort,
+  rank: (h: Holding) => HoldingRank | undefined,
+): Holding[] {
+  if (order === "name") return [...holdings].sort(byName);
+  if (order === "type") {
+    return [...holdings].sort((a, b) => (a.assetClass < b.assetClass ? -1 : a.assetClass > b.assetClass ? 1 : byName(a, b)));
+  }
+  const pick = isValueOrder(order) ? "baseValue" : "xirr";
+  const dir = order === "value-desc" || order === "return-desc" ? -1 : 1;
+  const ranked = holdings.map((h) => ({ h, v: rankable(rank(h)?.[pick]) }));
+  ranked.sort((a, b) => missingLast(a.v, b.v, dir) || byName(a.h, b.h));
+  return ranked.map((r) => r.h);
 }

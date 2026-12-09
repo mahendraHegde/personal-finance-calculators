@@ -5,6 +5,7 @@
 import type { CurrencyCode, FxTable } from "../../../lib/money/currency";
 import { tryConvert } from "../../../lib/money/currency";
 import { monthKey } from "../../../lib/util/format";
+import { missingLast, rankable } from "../../../lib/util/sort";
 import type { Account, Category, Transaction, TxnType } from "../model/types";
 import { SHARED } from "../model/types";
 import { effectiveChoice, NO_ACCOUNT, NO_CATEGORY, paidCurrency, picker, sharedMembers, type Choice } from "./choice";
@@ -165,11 +166,54 @@ export function secondaryFilterCount(f: TxnFilter): number {
   return [f.categories, f.owners, f.holders, f.accounts, f.currencies].filter((v) => v !== undefined).length;
 }
 
-/** Newest-first by date, stable on id. */
-export function sortByDateDesc(txns: Transaction[]): Transaction[] {
-  return [...txns].sort((a, b) =>
-    a.date < b.date ? 1 : a.date > b.date ? -1 : a.id < b.id ? 1 : a.id > b.id ? -1 : 0,
-  );
+/** The orders the ledger can be listed in. */
+export type TxnSort = "newest" | "oldest" | "largest" | "smallest";
+
+/** Whether an order ranks by amount, and so compares amounts in the display currency. */
+export const isAmountOrder = (order: TxnSort): boolean => order === "largest" || order === "smallest";
+
+/** Newest first by date. Equal dates go by id, so every render and every device agree. */
+function newestFirst(a: Transaction, b: Transaction): number {
+  return a.date < b.date ? 1 : a.date > b.date ? -1 : a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
+}
+
+/** The ledger in the order picked; "oldest" is exactly "newest" reversed.
+ *
+ *  The amount orders rank what hit the account (`amount`, in the account's currency) after
+ *  converting it to `base` at the rates in `fx`, so 100 EUR ranks above 100 INR. Only the size
+ *  counts: a 500 refund and a 500 purchase rank together (the type filter separates them). Equal
+ *  sizes stay newest first. A transaction with no rate to `base` has no size to rank by, so it goes
+ *  after all the others in both amount orders, newest first among themselves. */
+export function sortTransactions(
+  txns: readonly Transaction[],
+  order: TxnSort,
+  base: CurrencyCode,
+  fx: FxTable,
+): Transaction[] {
+  if (order === "newest") return [...txns].sort(newestFirst);
+  if (order === "oldest") return [...txns].sort((a, b) => newestFirst(b, a));
+  // Each size is worked out once, not once per comparison.
+  const sized = txns.map((t) => {
+    const v = rankable(tryConvert({ amount: t.amount, currency: t.currency }, base, fx));
+    return { t, size: v === null ? null : Math.abs(v) };
+  });
+  const dir = order === "largest" ? -1 : 1;
+  sized.sort((a, b) => missingLast(a.size, b.size, dir) || newestFirst(a.t, b.t));
+  return sized.map((s) => s.t);
+}
+
+/** The ledger for one filter: `shown` in the order picked, and `counted`, the same rows newest
+ *  first, for the totals. Adding up decimals gives slightly different results in different orders,
+ *  so totals added in the order shown could move by a rounding step (US$1,667 against US$1,668)
+ *  when only the order changes. Added up newest first, as they always were, they can't.
+ *  `byDate` is the whole ledger newest first and `ordered` the whole ledger in the order picked. */
+export function ledgerView(
+  byDate: readonly Transaction[],
+  ordered: readonly Transaction[],
+  matches: (t: Transaction) => boolean,
+): { shown: Transaction[]; counted: Transaction[] } {
+  const counted = byDate.filter(matches);
+  return { counted, shown: ordered === byDate ? counted : ordered.filter(matches) };
 }
 
 function inBase(t: Transaction, base: CurrencyCode, fx: FxTable): number {

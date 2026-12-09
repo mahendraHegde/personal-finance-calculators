@@ -4,6 +4,7 @@
 import {
   currentHoldingValue,
   dataQuality,
+  eventsInOrder,
   fdAccrualValuation,
   fdMaturityInfo,
   fdMaturityWatch,
@@ -30,6 +31,8 @@ import {
   ledgerFilter,
   monthlyTotals,
   secondaryFilterCount,
+  ledgerView,
+  sortTransactions,
   type LedgerContext,
   type LedgerSelection,
   type TxnFilter,
@@ -45,7 +48,9 @@ import {
   categoryOptions,
   composeAccountExtras,
   fdMaturityStatus,
+  ledgerOrderNote,
   makeFxAt,
+  missingRateNote,
   personOptions,
   accountFilterChoices,
   canHoldHoldings,
@@ -92,7 +97,9 @@ import {
   effectiveHoldingFilter,
   holdingSecondaryCount,
   NO_ACCOUNT,
+  sortHoldings,
   type HoldingFilter,
+  type HoldingRank,
 } from "../src/features/portfolio/domain/holding-filter";
 
 const ev = (e: Partial<HoldingEvent> & Pick<HoldingEvent, "type" | "date">): HoldingEvent => ({
@@ -2447,6 +2454,213 @@ section("[returns] a filtered view reuses the flows already built for every hold
   eq(sub.included.map((x) => x.holding.id).join(), "a", "only a counts in the view's return: b has no cost, c isn't in the view");
   const usd = (): FxTable => ({ base: "USD", rates: { USD: 1 } });
   eq(JSON.stringify(portfolioReturn(pick, evs, "USD", usd, asOf, undefined, sub)), JSON.stringify(portfolioReturn(pick, evs, "USD", usd, asOf)), "and the same return");
+}
+
+// ---------------------------------------------------------------------------
+section("[sort] the ledger: by date either way, by size in the display currency");
+{
+  // Base USD. 1 USD = 64 INR and 1 USD = 0.5 EUR, both exact in binary, so the ties below are
+  // real ties and not rounding luck. No rate for GBP or JPY.
+  const fx: FxTable = { base: "USD", rates: { INR: 64, EUR: 0.5 } };
+  const t = (id: string, date: string, type: Transaction["type"], amount: number, currency: string): Transaction => ({
+    id,
+    date,
+    type,
+    accountId: "A",
+    personId: "p1",
+    amount,
+    currency,
+    updatedAt: "",
+  });
+  const txns: Transaction[] = [
+    t("t-a", "2026-01-05", "expense", 500, "INR"), //   7.8125 USD
+    t("t-b", "2026-01-05", "income", 10, "EUR"), //    20 USD: fewer units than t-c, yet larger
+    t("t-c", "2026-02-01", "transfer", 640, "INR"), // 10 USD
+    t("t-d", "2026-01-20", "expense", 20, "USD"), //   20 USD, the same size as t-b
+    t("t-e", "2026-03-01", "expense", 50, "GBP"), //   no rate
+    t("t-f", "2025-12-31", "expense", 20, "JPY"), //   no rate
+    t("t-g", "2026-01-05", "income", 500, "INR"), //   7.8125 USD, the same day and size as t-a
+    t("t-h", "2026-01-01", "expense", -30, "USD"), //  a negative amount ranks by its size, 30 USD
+  ];
+  const before = txns.map((x) => x.id).join();
+  const ids = (order: Parameters<typeof sortTransactions>[1]): string =>
+    sortTransactions(txns, order, "USD", fx).map((x) => x.id.slice(2)).join("");
+  // Newest first; three on 2026-01-05 go by id, highest first (g, b, a).
+  eq(ids("newest"), "ecdgbahf", "newest first, same-day ties on id");
+  eq(ids("oldest"), "fhabgdce", "oldest first is newest first exactly reversed");
+  // 30 USD: h. 20 USD: d (Jan 20) before b (Jan 5). 7.8125 USD: g before a (same day, id).
+  // No rate: e, f last.
+  eq(ids("largest"), "hdbcgaef", "largest first, in USD; equal sizes newest first; no rate last");
+  eq(ids("smallest"), "gacdbhef", "smallest first; the ones with no rate still come last, newest first");
+  eq(txns.map((x) => x.id).join(), before, "the list passed in is left as it was");
+  eq(sortTransactions([], "largest", "USD", fx).length, 0, "an empty ledger sorts to an empty list");
+  // Bad data: an Infinity or a NaN amount has no size, so it neither jumps to the top nor
+  // scrambles the order; both go last, newest first.
+  const bad = [t("x1", "2026-01-01", "expense", Infinity, "USD"), t("x2", "2026-01-02", "expense", 5, "USD"), t("x3", "2026-01-03", "expense", Number.NaN, "USD")];
+  eq(sortTransactions(bad, "largest", "USD", fx).map((x) => x.id).join(), "x2,x3,x1", "an Infinity or NaN amount goes last, not first");
+}
+
+section("[sort] the ledger's totals don't move when only the order changes");
+{
+  // Five expenses that add up to 1,667.50 exactly. In floating point, largest first gives
+  // 1667.4999999999998 (shown as US$1,667) and smallest first 1667.5 (shown as US$1,668).
+  const fx: FxTable = { base: "USD", rates: {} };
+  const amounts = [281.48, 436.14, 545.65, 402.14, 2.09];
+  const txns: Transaction[] = amounts.map((amount, i) => ({
+    id: `t${i + 1}`,
+    date: `2023-0${i + 1}-01`,
+    type: "expense",
+    accountId: "A",
+    personId: "p1",
+    amount,
+    currency: "USD",
+    updatedAt: "",
+  }));
+  const byDate = sortTransactions(txns, "newest", "USD", fx);
+  const everything = (): boolean => true;
+  const added = (rows: Transaction[]): number => flowSummary(rows, "USD", fx).expense;
+  const largest = sortTransactions(txns, "largest", "USD", fx);
+  const smallest = sortTransactions(txns, "smallest", "USD", fx);
+  ok(added(largest) !== added(smallest), `(these amounts do add up differently in different orders: ${added(largest)} and ${added(smallest)})`);
+  const total = added(byDate);
+  for (const order of ["newest", "oldest", "largest", "smallest"] as const) {
+    const ordered = order === "newest" ? byDate : sortTransactions(txns, order, "USD", fx);
+    const view = ledgerView(byDate, ordered, everything);
+    eq(view.shown.map((t) => t.id).join(), ordered.map((t) => t.id).join(), `${order}: the list is shown in that order`);
+    eq(added(view.counted), total, `${order}: the total is the same to the last digit`);
+  }
+  // A filter narrows both lists the same way.
+  const notT3 = (t: Transaction): boolean => t.id !== "t3";
+  const view = ledgerView(byDate, largest, notT3);
+  // Without t3: 436.14 (t2), 402.14 (t4), 281.48 (t1), 2.09 (t5).
+  eq(view.shown.map((t) => t.id).join(), "t2,t4,t1,t5", "filtered, and shown largest first");
+  eq(view.counted.map((t) => t.id).join(), "t5,t4,t2,t1", "filtered, and the totals' rows still newest first");
+}
+
+section("[sort] the notes that explain an order");
+{
+  const t = (over: Partial<Transaction>): Transaction => ({
+    id: "x",
+    date: "2026-01-01",
+    type: "expense",
+    accountId: "A",
+    personId: "p1",
+    amount: 10,
+    currency: "USD",
+    updatedAt: "",
+    ...over,
+  });
+  const usdOnly = [t({})];
+  eq(ledgerOrderNote("newest", [t({ currency: "INR" })], "USD", []), null, "a date order needs no note");
+  eq(ledgerOrderNote("largest", usdOnly, "USD", []), null, "nor does an amount order when every row is in the display currency");
+  eq(
+    ledgerOrderNote("largest", [...usdOnly, t({ currency: "INR" })], "USD", []),
+    "Ranked by the amount charged to each account, compared in USD at today's exchange rate.",
+    "rows in another currency: the note says how they are compared",
+  );
+  eq(
+    ledgerOrderNote("smallest", [...usdOnly, t({ currency: "GBP" })], "USD", ["GBP"]),
+    "Ranked by the amount charged to each account, compared in USD at today's exchange rate. GBP has no rate, so those come last.",
+    "one currency with no rate",
+  );
+  eq(
+    ledgerOrderNote("largest", [t({ currency: "GBP" }), t({ currency: "JPY" })], "USD", ["GBP", "JPY"]),
+    "Ranked by the amount charged to each account, compared in USD at today's exchange rate. GBP, JPY have no rate, so those come last.",
+    "two currencies with no rate",
+  );
+  eq(
+    ledgerOrderNote("largest", [t({ originalAmount: 100, originalCurrency: "AED" })], "USD", []),
+    "Ranked by the amount charged to each account.",
+    "paid in AED on a USD account: the row shows AED first, but ranks by what the account was charged",
+  );
+  eq(
+    missingRateNote(1, "name"),
+    "1 holding excluded from totals: no exchange rate for its currency. Add one under Settings to include it.",
+    "one holding with no rate, not sorted by value",
+  );
+  eq(
+    missingRateNote(1, "value-desc"),
+    "1 holding excluded from totals: no exchange rate for its currency. Add one under Settings to include it. Sorting by value puts it at the end, with any holding that shows no value.",
+    "one holding, highest value first",
+  );
+  eq(
+    missingRateNote(2, "value-asc"),
+    "2 holdings excluded from totals: no exchange rate for their currency. Add one under Settings to include them. Sorting by value puts them at the end, with any holding that shows no value.",
+    "two holdings, lowest value first",
+  );
+  eq(
+    missingRateNote(2, "return-desc"),
+    "2 holdings excluded from totals: no exchange rate for their currency. Add one under Settings to include them.",
+    "a return order says nothing about where they go",
+  );
+}
+
+section("[sort] holdings: missing figures last either way, names read naturally");
+{
+  const hold = (id: string, name: string, assetClass: Holding["assetClass"]): Holding => ({
+    id,
+    name,
+    personId: "p1",
+    assetClass,
+    currency: "USD",
+    incomeMode: "accumulating",
+  });
+  const hs: Holding[] = [
+    hold("h1", "Fund 10", "equity"),
+    hold("h2", "fund 2", "equity"),
+    hold("h3", "Bond", "debt"),
+    hold("h4", "Gold", "gold"),
+    hold("h5", "Alpha", "crypto"),
+    hold("h6", "Zeta", "equity"),
+    hold("h8", "Same", "equity"), // given before h7, so the id tie-break has work to do
+    hold("h7", "Same", "equity"),
+  ];
+  const before = hs.map((h) => h.id).join();
+  const ranks = new Map<string, HoldingRank>([
+    ["h1", { baseValue: 300, xirr: 0.12 }],
+    ["h2", { baseValue: 100, xirr: -0.05 }],
+    ["h3", { baseValue: 300, xirr: 0.07 }], // the same value as h1
+    ["h4", { baseValue: 50, xirr: null }],
+    ["h5", { baseValue: null, xirr: null }], // closed: a dash on the card
+    ["h6", { baseValue: Number.NaN, xirr: 0.2 }], // a broken figure counts as missing
+    ["h7", { baseValue: -20, xirr: 0.12 }], // the same return as h1
+    // h8: no figures at all
+  ]);
+  const ids = (order: Parameters<typeof sortHoldings>[1]): string =>
+    sortHoldings(hs, order, (h) => ranks.get(h.id)).map((h) => h.id.slice(1)).join(",");
+  // "fund 2" before "Fund 10": numbers compare as numbers and case is ignored. Two "Same" go by id.
+  eq(ids("name"), "5,3,2,1,4,7,8,6", "name order: Alpha, Bond, fund 2, Fund 10, Gold, Same, Same, Zeta");
+  // 300 twice: Bond before Fund 10. Missing (null, NaN, none) last, by name: Alpha, Same, Zeta.
+  eq(ids("value-desc"), "3,1,2,4,7,5,8,6", "highest value first, missing values last");
+  eq(ids("value-asc"), "7,4,2,3,1,5,8,6", "lowest value first starts on a real figure, missing still last");
+  // 0.12 twice: Fund 10 before Same. Missing last by name: Alpha, Gold, Same.
+  eq(ids("return-desc"), "6,1,7,3,2,5,4,8", "best return first, missing returns last");
+  eq(ids("return-asc"), "2,3,1,7,6,5,4,8", "worst return first, missing returns still last");
+  // crypto, debt, equity, gold; by name inside a class.
+  eq(ids("type"), "5,3,2,1,7,8,6,4", "type groups by asset class, by name within it");
+  eq(hs.map((h) => h.id).join(), before, "the list passed in is left as it was");
+  // Names that differ only in case are the same name, so they go by id: c1 before c2 even though
+  // a case-sensitive order would put "beta" first.
+  const cased = sortHoldings([hold("c2", "beta", "equity"), hold("c1", "Beta", "equity")], "name", () => undefined);
+  eq(cased.map((h) => h.id).join(), "c1,c2", "case is ignored in names, then the id decides");
+}
+
+section("[sort] a holding's history: same-day events in the order they were recorded");
+{
+  const e = (id: string, date: string, createdAt?: string): HoldingEvent => ({ id, holdingId: "h1", date, type: "buy", createdAt });
+  const events = [
+    e("e1", "2026-01-10", "2026-01-10T09:00:00Z"),
+    e("e2", "2026-01-10", "2026-01-10T08:00:00Z"),
+    e("e3", "2026-01-10"), // older data with no record time: before the timed ones that day
+    e("e4", "2025-05-01"),
+    e("e5", "2026-03-01"),
+    e("e6", "2026-02-01", "2026-02-01T10:00:00Z"),
+    e("e7", "2026-02-01", "2026-02-01T10:00:00Z"), // the same time as e6: by id
+  ];
+  const ids = (newest: boolean): string => eventsInOrder(events, newest).map((x) => x.id.slice(1)).join("");
+  eq(ids(false), "4321675", "oldest first: by date, then record time, then id");
+  eq(ids(true), "5761234", "newest first is the exact reverse");
+  eq(events.map((x) => x.id).join(), "e1,e2,e3,e4,e5,e6,e7", "the events passed in are left as they were");
 }
 
 done();

@@ -19,6 +19,8 @@ import type {
 import { sharedMembers } from "../domain/choice";
 import { newestOnOrBefore, snapshotDates, sortedByDate } from "../domain/fx-history";
 import { isAssetAccount } from "../domain/networth";
+import { isAmountOrder, type TxnSort } from "../domain/transactions";
+import { isValueOrder, type HoldingSort } from "../domain/holding-filter";
 
 /** Badge styling + label for a holding's data-quality classification. */
 export const QUALITY_TONE: Record<DataQuality, BadgeTone> = {
@@ -392,3 +394,32 @@ export const PALETTE = [
   "#2563eb", "#16a34a", "#d97706", "#dc2626", "#7c3aed",
   "#0891b2", "#db2777", "#65a30d", "#ea580c", "#475569",
 ];
+
+/** The line under the ledger's order picker, or null when there is nothing to explain: an amount
+ *  order ranks what was charged to each account, converted to `base` at today's rate, which is not
+ *  what the row shows first when it was paid in another currency. `noRate` lists the currencies in
+ *  `rows` with no rate to `base`; those rows have no size to rank by and come last. */
+export function ledgerOrderNote(
+  order: TxnSort,
+  rows: readonly Transaction[],
+  base: CurrencyCode,
+  noRate: readonly string[],
+): string | null {
+  if (!isAmountOrder(order)) return null;
+  const converted = rows.some((r) => r.currency !== base);
+  const paidInOther = rows.some((r) => r.originalAmount !== undefined && r.originalCurrency !== undefined);
+  if (!converted && !paidInOther) return null;
+  const how = converted ? `, compared in ${base} at today's exchange rate` : "";
+  const last = noRate.length > 0 ? ` ${noRate.join(", ")} ${noRate.length === 1 ? "has" : "have"} no rate, so those come last.` : "";
+  return `Ranked by the amount charged to each account${how}.${last}`;
+}
+
+/** The amber line on the Investments tab when `count` holdings have a value in a currency with no
+ *  exchange rate. Under a value order they go to the end of the list, together with the holdings
+ *  that show no value (all of them by name). */
+export function missingRateNote(count: number, order: HoldingSort): string {
+  const one = count === 1;
+  const it = one ? "it" : "them";
+  const excluded = `${count} holding${one ? "" : "s"} excluded from totals: no exchange rate for ${one ? "its" : "their"} currency. Add one under Settings to include ${it}.`;
+  return isValueOrder(order) ? `${excluded} Sorting by value puts ${it} at the end, with any holding that shows no value.` : excluded;
+}

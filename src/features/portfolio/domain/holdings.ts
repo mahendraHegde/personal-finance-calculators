@@ -37,6 +37,14 @@ function isAfter(a: HoldingEvent, b: HoldingEvent): boolean {
   return a.id > b.id;
 }
 
+/** A holding's events for its history list, newest first or oldest first. Same-day events keep
+ *  the order they were recorded in (the same order that picks the governing valuation above), so
+ *  the list reads the way the figures are worked out. */
+export function eventsInOrder(events: readonly HoldingEvent[], newestFirst: boolean): HoldingEvent[] {
+  const later = (a: HoldingEvent, b: HoldingEvent): number => (isAfter(a, b) ? 1 : isAfter(b, a) ? -1 : 0);
+  return [...events].sort((a, b) => (newestFirst ? later(b, a) : later(a, b)));
+}
+
 function latestValuation(events: HoldingEvent[]): HoldingEvent | undefined {
   let latest: HoldingEvent | undefined;
   for (const e of events) {

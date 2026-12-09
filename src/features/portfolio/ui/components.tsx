@@ -548,17 +548,21 @@ export function Select({
   onChange,
   options,
   disabled,
+  ariaLabel,
 }: {
   value: string;
   onChange: (v: string) => void;
   options: Array<{ value: string; label: string }>;
   disabled?: boolean;
+  /** For a select with no visible label, e.g. a sort order. */
+  ariaLabel?: string;
 }) {
   return (
     <select
       value={value}
       onChange={(e: ChangeEvent<HTMLSelectElement>) => onChange(e.target.value)}
       disabled={disabled}
+      aria-label={ariaLabel}
       className={`${inputCls}${disabled ? " cursor-not-allowed opacity-60" : ""}`}
     >
       {options.map((o) => (

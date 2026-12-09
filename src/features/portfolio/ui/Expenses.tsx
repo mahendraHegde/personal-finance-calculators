@@ -8,11 +8,13 @@ import { newId } from "../../../lib/util/id";
 import {
   compileTxnFilter,
   flowSummary,
+  ledgerView,
   LEDGER_CUSTOM as CUSTOM,
   ledgerFilter,
   secondaryFilterCount,
-  sortByDateDesc,
+  sortTransactions,
   type TxnFilter,
+  type TxnSort,
 } from "../domain/transactions";
 import { NO_CATEGORY, paidCurrency, sharedMembers } from "../domain/choice";
 import { formatRate, fxEntry, postedAmounts } from "../domain/fx-entry";
@@ -45,6 +47,7 @@ import {
   accountFilterChoices,
   CURRENCY_CHOICES,
   displayFx,
+  ledgerOrderNote,
   peopleChoices,
   subcategoryOptions,
   txnOwnerLabel,
@@ -59,6 +62,14 @@ const TYPE_OPTIONS: MultiOption[] = [
   { value: "transfer", label: "Transfer" },
 ];
 const TYPE_TONE: Record<TxnType, BadgeTone> = { income: "green", expense: "red", transfer: "blue" };
+// A Record, so a new order can't be added without a label.
+const SORT_LABELS: Record<TxnSort, string> = {
+  newest: "Newest first",
+  oldest: "Oldest first",
+  largest: "Largest amount first",
+  smallest: "Smallest amount first",
+};
+const SORT_OPTIONS = Object.entries(SORT_LABELS).map(([value, label]) => ({ value, label }));
 const MONTH_OPTIONS: { value: string; label: string }[] = [
   ["01", "January"], ["02", "February"], ["03", "March"], ["04", "April"],
   ["05", "May"], ["06", "June"], ["07", "July"], ["08", "August"],
@@ -76,6 +87,7 @@ export function Expenses() {
   const [rangeFrom, setRangeFrom] = useState("");
   const [rangeTo, setRangeTo] = useState("");
   const [showFilters, setShowFilters] = useState(false);
+  const [sortOrder, setSortOrder] = useState<TxnSort>("newest");
   const [limit, setLimit] = useState(PAGE);
   const [editing, setEditing] = useState<Transaction | null>(null);
   const [showForm, setShowForm] = useState(false);
@@ -94,9 +106,21 @@ export function Expenses() {
     [state.transactions],
   );
 
-  // Sorted ONCE per data change; filtering keeps the order, so a filter change is one O(n) pass
-  // rather than a fresh sort of the result.
-  const sorted = useMemo(() => sortByDateDesc(state.transactions), [state.transactions]);
+  // The display currency and today's rates: the totals are in it, and the amount orders compare in it.
+  // displayFx reads only the rates table and the display currency.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const rates = useMemo(() => displayFx(state), [state.fx, state.settings.displayCurrency]);
+  // Sorted ONCE per data or order change; filtering keeps the order, so a filter change is an
+  // O(n) pass rather than a fresh sort of the result. Newest first is kept whatever the order
+  // picked: the totals are added up in it (see ledgerView).
+  const byDate = useMemo(
+    () => sortTransactions(state.transactions, "newest", rates.base, rates.fx),
+    [state.transactions, rates],
+  );
+  const sorted = useMemo(
+    () => (sortOrder === "newest" ? byDate : sortTransactions(state.transactions, sortOrder, rates.base, rates.fx)),
+    [byDate, state.transactions, sortOrder, rates],
+  );
   const accountsById = useMemo(() => new Map(state.accounts.map((a) => [a.id, a])), [state.accounts]);
 
   // Picker options. Archived people, accounts and categories stay listed (labelled) so old
@@ -144,11 +168,12 @@ export function Expenses() {
   // the list and totals follow the filter at lower priority and catch up as soon as React is idle.
   const appliedFilter = useDeferredValue(effFilter);
   const compiled = useMemo(() => compileTxnFilter(appliedFilter, state.accounts), [appliedFilter, state.accounts]);
-  const rows = useMemo(() => sorted.filter(compiled.matches), [sorted, compiled]);
+  // `rows` is the list as shown; `counted` is the same rows newest first, for the totals.
+  const { shown: rows, counted } = useMemo(() => ledgerView(byDate, sorted, compiled.matches), [byDate, sorted, compiled]);
   // An owner filter counts each split transaction by the picked members' equal shares.
   const share = appliedFilter.owners ? compiled.share : undefined;
   // Explain share-based totals only when a split row is actually being counted in part.
-  const anySplitShare = useMemo(() => !!share && rows.some((r) => share(r) < 1), [rows, share]);
+  const anySplitShare = useMemo(() => !!share && counted.some((r) => share(r) < 1), [counted, share]);
   // A From after To matches nothing; say so instead of showing an unexplained empty list.
   const rangeInverted = year === CUSTOM && !!rangeFrom && !!rangeTo && rangeFrom > rangeTo;
   // Secondary filters live behind the Filters button; count the EFFECTIVE ones, so a value that
@@ -162,15 +187,16 @@ export function Expenses() {
   // `excludeFromReports` ones (internal asset moves like an FD settlement: a real
   // balance change that isn't earnings/spending). flowSummary enforces the latter.
   const totals = useMemo(() => {
-    const { fx, base } = displayFx(state);
+    const { fx, base } = rates;
     // Currencies in the filtered rows with NO rate to the display base silently
     // count as 0 in flowSummary — surface them (like the Dashboard does) so the
     // totals are never quietly wrong.
-    const unconvertible = [...new Set(rows.map((r) => r.currency))].filter(
-      (c) => tryConvert({ amount: 1, currency: c }, base, fx) === null,
-    );
-    return { ...flowSummary(rows, base, fx, share), base, unconvertible };
-  }, [rows, share, state]);
+    const unconvertible = [...new Set(counted.map((r) => r.currency))]
+      .filter((c) => tryConvert({ amount: 1, currency: c }, base, fx) === null)
+      .sort();
+    return { ...flowSummary(counted, base, fx, share), base, unconvertible };
+  }, [counted, share, rates]);
+  const orderNote = ledgerOrderNote(sortOrder, counted, totals.base, totals.unconvertible);
 
   // Any filter change resets pagination to the first page (uniform with the year
   // selector), so you don't keep an inflated "load more" count after narrowing.
@@ -378,6 +404,29 @@ export function Expenses() {
           No exchange rate for {totals.unconvertible.join(", ")} → those transactions count as 0 in
           the totals above. Set a rate in Settings for an accurate total.
         </p>
+      )}
+
+      {/* The order sits with the list it changes, out of the way of the filters above. */}
+      {rows.length > 0 && (
+        <div className="space-y-1">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs text-slate-400">
+              {rows.length} transaction{rows.length === 1 ? "" : "s"}
+            </span>
+            <div className="w-48">
+              <Select
+                value={sortOrder}
+                onChange={(v) => {
+                  setSortOrder(v as TxnSort);
+                  setLimit(PAGE);
+                }}
+                options={SORT_OPTIONS}
+                ariaLabel="Order of the list"
+              />
+            </div>
+          </div>
+          {orderNote && <p className="text-xs text-slate-400">{orderNote}</p>}
+        </div>
       )}
 
       {visible.length === 0 ? (
