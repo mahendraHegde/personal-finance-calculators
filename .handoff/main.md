@@ -18,7 +18,7 @@
 > `git format-patch`, and share the patch file. The user applies it with `git am` and pushes to
 > `main`. Never push, never force, never rewrite or amend history. Then start the next batch.
 
-**Holder:** cloud (since the commit that adds this file, on top of `c9022a2`)
+**Holder:** cloud (since `edd338d`)
 
 ## Goal
 
@@ -32,9 +32,10 @@ repository's `CLAUDE.md` first: its rules apply to every line of this work.
 
 ## State
 
-- Branch: `main` (also the default branch), last commit: the one that adds this file, `CLAUDE.md`
-  and `docs/BUGS.md`, on top of `c9022a2 Portfolio: sort transactions, investments and a holding's
-  history`.
+- Branch: `main` (also the default branch). Handoff commits: `7e55735` (this file, `CLAUDE.md`,
+  `docs/BUGS.md`) and `edd338d` (mobile-first rules), on top of `c9022a2 Portfolio: sort
+  transactions, investments and a holding's history`. If `main` has moved on since, the repository
+  wins.
 - Done before this handoff: sorting (`c9022a2`). Gate at that commit: `tsc -p tsconfig.app.json
   --noEmit` 0 errors, `npm test` 14 suites "ALL CHECKS PASSED" (4,004 checks), lint 0, build 0.
   Deployed by the GitHub Pages workflow.
@@ -80,7 +81,9 @@ repository's `CLAUDE.md` first: its rules apply to every line of this work.
   `Co-Authored-By` trailer, no "Generated with" footer. No em or en dashes.
 - **Patch per batch.** After the batch commit:
   `git -C <repo> format-patch --stdout <previous batch commit>..HEAD > <outdir>/fc-batch-<N>.mbox`.
-  The first batch's base is the commit that added this file. Record each batch's commit SHA in `Log`.
+  The first batch's base is the head of `main` when your session starts (run
+  `git -C <repo> rev-parse HEAD` before any change and write it in `Log`), so a patch never carries a
+  commit the user already has. Record each batch's commit SHA in `Log`.
   Share the file and tell the user: apply with `git -C <repo> am <file>`, then push. If a batch needed
   several commits, `format-patch` carries all of them.
 - **Build it yourself** in the main checkout. No builder subagents and no worktrees for building;
