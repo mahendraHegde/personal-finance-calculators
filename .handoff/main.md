@@ -96,8 +96,11 @@ repository's `CLAUDE.md` first: its rules apply to every line of this work.
      copied from this file, the list of changed files, the worktree path, `CLAUDE.md`. Give it the
      code, not your conclusions. Ask it to: run the gate in the worktree; write probes whose expected
      values it derives by hand; mutation-test the new behaviour (a test suite that still passes with
-     the behaviour removed proves nothing); render every changed screen at 390 px in a headless
-     browser with a throwaway profile and made-up data; check performance and storage cost against
+     the behaviour removed proves nothing); render every changed screen and dialog at 390 px and
+     at a desktop width in a headless browser with a throwaway profile and made-up data, against
+     the "Mobile first" rules in `CLAUDE.md` (no sideways scrolling or clipped text, tap targets
+     about 44 px, nothing hover-only, negative numbers enterable on a phone keypad, long dialogs
+     scroll with the main button reachable); check performance and storage cost against
      benefit; check that an older copy of the app (still open on another device) copes with the new
      data; check ⓘ help text against what the code does; check for personal data and dashes; try to
      refute each of its own findings before reporting; reply SHIP or BLOCK with findings ranked
@@ -114,8 +117,13 @@ repository's `CLAUDE.md` first: its rules apply to every line of this work.
   (`<first base>..HEAD`) until SHIP, since batches interact (item 5 changes what items 1 to 4 do).
 - **Tests.** Expected values come from independent derivations (hand maths, closed forms), never from
   the code's own output. If an existing test encodes a wrong assumption, change it and say so.
+- **Mobile first.** Every new or changed screen and dialog follows the "Mobile first" rules in
+  `CLAUDE.md` and is checked at 390 px and at a desktop width before review. The FD settle and renew
+  dialogs (batch 1), the interest bands form (batch 2) and the import panel (batch 4) are the most
+  at risk: long forms in a dialog on a small screen.
 - **Help text.** Every new input, section and result gets an ⓘ explanation in plain language,
-  accurate, readable on a phone. Retirement copy lives in `src/components/retirement/help.ts`.
+  accurate, readable on a phone, opened by a tap (not hover). Retirement copy lives in
+  `src/components/retirement/help.ts`.
 - **Data compatibility.** New fields optional and ignorable by older copies of the app. Record any
   change to stored data shape in `docs/MIGRATION_HISTORY.md`.
 - **Docs.** When a batch fixes a BUGS.md entry, mark it fixed there (commit SHA comes in the log, not

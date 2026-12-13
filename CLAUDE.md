@@ -12,6 +12,21 @@ checklist for any human change.
   which keeps up to 1,000 of them.
 - People make money decisions from these numbers. A wrong figure is worse than a missing one.
 
+## Mobile first
+
+The app is used on phones as much as on a computer (installable as a PWA). Every screen and
+dialog must work well on both.
+
+- Check every changed screen at 390 px wide in portrait and on a desktop width: no sideways
+  scrolling, no clipped or overlapping text, no buttons squeezed onto two lines.
+- Touch first: tap targets about 44 px or larger, nothing that only works on hover (ⓘ help opens
+  on tap), no action that needs a right click or a keyboard shortcut.
+- Number fields bring up the right keypad. A field that can hold a negative number needs a way to
+  enter one on a phone, because the iPhone decimal keypad has no minus key (BUG-01 in
+  `docs/BUGS.md`).
+- Dialogs fit the screen, scroll inside when long, and keep their main button reachable.
+- Long lists load in pages ("Load more") rather than all at once.
+
 ## Performance, memory and storage: weigh cost against benefit
 
 Storage and compute are not free in a browser, but saving them is not the goal either. Every
