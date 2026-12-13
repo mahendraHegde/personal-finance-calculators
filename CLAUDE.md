@@ -1,0 +1,90 @@
+# Repo rules
+
+Rules for every change in this repo. Claude Code reads this file automatically; it is also the
+checklist for any human change.
+
+## What this app is
+
+- A static site on GitHub Pages with no server. Everything runs in the user's browser, often on a
+  phone.
+- Data lives in IndexedDB on the device, and the app loads each collection fully into memory
+  (`docs/PLAN.md`). Sync writes encrypted full snapshots to the user's own Google Drive folder,
+  which keeps up to 1,000 of them.
+- People make money decisions from these numbers. A wrong figure is worse than a missing one.
+
+## Performance, memory and storage: weigh cost against benefit
+
+Storage and compute are not free in a browser, but saving them is not the goal either. Every
+decision is a trade-off: say what a change costs and what it buys, then pick the cheapest design
+that keeps the benefit. Never drop something useful just because it takes space.
+
+- State both sides. Cost: CPU on a phone, memory, IndexedDB space, sync upload size, network
+  requests. Benefit: what the user can see, check, undo or rely on because of it. Entries in
+  `docs/BACKLOG.md` and `docs/BUGS.md` carry "Performance:" and "Storage:" lines; plans and pull
+  requests do the same.
+- History is usually worth its space. Records that let people audit a figure, undo a mistake or
+  see how something changed over time (past rates, past values, a holding's events, sync
+  snapshots) stay, even when they grow. Keep them cheap instead: small records, no duplicated
+  fields, thinning old entries (for example keep every one for a while, then one a month) when
+  that loses little.
+- Prefer working a figure out from stored records over storing a derived copy that can go stale or
+  clash in a merge. Store it when working it out is expensive, or when it must stay as it was even
+  if its inputs change later (that is history, not a copy).
+- Aim for work that grows with the number of records, not records times days or months: walk once
+  in date order. Don't redo whole-ledger work on every render or keystroke; memoise on the inputs
+  that matter.
+- Heavy maths (Monte Carlo, solver searches, long history scans) runs on demand or in the worker,
+  not on every edit.
+- Network on a user action: paced, with a timeout, cached. No new background polling without the
+  owner agreeing to it. Ask before adding a request to a new host.
+- Caches (localStorage or IndexedDB) have a stated size or age limit, and the app still works when
+  they have been cleared.
+- Before shipping a feature, try it on a large made-up dataset (about 10 years, 20,000
+  transactions, a few hundred holdings) and say what was measured.
+
+## Correctness of money figures
+
+- Fail closed. A missing exchange rate, unknown cost or bad date shows the "no value" dash with
+  the reason, never 0 or a guess.
+- Totals must not depend on the order rows are displayed in: floating-point sums change with
+  order, so add in one fixed order.
+- Tests take expected values from an independent derivation (hand maths, a closed form), never
+  from running the code and pasting its output. Existing tests have pinned bugs before, so a
+  green suite proves little; mutation-test new behaviour.
+- Every input, section and result has an ⓘ explanation in plain language, accurate to what the
+  code does and readable on a 390 px wide phone. Update it in the same change as the behaviour.
+
+## Privacy and security
+
+- This repository is public. Nothing committed (code, tests, fixtures, docs, commit messages,
+  handoff notes, screenshots) may contain personal or organisation details: no real names, email
+  addresses, phone numbers, home addresses, employers or client names, bank or account numbers,
+  real balances, real wallet addresses, or local machine paths that show a user name. Use made-up
+  names and figures in tests and examples, and read every new file and diff for this before it is
+  committed.
+- Only public market data leaves the device: tickers, currency codes, dates and public wallet
+  addresses. Never amounts, names, notes or account details.
+- No secrets in the client or the repo (the Google OAuth client ID is the only credential). No
+  `dangerouslySetInnerHTML`, keep the CSP strict, add dependencies sparingly.
+
+## Data compatibility
+
+- An older copy of the app can still be open on another device or tab and merge with newer data.
+  New fields are optional and safe to ignore; never change what an existing field means.
+- Read [docs/MIGRATION_HISTORY.md](docs/MIGRATION_HISTORY.md) before changing a stored data format,
+  the sync file format, or the encryption and keyring code (`src/lib/crypto/`, the vault code in
+  `src/features/portfolio/state/sync-controller.ts`). Add an entry there for every migration: what
+  triggered it, old and new format, how each device moves over, what older copies of the app do
+  with the new data, and the known limits.
+
+## Process
+
+- Gate before calling a change done:
+  - `npx tsc -p tsconfig.app.json --noEmit` (the root `tsconfig.json` checks nothing)
+  - `npm test` (each suite prints "ALL CHECKS PASSED"; CI runs no tests, so this is the only run)
+  - `npm run lint` and `npm run build`
+- `tests/google.test.ts` can fail on a busy machine because of test isolation, not the app. Rerun
+  it alone before treating it as a regression.
+- Work on the Portfolio tab (`src/features/portfolio/`) and on items in `docs/BACKLOG.md` or
+  `docs/BUGS.md` starts only after the owner approves it, by item id.
+- New UI text, comments and docs use no em or en dashes as punctuation.
