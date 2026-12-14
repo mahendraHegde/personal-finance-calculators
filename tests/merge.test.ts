@@ -1060,9 +1060,9 @@ section("[store] the seen-log keeps ONE key per file — the highest version");
 
 section("[merge] ties are distinguishable from untimestamped conflicts (the UI words them apart)");
 {
-  // A tie DID carry edit times — it just doesn't establish a newer copy. Telling the user it has
-  // "no edit time", or warning that the other side "may be newer", both contradict the row's own
-  // note ("edited at the same moment — neither is newer").
+  // A tie DID carry edit times; it just doesn't establish a newer copy (an older version of the
+  // app changed one copy and kept the time it found). Telling the user it has "no edit time"
+  // contradicts the row's own note, which says why the time can't decide.
   const stamp = "2026-03-01T00:00:00.000Z";
   const plan = planMerge(
     { transactions: [txn("tie", { amount: 1, updatedAt: stamp })], categories: [named("c1", "Food")] },

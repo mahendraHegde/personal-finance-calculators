@@ -69,6 +69,60 @@ export function compoundValue(
   return Number.isFinite(v) ? v : principal;
 }
 
+/** One band of a tiered rate: `upTo` is its inclusive top in the account's currency; the
+ *  last band has none. Structurally identical to the portfolio model's InterestBand. */
+export interface RateBand {
+  upTo?: number;
+  ratePct: number;
+}
+
+/** One dated interest setting: a single `ratePct`, or `bands` (which then decide the rate)
+ *  applied by `tierMethod` ("parts", the default: each rate on its own part of the
+ *  balance; "whole": the rate of the band the balance is in, on all of it). `from` is an
+ *  ISO date; an unparseable one (like "") sorts first. */
+export interface RatePeriod {
+  from: string;
+  ratePct: number;
+  bands?: readonly RateBand[];
+  tierMethod?: "parts" | "whole";
+}
+
+/** One year's simple interest on `balance` under `p`. Nothing on a balance at or below 0,
+ *  and a band or rate at or below 0 earns nothing. Bands are read in order; one whose top
+ *  isn't above the previous top adds nothing (so hand-edited, unsorted bands can't count a
+ *  part twice). */
+export function annualInterest(balance: number, p: RatePeriod): number {
+  if (!(balance > 0)) return 0;
+  const bands = p.bands;
+  if (!bands || bands.length === 0) return p.ratePct > 0 ? (balance * p.ratePct) / 100 : 0;
+  if (p.tierMethod === "whole") {
+    const band = bands.find((b) => b.upTo === undefined || balance <= b.upTo) ?? bands[bands.length - 1];
+    return band.ratePct > 0 ? (balance * band.ratePct) / 100 : 0;
+  }
+  let total = 0;
+  let lower = 0;
+  for (const b of bands) {
+    const top = b.upTo === undefined ? balance : Math.min(balance, b.upTo);
+    if (top > lower && b.ratePct > 0) total += ((top - lower) * b.ratePct) / 100;
+    if (b.upTo === undefined || balance <= b.upTo) break;
+    lower = Math.max(lower, b.upTo);
+  }
+  return total;
+}
+
+/** The rate `balance` actually earns under `p`, as a percent a year: the single rate, or
+ *  for bands the interest they pay divided by the balance. 0 for a balance at or below 0
+ *  under bands. */
+export function effectiveRatePct(balance: number, p: RatePeriod): number {
+  if (!p.bands || p.bands.length === 0) return p.ratePct > 0 ? p.ratePct : 0;
+  return balance > 0 ? (annualInterest(balance, p) / balance) * 100 : 0;
+}
+
+/** Whether any balance can earn under `p`. */
+function canEarn(p: RatePeriod): boolean {
+  return p.bands && p.bands.length > 0 ? p.bands.some((b) => b.ratePct > 0) : p.ratePct > 0;
+}
+
 /** A dated, signed change to an account's balance (deposit +, withdrawal −), in
  *  the account's own currency. */
 export interface BalanceDelta {
@@ -85,6 +139,10 @@ export interface BalanceDelta {
  * (openingDate + k periods); between boundaries the balance is constant so each
  * segment earns balance·rate·days/365.
  *
+ * `rate` is one plain rate for all dates, or a schedule of dated settings (see
+ * RatePeriod): a rate change is one more boundary in the walk, and the crediting
+ * dates don't move.
+ *
  * Returns 0 when the rate is non-positive, dates are unusable, or no time has
  * elapsed. An ESTIMATE — for exact figures leave interest off and record interest
  * credits as income instead.
@@ -93,11 +151,17 @@ export function accruedInterest(
   openingBalance: number,
   openingDate: string | undefined,
   deltas: BalanceDelta[],
-  ratePct: number,
+  rate: number | readonly RatePeriod[],
   frequency: CreditFrequency,
   asOf: string,
 ): number {
-  if (!(ratePct > 0)) return 0;
+  // One plain rate is a schedule of one setting from the start. Otherwise each setting
+  // applies from its date until the next one's; the first also covers anything before it.
+  const schedule = (typeof rate === "number" ? [{ from: "", ratePct: rate }] : [...rate])
+    .map((p) => ({ p, ms: Date.parse(p.from) }))
+    .map((x) => ({ p: x.p, ms: Number.isFinite(x.ms) ? x.ms : -Infinity }))
+    .sort((a, b) => a.ms - b.ms);
+  if (!schedule.some((x) => canEarn(x.p))) return 0;
   const endMs = Date.parse(asOf);
   if (!Number.isFinite(endMs)) return 0;
 
@@ -127,9 +191,8 @@ export function accruedInterest(
     else if (ms <= endMs) future.push({ ms, amount: x.amount });
   }
 
-  // Boundary timeline: every crediting date and every delta date inside
-  // (start, asOf], ending at asOf. The balance is constant between boundaries.
-  const rate = ratePct / 100;
+  // Boundary timeline: every crediting date, every delta date and every rate change
+  // inside (start, asOf], ending at asOf. Balance and rate are constant between them.
   const periodMonths = MONTHS_PER_PERIOD[frequency];
   const credits: number[] = [];
   for (let k = 1; ; k++) {
@@ -138,7 +201,14 @@ export function accruedInterest(
     credits.push(b);
   }
   const creditSet = new Set(credits);
-  const points = [...new Set([...future.map((f) => f.ms), ...credits, endMs])].sort((a, b) => a - b);
+  const changes = schedule.map((x) => x.ms).filter((ms) => ms > startMs && ms < endMs);
+  const points = [...new Set([...future.map((f) => f.ms), ...credits, ...changes, endMs])].sort((a, b) => a - b);
+  // The setting in force at `ms`: the latest that started on or before it, else the first.
+  const settingAt = (ms: number): RatePeriod => {
+    let cur = schedule[0].p;
+    for (const x of schedule) if (x.ms <= ms) cur = x.p;
+    return cur;
+  };
   // Sum the dated changes by timestamp once, so applying them per point is O(1)
   // instead of scanning `future` at every point (O(points × deltas)).
   const futureByMs = new Map<number, number>();
@@ -153,8 +223,8 @@ export function accruedInterest(
     // pays on a positive balance, it doesn't charge negative interest on a debit
     // (an overdraft is a separate, differently-priced product). Accrual resumes
     // once deposits bring the balance back positive.
-    const earning = balance > 0 ? balance : 0;
-    const seg = earning * rate * (days / DAYS_PER_YEAR);
+    // annualInterest pays nothing on a balance at or below 0.
+    const seg = annualInterest(balance, settingAt(prev)) * (days / DAYS_PER_YEAR);
     total += seg;
     periodAccrued += seg;
     // At a crediting boundary the period's interest joins the balance (compounds).

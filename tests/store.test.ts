@@ -2,8 +2,14 @@
 
 import { createMemoryStorage } from "../src/lib/storage/memory-adapter";
 import { SCHEMA } from "../src/features/portfolio/model/schema";
-import { createPortfolioStore, SyncTargetChangedError, type PortfolioStore, type SyncStay } from "../src/features/portfolio/state/store";
-import type { SnapshotDoc } from "../src/features/portfolio/model/types";
+import { createPortfolioStore, stampEdits, SyncTargetChangedError, type PortfolioStore, type SyncStay } from "../src/features/portfolio/state/store";
+import type { Account, Holding, HoldingEvent, Person, SnapshotDoc, Transaction } from "../src/features/portfolio/model/types";
+import { cashMovements } from "../src/features/portfolio/domain/cash-link";
+import { accountBalances } from "../src/features/portfolio/domain/networth";
+import { netUnits } from "../src/features/portfolio/domain/holdings";
+import { AUTO_VALUATION_NOTE } from "../src/features/portfolio/domain/prices";
+import { applyChoices, conflictKey, planMerge } from "../src/lib/sync/merge";
+import { diffDatasets, type Keyed } from "../src/lib/sync/diff";
 import { done, eq, ok, section } from "./_harness";
 
 /** The folder, and the stay in it, that the device is on as stored: what a tab's push or pull
@@ -81,6 +87,32 @@ section("[store] deleting an unused account succeeds");
   await store.saveAccount({ id: "A1", name: "Bank", type: "bank", currency: "USD", personId: "shared" });
   await store.deleteAccount("A1");
   eq(store.getState().accounts.length, 0, "unused account removed");
+}
+
+section("[store] an account a holding's cash is linked to can't be deleted");
+{
+  const store = await createPortfolioStore(createMemoryStorage(SCHEMA));
+  await store.saveAccount({ id: "A1", name: "Bank", type: "bank", currency: "USD", personId: "shared" });
+  await store.saveAccount({ id: "A2", name: "Broker", type: "brokerage", currency: "USD", personId: "shared" });
+  await store.saveHolding({
+    id: "h1",
+    name: "Shares",
+    personId: "shared",
+    accountId: "A2",
+    assetClass: "equity",
+    currency: "USD",
+    incomeMode: "payout",
+    cashAccountId: "A1",
+    cashLinkFrom: "2025-01-01",
+  });
+  let message = "";
+  try {
+    await store.deleteAccount("A1");
+  } catch (e) {
+    message = e instanceof Error ? e.message : String(e);
+  }
+  ok(message.includes("Shares") && message.includes("Not linked"), `refused, naming the holding: "${message}"`);
+  eq(store.getState().accounts.length, 2, "both accounts kept");
 }
 
 section("[store] rehydrates unsynced version + dirty after a reload");
@@ -222,6 +254,188 @@ section("[store] setOpeningPosition replaces the opening and tracks units");
     (e) => (e as { type: string }).type === "opening",
   );
   eq(exported.length, 1, "single opening persisted on disk too");
+  // BUG-03: rewritten under its own id, so a merge with a device that still has the old
+  // opening sees one record in two versions (a conflict), not two openings to add up.
+  eq(openings[0].id, "o1", "the opening keeps its id");
+  // Two openings (an older sync left both): the earliest keeps its id, the other goes.
+  await store.saveHoldingEvent({ id: "o0", holdingId: "H1", date: "2024-06-01", type: "opening", amount: 100 });
+  await store.setOpeningPosition("H1", { units: 0.09, date: "2024-06-01" });
+  const after = store.getState().holdingEvents.filter((e) => e.holdingId === "H1" && e.type === "opening");
+  eq(after.map((e) => `${e.id}:${e.units}`).join(","), "o0:0.09", "one opening, under the earliest one's id");
+  // A holding with no opening gets a new one.
+  await store.saveHolding({ id: "H2", name: "ETH", personId: "shared", assetClass: "crypto", currency: "USD", incomeMode: "accumulating" });
+  await store.setOpeningPosition("H2", { units: 2, date: "2025-01-01" });
+  eq(store.getState().holdingEvents.filter((e) => e.holdingId === "H2" && e.type === "opening").length, 1, "no opening before: one is added");
+}
+
+section("[store] a buy paid from an account links the holding's cash in the same save");
+{
+  const store = await createPortfolioStore(createMemoryStorage(SCHEMA));
+  await store.saveAccount({ id: "BRK", name: "Broker", type: "brokerage", currency: "INR", personId: "p1", openingBalance: 1000, openingBalanceDate: "2026-01-01" });
+  await store.saveHolding({ id: "F", name: "Fund", personId: "p1", accountId: "BRK", assetClass: "equity", currency: "INR", incomeMode: "accumulating" });
+  await store.saveHoldingEvent({ id: "b0", holdingId: "F", date: "2025-06-01", type: "buy", units: 5, price: 100 });
+  // Buy 3 at 400 with a 10 fee on 2026-03-01, paid from the broker: 1,000 - 1,210 = -210 (allowed; the form only warns).
+  await store.saveHoldingEventWithLink({ id: "b1", holdingId: "F", date: "2026-03-01", type: "buy", units: 3, price: 400, fee: 10 }, { accountId: "BRK", from: "2026-03-01" });
+  const h = store.getState().holdings.find((x) => x.id === "F")!;
+  eq(`${h.cashAccountId}|${h.cashLinkFrom}`, "BRK|2026-03-01", "the holding is linked from the buy's day");
+  const s = store.getState();
+  const bal = accountBalances(s.accounts, s.transactions, undefined, "2026-12-31", cashMovements(s.holdings, s.holdingEvents, s.accounts)).get("BRK");
+  eq(bal, -210, "the broker pays for this buy only: 1,000 - 1,210 (the 2025 buy is before the link)");
+  const stored = ((await store.exportDocument()).data.holdings ?? []).find((x) => x.id === "F") as Holding | undefined;
+  eq(`${stored?.cashAccountId}|${stored?.cashLinkFrom}`, "BRK|2026-03-01", "and both are stored");
+  let refused = false;
+  try {
+    await store.saveHoldingEventWithLink({ id: "b2", holdingId: "F", date: "2026-04-01", type: "buy", units: 1, price: 1 }, { accountId: "BRK", from: "2026-04-01" });
+  } catch {
+    refused = true;
+  }
+  ok(refused, "a holding already linked isn't linked again here");
+  eq(store.getState().holdingEvents.some((e) => e.id === "b2"), false, "and that buy isn't saved either");
+}
+
+section("[store] a buy unticked before the holding had a link stays out when a later buy links it");
+{
+  const store = await createPortfolioStore(createMemoryStorage(SCHEMA));
+  await store.saveAccount({ id: "BRK", name: "Broker", type: "brokerage", currency: "INR", personId: "p1", openingBalance: 5000, openingBalanceDate: "2026-01-01" });
+  await store.saveHolding({ id: "F", name: "Fund", personId: "p1", accountId: "BRK", assetClass: "equity", currency: "INR", incomeMode: "accumulating" });
+  // Buy A unticked (the form marks it), then buy B the same day, ticked: B links the holding.
+  await store.saveHoldingEvent({ id: "A", holdingId: "F", date: "2026-03-01", type: "buy", units: 40, price: 100, cashElsewhere: true });
+  await store.saveHoldingEventWithLink({ id: "B", holdingId: "F", date: "2026-03-01", type: "buy", units: 10, price: 100 }, { accountId: "BRK", from: "2026-03-01" });
+  const s = store.getState();
+  const moves = cashMovements(s.holdings, s.holdingEvents, s.accounts);
+  eq(moves.map((m) => `${m.eventId}:${m.amount}`).join(","), "B:-1000", "only the ticked buy moves the broker");
+  eq(accountBalances(s.accounts, s.transactions, undefined, "2026-12-31", moves).get("BRK"), 4000, "5,000 - 1,000: buy A stays out");
+}
+
+section("[store] deleting a holding whose trades move a linked account asks first");
+{
+  const store = await createPortfolioStore(createMemoryStorage(SCHEMA));
+  await store.saveAccount({ id: "BNK", name: "Bank", type: "bank", currency: "INR", personId: "p1", openingBalance: 500000, openingBalanceDate: "2026-01-01" });
+  // A settled linked deposit: 100,000 out, 108,000 back.
+  await store.saveHolding({ id: "FD", name: "Deposit", personId: "p1", assetClass: "debt", currency: "INR", incomeMode: "accumulating", fd: { ratePct: 8, compounding: "yearly" }, cashAccountId: "BNK", cashLinkFrom: "2026-01-01", archived: true });
+  await store.saveHoldingEvent({ id: "o", holdingId: "FD", date: "2026-01-02", type: "opening", amount: 100000 });
+  await store.saveHoldingEvent({ id: "s", holdingId: "FD", date: "2026-12-01", type: "sell", amount: 108000, closes: true });
+  const bal = (): number | undefined => {
+    const st = store.getState();
+    return accountBalances(st.accounts, st.transactions, undefined, "2026-12-31", cashMovements(st.holdings, st.holdingEvents, st.accounts)).get("BNK");
+  };
+  eq(bal(), 508000, "the bank has the deposit's 8,000 gain");
+  let refused = "";
+  try {
+    await store.deleteHolding("FD");
+  } catch (e) {
+    refused = e instanceof Error ? e.message : String(e);
+  }
+  ok(refused.includes("Confirm the delete"), "a plain delete is refused, with the reason");
+  eq(`${store.getState().holdings.length}|${bal()}`, "1|508000", "and nothing changed");
+  await store.deleteHolding("FD", { cashChange: true });
+  eq(`${store.getState().holdings.length}|${store.getState().holdingEvents.length}|${bal()}`, "0|0|500000", "confirmed, it goes and the bank loses the 8,000, as the user was told");
+  // A holding with no link deletes as before.
+  await store.saveHolding({ id: "X", name: "Unlinked", personId: "p1", assetClass: "equity", currency: "INR", incomeMode: "accumulating" });
+  await store.saveHoldingEvent({ id: "x1", holdingId: "X", date: "2026-02-01", type: "buy", units: 1, price: 10 });
+  await store.deleteHolding("X");
+  eq(store.getState().holdings.length, 0, "an unlinked holding needs no confirmation");
+}
+
+section("[store] BUG-03: a quantity corrected on one device and merged on another isn't counted twice");
+{
+  // Both devices start with the same 10-unit opening.
+  const phone = await createPortfolioStore(createMemoryStorage(SCHEMA));
+  await phone.saveHolding({ id: "H", name: "Fund", personId: "shared", assetClass: "equity", currency: "INR", incomeMode: "accumulating" });
+  await phone.saveHoldingEvent({ id: "O1", holdingId: "H", date: "2025-01-01", type: "opening", units: 10, amount: 1000, createdAt: "2025-01-01T00:00:00.000Z" });
+  const tablet = (await phone.exportDocument()).data;
+  // The phone corrects the quantity to 12.
+  await phone.setOpeningPosition("H", { units: 12, cost: 1000, date: "2025-01-01" });
+  const phoneDoc = (await phone.exportDocument()).data;
+  const plan = planMerge(tablet as unknown as Record<string, Keyed[]>, phoneDoc as unknown as Record<string, Keyed[]>);
+  const openings = (plan.merged.holdingEvents ?? []) as unknown as HoldingEvent[];
+  eq(`${openings.length}|${plan.summary.conflicts}`, "1|1", "one opening after the merge, and one conflict to review");
+  const theirs = applyChoices(plan, { [conflictKey(plan.conflicts[0]!)]: "theirs" }).holdingEvents as unknown as HoldingEvent[];
+  eq(netUnits(theirs), 12, "taking the phone's version gives 12 units, not 22");
+}
+
+section("[store] BUG-05: every save stamps an edit time, so a merge pre-selects the newer copy");
+{
+  const tick = (): Promise<void> => new Promise((r) => setTimeout(r, 5));
+  const isTime = (v: unknown): boolean => typeof v === "string" && !Number.isNaN(Date.parse(v));
+  const phone = await createPortfolioStore(createMemoryStorage(SCHEMA));
+  await phone.savePerson({ id: "p1", name: "Asha" });
+  await phone.saveCategory({ id: "c1", name: "Food" });
+  await phone.saveAccount({ id: "A1", name: "Bank", type: "bank", currency: "INR", personId: "p1", openingBalance: 1000, openingBalanceDate: "2026-01-01" });
+  await phone.saveHolding({ id: "FD1", name: "Deposit", personId: "p1", assetClass: "debt", currency: "INR", incomeMode: "accumulating" });
+  await phone.saveHoldingEvent({ id: "E1", holdingId: "FD1", date: "2026-01-01", type: "opening", amount: 500 });
+  const s0 = phone.getState();
+  eq(
+    [s0.people[0], s0.categories.find((c) => c.id === "c1"), s0.accounts[0], s0.holdings[0], s0.holdingEvents[0]].map((r) => isTime(r?.editedAt)).join(","),
+    "true,true,true,true,true",
+    "a person, category, account, holding and holding entry each carry an edit time",
+  );
+  const tablet = (await phone.exportDocument()).data as unknown as Record<string, Keyed[]>;
+  eq((tablet.accounts[0] as unknown as Account).editedAt, s0.accounts[0].editedAt, "the stored copy has the same time as the one in memory");
+  // The phone settles the deposit (archives it) and corrects the bank's opening balance.
+  await tick();
+  await phone.saveHolding({ ...phone.getState().holdings[0], archived: true });
+  await phone.saveAccount({ ...phone.getState().accounts[0], openingBalance: 2500 });
+  const phoneDoc = (await phone.exportDocument()).data as unknown as Record<string, Keyed[]>;
+  // The tablet, which hasn't seen that, renames the person later (its own unsynced edit).
+  await tick();
+  const tabletData = { ...tablet, people: [{ ...(tablet.people[0] as unknown as Person), name: "Asha K", editedAt: new Date().toISOString() }] as unknown as Keyed[] };
+  const plan = planMerge(tabletData, phoneDoc);
+  eq(
+    plan.conflicts.map((c) => `${c.collection}/${c.id}:${c.suggestion}`).sort().join(","),
+    "accounts/A1:theirs,holdings/FD1:theirs,people/p1:mine",
+    "on the tablet each conflict starts on the newer copy: the phone's two edits, the tablet's rename",
+  );
+  const merged = applyChoices(plan, {});
+  eq(
+    `${(merged.accounts[0] as unknown as Account).openingBalance}|${(merged.holdings[0] as unknown as Holding).archived}|${(merged.people[0] as unknown as Person).name}`,
+    "2500|true|Asha K",
+    "accepting the pre-selected choices keeps all three edits",
+  );
+  // A copy saved before this change has no edit time: it still starts on this device's copy.
+  const oldTablet = { ...tablet, accounts: [{ ...(tablet.accounts[0] as unknown as Account), editedAt: undefined, openingBalance: 999 }] as unknown as Keyed[] };
+  eq(planMerge(oldTablet, phoneDoc).conflicts.find((c) => c.id === "A1")?.suggestion, "mine", "no edit time on one side: this device's copy, as before");
+  // A copy that differs only in its edit time is the same copy: no conflict, and the pull review counts no change.
+  const resaved = { ...phoneDoc, accounts: [{ ...(phoneDoc.accounts[0] as unknown as Account), editedAt: "2030-01-01T00:00:00.000Z" }] as unknown as Keyed[] };
+  eq(planMerge(phoneDoc, resaved).summary.conflicts, 0, "an edit time alone is no conflict");
+  eq(diffDatasets(phoneDoc, resaved).summary.modified, 0, "and no change in the pull review");
+  const renamed = { ...resaved, accounts: [{ ...(resaved.accounts[0] as unknown as Account), name: "Bank 2" }] as unknown as Keyed[] };
+  const d = diffDatasets(phoneDoc, renamed);
+  eq(`${d.summary.modified}|${d.collections.accounts.modified[0]?.changes.join(",")}`, "1|name", "a real change still shows, without the edit time");
+}
+
+section("[store] stampEdits: the batch and the in-memory lists get the same stamp; nothing else is touched");
+{
+  const acc: Account = { id: "A", name: "Bank", type: "bank", currency: "INR", personId: "p1" };
+  const other: Account = { id: "B", name: "Cash", type: "cash", currency: "INR", personId: "p1", editedAt: "2020-01-01T00:00:00.000Z" };
+  const txn = { id: "T", date: "2026-01-01", type: "expense", accountId: "A", personId: "p1", amount: 1, currency: "INR", updatedAt: "2026-01-01T00:00:00.000Z" } as unknown as Transaction;
+  const now = "2026-12-13T21:00:00.000Z";
+  const out = stampEdits(
+    [
+      { collection: "accounts", op: "put", value: acc },
+      { collection: "transactions", op: "put", value: txn },
+      { collection: "holdingEvents", op: "delete", id: "E" },
+    ],
+    { accounts: [acc, other], transactions: [txn] },
+    now,
+  );
+  const put = out.ops[0] as { op: "put"; value: Account };
+  eq(put.value.editedAt, now, "the account written carries the stamp");
+  eq(out.patch.accounts?.map((a) => a.editedAt ?? "-").join(","), `${now},2020-01-01T00:00:00.000Z`, "memory has it too, and the account not written keeps its own");
+  eq((out.ops[1] as { op: "put"; value: Transaction }).value.updatedAt, "2026-01-01T00:00:00.000Z", "a transaction is left to its own updatedAt");
+  eq(out.ops[2].op, "delete", "a delete is passed through");
+  eq(acc.editedAt, undefined, "the caller's object isn't changed");
+  // A value a price refresh wrote is no one's edit: no stamp, so it never wins a merge by time
+  // over a value corrected by hand. The same value edited by hand (its note gone) is stamped.
+  const auto: HoldingEvent = { id: "V", holdingId: "H", date: "2026-12-13", type: "valuation", amount: 195, note: AUTO_VALUATION_NOTE };
+  const refreshed = stampEdits([{ collection: "holdingEvents", op: "put", value: auto }], { holdingEvents: [auto] }, now);
+  eq((refreshed.ops[0] as { op: "put"; value: HoldingEvent }).value.editedAt, undefined, "a refreshed value isn't stamped");
+  const byHand = { ...auto, amount: 1200, note: undefined };
+  eq((stampEdits([{ collection: "holdingEvents", op: "put", value: byHand }], { holdingEvents: [byHand] }, now).ops[0] as { op: "put"; value: HoldingEvent }).value.editedAt, now, "corrected by hand, it is");
+  // Same content, one copy stamped: the merge keeps the stamped one, so the two converge.
+  const plain = { ...acc } as unknown as Keyed;
+  const withStamp = { ...acc, editedAt: now } as unknown as Keyed;
+  eq((planMerge({ accounts: [plain] }, { accounts: [withStamp] }).merged.accounts[0] as unknown as Account).editedAt, now, "same content: the stamped copy is kept");
 }
 
 section("[store] saveSettings deep-merges `drive` (no sibling-field drop)");
@@ -410,10 +624,12 @@ section("[store] reconcileAutopay materialises a payoff, is idempotent, and clea
   eq(store.getState().version, afterFirst, "second reconcile is a no-op (no version bump)");
   eq(autopayTxns().length, 1, "still exactly one payoff (idempotent, no duplicate)");
 
-  // Turning auto-pay off removes the managed transfer on the next reconcile.
+  // Turning auto-pay off keeps the payment already made (BUG-11): it only stops new ones.
   await store.saveAccount({ id: "CC", name: "Card", type: "creditcard", currency: "USD", personId: "shared" });
+  const offAt = store.getState().version;
   await store.reconcileAutopay("2025-06-30");
-  eq(autopayTxns().length, 0, "disabling auto-pay deletes the managed payoff");
+  eq(autopayTxns().length, 1, "disabling auto-pay keeps the payoff already made");
+  eq(store.getState().version, offAt, "and the reconcile writes nothing");
 }
 
 section("[store] reconcileAutopay doesn't materialise a closed-but-not-yet-due statement early");
@@ -463,7 +679,7 @@ section("[store] reconcileAutopay keeps a payoff a peer created, even when THIS 
   eq(autopayTxns().length, 1, "NOT deleted despite the earlier clock (no ping-pong)");
 }
 
-section("[store] deleting a payer cascade-removes managed auto-pay transfers + clears the dangling config");
+section("[store] a payer with recorded auto-payments can't be deleted (BUG-11); one with none clears the card's config");
 {
   const store = await createPortfolioStore(createMemoryStorage(SCHEMA));
   await store.saveAccount({ id: "BANK", name: "Bank", type: "bank", currency: "USD", personId: "shared" });
@@ -476,10 +692,9 @@ section("[store] deleting a payer cascade-removes managed auto-pay transfers + c
   });
   await store.reconcileAutopay("2025-06-30");
   ok(store.getState().transactions.some((t) => t.id.startsWith("autopay:")), "a managed payoff exists (BANK → CC)");
-  // A card with real charges can't be deleted (its history blocks it) — that's
-  // correct, not a trap. But the PAYER's only reference is the managed transfer, so
-  // deleting it should succeed, cascade-delete the transfer, and clear CC's now-
-  // dangling auto-pay config (rather than throw the dead-end error).
+  // A card with real charges can't be deleted (its history blocks it). The payer's only
+  // reference is the recorded payment, which is the card's history too: deleting the payer
+  // would leave the card owing it again, so that is refused as well; archiving is the way.
   let threw = false;
   try {
     await store.deleteAccount("CC");
@@ -487,10 +702,21 @@ section("[store] deleting a payer cascade-removes managed auto-pay transfers + c
     threw = true;
   }
   ok(threw, "card with real charges is still protected (blocked by its charge history)");
-  await store.deleteAccount("BANK");
-  eq(store.getState().accounts.some((a) => a.id === "BANK"), false, "payer deleted");
-  eq(store.getState().transactions.filter((t) => t.id.startsWith("autopay:")).length, 0, "managed transfers cascade-deleted");
+  let why = "";
+  try {
+    await store.deleteAccount("BANK");
+  } catch (e) {
+    why = e instanceof Error ? e.message : String(e);
+  }
+  ok(/Archive it instead/.test(why), "the payer is refused, and told to archive");
+  eq(store.getState().transactions.filter((t) => t.id.startsWith("autopay:")).length, 1, "the payment is still there");
+  // A payer that never paid yet can go, and the card's auto-pay naming it is cleared.
+  await store.saveAccount({ id: "B2", name: "Bank 2", type: "bank", currency: "USD", personId: "shared" });
+  await store.saveAccount({ ...store.getState().accounts.find((a) => a.id === "CC")!, autopay: { fromAccountId: "B2", statementDay: 10, dueDay: 5, since: "2025-07-01" } });
+  await store.deleteAccount("B2");
+  eq(store.getState().accounts.some((a) => a.id === "B2"), false, "a payer with no payments yet is deleted");
   eq(store.getState().accounts.find((a) => a.id === "CC")?.autopay, undefined, "CC's dangling auto-pay config cleared");
+  eq(store.getState().transactions.filter((t) => t.id.startsWith("autopay:")).length, 1, "the payment BANK made stays");
 }
 
 const rejects = async (fn: () => Promise<unknown>, msg: string): Promise<void> => {
@@ -503,7 +729,7 @@ const rejects = async (fn: () => Promise<unknown>, msg: string): Promise<void> =
   ok(threw, msg);
 };
 
-section("[store] settleFd withdraw: deposits (excludeFromReports) + archives the FD");
+section("[store] settleFd withdraw: a closing sale, a deposit (excludeFromReports), the FD archived");
 {
   const store = await createPortfolioStore(createMemoryStorage(SCHEMA));
   await store.saveAccount({ id: "BANK", name: "SBI", type: "bank", currency: "INR", personId: "p1" });
@@ -517,7 +743,8 @@ section("[store] settleFd withdraw: deposits (excludeFromReports) + archives the
     incomeMode: "accumulating",
     fd: { ratePct: 7, compounding: "quarterly", maturityDate: "2026-01-01" },
   });
-  await store.settleFd("FD1", { mode: "withdraw", toAccountId: "BANK", amount: 108000 });
+  await store.saveHoldingEvent({ id: "o1", holdingId: "FD1", date: "2025-01-01", type: "opening", amount: 100000 });
+  await store.settleFd("FD1", { mode: "withdraw", date: "2026-01-01", accountId: "BANK", amount: 108000, rate: 1 });
   ok(store.getState().holdings.find((x) => x.id === "FD1")?.archived === true, "FD archived after withdraw");
   const txns = store.getState().transactions;
   eq(txns.length, 1, "one deposit transaction created");
@@ -525,17 +752,22 @@ section("[store] settleFd withdraw: deposits (excludeFromReports) + archives the
   eq(t.type, "income", "deposit is an income transaction");
   eq(t.accountId, "BANK", "deposited into the chosen account");
   eq(t.amount, 108000, "amount is the settled value");
+  eq(t.date, "2026-01-01", "dated the settle date, not today");
   eq(t.currency, "INR", "currency DERIVED from the account (not the caller)");
   eq(t.personId, "p1", "attributed to the FD owner");
   ok(t.excludeFromReports === true, "flagged out of income/expense reports");
   ok((t.note ?? "").includes("SBI FD"), "note references the FD");
+  const sale = store.getState().holdingEvents.find((e) => e.type === "sell");
+  eq(`${sale?.holdingId}|${sale?.date}|${sale?.amount}|${sale?.closes}|${sale?.txnId === t.id}`, "FD1|2026-01-01|108000|true|true", "a closing sale on the FD names the deposit");
+  ok((sale?.createdAt ?? "") !== "", "the sale has a record time");
   // Persisted, not just in memory.
   const exported = (await store.exportDocument()).data;
   ok((exported.holdings ?? []).find((h) => h.id === "FD1")?.archived === true, "archive persisted");
   eq((exported.transactions ?? []).length, 1, "deposit persisted");
+  eq((exported.holdingEvents ?? []).filter((e) => e.type === "sell" && e.closes).length, 1, "sale persisted");
 }
 
-section("[store] settleFd withdraw: deposit currency is the ACCOUNT's, not the FD's");
+section("[store] settleFd withdraw: deposit currency is the ACCOUNT's, the sale the FD's");
 {
   const store = await createPortfolioStore(createMemoryStorage(SCHEMA));
   await store.saveAccount({ id: "USDACC", name: "Schwab", type: "brokerage", currency: "USD", personId: "p1" });
@@ -548,65 +780,140 @@ section("[store] settleFd withdraw: deposit currency is the ACCOUNT's, not the F
     incomeMode: "accumulating",
     fd: { ratePct: 7, compounding: "quarterly" },
   });
-  // The UI converts the amount; the store records it verbatim but must stamp the
-  // ACCOUNT's currency (a divergent currency would corrupt the account balance).
-  await store.settleFd("FD1", { mode: "withdraw", toAccountId: "USDACC", amount: 1300 });
+  // 1,300 USD at 0.0125 USD per rupee: the sale is 1,300 / 0.0125 = 104,000 INR.
+  await store.settleFd("FD1", { mode: "withdraw", date: "2026-01-01", accountId: "USDACC", amount: 1300, rate: 0.0125 });
   const t = store.getState().transactions[0]!;
   eq(t.currency, "USD", "deposit currency = the target account's (USD), not the FD's (INR)");
   eq(t.accountId, "USDACC", "deposited into the USD account");
+  const sale = store.getState().holdingEvents.find((e) => e.type === "sell")!;
+  eq(sale.amount, 104000, "sale in rupees: 1,300 / 0.0125");
+  eq(`${sale.received?.amount}|${sale.received?.currency}|${sale.received?.rate}`, "1300|USD|0.0125", "what arrived and the rate are recorded");
 }
 
-section("[store] settleFd renew: archives with NO transaction");
+section("[store] settleFd renew: new deposits in the same commit, no transaction without a rest");
 {
   const store = await createPortfolioStore(createMemoryStorage(SCHEMA));
   await store.saveHolding({
     id: "FD1",
     name: "HDFC FD",
     personId: "p1",
+    accountId: "BANK",
     assetClass: "debt",
     currency: "INR",
     incomeMode: "accumulating",
-    fd: { ratePct: 6, compounding: "quarterly" },
+    fd: { ratePct: 6, compounding: "quarterly", maturityDate: "2026-01-01" },
   });
-  await store.settleFd("FD1", { mode: "renew" });
-  ok(store.getState().holdings.find((x) => x.id === "FD1")?.archived === true, "FD archived on renew");
-  eq(store.getState().transactions.length, 0, "renew creates no transaction");
+  await store.saveHoldingEvent({ id: "o1", holdingId: "FD1", date: "2025-01-01", type: "opening", amount: 100000 });
+  await store.settleFd("FD1", {
+    mode: "renew",
+    date: "2026-01-01",
+    payout: 106136,
+    deposits: [{ name: "HDFC FD (renewed)", amount: 106136, ratePct: 6.5, compounding: "quarterly", startDate: "2026-01-01", maturityDate: "2027-01-01" }],
+  });
+  const s = store.getState();
+  ok(s.holdings.find((x) => x.id === "FD1")?.archived === true, "old FD archived on renew");
+  eq(s.transactions.length, 0, "the whole payout went into the new deposit: no transaction");
+  const fresh = s.holdings.find((h) => h.id !== "FD1")!;
+  eq(`${fresh.name}|${fresh.personId}|${fresh.accountId}|${fresh.fd?.ratePct}|${fresh.archived}`, "HDFC FD (renewed)|p1|BANK|6.5|undefined", "the new deposit, active, same owner and account");
+  const opening = s.holdingEvents.find((e) => e.holdingId === fresh.id);
+  eq(`${opening?.type}|${opening?.date}|${opening?.amount}`, "opening|2026-01-01|106136", "it opens with the payout on its start date");
+  eq(s.holdingEvents.filter((e) => e.holdingId === "FD1" && e.type === "sell" && e.closes).length, 1, "the old FD has its closing sale");
+  const exported = (await store.exportDocument()).data;
+  eq((exported.holdings ?? []).length, 2, "both deposits persisted");
 }
 
-section("[store] settleFd guards are atomic (non-FD, missing account, bad amount, double-settle)");
+section("[store] settleFd guards are atomic (non-FD, missing account, bad amount, bad deposit, double-settle)");
 {
   const store = await createPortfolioStore(createMemoryStorage(SCHEMA));
   await store.saveAccount({ id: "BANK", name: "Bank", type: "bank", currency: "USD", personId: "p1" });
   await store.saveHolding({ id: "EQ", name: "AAPL", personId: "p1", assetClass: "equity", currency: "USD", incomeMode: "accumulating" });
-  await rejects(() => store.settleFd("EQ", { mode: "renew" }), "settling a non-FD throws");
+  const withdraw = (amount: number, accountId = "BANK") => ({ mode: "withdraw" as const, date: "2026-01-01", accountId, amount, rate: 1 });
+  await rejects(() => store.settleFd("EQ", withdraw(100)), "settling a non-FD throws");
   ok(store.getState().holdings.find((x) => x.id === "EQ")?.archived !== true, "non-FD left unarchived");
 
-  await rejects(() => store.settleFd("MISSING", { mode: "renew" }), "settling a missing holding throws");
+  await rejects(() => store.settleFd("MISSING", withdraw(100)), "settling a missing holding throws");
 
   await store.saveHolding({ id: "FD", name: "FD", personId: "p1", assetClass: "debt", currency: "USD", incomeMode: "accumulating", fd: { ratePct: 5, compounding: "annually" } });
-  await rejects(
-    () => store.settleFd("FD", { mode: "withdraw", toAccountId: "NOPE", amount: 100 }),
-    "withdraw to a missing account throws",
-  );
-  ok(store.getState().holdings.find((x) => x.id === "FD")?.archived !== true, "FD NOT archived after failed withdraw (atomic — no partial write)");
+  await rejects(() => store.settleFd("FD", withdraw(100, "NOPE")), "withdraw to a missing account throws");
+  ok(store.getState().holdings.find((x) => x.id === "FD")?.archived !== true, "FD NOT archived after failed withdraw (atomic, no partial write)");
   eq(store.getState().transactions.length, 0, "no deposit written on failure");
 
-  await rejects(
-    () => store.settleFd("FD", { mode: "withdraw", toAccountId: "BANK", amount: 0 }),
-    "non-positive amount throws",
-  );
-  await rejects(
-    () => store.settleFd("FD", { mode: "withdraw", toAccountId: "BANK", amount: Number.NaN }),
-    "NaN amount throws",
-  );
-  await rejects(
-    () => store.settleFd("FD", { mode: "withdraw", toAccountId: "BANK", amount: Number.POSITIVE_INFINITY }),
-    "infinite amount throws",
-  );
+  await rejects(() => store.settleFd("FD", withdraw(0)), "non-positive amount throws");
+  await rejects(() => store.settleFd("FD", withdraw(Number.NaN)), "NaN amount throws");
+  await rejects(() => store.settleFd("FD", withdraw(Number.POSITIVE_INFINITY)), "infinite amount throws");
   ok(store.getState().holdings.find((x) => x.id === "FD")?.archived !== true, "FD NOT archived after a bad amount");
 
-  await store.settleFd("FD", { mode: "renew" });
-  await rejects(() => store.settleFd("FD", { mode: "renew" }), "settling an already-settled FD throws");
+  await rejects(
+    () =>
+      store.settleFd("FD", {
+        mode: "renew",
+        date: "2026-01-01",
+        payout: 100,
+        deposits: [{ name: "New", amount: 100, ratePct: 5, compounding: "annually", startDate: "2026-01-01", maturityDate: "2025-01-01" }],
+      }),
+    "a renewal with a bad new deposit throws",
+  );
+  eq(store.getState().holdings.length, 2, "no new deposit written on failure");
+  eq(store.getState().holdingEvents.length, 0, "no sale written on failure");
+
+  await store.settleFd("FD", withdraw(100));
+  await rejects(() => store.settleFd("FD", withdraw(100)), "settling an already-settled FD throws");
+  eq(store.getState().holdingEvents.filter((e) => e.type === "sell").length, 1, "still one sale");
+}
+
+section("[store] recordFdSale: the confirmed repair of a deposit settled with no sale");
+{
+  const store = await createPortfolioStore(createMemoryStorage(SCHEMA));
+  await store.saveAccount({ id: "BANK", name: "Bank", type: "bank", currency: "INR", personId: "p1" });
+  await store.saveHolding({ id: "FD", name: "Old FD", personId: "p1", assetClass: "debt", currency: "INR", incomeMode: "accumulating", archived: true, fd: { ratePct: 8, compounding: "annually", maturityDate: "2026-01-01" } });
+  await store.saveHoldingEvent({ id: "o1", holdingId: "FD", date: "2024-01-01", type: "opening", amount: 100000 });
+  await store.saveTransaction({ id: "t1", date: "2026-01-02", type: "income", accountId: "BANK", personId: "p1", amount: 116665, currency: "INR", note: "FD settled: Old FD", excludeFromReports: true, updatedAt: "" });
+  const stamped = store.getState().transactions[0]!.updatedAt;
+  await store.recordFdSale("FD", { date: "2026-01-01", amount: Number.NaN, txnId: "t1", rate: 1 });
+  const sale = store.getState().holdingEvents.find((e) => e.type === "sell")!;
+  eq(`${sale.date}|${sale.amount}|${sale.closes}|${sale.txnId}`, "2026-01-01|116665|true|t1", "the sale from the matched entry, on the date given");
+  eq(store.getState().transactions[0]!.updatedAt, stamped, "an entry already out of reports isn't rewritten");
+  await rejects(() => store.recordFdSale("FD", { date: "2026-01-01", amount: 5 }), "a second sale is refused");
+  eq(store.getState().holdingEvents.filter((e) => e.type === "sell").length, 1, "still one sale");
+}
+
+section("[store] settleFd linking an existing entry: updated in place, not duplicated; markFdSale");
+{
+  const store = await createPortfolioStore(createMemoryStorage(SCHEMA));
+  await store.saveAccount({ id: "BANK", name: "Bank", type: "bank", currency: "INR", personId: "p1" });
+  await store.saveHolding({ id: "FD", name: "FD", personId: "p1", accountId: "BANK", assetClass: "debt", currency: "INR", incomeMode: "accumulating", fd: { ratePct: 8, compounding: "annually", maturityDate: "2026-01-01" } });
+  await store.saveHoldingEvent({ id: "o1", holdingId: "FD", date: "2024-01-01", type: "opening", amount: 100000 });
+  await store.saveTransaction({ id: "c1", date: "2026-01-03", type: "income", accountId: "BANK", personId: "p1", amount: 116665, currency: "INR", note: "Credit", updatedAt: "" });
+  await store.settleFd("FD", { mode: "withdraw", date: "2026-01-03", accountId: "BANK", amount: 116665, rate: 1, linkTxnId: "c1" });
+  eq(store.getState().transactions.length, 1, "still one entry in memory");
+  eq(store.getState().transactions[0]!.excludeFromReports, true, "now out of income reports");
+  eq(((await store.exportDocument()).data.transactions ?? []).length, 1, "and one stored");
+
+  // An older copy edits the sale and drops its mark; markFdSale restores it in place.
+  const sale = store.getState().holdingEvents.find((e) => e.type === "sell")!;
+  await store.saveHoldingEvent({ ...sale, closes: undefined, txnId: undefined, received: undefined, note: undefined });
+  await store.markFdSale("FD", sale.id);
+  const after = store.getState().holdingEvents.filter((e) => e.type === "sell");
+  eq(`${after.length}|${after[0]!.closes}|${after[0]!.amount}`, "1|true|116665", "one sale, marked again, amount kept");
+  await rejects(() => store.markFdSale("FD", sale.id), "marking it twice is refused");
+}
+
+section("[store] markFdSale on a linked deposit takes the answer on where its money is");
+{
+  const store = await createPortfolioStore(createMemoryStorage(SCHEMA));
+  await store.saveAccount({ id: "BANK", name: "Bank", type: "bank", currency: "INR", personId: "p1" });
+  await store.saveHolding({
+    id: "FD", name: "FD", personId: "p1", accountId: "BANK", assetClass: "debt", currency: "INR", incomeMode: "accumulating",
+    fd: { ratePct: 8, compounding: "annually", maturityDate: "2026-01-01" }, cashAccountId: "BANK", cashLinkFrom: "2024-01-01", archived: true,
+  });
+  await store.saveHoldingEvent({ id: "o1", holdingId: "FD", date: "2024-01-01", type: "opening", amount: 100000 });
+  // The sale as an older copy left it: no mark, no entry, no cashElsewhere.
+  await store.saveHoldingEvent({ id: "s1", holdingId: "FD", date: "2026-01-01", type: "sell", amount: 116640 });
+  await store.markFdSale("FD", "s1", true);
+  const s1 = store.getState().holdingEvents.find((e) => e.id === "s1")!;
+  eq(`${s1.closes}|${s1.cashElsewhere}|${s1.amount}`, "true|true|116640", "marked, with the money on record elsewhere");
+  const stored = ((await store.exportDocument()).data.holdingEvents ?? []).find((e) => e.id === "s1");
+  eq(`${stored?.closes}|${stored?.cashElsewhere}`, "true|true", "and stored that way");
 }
 
 section("[store] mergeCategories: re-points transactions, re-parents subcategories, deletes the source");

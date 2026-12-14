@@ -4,9 +4,11 @@
 import { done, eq, near, ok, section } from "./_harness";
 import { runMonteCarloSimulation } from "../src/utils/monteCarlo";
 import { extraSavingBucket, solveGaps, summarizePlan } from "../src/utils/retirementSolver";
-import { buildImportPreview, type PortfolioSnapshot } from "../src/utils/portfolioImport";
+import { buildImportPreview, yearsText, type PortfolioSnapshot } from "../src/utils/portfolioImport";
 import { placeTooltip } from "../src/components/retirement/format";
-import type { MonteCarloParams } from "../src/types/retirement";
+import type { MonteCarloParams, RetirementCalculationParams } from "../src/types/retirement";
+import { calculateRetirement, sanitizeAges } from "../src/utils/retirement";
+import { normalizeConfig } from "../src/utils/storage";
 
 const base: MonteCarloParams = {
   currentAge: 35,
@@ -377,10 +379,25 @@ section("[P3] Import: account balances as the Portfolio computes them, by accoun
     return (k: string) => pv.groups.find((x) => x.key === k);
   };
   const all = pick("all");
-  // Joint 2L + 50K − 20K − 15K = 2.15L; wallet 15K; Old SB 90K (archived but
-  // still holding money, which the Portfolio Dashboard counts); Zerodha 25K;
-  // US $1,000 × 83.
-  near(all("bank")!.amount, 215_000 + 15_000 + 90_000 + 25_000 + 83_000, 1e-12, "everyone: bank & cash accounts");
+  // Joint 2L + 50K − 20K − 15K = 2.15L; Old SB 90K (archived but still
+  // holding money, which the Portfolio Dashboard counts); US $1,000 × 83.
+  // The wallet (15K, cash) and Zerodha (25K, brokerage) have no rate, so they
+  // earn nothing and go to their own group (handoff item 7).
+  near(all("bank")!.amount, 215_000 + 90_000 + 83_000, 1e-12, "everyone: bank & cash accounts");
+  near(all("idlecash")!.amount, 15_000 + 25_000, 1e-12, "everyone: cash earning nothing");
+  eq(all("idlecash")!.suggestedReturn, 0, "cash earning nothing: 0%");
+  eq(all("idlecash")!.suggestedVolatility, 0, "and no volatility");
+  eq(all("idlecash")!.includeByDefault, true, "ticked by default");
+  eq(
+    buildImportPreview(snapshot, "all", today).groups.map((g) => g.key).join(),
+    "fd,bank,idlecash,crypto,realestate",
+    "listed right after the bank group",
+  );
+  eq(
+    [...(all("bank")!.assumedRate ?? [])].sort().join(" | "),
+    ["Joint savings · Shared", "Old SB · Asha", "US checking · Ravi"].sort().join(" | "),
+    "the bank accounts at the assumed rate are named",
+  );
   near(all("fd")!.amount, 300_000, 1e-12, "FD account");
   near(all("crypto")!.amount, 40_000, 1e-12, "crypto account");
   near(all("realestate")!.amount, 3_000_000, 1e-12, "real-estate account");
@@ -395,24 +412,40 @@ section("[P3] Import: account balances as the Portfolio computes them, by accoun
   );
   eq(
     [...all("bank")!.items].sort().join(" | "),
-    ["Joint savings · Shared", "Wallet · Asha", "Old SB · Asha", "Zerodha cash · Asha", "US checking · Ravi"].sort().join(" | "),
+    ["Joint savings · Shared", "Old SB · Asha", "US checking · Ravi"].sort().join(" | "),
     "bank group lists each account with its owner",
   );
+  eq([...all("idlecash")!.items].sort().join(" | "), "Wallet · Asha | Zerodha cash · Asha", "the idle cash group lists the wallet and the broker cash");
   // Each account counts in full for its owner, so the owners add up to
   // everyone (shared transfers don't strand money under "shared").
-  near(pick("p1")("bank")!.amount, 15_000 + 90_000 + 25_000, 1e-12, "Asha: wallet + Old SB + Zerodha");
+  near(pick("p1")("bank")!.amount, 90_000, 1e-12, "Asha: Old SB");
+  near(pick("p1")("idlecash")!.amount, 15_000 + 25_000, 1e-12, "Asha: wallet + Zerodha earn nothing");
   near(pick("shared")("bank")!.amount, 215_000, 1e-12, "shared: the joint account");
   near(pick("p2")("bank")!.amount, 83_000, 1e-12, "Ravi: US checking");
   ok(pick("shared")("fd") === undefined, "Ravi's FD isn't shared");
   // Interest: the FD account's 7% suggested as is, then after a 30% tax.
   eq(all("fd")!.suggestedReturn, 7, "FD account's own rate");
   eq(pick("all", 30)("fd")!.suggestedReturn, 4.9, "after 30% tax: 7 × 0.7");
-  // Bank group: Joint 2.15L, Old SB 90K and US 83K have no rate (savings
-  // default 3%); the wallet (cash) and Zerodha (brokerage cash) earn 0%.
-  // (3.88L × 3%) / 4.28L = 2.7196%, × 0.7 = 1.904% → 1.9%.
-  eq(pick("all", 30)("bank")!.suggestedReturn, 1.9, "bank: unrated savings at 3%, cash and brokerage at 0%, after 30% tax");
-  eq(pick("all")("bank")!.suggestedReturn, 2.7, "same, before tax");
-  eq(pick("p1")("bank")!.suggestedReturn, Math.round(((90_000 * 3) / 130_000) * 10) / 10, "Asha: only Old SB earns the default");
+  // Bank group: Joint 2.15L, Old SB 90K and US 83K have no rate, so all of it
+  // counts at the savings default 3%; 3% × 0.7 = 2.1% after a 30% tax.
+  eq(pick("all", 30)("bank")!.suggestedReturn, 2.1, "bank: unrated savings at 3%, after 30% tax");
+  eq(pick("all")("bank")!.suggestedReturn, 3, "same, before tax");
+  eq(pick("p1")("bank")!.suggestedReturn, 3, "Asha: Old SB at the default");
+  // A brokerage account with a rate earns it, in the bank group: 25K at 5% a
+  // year, with Joint 2.15L, Old SB 90K, US 83K at 3%:
+  // (25K × 5 + 3.88L × 3) / 4.13L = 3.1211% → 3.1%.
+  const rated = buildImportPreview(
+    {
+      ...snapshot,
+      accounts: snapshot.accounts!.map((a) =>
+        a.id === "Zerodha cash" ? { ...a, openingBalanceDate: today, interest: { ratePct: 5, frequency: "annually" as const } } : a,
+      ),
+    },
+    "all",
+    today,
+  ).groups;
+  eq(rated.find((g) => g.key === "bank")!.suggestedReturn, 3.1, "brokerage cash with a rate counts at it in the bank group");
+  eq(rated.find((g) => g.key === "idlecash")!.items.join(), "Wallet · Asha", "and leaves the idle cash group");
 
   // Savings interest credited monthly compounds: 4% → 1.00333^12 − 1 = 4.07%.
   const monthly = buildImportPreview(
@@ -807,6 +840,239 @@ section("[C1] Saved configs: old ones load with new defaults; scenarios round-tr
   const old = storage.listScenarios()[0];
   eq(old.config.withdrawalStrategy, "proRata", "old scenario gets new defaults");
   eq(old.config.currentAge, 45, "old scenario keeps its values");
+}
+
+section("[P8] Coast FIRE: stop all monthly saving at an age");
+{
+  // Age 30, retire at 33, one bucket of 10,000 a month at 0%: 120,000 a year while saving.
+  const base = (over: Partial<RetirementCalculationParams> = {}): RetirementCalculationParams => ({
+    currentAge: 30,
+    retirementAge: 33,
+    inflation: 6,
+    monthlyExpenses: 10_000,
+    expenseType: "monthly",
+    investmentBuckets: [],
+    monthlySavingsBuckets: [{ id: 1, name: "SIP", amount: 10_000, return: 0, volatility: 0, stepUpPct: 10 }],
+    oneTimeExpenses: [],
+    targetAge: 40,
+    ...over,
+  });
+  const contributions = (r: ReturnType<typeof calculateRetirement>) =>
+    r.yearlyData.filter((y) => !y.isRetired).map((y) => Math.round(y.contributions)).join(",");
+  const blank = calculateRetirement(base());
+  eq(contributions(blank), "120000,132000,145200", "blank: saves every year to retirement, with the 10% step-up");
+  eq(Math.round(blank.corpusAtRetirement), 397_200, "blank: 120,000 + 132,000 + 145,200");
+  eq(blank.stopSavingAge, 33, "blank: saving stops at retirement");
+  const coast = calculateRetirement(base({ stopSavingAge: 31 }));
+  eq(contributions(coast), "120000,0,0", "stop at 31: only the year from 30 to 31 gets contributions");
+  eq(Math.round(coast.corpusAtRetirement), 120_000, "at 0% the corpus is what went in");
+  eq(coast.stopSavingAge, 31, "the age used");
+  eq(contributions(calculateRetirement(base({ stopSavingAge: 32 }))), "120000,132000,0", "stop at 32: two years");
+  eq(contributions(calculateRetirement(base({ stopSavingAge: 31.4 }))), "120000,0,0", "a fractional age rounds like the other ages");
+  eq(contributions(calculateRetirement(base({ stopSavingAge: 20 }))), "0,0,0", "below today's age: nothing more goes in");
+  eq(calculateRetirement(base({ stopSavingAge: 20 })).stopSavingAge, 30, "and it is taken as today's age");
+  eq(contributions(calculateRetirement(base({ stopSavingAge: 50 }))), "120000,132000,145200", "after retirement: the same as blank");
+  eq(contributions(calculateRetirement(base({ stopSavingAge: Number.NaN }))), "120000,132000,145200", "not a number: the same as blank");
+  eq(sanitizeAges({ currentAge: 30, retirementAge: 33, targetAge: 40 }).stopSavingAge, 33, "sanitizeAges: blank is the retirement age");
+
+  // At 12% the money already saved keeps growing: year 1 is 12 end-of-month payments at the
+  // monthly rate 1.12^(1/12), then two years at 12%.
+  const m = Math.pow(1.12, 1 / 12);
+  const year1 = 10_000 * (1.12 - 1) / (m - 1);
+  const grown = calculateRetirement(base({ stopSavingAge: 31, monthlySavingsBuckets: [{ id: 1, name: "SIP", amount: 10_000, return: 12, volatility: 0 }] }));
+  near(grown.corpusAtRetirement, year1 * 1.12 * 1.12, 1e-6, "12%: year 1's savings grow two more years (about 158,638)");
+  near(grown.yearlyData[1].growth, year1 * 0.12, 1e-6, "year 2's growth is 12% of the year 1 balance");
+
+  // The Monte Carlo uses the same accumulation: at zero volatility its corpus at retirement is
+  // the deterministic one.
+  const mc = runMonteCarloSimulation({ ...base({ stopSavingAge: 31, monthlySavingsBuckets: [{ id: 1, name: "SIP", amount: 10_000, return: 12, volatility: 0 }] }), targetAge: 40, portfolioVolatility: 0, inflationVolatility: 0, iterations: 50, seed: 1 } as MonteCarloParams);
+  const atRetirement = mc.percentiles.find((pt) => pt.age === 33);
+  near(atRetirement?.p50 ?? Number.NaN, grown.corpusAtRetirement, 1e-6, "Monte Carlo at zero volatility: the same corpus at retirement");
+
+  // The solver's extra saving is a monthly saving too, so it stops at the same age.
+  const failing: MonteCarloParams = {
+    ...base({ monthlyExpenses: 40_000, monthlySavingsBuckets: [{ id: 1, name: "SIP", amount: 10_000, return: 8, volatility: 0 }] }),
+    targetAge: 40,
+    portfolioVolatility: 0,
+    inflationVolatility: 0,
+    iterations: 50,
+    seed: 1,
+  };
+  const all = solveGaps(failing, 0.9, 50).extraMonthlySaving;
+  const oneYear = solveGaps({ ...failing, stopSavingAge: 31 }, 0.9, 50).extraMonthlySaving;
+  ok(all !== null && oneYear !== null && oneYear.value > all.value * 2, `saving for 1 year instead of 3 needs far more a month (${oneYear?.value} vs ${all?.value})`);
+  eq(solveGaps({ ...failing, stopSavingAge: 30 }, 0.9, 50).extraMonthlySaving, null, "saving already stopped: no extra-saving answer");
+
+  // Saved plans keep the field; older plans without it load unchanged.
+  eq(normalizeConfig({ stopSavingAge: 45 }).stopSavingAge, 45, "a saved stop age is kept");
+  ok(!("stopSavingAge" in normalizeConfig({})), "a plan without one has none");
+  ok(!("stopSavingAge" in normalizeConfig({ stopSavingAge: "45" as unknown as number })), "a stop age of the wrong type is dropped");
+}
+
+section("[P9] Solver: earliest age to stop saving");
+{
+  const plan = (over: Partial<MonteCarloParams> = {}): MonteCarloParams => ({
+    currentAge: 30,
+    retirementAge: 45,
+    targetAge: 75,
+    inflation: 6,
+    monthlyExpenses: 25_000,
+    expenseType: "monthly",
+    investmentBuckets: [{ id: 1, name: "a", amount: 2_000_000, return: 10, volatility: 12 }],
+    monthlySavingsBuckets: [{ id: 1, name: "SIP", amount: 40_000, return: 11, volatility: 15, stepUpPct: 5 }],
+    oneTimeExpenses: [],
+    portfolioVolatility: 12,
+    inflationVolatility: 1.5,
+    iterations: 200,
+    seed: 3,
+    ...over,
+  });
+  // The oracle: try every age from today to retirement, same seed and runs as the solver.
+  const scan = (p: MonteCarloParams): number | null => {
+    for (let age = p.currentAge; age <= p.retirementAge; age++) {
+      if (runMonteCarloSimulation({ ...p, stopSavingAge: age, iterations: 200 }).successRate >= 0.9 - 1e-12) return age;
+    }
+    return null;
+  };
+  const got = solveGaps(plan(), 0.9, 200).earliestStopSavingAge;
+  eq(got?.value ?? null, scan(plan()), "the earliest stop age matches a scan over every age");
+  ok(got !== null && got.value > 30 && got.value < 45, `and it is between today and retirement (${got?.value})`);
+  ok(got !== null && got.success >= 0.9, "its success meets the target");
+  const withStop = solveGaps(plan({ stopSavingAge: 35 }), 0.9, 200).earliestStopSavingAge;
+  eq(withStop?.value ?? null, got?.value ?? null, "the same answer when a (too early) stop age is already set");
+  eq(solveGaps(plan({ monthlyExpenses: 2_000 }), 0.9, 200).earliestStopSavingAge?.value, 30, "no more saving needed: today's age");
+  eq(solveGaps(plan({ monthlyExpenses: 90_000 }), 0.9, 200).earliestStopSavingAge, null, "even saving until retirement misses: none");
+  eq(solveGaps(plan({ monthlySavingsBuckets: [] }), 0.9, 200).earliestStopSavingAge, null, "no monthly saving: none");
+  eq(solveGaps(plan({ currentAge: 50 }), 0.9, 200).earliestStopSavingAge, null, "already retired: none");
+
+  // No post-retirement mix: the money after retirement keeps its mix at retirement, so saving
+  // longer into volatile crypto beside safe deposits can lower success. A plan found by review
+  // (age 44, retire 54): 96.4% stopping now, under 95% saving to 54. The answer must be the
+  // earliest age that meets the target, found by trying each age.
+  const legacy: MonteCarloParams = {
+    currentAge: 44, retirementAge: 54, targetAge: 90, inflation: 6, monthlyExpenses: 100_000, expenseType: "monthly",
+    investmentBuckets: [{ id: 1, name: "deposits", amount: 54_000_000, return: 6, volatility: 0 }],
+    monthlySavingsBuckets: [{ id: 1, name: "crypto", amount: 60_000, return: 12, volatility: 60 }],
+    oneTimeExpenses: [], withdrawalStrategy: "rebalance", portfolioVolatility: 12, inflationVolatility: 1.5,
+    inflationPersistence: 0.6, fatTails: true, iterations: 500, seed: 42,
+  } as MonteCarloParams;
+  const series = Array.from({ length: 11 }, (_, k) => runMonteCarloSimulation({ ...legacy, stopSavingAge: 44 + k }).successRate);
+  ok(series.some((s, k) => k > 0 && s < series[k - 1]), "this plan's success does fall as the stop age rises");
+  for (const target of [0.9, 0.95, 0.97]) {
+    const idx = series.findIndex((s) => s >= target - 1e-12);
+    eq(solveGaps(legacy, target, 500).earliestStopSavingAge?.value ?? null, idx < 0 ? null : 44 + idx, `no post-retirement mix, target ${target * 100}%: the earliest age that meets it`);
+  }
+}
+
+section("[P6] Import: each market group's actual return");
+{
+  const asOf = "2025-01-01";
+  const h = (id: string, assetClass: string, extra: Record<string, unknown> = {}) =>
+    ({ id, name: id, personId: "p1", accountId: "BRK", assetClass, currency: "INR", ...extra }) as never;
+  const ev = (id: string, holdingId: string, date: string, type: string, amount: number) =>
+    ({ id, holdingId, date, type, amount }) as never;
+  const base = (holdings: never[], holdingEvents: never[], extra: Partial<PortfolioSnapshot> = {}): PortfolioSnapshot => ({
+    people: [{ id: "p1", name: "Asha" }],
+    fxRates: [{ id: "fx", date: "2024-12-31", base: "USD", rates: { USD: 1, INR: 85 } }],
+    holdings,
+    holdingEvents,
+    ...extra,
+  });
+  const group = (snap: PortfolioSnapshot, key: string) => buildImportPreview(snap, "all", asOf).groups.find((g) => g.key === key);
+  // 1L on 2019-01-01, worth 2L on 2025-01-01: 2,192 days, so 2^(365/2192) - 1 = 12.2% a year.
+  const days = 2192;
+  const doubled = Math.round((Math.pow(2, 365 / days) - 1) * 1000) / 10;
+  eq(doubled, 12.2, "hand check: doubling over 6 years is 12.2% a year");
+  const eqA = [ev("a1", "A", "2019-01-01", "opening", 100_000), ev("a2", "A", "2024-12-31", "valuation", 200_000)];
+  const one = group(base([h("A", "equity")], eqA), "equity")!;
+  eq(one.actual?.ratePct, doubled, "equity: the XIRR of its buys and today's value");
+  ok(Math.abs((one.actual?.years ?? 0) - days / 365.25) < 1e-9, "over 6 years of history");
+  eq(`${one.actual?.used}|${one.suggestedReturn}|${one.actual?.coveredPct}`, "true|12.2|100", "6 years and all of it with a cost: it becomes the suggestion");
+  eq(one.actual?.longRunPct, 11, "the long-run figure is kept alongside");
+
+  // A value-only holding (no cost) in the same group: covered 2L of 3L.
+  const withWallet = group(base([h("A", "equity"), h("W", "equity")], [...eqA, ev("w1", "W", "2024-12-31", "valuation", 100_000)]), "equity")!;
+  eq(withWallet.actual?.ratePct, doubled, "the uncovered holding doesn't change the figure");
+  eq(`${withWallet.actual?.used}|${withWallet.suggestedReturn}`, "false|11", "two thirds covered: the long-run figure stays");
+  eq(withWallet.actual?.whyNot, "only 66% of this group's value has a known cost", "and the preview says why, rounded down (66.7% is not 67)");
+
+  // Two years of debt fund: 1L to 1.1L.
+  const debt = group(base([h("D", "debt")], [ev("d1", "D", "2023-01-01", "opening", 100_000), ev("d2", "D", "2024-12-31", "valuation", 110_000)]), "debt")!;
+  eq(`${debt.actual?.used}|${debt.suggestedReturn}`, "false|6.5", "2 years: the long-run figure stays");
+  eq(debt.actual?.whyNot, "only 2 years of history; it takes about 5 for a fair figure", "and says why");
+  eq(debt.actual?.ratePct, Math.round((Math.pow(1.1, 365 / 731) - 1) * 1000) / 10, "its own figure is still shown (4.9%)");
+
+  // Only a value on record: no actual return at all.
+  eq(group(base([h("C", "crypto")], [ev("c1", "C", "2024-12-31", "valuation", 50_000)]), "crypto")?.actual, undefined, "a wallet with no cost: none");
+  // FDs and bank accounts keep their contract rates.
+  const fd = h("F", "debt", { fd: { ratePct: 7, compounding: "annually", maturityDate: "2026-01-01" } });
+  eq(group(base([fd], [ev("f1", "F", "2019-01-01", "opening", 100_000)]), "fd")?.actual, undefined, "an FD: no actual return");
+
+  // Dollars, converted at each flow's own date. $1,000 bought 2019-01-01, worth $2,000 now at 85.
+  const usd = [h("U", "equity", { currency: "USD" })];
+  const usdEv = [ev("u1", "U", "2019-01-01", "opening", 1_000), ev("u2", "U", "2024-12-31", "valuation", 2_000)];
+  const approx = group(base(usd, usdEv), "equity")!.actual!;
+  eq(`${approx.ratePct}|${approx.approximate}`, `${doubled}|true`, "no 2019 rate: the nearest (85) is used and the figure is marked approximate");
+  const known = group(base(usd, usdEv, { rateHistory: { "2019-01-01": { INR: 70 } } }), "equity")!.actual!;
+  eq(known.ratePct, Math.round((Math.pow(170_000 / 70_000, 365 / days) - 1) * 1000) / 10, "with the 2019 rate (70): 70,000 in, 1,70,000 now, 16.0% a year");
+  eq(known.approximate, false, "and it isn't approximate");
+
+  // Whose money: another person's holding stays out of the figure.
+  const ravi = h("R", "equity", { personId: "p2" });
+  const mineOnly = buildImportPreview(
+    base([h("A", "equity"), ravi], [...eqA, ev("r1", "R", "2024-01-01", "opening", 100_000), ev("r2", "R", "2024-12-31", "valuation", 50_000)], { people: [{ id: "p1", name: "Asha" }, { id: "p2", name: "Ravi" }] }),
+    "p1",
+    asOf,
+  ).groups.find((g) => g.key === "equity")!;
+  eq(mineOnly.actual?.ratePct, doubled, "an owner filter: only that person's holdings count");
+  eq(`${yearsText(0.4)}|${yearsText(1.2)}|${yearsText(6.01)}`, "4 months|1 year|6 years", "how long it covers, in words, rounded down");
+  eq(`${yearsText(0.96)}|${yearsText(1.5)}|${yearsText(4.9993)}`, "11 months|1 year|4 years", "never rounded up past what it is");
+
+  // Mostly recent money: 1,000 in 2018 (now 1,500) and 10L 31 days ago (now 10.5L). The first buy is
+  // 6.6 years old, but the money is about a month old on average: (1,000 x 6.59 + 10,00,000 x 0.085)
+  // / 10,01,000 = 0.09 years. Its XIRR (about 52%) must not become the plan's default.
+  const recent = group(
+    base([h("O", "equity"), h("N", "equity")], [
+      ev("o1", "O", "2018-06-01", "opening", 1_000), ev("o2", "O", "2024-12-31", "valuation", 1_500),
+      ev("n1", "N", "2024-12-01", "opening", 1_000_000), ev("n2", "N", "2024-12-31", "valuation", 1_050_000),
+    ]),
+    "equity",
+  )!;
+  ok((recent.actual?.years ?? 0) > 6 && (recent.actual?.avgYears ?? 1) < 0.1, "6 years since the first buy, a month on average");
+  eq(`${recent.actual?.used}|${recent.suggestedReturn}`, "false|11", "mostly recent money: the long-run figure stays");
+  eq(recent.actual?.whyNot, "the money has been invested for about 1 month on average, counting what was taken out; it takes about 3 years on average for a fair figure", "and says why");
+  // Sold and bought again: 10L in 2015, 12.8L out in 2016, 10L in a month ago (now 10.2L). The first
+  // buy is 10 years old, but the money was in for a year then and a month now. Counting what came out:
+  // (10L x 10 - 12.8L x 9 + 10L x 0.085) / 20L = -0.72 years. Its XIRR (the 2015 year's 28%) must not
+  // become the plan's default.
+  const churn = group(
+    base([h("C", "equity")], [
+      ev("c1", "C", "2015-01-01", "buy", 1_000_000), ev("c2", "C", "2016-01-01", "sell", 1_280_000),
+      ev("c3", "C", "2024-12-01", "buy", 1_000_000), ev("c4", "C", "2024-12-31", "valuation", 1_020_000),
+    ]),
+    "equity",
+  )!;
+  ok((churn.actual?.years ?? 0) > 9.9 && (churn.actual?.avgYears ?? 1) < 0, "10 years since the first buy, but less than nothing on average once the sale counts");
+  eq(`${churn.actual?.used}|${churn.suggestedReturn}`, "false|11", "sold and bought again: the long-run figure stays");
+  eq(churn.actual?.whyNot, "more was taken out than stayed in, counting how long each was invested; it takes about 3 years on average for a fair figure", "and says why");
+  // Profit taken, the rest kept: 10L in 10 years ago, 15L out 4 years ago, (10L x 10 - 15L x 4) / 10L = 4 years: still a long record.
+  const kept = group(
+    base([h("K", "equity")], [
+      ev("k1", "K", "2015-01-01", "buy", 1_000_000), ev("k2", "K", "2021-01-01", "sell", 1_500_000), ev("k3", "K", "2024-12-31", "valuation", 1_500_000),
+    ]),
+    "equity",
+  )!;
+  ok(Math.abs((kept.actual?.avgYears ?? 0) - 4) < 0.01, `profit taken 4 years ago: about 4 years on average (${kept.actual?.avgYears})`);
+  eq(kept.actual?.used, true, "and its figure is used");
+  // A steady SIP over 8 years is about 4 years old on average: it counts.
+  const sip = Array.from({ length: 8 }, (_, i) => ev(`s${i}`, "S", `${2017 + i}-01-01`, "buy", 10_000));
+  const steady = group(base([h("S", "equity")], [...sip, ev("sv", "S", "2024-12-31", "valuation", 130_000)]), "equity")!;
+  ok((steady.actual?.avgYears ?? 0) > 3.9 && (steady.actual?.avgYears ?? 0) < 4.6, "an 8-year SIP: about 4.5 years old on average");
+  eq(steady.actual?.used, true, "and its figure is used");
+  // Far outside what a long plan can assume: 100 into 10 crore over 6 years.
+  const wild = group(base([h("X", "crypto")], [ev("x1", "X", "2019-01-01", "opening", 100), ev("x2", "X", "2024-12-31", "valuation", 100_000_000)]), "crypto")!;
+  eq(`${wild.actual?.used}|${wild.suggestedReturn}`, "false|12", "a 900% a year figure: the long-run figure stays");
+  ok(wild.actual?.whyNot?.includes("too far from what a long plan can count on") === true, "and says why");
 }
 
 done();

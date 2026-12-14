@@ -9,8 +9,11 @@ import { useMemo, useState } from "react";
 import { formatCompactMoney, formatDate, formatMoney, formatPercent, monthKey, todayIso } from "../../../lib/util/format";
 import { useNavigate } from "./navigation";
 import { tryConvert } from "../../../lib/money/currency";
+import { cashMovements } from "../domain/cash-link";
+import { exposureOwners, exposureParts, exposureRows, UNASSIGNED, type ExposureKind } from "../domain/exposure";
+import { balanceChecks, type BalanceCheck } from "../domain/balance-checks";
 import { accountBalancesByPerson, accountReturnFlows, netWorth, sumAccountBalances, totalReturn, type AccountFlows } from "../domain/networth";
-import { currentHoldingValue, dataQuality, fdMaturityWatch, holdingNativeFlows, holdingXirr, portfolioReturn, withFdAccrual, type NativeHoldingFlows } from "../domain/holdings";
+import { currentHoldingValue, dataQuality, fdMaturityWatch, holdingNativeFlows, holdingXirr, portfolioReturn, settlementCredits, withFdAccrual, type NativeHoldingFlows } from "../domain/holdings";
 import { UI } from "../../../config";
 import { categoryTotals, flowSummary, monthlyTotals, type CategoryTotal } from "../domain/transactions";
 import { accountRatePoints, holdingRatePoints, type RateHistory } from "../domain/fx-history";
@@ -19,6 +22,7 @@ import type { PortfolioState } from "../state/store";
 import { usePortfolio } from "../state/context";
 import { ApproxRatesNote, Badge, BarTrend, Donut, EmptyState, RevealCard, Select, StatCard } from "./components";
 import {
+  accountLabel,
   accountLabelById,
   approxSub,
   displayFx,
@@ -38,8 +42,21 @@ import {
 function scanState(state: PortfolioState, today: string) {
   const { fx, base } = displayFx(state);
   const fxAt = makeFxAt(state.fxRates, base, fx);
-  const balancesByPerson = accountBalancesByPerson(state.accounts, state.transactions, fxAt, today);
-  return { fx, base, fxAt, balancesByPerson, balances: sumAccountBalances(balancesByPerson), byHolding: eventsByHolding(state) };
+  // Money linked holdings moved in and out of their accounts (cash-link): in the balances, net
+  // worth and Total return alike.
+  const movements = cashMovements(state.holdings, state.holdingEvents, state.accounts);
+  const interestByAccount = new Map<string, number>();
+  const balancesByPerson = accountBalancesByPerson(state.accounts, state.transactions, fxAt, today, movements, interestByAccount);
+  return {
+    fx,
+    base,
+    fxAt,
+    movements,
+    interestByAccount,
+    balancesByPerson,
+    balances: sumAccountBalances(balancesByPerson),
+    byHolding: eventsByHolding(state),
+  };
 }
 type Scan = ReturnType<typeof scanState>;
 
@@ -56,11 +73,12 @@ function computeHeavy(
   accountFlows: AccountFlows[] | null,
   today: string,
 ) {
-  const { fx, base, fxAt, balancesByPerson, balances, byHolding } = scan;
-  // Settled/redeemed holdings (archived) are out of the live picture entirely: their
-  // value has already moved into an account (net worth is preserved by that deposit).
-  // netWorth also drops them defensively, but excluding here keeps the exposure /
-  // holdings-list / return scans consistent with it in one place.
+  const { fx, base, fxAt, balancesByPerson, balances, byHolding, interestByAccount } = scan;
+  // Settled/redeemed holdings (archived) are out of the live picture: their value has
+  // already moved into an account (net worth is preserved by that deposit). netWorth also
+  // drops them defensively, but excluding here keeps the exposure and holdings-list scans
+  // consistent with it in one place. The returns below are the exception: a settled fixed
+  // deposit with its closing sale keeps its realized gain in them.
   const activeHoldings = state.holdings.filter((h) => !h.archived);
   const holdingValues = new Map(
     activeHoldings.map((h) => [h.id, currentHoldingValue(withFdAccrual(h, byHolding.get(h.id) ?? [], today))]),
@@ -99,49 +117,47 @@ function computeHeavy(
     .map(([owner, value]) => ({ owner, label: ownerLabel(state, owner), value }))
     .sort((a, b) => b.value - a.value);
 
-  // Exposure per account/broker (concentration): each account's cash balance PLUS
-  // the value of holdings sitting in it, assets only (positive). Clamp cash at 0
-  // (a negative balance is a liability, not negative exposure); a holding pointing
-  // at a missing account falls into "Unassigned".
-  const exposureMap = new Map<string, number>();
-  const accIds = new Set(state.accounts.map((a) => a.id));
-  const add = (key: string, v: number): void => {
-    exposureMap.set(key, (exposureMap.get(key) ?? 0) + v);
-  };
-  for (const a of state.accounts) {
-    const v = tryConvert({ amount: balances.get(a.id) ?? 0, currency: a.currency }, base, fx);
-    if (v !== null && Number.isFinite(v)) add(a.id, Math.max(0, v));
-  }
-  for (const h of activeHoldings) {
-    const native = holdingValues.get(h.id);
-    if (native == null || !Number.isFinite(native)) continue;
-    const v = tryConvert({ amount: native, currency: h.currency }, base, fx);
-    const key = h.accountId && accIds.has(h.accountId) ? h.accountId : "__none";
-    if (v !== null && Number.isFinite(v)) add(key, v);
-  }
-  const accName = (id: string): string => (id === "__none" ? "Unassigned" : accountLabelById(state, id));
-  const exposureAssets = [...exposureMap.values()].reduce((s, v) => s + (v > 0 ? v : 0), 0);
-  const exposure = [...exposureMap]
-    .map(([id, value]) => ({ id, label: accName(id), value }))
-    .filter((e) => e.value > 0)
-    .sort((a, b) => b.value - a.value)
-    .map((e, i) => ({
-      ...e,
-      color: PALETTE[i % PALETTE.length],
-      pct: exposureAssets > 0 ? (e.value / exposureAssets) * 100 : 0,
-    }));
+  // Exposure per account/broker (concentration): each account's cash plus the value of the
+  // holdings filed under it, split by owner and kind so the section can be filtered.
+  const exposure = exposureParts({
+    accounts: state.accounts,
+    balancesByPerson,
+    holdings: activeHoldings,
+    holdingValues,
+    eventsByHolding: byHolding,
+    fx,
+    interestByAccount,
+  });
+  // Records that count an account's money twice (interest estimated and also entered, entries
+  // before the opening balance's date): said on the cards that show balances.
+  const checks = balanceChecks(state.accounts, state.transactions, state.categories, cashMovements(state.holdings, state.holdingEvents, state.accounts));
 
   // Returns convert each cashflow at the real rate of its own day (past rates fetched in the
   // background); balances and net worth above keep the plain lookup, unchanged.
   const rf = returnsFx(fxAt, history, base, state.fxRates, today);
-  const ret = portfolioReturn(activeHoldings, byHolding, base, rf.fxAt, today, rf.exact, holdingFlows);
+  // The returns take every holding: `holdingFlows` already holds the ones that count, which
+  // includes a settled fixed deposit with its closing sale (its gain was real and stays in).
+  const ret = portfolioReturn(state.holdings, byHolding, base, rf.fxAt, today, rf.exact, holdingFlows);
   // Personal rate of return on ALL assets ex-liabilities (holdings + accounts,
   // incl. cash & savings interest): the blended figure, idle cash counts as drag.
   // Reuse the `balances` and account flows already built (same fxAt + today) so totalReturn
   // doesn't repeat the full transaction scan + interest pass.
-  const totalRet = totalReturn(activeHoldings, byHolding, state.accounts, state.transactions, base, fxAt, today, balances, rf, accountFlows ?? undefined, holdingFlows);
+  const totalRet = totalReturn(
+    state.holdings,
+    byHolding,
+    state.accounts,
+    state.transactions,
+    base,
+    fxAt,
+    today,
+    balances,
+    rf,
+    accountFlows ?? undefined,
+    holdingFlows,
+    scan.movements,
+  );
 
-  return { base, nw, flow, holdings, allocation, people, exposure, ret, totalRet };
+  return { base, nw, flow, holdings, allocation, people, exposure, checks, ret, totalRet };
 }
 
 export function Dashboard() {
@@ -186,13 +202,24 @@ export function Dashboard() {
   const scan = useMemo(() => (needHeavy ? scanState(state, today) : null), [state, needHeavy, today]);
   // What Total return converts from accounts, built once for both the figure and the planner.
   const accountFlows = useMemo(
-    () => (showTotalReturn && scan ? accountReturnFlows(state.accounts, state.transactions, scan.fxAt, today, scan.balances) : null),
-    [showTotalReturn, scan, state.accounts, state.transactions, today],
+    () =>
+      showTotalReturn && scan
+        ? accountReturnFlows(
+            state.accounts,
+            state.transactions,
+            scan.fxAt,
+            today,
+            scan.balances,
+            settlementCredits(state.holdings, scan.byHolding),
+            scan.movements,
+          )
+        : null,
+    [showTotalReturn, scan, state.accounts, state.transactions, state.holdings, today],
   );
-  // What the returns convert from the active holdings (settled ones are out of the live
-  // picture), built once for the figures and the planner.
+  // What the returns convert from the holdings that count in them (held ones, and settled
+  // fixed deposits with their closing sale), built once for the figures and the planner.
   const holdingFlows = useMemo(
-    () => (scan ? holdingNativeFlows(state.holdings.filter((h) => !h.archived), scan.byHolding, today) : null),
+    () => (scan ? holdingNativeFlows(state.holdings, scan.byHolding, today) : null),
     [scan, state.holdings, today],
   );
   // The past rates to fetch: the dated foreign amounts the open returns convert, read from the
@@ -207,6 +234,23 @@ export function Dashboard() {
     () => (scan && holdingFlows ? computeHeavy(state, rateHistory.history, scan, holdingFlows, accountFlows, today) : null),
     [state, scan, holdingFlows, rateHistory.history, accountFlows, today],
   );
+
+  // By account / broker, filtered by owner and by kind (cash, holdings or both). An owner who
+  // no longer has anything there falls back to everyone.
+  const [exposureOwner, setExposureOwner] = useState<string>("all");
+  const [exposureKind, setExposureKind] = useState<ExposureKind>("all");
+  const exposureView = useMemo(() => {
+    if (!heavy) return null;
+    const owners = exposureOwners(heavy.exposure);
+    const owner = owners.includes(exposureOwner) ? exposureOwner : "all";
+    const rows = exposureRows(heavy.exposure, owner, exposureKind).map((r, i) => ({
+      ...r,
+      label: r.id === UNASSIGNED ? "Unassigned" : accountLabelById(state, r.id, { currency: true }),
+      color: PALETTE[i % PALETTE.length],
+    }));
+    const unlinked = exposureKind === "holdings" ? [] : rows.filter((r) => r.cash > 0 && heavy.exposure.unlinked.has(r.id));
+    return { owners, owner, rows, unlinked };
+  }, [heavy, exposureOwner, exposureKind, state]);
 
   // Monthly trend is a separate scan (per-date FX), gated on its own section.
   const showTrend = isOpen("trend");
@@ -295,6 +339,7 @@ export function Dashboard() {
       >
         {heavy && (
           <div className="space-y-4">
+            <BalanceChecksNote checks={heavy.checks} />
             <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
               <StatCard label={`Net worth (${base})`} value={formatCompactMoney(heavy.nw.total, base)} />
               <StatCard label="Assets" value={formatCompactMoney(heavy.nw.assets, base)} />
@@ -433,35 +478,92 @@ export function Dashboard() {
         open={isOpen("exposure")}
         onToggle={() => toggle("exposure")}
       >
-        {heavy &&
-          (heavy.exposure.length === 0 ? (
-            <EmptyState>No accounts or holdings with a positive balance yet.</EmptyState>
-          ) : (
-            <>
-              <div className="flex flex-col items-center gap-4 sm:flex-row">
-                <Donut segments={heavy.exposure} format={(v) => formatCompactMoney(v, base)} />
-                <div className="flex-1 space-y-1 text-sm">
-                  {heavy.exposure.map((s) => (
-                    <div key={s.id} className="flex items-center gap-2">
-                      <span className="inline-block h-3 w-3 rounded-sm" style={{ background: s.color }} />
-                      <span className="text-slate-600">{s.label}</span>
-                      <span className="ml-auto tabular-nums text-slate-400">{s.pct.toFixed(0)}%</span>
-                      <span className="w-24 text-right font-medium tabular-nums text-slate-800">
-                        {formatCompactMoney(s.value, base)}
-                      </span>
-                    </div>
-                  ))}
+        {heavy && exposureView && (
+          <>
+            <div className="mb-4">
+              <BalanceChecksNote checks={heavy.checks} />
+            </div>
+            <div className="mb-4 grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <Select
+                ariaLabel="Whose money"
+                value={exposureView.owner}
+                onChange={setExposureOwner}
+                options={[
+                  { value: "all", label: "Everyone" },
+                  ...exposureView.owners.map((o) => ({ value: o, label: ownerLabel(state, o) })),
+                ]}
+              />
+              <Select
+                ariaLabel="What to count"
+                value={exposureKind}
+                onChange={(v) => setExposureKind(v as ExposureKind)}
+                options={[
+                  { value: "all", label: "Cash and holdings" },
+                  { value: "holdings", label: "Holdings only (as in Investments)" },
+                  { value: "cash", label: "Cash only" },
+                ]}
+              />
+            </div>
+            <p className="-mt-2 mb-4 text-xs text-slate-500">
+              Each account counts its cash and the holdings filed under it, the same money net worth counts; Investments shows
+              the holdings only. One person's view shows their own share of each account's cash (a share below zero counts as
+              none) and their own holdings, so the people can add up to more than Everyone.
+            </p>
+            {exposureView.rows.length === 0 ? (
+              <EmptyState>Nothing with a positive balance for this choice.</EmptyState>
+            ) : (
+              <>
+                <div className="flex flex-col items-center gap-4 sm:flex-row">
+                  <Donut segments={exposureView.rows} format={(v) => formatCompactMoney(v, base)} />
+                  <div className="w-full flex-1 space-y-2 text-sm">
+                    {exposureView.rows.map((s) => (
+                      <div key={s.id} className="flex items-start gap-2">
+                        <span className="mt-1 inline-block h-3 w-3 shrink-0 rounded-sm" style={{ background: s.color }} />
+                        <div className="min-w-0 flex-1">
+                          <div className="text-slate-600">{s.label}</div>
+                          {(() => {
+                            // Cash in the account's own currency when it isn't the display one,
+                            // the estimated interest inside it, and the split when both count.
+                            const cashText =
+                              s.currency && s.currency !== base
+                                ? `${formatCompactMoney(s.cashNative, s.currency)} (${formatCompactMoney(s.cash, base)})`
+                                : formatCompactMoney(s.cash, base);
+                            const interestText = s.interest > 0 ? `, of it ${formatCompactMoney(s.interest, base)} estimated interest` : "";
+                            const parts: string[] = [];
+                            if (exposureKind !== "holdings" && s.cash > 0) parts.push(`cash ${cashText}${interestText}`);
+                            if (exposureKind === "all" && s.holdings > 0 && s.cash > 0) parts.push(`holdings ${formatCompactMoney(s.holdings, base)}`);
+                            const show = parts.length > 1 || interestText !== "" || (s.currency !== undefined && s.currency !== base && s.cash > 0);
+                            return show ? <div className="text-xs text-slate-400">{parts.join(" + ")}</div> : null;
+                          })()}
+                        </div>
+                        <span className="tabular-nums text-slate-400">{s.pct.toFixed(0)}%</span>
+                        <span className="w-20 text-right font-medium tabular-nums text-slate-800">
+                          {formatCompactMoney(s.value, base)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
-              </div>
-              {heavy.exposure[0] && heavy.exposure[0].pct >= 40 && (
-                <p className="mt-3 rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-700">
-                  {heavy.exposure[0].pct.toFixed(0)}% of your assets are with{" "}
-                  <span className="font-medium">{heavy.exposure[0].label}</span>. Spreading across more
-                  institutions reduces the impact if any one freezes or fails.
-                </p>
-              )}
-            </>
-          ))}
+                {exposureView.unlinked.length > 0 && (
+                  <p className="mt-3 rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                    {exposureView.unlinked.map((r) => r.label).join(", ")}{" "}
+                    {exposureView.unlinked.length === 1 ? "has" : "have"} cash beside bought holdings whose money moves through no
+                    account. If that cash still includes money you spent buying them, it is counted twice, here and in net worth.
+                    Link each to the account it was paid from (Investments, the holding, Edit details, Cash), counting from the day
+                    you started recording its trades, and its buys come out of that cash.
+                  </p>
+                )}
+                {exposureView.rows[0] && exposureView.rows[0].pct >= 40 && (
+                  <p className="mt-3 rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-700">
+                    {exposureView.rows[0].pct.toFixed(0)}% of {exposureView.owner === "all" && exposureKind === "all" ? "your assets are" : "what's shown is"}{" "}
+                    with <span className="font-medium">{exposureView.rows[0].label}</span>. Spreading across more
+                    institutions reduces the impact if any one freezes or fails.
+                  </p>
+                )}
+              </>
+            )}
+          </>
+        )}
       </RevealCard>
 
       <RevealCard
@@ -524,6 +626,73 @@ export function Dashboard() {
 // Expense + income grouped by category for a chosen year. Mounted only when its
 // card is open, so the full-transaction scans here never cost anything on the
 // default dashboard load.
+/** Records that make an account's balance count the same money twice (domain/balance-checks),
+ *  with what to do about each. Nothing is changed for the user. */
+function BalanceChecksNote({ checks }: { checks: readonly BalanceCheck[] }) {
+  const { state } = usePortfolio();
+  if (checks.length === 0) return null;
+  const entries = (n: number): string => (n === 1 ? "1 entry" : `${n} entries`);
+  const early = (c: BalanceCheck): string =>
+    [c.count > 0 ? entries(c.count) : "", (c.trades ?? 0) > 0 ? ((c.trades ?? 0) === 1 ? "1 investment trade" : `${c.trades} investment trades`) : ""]
+      .filter(Boolean)
+      .join(" and ");
+  return (
+    <div className="space-y-2 rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800">
+      <p className="font-medium">Some balances may count the same money twice:</p>
+      <ul className="list-disc space-y-1 pl-4">
+        {checks.map((c) => {
+          const a = state.accounts.find((x) => x.id === c.accountId);
+          if (!a) return null;
+          const name = accountLabel(state, a, { currency: true });
+          return (
+            <li key={`${c.accountId}-${c.kind}`}>
+              {c.kind === "interest-entries" ? (
+                <>
+                  <span className="font-medium">{name}</span> adds estimated interest, and{" "}
+                  {c.count === 1 ? "an entry that looks like an interest credit" : `${c.count} entries that look like interest credits`}{" "}
+                  ({formatMoney(c.amount, a.currency)}) {c.count === 1 ? "is" : "are"} also recorded since the estimate starts. If the
+                  bank paid that interest, it is counted twice: turn off "Earns interest" on the account (Manage), or mark{" "}
+                  {c.count === 1 ? "that entry" : "those entries"} "For reporting only".
+                </>
+              ) : c.kind === "trade-entries" ? (
+                <>
+                  <span className="font-medium">{name}</span>{" "}
+                  {c.count === 1
+                    ? "has an entry with the same amount as an investment trade that already moves it, within a few days of the trade"
+                    : `has ${c.count} entries with the same amounts as investment trades that already move it, each within a few days of its trade`}
+                  , changing the balance by {formatMoney(c.amount, a.currency)}. If{" "}
+                  {c.count === 1 ? "it is the bank's line for that trade" : "they are the bank's lines for those trades"}, the
+                  money is counted twice: mark {c.count === 1 ? "the entry" : "the entries"} "For reporting only" ({c.count === 1 ? "it stays" : "they stay"} in
+                  your reports), or delete {c.count === 1 ? "it" : "them"}. If {c.count === 1 ? "it is" : "they are"} other money
+                  that happens to match, leave {c.count === 1 ? "it" : "them"} as {c.count === 1 ? "it is" : "they are"}: this note
+                  stays while the amounts match.
+                </>
+              ) : (
+                <>
+                  <span className="font-medium">{name}</span> has {early(c)} dated before its opening balance's "As of"
+                  date ({formatDate(a.openingBalanceDate ?? "")}), changing the balance by {formatMoney(c.amount, a.currency)}. If
+                  the opening balance already includes {c.count + (c.trades ?? 0) === 1 ? "it, it is" : "them, they are"} counted
+                  twice:{" "}
+                  {[
+                    c.count > 0 ? `mark ${c.count === 1 ? "the entry" : "the entries"} "For reporting only"` : "",
+                    (c.trades ?? 0) > 0
+                      ? `start the cash link on or after that date (Investments, the holding, Edit details, Cash), or untick "Take it out of" on ${(c.trades ?? 0) === 1 ? "the trade if it is a buy" : "any buys among those trades"}`
+                      : "",
+                    `or set the opening balance to what the account held before ${c.count + (c.trades ?? 0) === 1 ? "it" : "the first of them"}`,
+                  ]
+                    .filter(Boolean)
+                    .join(", ")}
+                  .
+                </>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
 function CategoryBreakdown() {
   const { state } = usePortfolio();
   const [year, setYear] = useState<string>(todayIso().slice(0, 4));

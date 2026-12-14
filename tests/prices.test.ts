@@ -115,6 +115,35 @@ section("[buildValuations] skip reasons");
   ok(reason("bad").includes("bad price"), "negative price → bad price");
 }
 
+section("[prices] BUG-07: part of a holding entered without a quantity isn't priced as if it were gone");
+{
+  // Started by amount (1,00,000 paid, worth 1,30,000), then a buy of 10 units at 200. At a price
+  // of 210, units x price would give 2,100 and drop the 1,30,000 part. It must be skipped.
+  const mix = holding({ id: "mix" });
+  const mixEvents: HoldingEvent[] = [
+    { id: "o", holdingId: "mix", date: "2025-01-01", type: "opening", amount: 100000 },
+    { id: "v", holdingId: "mix", date: "2025-06-01", type: "valuation", amount: 130000 },
+    buy("mix", 10, 200),
+  ];
+  const run = buildValuations([mix], new Map([["mix", mixEvents]]), new Map([["mix", 210]]), "2026-06-28");
+  eq(run.valuations.length, 0, "no value written");
+  ok(run.skipped[0]?.reason.includes("has no quantity") === true, `skipped, saying why: "${run.skipped[0]?.reason}"`);
+  // Once the quantity held is set (the opening carries 500 units), it is priced on all of it.
+  const fixed = [{ ...mixEvents[0], units: 500 }, mixEvents[1], mixEvents[2]];
+  const after = buildValuations([mix], new Map([["mix", fixed]]), new Map([["mix", 210]]), "2026-06-28");
+  eq(after.valuations[0]?.amount, 510 * 210, "with the quantity set: (500 + 10) x 210 = 1,07,100");
+  // A buy with no amount and no units adds nothing to skip on.
+  const empty = [...fixed, { id: "z", holdingId: "mix", date: "2025-07-01", type: "buy" as const }];
+  eq(buildValuations([mix], new Map([["mix", empty]]), new Map([["mix", 210]]), "2026-06-28").valuations.length, 1, "an empty buy doesn't block it");
+  // A sale by amount only, next to unit buys: 10 x 210 would ignore what was sold.
+  const sold = holding({ id: "sold" });
+  const soldEvents: HoldingEvent[] = [buy("sold", 10, 200), { id: "s", holdingId: "sold", date: "2025-08-01", type: "sell", amount: 1000 }];
+  const soldRun = buildValuations([sold], new Map([["sold", soldEvents]]), new Map([["sold", 210]]), "2026-06-28");
+  eq(`${soldRun.valuations.length}|${soldRun.skipped[0]?.reason.includes("sale") === true}`, "0|true", "a sale with no quantity is skipped too, and named");
+  const soldFixed = [soldEvents[0], { ...soldEvents[1], units: 5 }];
+  eq(buildValuations([sold], new Map([["sold", soldFixed]]), new Map([["sold", 210]]), "2026-06-28").valuations[0]?.amount, 5 * 210, "with its quantity: (10 - 5) x 210");
+}
+
 // ---------------------------------------------------------------------------
 // Stub providers for the orchestration tests.
 function stubProvider(id: string, table: Record<string, { price: number; currency: string }>): PriceProvider {

@@ -10,14 +10,14 @@ import { tryConvert } from "../../../lib/money/currency";
 import type { CurrencyCode, FxTable } from "../../../lib/money/currency";
 import { compoundValue } from "../../../lib/money/interest";
 import { daysBetweenIso } from "../../../lib/util/date";
-import type { DataQuality, FdTerms, Holding, HoldingEvent } from "../model/types";
+import type { DataQuality, FdTerms, Holding, HoldingEvent, ID } from "../model/types";
 
 function byDate(a: HoldingEvent, b: HoldingEvent): number {
   return a.date < b.date ? -1 : a.date > b.date ? 1 : 0;
 }
 
 /** Money amount for a buy/sell/opening event (units×price preferred). */
-function grossAmount(e: HoldingEvent): number {
+export function grossAmount(e: HoldingEvent): number {
   if (e.units !== undefined && e.price !== undefined) return e.units * e.price;
   return e.amount ?? 0;
 }
@@ -93,7 +93,7 @@ function invalidatesValuation(a: HoldingEvent, v: HoldingEvent): boolean {
  *  `opening` with units counts as an initial position (so onboarding a holding
  *  by quantity, or the "set quantity" reconciliation, makes it live-priceable);
  *  amount-only openings carry no units and stay untracked. */
-export function netUnits(events: HoldingEvent[]): number | null {
+export function netUnits(events: readonly HoldingEvent[]): number | null {
   let units = 0;
   let tracked = false;
   for (const e of events) {
@@ -114,10 +114,95 @@ export function netUnits(events: HoldingEvent[]): number | null {
   return Math.abs(units) < 1e-9 ? 0 : units;
 }
 
-/** A position is "closed" (fully realized) when units net to zero after a sell —
- *  its return is knowable from realized cashflows without a current value. */
-export function isClosed(events: HoldingEvent[]): boolean {
-  return netUnits(events) === 0 && events.some((e) => e.type === "sell");
+/** True when part of a unit-tracked position has no quantity: an opening, buy or sale that
+ *  carries an amount but no units, next to events that do carry units. `netUnits` then counts
+ *  only the units it can see, so units x price would value the holding as if the rest didn't
+ *  exist, or as if nothing was sold (BUG-07). Live pricing skips such a holding until its
+ *  quantity is set. */
+export function unitsIncomplete(events: readonly HoldingEvent[]): boolean {
+  if (netUnits(events) === null) return false;
+  return events.some((e) => (isDepositEvent(e) || e.type === "sell") && e.units === undefined && (e.amount ?? 0) > 0);
+}
+
+/** A position is "closed" (fully realized) when units net to zero after a sell, or when
+ *  a sale that ends it (`closes`, a settled fixed deposit) is on record with no deposit
+ *  after it. Its return is then knowable from realized cashflows without a current value. */
+export function isClosed(events: readonly HoldingEvent[]): boolean {
+  if (!events.some((e) => e.type === "sell")) return false;
+  if (netUnits(events) === 0) return true;
+  return closingSale(events) !== undefined;
+}
+
+/** The sale that ended an amount-only position (a settled deposit): the latest sale marked
+ *  `closes`, provided no money went back in after it. Undefined when there is none. */
+export function closingSale(events: readonly HoldingEvent[]): HoldingEvent | undefined {
+  let last: HoldingEvent | undefined;
+  for (const e of events) if (e.type === "sell" && e.closes && (!last || isAfter(e, last))) last = e;
+  if (!last) return undefined;
+  const reopened = events.some((e) => isDepositEvent(e) && isAfter(e, last));
+  return reopened ? undefined : last;
+}
+
+/** What a corrected sale keeps from the sale it replaces: a settled deposit's closing sale
+ *  stays one (it still ends the position and still names the entry the money arrived as).
+ *  Nothing when either side isn't a sale. */
+export function keptSaleFields(
+  initial: HoldingEvent | null | undefined,
+  nextType: HoldingEvent["type"],
+): Pick<HoldingEvent, "closes" | "txnId" | "received" | "cashElsewhere" | "note"> {
+  if (initial?.type !== "sell" || nextType !== "sell") return {};
+  return { closes: initial.closes, txnId: initial.txnId, received: initial.received, cashElsewhere: initial.cashElsewhere, note: initial.note };
+}
+
+/** The latest sale of an amount-only position that nothing marks as the one that ended it:
+ *  no `closes` on it, no closing sale anywhere, and no money put back in after it. That is a
+ *  settled deposit's closing sale after an older copy of the app edited it (its form drops
+ *  `closes`). Undefined otherwise. */
+export function unmarkedSale(events: readonly HoldingEvent[]): HoldingEvent | undefined {
+  if (closingSale(events)) return undefined;
+  let last: HoldingEvent | undefined;
+  for (const e of events) if (e.type === "sell" && (!last || isAfter(e, last))) last = e;
+  if (!last || last.closes) return undefined;
+  return events.some((e) => isDepositEvent(e) && isAfter(e, last)) ? undefined : last;
+}
+
+/** Does a holding count in the return figures? Every holding still held does. A settled
+ *  (archived) fixed deposit counts once its closing sale is on record: its gain is real and
+ *  stays in the returns. Without that sale its money left with no exit event, and its accrual
+ *  would read as a value it no longer has, so it stays out. Any other archived holding (a
+ *  wallet holding no longer tracked) stays out, as before. */
+export function countsInReturns(h: Pick<Holding, "archived" | "fd">, events: readonly HoldingEvent[]): boolean {
+  return !h.archived || (h.fd !== undefined && isClosed(events));
+}
+
+/** For each account entry a settled deposit's money arrived as in ANOTHER currency: that
+ *  money in the deposit's own currency (what arrived divided by the rate the sale recorded;
+ *  for a renewal that is only the rest, not the whole payout), and what arrived. Total return
+ *  converts the entry as minus the first while the entry still says what the sale recorded,
+ *  so the credit cancels its part of the sale exactly on the day, whatever rate the returns
+ *  use for that day. Keyed by the entry's id. */
+export function settlementCredits(
+  holdings: readonly Holding[],
+  eventsByHolding: ReadonlyMap<string, readonly HoldingEvent[]>,
+): Map<ID, SettlementCredit> {
+  const out = new Map<ID, SettlementCredit>();
+  for (const h of holdings) {
+    if (!h.fd) continue;
+    const sale = closingSale(eventsByHolding.get(h.id) ?? []);
+    const r = sale?.received;
+    if (!sale?.txnId || !r || !(r.rate > 0) || !Number.isFinite(r.amount) || r.currency === h.currency) continue;
+    out.set(sale.txnId, { amount: r.amount / r.rate, currency: h.currency, received: { amount: r.amount, currency: r.currency } });
+  }
+  return out;
+}
+
+/** A settled deposit's money as it arrived in another currency (see `settlementCredits`). */
+export interface SettlementCredit {
+  /** What arrived, in the deposit's currency. */
+  amount: number;
+  currency: CurrencyCode;
+  /** What the sale recorded as arriving in the account, in the account's currency. */
+  received: { amount: number; currency: CurrencyCode };
 }
 
 /** A real calendar date in yyyy-mm-dd form: right shape AND survives a round-trip, so
@@ -150,8 +235,15 @@ export function isDepositEvent(e: HoldingEvent): boolean {
   return e.type === "opening" || e.type === "buy";
 }
 
+/** ISO date of a holding's latest deposit, or "" when none is recorded. */
+export function lastDepositDate(events: readonly HoldingEvent[]): string {
+  let last = "";
+  for (const e of events) if (isDepositEvent(e) && e.date > last) last = e.date;
+  return last;
+}
+
 /** ISO date of a holding's earliest deposit, or "" when none is recorded. */
-export function firstDepositDate(events: HoldingEvent[]): string {
+export function firstDepositDate(events: readonly HoldingEvent[]): string {
   let first = "";
   for (const e of events) if (isDepositEvent(e) && (!first || e.date < first)) first = e.date;
   return first;
@@ -262,9 +354,16 @@ export function fdValue(principal: number, terms: FdTerms, startDate: string, as
   return compoundValue(principal, terms.ratePct, terms.compounding, startDate, asOf, terms.maturityDate);
 }
 
+/** A deposit made after a typed value, so the value can't include it (see fdAccrualValuation). */
+function depositAfterValue(deposit: HoldingEvent, value: HoldingEvent): boolean {
+  if (deposit.date !== value.date) return deposit.date > value.date;
+  return deposit.createdAt !== undefined && value.createdAt !== undefined && deposit.createdAt > value.createdAt;
+}
+
 /** For an FD holding, a synthetic `valuation` at `asOf` equal to its accrued value.
  *  Base = the latest MANUAL valuation `{date, amount}` if one exists (so a
- *  reconcile re-bases the accrual), else the opening principal `{date, amount}`.
+ *  reconcile re-bases the accrual) plus each deposit made after it, else each
+ *  deposit `{date, amount}` from its own date.
  *  Null when the holding isn't an FD or has no known principal to accrue from. */
 export function fdAccrualValuation(
   holding: Holding,
@@ -284,8 +383,15 @@ export function fdAccrualValuation(
   const manual = latestValuation(events);
   let amount: number;
   if (manual && manual.amount !== undefined) {
-    // Re-base from the reconciled figure (this is how a manual valuation overrides).
+    // Re-base from the reconciled figure (this is how a manual valuation overrides), and add
+    // every deposit made after it, each grown from its own date: the typed value can't include
+    // money put in later (BUG-08). A deposit the same day counts only when it was recorded
+    // strictly later: a renewal writes its opening and value together, with one time stamp, and
+    // that value already stands for the opening (the id order, a coin toss, mustn't decide).
     amount = fdValue(manual.amount, holding.fd, manual.date, asOf);
+    for (const e of events) {
+      if (isDepositEvent(e) && depositAfterValue(e, manual)) amount += fdValue(grossAmount(e), holding.fd, e.date, asOf);
+    }
   } else {
     // Accrue each deposit from ITS OWN date, then sum — correct for a laddered /
     // topped-up FD (a single lump sum is just one term).
@@ -320,6 +426,14 @@ export function fdAccrualValuation(
 export function withFdAccrual(holding: Holding, events: HoldingEvent[], asOf: string): HoldingEvent[] {
   const synth = fdAccrualValuation(holding, events, asOf);
   return synth ? [...events, synth] : events;
+}
+
+/** A fixed deposit's value on `date`, from the events recorded up to that day: what settling
+ *  it that day pays out before any tax the bank holds back. Null when it can't be worked out
+ *  (no principal, or a value it can't accrue and no valuation to fall back on). */
+export function fdValueOn(holding: Holding, events: readonly HoldingEvent[], date: string): number | null {
+  const upTo = events.filter((e) => e.date <= date);
+  return currentHoldingValue(withFdAccrual(holding, upTo, date));
 }
 
 export function dataQuality(events: HoldingEvent[]): DataQuality {
@@ -423,7 +537,7 @@ export function holdingPnl(
   }
   const nativeValue = currentHoldingValue(events);
   const value = nativeValue !== null && convert ? at(nativeValue, convert.asOf) : nativeValue;
-  const closed = netUnits(events) === 0 && events.some((e) => e.type === "sell");
+  const closed = isClosed(events);
   // `invested === 0` means NO cost basis was recorded (e.g. a quantity set without
   // a cost) — the basis is UNKNOWN, not zero/free. Gain is then unknowable, so
   // report null rather than crediting the whole value/proceeds as "gain" — for an
@@ -529,6 +643,9 @@ export function holdingNativeFlows(
   for (const h of holdings) {
     const raw = eventsByHolding.get(h.id) ?? [];
     if (raw.length === 0) continue;
+    // A settled holding with no closing sale on record is out of returns altogether (not
+    // counted in `total` either): see `countsInReturns`.
+    if (!countsInReturns(h, raw)) continue;
     // Accrue an FD to `asOf` so it contributes its computed value + return.
     const events = withFdAccrual(h, [...raw], asOf);
     withEvents.add(h.id);

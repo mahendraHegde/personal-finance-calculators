@@ -1,0 +1,151 @@
+// "Correct the balance": set an account to what the bank shows on a day by recording one entry
+// for the difference (domain/balance-correction). Records that count money twice are shown first,
+// since fixing those is better than papering over them.
+
+import { useMemo, useState } from "react";
+import { newId } from "../../../lib/util/id";
+import { formatMoneyExact, todayIso } from "../../../lib/util/format";
+import { balanceChecks } from "../domain/balance-checks";
+import { cashMovements } from "../domain/cash-link";
+import { balanceOn, correctionAmount, correctionEntry, CORRECTION_NOTE, laterOn } from "../domain/balance-correction";
+import { isValidIsoDate } from "../domain/holdings";
+import type { Account } from "../model/types";
+import { usePortfolio } from "../state/context";
+import { Button, Field, Modal, NumberInput, TextInput } from "./components";
+import { displayFx, makeFxAt } from "./helpers";
+
+export function CorrectBalanceModal({ account, onClose }: { account: Account; onClose: () => void }) {
+  const { state, store } = usePortfolio();
+  const today = todayIso();
+  const [date, setDate] = useState(today);
+  const [actualText, setActualText] = useState("");
+  const [note, setNote] = useState(CORRECTION_NOTE);
+  // Phone keypads for decimals have no minus key, so an overdrawn figure is a tick, not a sign.
+  const [overdrawn, setOverdrawn] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  const opened = account.openingBalanceDate && isValidIsoDate(account.openingBalanceDate) ? account.openingBalanceDate : undefined;
+  const dateError = !isValidIsoDate(date)
+    ? "Enter the date (dd/mm/yyyy)"
+    : date > today
+      ? "The date can't be in the future"
+      : opened && date < opened
+        ? `Pick a day on or after the opening balance's date (${opened.split("-").reverse().join("/")}), or change the opening balance`
+        : undefined;
+  const fxAt = useMemo(() => {
+    const { fx, base } = displayFx(state);
+    return makeFxAt(state.fxRates, base, fx);
+  }, [state]);
+  const appBalance = useMemo(() => (dateError ? null : balanceOn(account, state, fxAt, date)), [account, state, fxAt, date, dateError]);
+  const typed = actualText.trim() === "" ? NaN : Number(actualText.replace(/,/g, ""));
+  const actual = overdrawn ? -Math.abs(typed) : typed;
+  const later = useMemo(() => (dateError ? null : laterOn(account, state, fxAt, date)), [account, state, fxAt, date, dateError]);
+  const actualError = actualText.trim() !== "" && !Number.isFinite(actual) ? "Enter a number, like 125000.50" : undefined;
+  const difference = appBalance === null || !Number.isFinite(actual) ? null : correctionAmount(appBalance, actual);
+  const checks = useMemo(
+    // Every account goes in, so a transfer to another account can be checked against a trade;
+    // only this account's checks are shown.
+    () =>
+      balanceChecks(state.accounts, state.transactions, state.categories, cashMovements(state.holdings, state.holdingEvents, state.accounts)).filter(
+        (c) => c.accountId === account.id,
+      ),
+    [account.id, state.transactions, state.categories, state.holdings, state.holdingEvents, state.accounts],
+  );
+  const ccy = account.currency;
+
+  const save = async (): Promise<void> => {
+    if (difference === null || difference === 0 || dateError) return;
+    const entry = correctionEntry(account, difference, date, note, newId());
+    if (!entry) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      await store.saveTransaction(entry);
+      onClose();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal title={`Correct the balance of ${account.name}`} onClose={onClose}>
+      <div className="space-y-3">
+        <p className="text-sm text-slate-500">
+          Type what the bank shows. The app records one entry for the difference, dated that day. It moves the balance but stays
+          out of your income and expense reports, and you can edit or delete it later like any entry. In your returns it counts
+          as money put in or taken out, not as a gain or loss.
+          {account.interest ? " If the gap is interest the bank paid at another rate, change the rate under Earns interest instead, so your returns show it." : ""}
+        </p>
+        {checks.length > 0 && (
+          <div className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800">
+            Check this first: this account{" "}
+            {checks
+              .map((c) =>
+                c.kind === "interest-entries"
+                  ? `adds estimated interest and also has ${c.count === 1 ? "an entry that looks like an interest credit" : `${c.count} entries that look like interest credits`}`
+                  : c.kind === "trade-entries"
+                    ? `has ${c.count === 1 ? "an entry" : `${c.count} entries`} with the same amount as an investment trade that already moves it`
+                    : `has ${[c.count > 0 ? (c.count === 1 ? "an entry" : `${c.count} entries`) : "", (c.trades ?? 0) > 0 ? ((c.trades ?? 0) === 1 ? "an investment trade" : `${c.trades} investment trades`) : ""].filter(Boolean).join(" and ")} dated before its opening balance's date`,
+              )
+              .join(", and ")}
+            . If money is counted twice there, fixing that is better than a correction, which would hide it.
+          </div>
+        )}
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <Field label="On" error={dateError} info="The day of the bank's figure, usually today. The correction is dated that day.">
+            <TextInput type="date" value={date} onChange={setDate} ariaLabel="Balance on" />
+          </Field>
+          <Field
+            label={`The bank shows (${ccy})`}
+            error={actualError}
+            info="The balance on the bank's statement or app at the end of that day. If the bank shows it overdrawn (a minus figure), type the amount and tick Overdrawn."
+          >
+            <NumberInput value={actualText} onChange={setActualText} placeholder="e.g. 125000.50" />
+            <label className="mt-1 flex min-h-11 cursor-pointer items-center gap-2 text-sm text-slate-600">
+              <input type="checkbox" className="h-4 w-4" checked={overdrawn} onChange={(e) => setOverdrawn(e.target.checked)} />
+              Overdrawn (the bank shows a minus)
+            </label>
+          </Field>
+        </div>
+        {appBalance !== null && (
+          <p className="text-sm text-slate-700">
+            The app has {formatMoneyExact(Math.round(appBalance * 100) / 100, ccy)} at the end of that day
+            {account.interest ? ", including its interest estimate" : ""}.
+            {difference !== null &&
+              (difference === 0
+                ? " That matches: nothing to correct."
+                : ` A correction of ${difference > 0 ? "+" : "-"}${formatMoneyExact(Math.abs(difference), ccy)} (${difference > 0 ? "money in" : "money out"}) brings it to ${formatMoneyExact(actual, ccy)}.`)}
+          </p>
+        )}
+        {later && later.count > 0 && (
+          <p className="text-xs text-slate-500">
+            {later.count === 1 ? "1 entry" : `${later.count} entries`} dated after that day (
+            {later.net >= 0 ? "+" : "-"}
+            {formatMoneyExact(Math.round(Math.abs(later.net) * 100) / 100, ccy)} together) {later.count === 1 ? "isn't" : "aren't"} in
+            this figure. The balance shown elsewhere in the app counts {later.count === 1 ? "it" : "them"}, so after the correction it
+            will differ from the bank's figure for that day by that much.
+          </p>
+        )}
+        {account.interest && (
+          <p className="text-xs text-slate-400">
+            After that day, the interest estimate is worked out on the corrected balance.
+          </p>
+        )}
+        <Field label="Note">
+          <TextInput value={note} onChange={setNote} />
+        </Field>
+        {err && <p className="text-sm text-red-600">{err}</p>}
+        <div className="flex flex-wrap justify-end gap-2 pt-2">
+          <Button variant="ghost" className="min-h-11" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button className="min-h-11" onClick={() => void save()} disabled={busy || difference === null || difference === 0 || dateError !== undefined}>
+            Record the correction
+          </Button>
+        </div>
+      </div>
+    </Modal>
+  );
+}

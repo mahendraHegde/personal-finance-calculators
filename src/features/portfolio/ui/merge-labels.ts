@@ -116,10 +116,13 @@ const FIELD_LABEL: Record<string, string> = {
   fee: "fee",
   color: "colour",
   interest: "interest settings",
+  interestHistory: "interest rate history",
   autopay: "auto-pay settings",
   fd: "deposit terms",
   wallet: "wallet address",
   onchain: "wallet position",
+  cashAccountId: "cash account",
+  cashLinkFrom: "cash link start",
   holdingId: "investment",
   createdAt: "recorded time",
   ref: "reference",
@@ -143,6 +146,10 @@ const FIELD_LABEL: Record<string, string> = {
   excludeFromBalance: "excluded from balances",
   excludeFromReports: "excluded from reports",
   archived: "archived",
+  closes: "ends the position",
+  txnId: "linked account entry",
+  received: "amount received",
+  cashElsewhere: "money already on record",
   parentId: "parent category",
   ticker: "ticker",
   updatedAt: "last-edited time",
@@ -168,13 +175,14 @@ const REF_COLLECTION: Record<string, string> = {
   fromAccountId: "accounts",
   personId: "people",
   holdingId: "holdings",
+  cashAccountId: "accounts",
 };
 
 /** Machine timestamps — shown as a readable moment rather than an ISO string. */
 const TIMESTAMP_FIELDS = new Set(["updatedAt", "createdAt", "savedAt"]);
 
 /** Fields stored as an explicit boolean, so an ABSENT value means "no" rather than "missing". */
-const BOOLEAN_FIELDS = new Set(["archived", "excludeFromBalance", "excludeFromReports", "dueNextMonth"]);
+const BOOLEAN_FIELDS = new Set(["archived", "closes", "cashElsewhere", "excludeFromBalance", "excludeFromReports", "dueNextMonth"]);
 
 /** The shared-owner sentinel. It is a VALUE, not a `people` row, so looking it up in the
  *  records would report "(no longer exists)" — false, and it would push the user to adopt the
@@ -283,6 +291,15 @@ export function showValue(
   if (Array.isArray(value) && field === "sharedWith") {
     // People ids → names, as everywhere else on this screen.
     return value.map((id) => ctx.name("people", String(id)) ?? "(no longer exists)").join(", ");
+  }
+  if (Array.isArray(value) && field === "interestHistory") {
+    // Each dated rate as "from <date>: 3%" (bands as a count), oldest first.
+    const parts = value.map((p) => {
+      const e = (p && typeof p === "object" ? p : {}) as { from?: unknown; ratePct?: unknown; bands?: unknown };
+      const when = typeof e.from === "string" && e.from !== "" ? `from ${e.from}` : "from the start";
+      return Array.isArray(e.bands) ? `${when}: ${e.bands.length} balance bands` : `${when}: ${String(e.ratePct)}%`;
+    });
+    return parts.length > 0 ? parts.join("; ") : "— none —";
   }
   if (typeof value === "object") {
     // Nested settings (auto-pay, interest, deposit terms) — readable pairs, not JSON, with any

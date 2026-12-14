@@ -722,8 +722,8 @@ Files for B: `src/utils/storage.ts`, `src/lib/sync/`, `P/state/sync-controller.t
 
 ## Considered and not recommended
 
-- **Deletions that carry through a merge.** A merge never deletes, by design, so a row deleted on one device can return (`src/lib/sync/merge.ts:17-20`). Fixing it means a deletion log in stored data, in snapshots and in merge at once. That is the riskiest change available. B01 and B03 remove most of the pain. Revisit only if rows keep coming back in practice.
-- **Thinning out the daily saved values.** One value per holding per refresh day is kept for good (`P/domain/prices.ts:19`). With 45 holdings refreshed weekly that is about 2,300 small records a year, which is not a problem yet. Deleting them runs into the merge rule above. B05 would also start using them.
+- **Deletions that carry through a merge.** Done in 2026-12 for BUG-03 and BUG-04: each device remembers what it deleted, its snapshots carry the list, and a merge asks (`src/lib/sync/deletions.ts`, `docs/MIGRATION_HISTORY.md`). Deletions made by an older version still come back.
+- **Thinning out the daily saved values.** One value per holding per refresh day is kept for good (`P/domain/prices.ts:19`). With 45 holdings refreshed weekly that is about 2,300 small records a year, which is not a problem yet. Deleting them in bulk would fill the deletion list (3,000 entries) and push out real deletions. B05 would also start using them.
 - **Automatic bank feeds.** Needs a server, keys and a paid service.
 - **Reminders while the app is closed.** Needs a server to send them. Notices inside the app are covered by B02 and B21.
 - **Reading PDF or spreadsheet statements.** Large libraries and error-prone results. Banks offer CSV; B08 makes that route smoother.

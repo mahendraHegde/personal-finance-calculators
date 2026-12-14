@@ -2,12 +2,16 @@
 // Each row is click-to-edit (the save methods upsert by id); the inline "remove"
 // stays available and stops the click from also opening the editor.
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { newId } from "../../../lib/util/id";
 import { todayIso } from "../../../lib/util/format";
 import { EVM_CHAINS_TEXT } from "../domain/evm";
 import { accountsWithWallet, readerOf, walletChainOf, walletKey } from "../domain/wallets";
 import { usePortfolio } from "../state/context";
+import { cashMovements, movementCounts } from "../domain/cash-link";
+import { useInterestTerms } from "./InterestTerms";
+import { CorrectBalanceModal } from "./CorrectBalance";
+import { isAssetAccount } from "../domain/networth";
 import type { Account, AccountType, Category, InterestFrequency, Person } from "../model/types";
 import { SHARED } from "../model/types";
 import { Badge, Button, Card, EmptyState, Field, Modal, NumberInput, Select, SectionTitle, TextInput } from "./components";
@@ -50,11 +54,17 @@ const ACCOUNT_TYPE_LABELS: Record<AccountType, string> = {
 type FormState =
   | { kind: "person"; rec?: Person }
   | { kind: "account"; rec?: Account }
+  | { kind: "correct"; rec: Account }
   | { kind: "category"; rec?: Category }
   | null;
 
 export function Accounts() {
   const { state, store } = usePortfolio();
+  // Accounts whose balance counts linked holdings' buys, sales and payouts (cash-link).
+  const moves = useMemo(
+    () => movementCounts(cashMovements(state.holdings, state.holdingEvents, state.accounts)),
+    [state.holdings, state.holdingEvents, state.accounts],
+  );
   const [form, setForm] = useState<FormState>(null);
   const [error, setError] = useState<string | null>(null);
   const [del, setDel] = useState<{ kind: EntityKind; rec: Entity } | null>(null);
@@ -166,6 +176,7 @@ export function Accounts() {
                   {a.name}{" "}
                   <span className="text-xs text-slate-400">
                     {a.type} · {a.currency} · {ownerLabel(state, a.personId)}
+                    {moves.get(a.id) ? ` · includes ${moves.get(a.id)} investment movement${moves.get(a.id) === 1 ? "" : "s"}` : ""}
                   </span>
                 </span>
                 {actions("account", a)}
@@ -221,8 +232,14 @@ export function Accounts() {
 
       {form?.kind === "person" && <PersonForm initial={form.rec} onClose={() => setForm(null)} />}
       {form?.kind === "account" && (
-        <AccountForm key={form.rec?.id ?? "new"} initial={form.rec} onClose={() => setForm(null)} />
+        <AccountForm
+          key={form.rec?.id ?? "new"}
+          initial={form.rec}
+          onClose={() => setForm(null)}
+          onCorrect={(rec) => setForm({ kind: "correct", rec })}
+        />
       )}
+      {form?.kind === "correct" && <CorrectBalanceModal account={form.rec} onClose={() => setForm(null)} />}
       {form?.kind === "category" && <CategoryForm initial={form.rec} onClose={() => setForm(null)} />}
       {merge && <MergeCategoryDialog source={merge} onClose={() => setMerge(null)} />}
       {del && <DeleteDialog kind={del.kind} rec={del.rec} onClose={() => setDel(null)} />}
@@ -248,7 +265,7 @@ function DeleteDialog({
   const label = kind === "person" ? "family member" : kind;
   const run = (p: Promise<void>): void => {
     setErr(null);
-    p.then(onClose).catch((e: unknown) => setErr(String(e)));
+    p.then(onClose).catch((e: unknown) => setErr(e instanceof Error ? e.message : String(e)));
   };
   const archive = (): Promise<void> => {
     if (kind === "person") return store.savePerson({ ...(rec as Person), archived: true });
@@ -343,7 +360,16 @@ function PersonForm({ initial, onClose }: { initial?: Person; onClose: () => voi
   );
 }
 
-function AccountForm({ initial, onClose }: { initial?: Account; onClose: () => void }) {
+function AccountForm({
+  initial,
+  onClose,
+  onCorrect,
+}: {
+  initial?: Account;
+  onClose: () => void;
+  /** Open "Correct the balance" for this (saved) account instead of the form. */
+  onCorrect?: (account: Account) => void;
+}) {
   const { state, store } = usePortfolio();
   const [name, setName] = useState(initial?.name ?? "");
   const [type, setType] = useState<AccountType>(initial?.type ?? "bank");
@@ -354,9 +380,7 @@ function AccountForm({ initial, onClose }: { initial?: Account; onClose: () => v
   );
   const [openingDate, setOpeningDate] = useState(initial?.openingBalanceDate ?? "");
   const [earnsInterest, setEarnsInterest] = useState(!!initial?.interest);
-  const [interestRate, setInterestRate] = useState(
-    initial?.interest ? String(initial.interest.ratePct) : "",
-  );
+  const terms = useInterestTerms(initial, currency, openingBalance);
   const [interestFreq, setInterestFreq] = useState<InterestFrequency>(
     initial?.interest?.frequency ?? "quarterly",
   );
@@ -406,15 +430,16 @@ function AccountForm({ initial, onClose }: { initial?: Account; onClose: () => v
     ? state.transactions.some((t) => t.accountId === initial.id || t.transferToAccountId === initial.id) ||
       state.holdings.some((h) => h.accountId === initial.id)
     : false;
-  // Interest auto-accrual is for a SAVINGS (bank) account — a fluctuating balance
-  // earning daily interest. A fixed deposit is modelled as a HOLDING instead
+  // Interest auto-accrual is for a SAVINGS (bank) account, or a brokerage account's cash:
+  // a fluctuating balance earning daily interest. A fixed deposit is modelled as a HOLDING instead
   // (Holding.fd: locked principal, maturity, counts in the portfolio return), so
   // there's ONE FD path and no double-count. Other account types don't earn
   // account-level interest — EXCEPT we keep the section visible for an account that
   // already HAS interest (e.g. a legacy FD-type account from before this rule), so
   // editing it (say, a rename) doesn't silently strip its config; the user can see
   // it and turn it off to migrate.
-  const showInterest = type === "bank" || Boolean(initial?.interest);
+  // A brokerage account can earn interest on its cash too (handoff item 7).
+  const showInterest = type === "bank" || type === "brokerage" || Boolean(initial?.interest);
   // Statement auto-pay is a credit-card-only, opt-in convenience. The payer must be
   // a same-currency asset account (reuse the holding-account picker: it already
   // excludes credit cards / liabilities).
@@ -428,7 +453,8 @@ function AccountForm({ initial, onClose }: { initial?: Account; onClose: () => v
   const payerValid = payerOptions.some((o) => o.value === payFrom);
   const autopayReady =
     payerValid && Number(statementDay) >= 1 && Number(statementDay) <= 31 && Number(dueDay) >= 1 && Number(dueDay) <= 31;
-  const interestReady = Number(interestRate) > 0;
+  const interestReady = terms.kind === "tiers" || Number(terms.rateText) > 0;
+  const interestError = showInterest && earnsInterest ? terms.error : undefined;
   return (
     <Modal title={initial ? "Edit account" : "Add account"} onClose={onClose}>
       <div className="space-y-3">
@@ -473,6 +499,17 @@ function AccountForm({ initial, onClose }: { initial?: Account; onClose: () => v
           Money already in the account before your first tracked entry. It counts toward the balance and
           net worth, but isn't recorded as income.
         </p>
+        {initial && onCorrect && isAssetAccount(initial) && (
+          <div className="flex flex-wrap items-center gap-2 rounded-md bg-slate-50 px-3 py-2 text-xs text-slate-500">
+            <span className="min-w-0 flex-1">
+              Balance different from the bank's? Record the difference as one correction entry, rather than changing the opening
+              balance (that would also change the interest estimate back to its date).
+            </span>
+            <Button variant="ghost" className="min-h-11" onClick={() => onCorrect(initial)}>
+              Correct the balance
+            </Button>
+          </div>
+        )}
 
         {showWallet && (
           <div>
@@ -516,10 +553,8 @@ function AccountForm({ initial, onClose }: { initial?: Account; onClose: () => v
             </label>
             {earnsInterest && (
               <>
-                <div className="mt-2 grid grid-cols-2 gap-2">
-                  <Field label="Interest rate (% p.a.)">
-                    <NumberInput value={interestRate} onChange={setInterestRate} placeholder="e.g. 3.5" />
-                  </Field>
+                {terms.view}
+                <div className="mt-2">
                   <Field label="Credited">
                     <Select
                       value={interestFreq}
@@ -583,8 +618,12 @@ function AccountForm({ initial, onClose }: { initial?: Account; onClose: () => v
                   On each due date, a transfer pays the statement balance (as of the statement day) from
                   the chosen account — so your cash keeps earning interest until then. Tick "Next month"
                   when the due date falls the month after the statement closes (e.g. statement 10th, pay
-                  15th next month). These payments are managed automatically — change these settings or
-                  turn this off to edit them.
+                  15th next month). These payments are managed automatically. A payment once made stays
+                  as it is: a change here (another account, other days, auto-pay off, the card archived)
+                  applies only to statements not paid yet. A payment's amount still follows its statement
+                  if you add or remove a charge from before it. To move a payment made from the wrong
+                  account, pay that statement by hand from the right one, dated on or before its closing
+                  date: the automatic payment then owes nothing and goes.
                 </p>
                 {payerOptions.length === 0 ? (
                   <p className="mt-1 text-xs text-amber-700">
@@ -607,15 +646,18 @@ function AccountForm({ initial, onClose }: { initial?: Account; onClose: () => v
             Cancel
           </Button>
           <Button
-            disabled={!name.trim() || walletError !== undefined}
+            disabled={!name.trim() || walletError !== undefined || interestError !== undefined}
             onClick={() => {
+              // The interest terms decide the rate saved in `interest` (for older copies) and
+              // the dated history that goes with it.
+              const composed = showInterest && earnsInterest ? terms.compose() : undefined;
               // All the fiddly form→record mapping (number parsing, drop-stray-date,
               // `since` preservation) lives in this pure, unit-tested helper.
               const extras = composeAccountExtras({
                 openingBalance,
                 openingDate,
-                interestEnabled: showInterest && earnsInterest,
-                interestRate,
+                interestEnabled: composed !== undefined,
+                interestRate: composed?.rate ?? "",
                 interestFreq,
                 autopayEnabled: showAutopay && autopayOn && autopayReady,
                 fromAccountId: payFrom,
@@ -633,6 +675,8 @@ function AccountForm({ initial, onClose }: { initial?: Account; onClose: () => v
                 currency,
                 personId,
                 ...extras,
+                // Switching interest off keeps the history: switching it back on resumes it.
+                interestHistory: composed ? composed.history : initial?.interestHistory,
                 wallet: showWallet && wallet ? wallet : undefined,
               });
               onClose();

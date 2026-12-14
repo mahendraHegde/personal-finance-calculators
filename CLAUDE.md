@@ -82,6 +82,25 @@ that keeps the benefit. Never drop something useful just because it takes space.
 - No secrets in the client or the repo (the Google OAuth client ID is the only credential). No
   `dangerouslySetInnerHTML`, keep the CSP strict, add dependencies sparingly.
 
+## Data safety comes first
+
+The user's data lives on their own devices and in their own Drive folder, and there is no server
+copy to restore from. Losing any of it is the worst failure this app can have, worse than a wrong
+figure or a missing feature.
+
+- No change may cause accidental data loss for a user, at any cost. That covers deleting,
+  overwriting or dropping records or fields, a migration or merge that loses data, a sync that
+  replaces newer data with older, and an older copy of the app that discards fields it doesn't
+  know.
+- A deliberate data migration is fine when the owner has agreed to it and it is recorded in
+  `docs/MIGRATION_HISTORY.md` (see below). It keeps everything it can't convert, and the old data
+  stays recoverable until the new form is known to be good.
+- Anything that deletes or rewrites stored records happens only on an explicit user action, says
+  what it will change before it does, and writes all of it in one commit or none of it.
+- When unsure whether a change can lose data, treat it as if it can: stop and ask the owner.
+- Tests cover the data paths a change touches (save, load, merge, sync, import, export), including
+  an older copy of the app reading and writing the new data.
+
 ## Data compatibility
 
 - An older copy of the app can still be open on another device or tab and merge with newer data.

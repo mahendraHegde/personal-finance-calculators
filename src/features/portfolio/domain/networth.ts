@@ -7,10 +7,12 @@
 import type { CurrencyCode, FxTable } from "../../../lib/money/currency";
 import { tryConvert } from "../../../lib/money/currency";
 import { accruedInterest, type BalanceDelta } from "../../../lib/money/interest";
+import { interestSchedule } from "./interest-terms";
 import { xirr, type Cashflow } from "../../../lib/money/xirr";
-import { holdingReturnFlows, usedFallbackRate, type NativeHoldingFlows, type RateExact } from "./holdings";
+import { holdingReturnFlows, settlementCredits, usedFallbackRate, type NativeHoldingFlows, type RateExact, type SettlementCredit } from "./holdings";
 import { sharedMembers } from "./choice";
-import type { Account, AccountType, AssetClass, Holding, HoldingEvent, ID, Owner, Transaction } from "../model/types";
+import type { CashMovement } from "./cash-link";
+import type { Account, AccountType, AssetClass, Holding, HoldingEvent, ID, InterestPeriod, Owner, Transaction } from "../model/types";
 
 /** An account that holds assets: everything but cards and loans. Counted in the total return, and
  *  the accounts a holding (or a settled FD's money) can sit in. */
@@ -87,10 +89,12 @@ export function accountBalances(
   transactions: Transaction[],
   fx?: FxSource,
   asOf?: string,
+  /** Linked holdings' movements (cash-link `cashMovements`); see accountBalancesByPerson. */
+  movements?: readonly CashMovement[],
 ): Map<ID, number> {
   // Derive the per-account total by summing the per-person breakdown, so the two
   // can never diverge (the per-person rollup must add up to the account total).
-  return sumAccountBalances(accountBalancesByPerson(accounts, transactions, fx, asOf));
+  return sumAccountBalances(accountBalancesByPerson(accounts, transactions, fx, asOf, movements));
 }
 
 /** Collapse a per-account per-person breakdown to per-account totals. Exposed so a
@@ -124,6 +128,12 @@ export function accountBalancesByPerson(
   transactions: Transaction[],
   fx?: FxSource,
   asOf?: string,
+  /** Money linked holdings moved in and out of their accounts (cash-link `cashMovements`), each
+   *  attributed to the holding's owner and counted in interest from its date. Omitted: none. */
+  movements?: readonly CashMovement[],
+  /** When given, filled with each account's read-time interest (the estimate already in the
+   *  balances), so a caller can show how much of a balance it is. */
+  interestOut?: Map<ID, number>,
 ): Map<ID, Map<Owner, number>> {
   const byId = new Map(accounts.map((a) => [a.id, a]));
   const out = new Map<ID, Map<Owner, number>>();
@@ -148,8 +158,11 @@ export function accountBalancesByPerson(
   // For interest-bearing accounts (only when we know the as-of date) collect the
   // dated balance changes so we can accrue interest on the fluctuating balance.
   const interestAccts = asOf
-    ? new Set(accounts.filter((a) => a.interest && a.interest.ratePct > 0).map((a) => a.id))
-    : new Set<ID>();
+    ? new Map(accounts.flatMap((a) => {
+        const s = interestSchedule(a);
+        return s ? [[a.id, s] as const] : [];
+      }))
+    : new Map<ID, InterestPeriod[]>();
   const deltas = new Map<ID, BalanceDelta[]>();
   const track = (accId: ID, date: string, amount: number): void => {
     if (!interestAccts.has(accId)) return;
@@ -176,10 +189,12 @@ export function accountBalancesByPerson(
       // today's rate on every read.
       const credit = transferCredit(t, dest, fxFor(fx, t.date));
       if (credit === null) continue;
-      // Both legs carry the transaction's personId (SHARED for transfers), so a
-      // transfer nets out within that person and doesn't shift attribution.
-      bumpTxn(t.accountId, t, -t.amount); // source leg, in t.currency
-      bumpTxn(toId, t, credit); // dest leg (both endpoints confirmed present)
+      // Each leg goes to the owner of its own account, so money moved between two people's
+      // accounts moves between them, as it does between the accounts (BUG-06). Transfers are
+      // stored as "Shared", so going by the entry's person would leave the sender with the
+      // money and the receiver with none. Between one owner's accounts it nets to zero.
+      bump(t.accountId, byId.get(t.accountId)!.personId, -t.amount); // source leg, in t.currency
+      bump(toId, dest.personId, credit); // dest leg (both endpoints confirmed present)
       track(t.accountId, t.date, -t.amount);
       track(toId, t.date, credit);
       continue;
@@ -193,19 +208,29 @@ export function accountBalancesByPerson(
     track(t.accountId, t.date, delta);
   }
 
+  for (const m of movements ?? []) {
+    if (!byId.has(m.accountId)) continue;
+    bump(m.accountId, m.personId, m.amount);
+    track(m.accountId, m.date, m.amount);
+  }
+
   // Read-time interest on the accrued daily balance (added to the account owner).
   if (asOf) {
     for (const a of accounts) {
-      if (!interestAccts.has(a.id) || !a.interest) continue;
+      const schedule = interestAccts.get(a.id);
+      if (!schedule || !a.interest) continue;
       const interest = accruedInterest(
         a.openingBalance ?? 0,
         a.openingBalanceDate,
         deltas.get(a.id) ?? [],
-        a.interest.ratePct,
+        schedule,
         a.interest.frequency,
         asOf,
       );
-      if (interest) bump(a.id, a.personId, interest);
+      if (interest) {
+        bump(a.id, a.personId, interest);
+        interestOut?.set(a.id, interest);
+      }
     }
   }
   return out;
@@ -346,11 +371,25 @@ export function accountReturnFlows(
   fxAt: (date: string) => FxTable,
   asOf: string,
   balances?: Map<ID, number>,
+  /** Entries a settled deposit's money arrived as in another currency, with that money in the
+   *  deposit's currency (`settlementCredits`): converted as that, so the credit cancels the
+   *  deposit's sale in the home currency, the same way a transfer's two sides cancel. */
+  settled?: ReadonlyMap<ID, SettlementCredit>,
+  /** Linked holdings' movements (cash-link `cashMovements`), the same ones `balances` counts.
+   *  Each is a flow of the account, and the holding's own flow is its mirror, so money moved
+   *  between a holding and its account cancels in the total return. */
+  movements?: readonly CashMovement[],
 ): AccountFlows[] {
   // Terminal native balances (incl. read-time interest) for every account, crediting
   // cross-currency transfers at their own date's rate (fxAt) — matching the per-flow
   // conversion below, so terminal and flows agree. Reuse the caller's map when given.
-  const balNow = balances ?? accountBalances(accounts, transactions, fxAt, asOf);
+  const balNow = balances ?? accountBalances(accounts, transactions, fxAt, asOf, movements);
+  const moved = new Map<ID, CashMovement[]>();
+  for (const m of movements ?? []) {
+    const arr = moved.get(m.accountId);
+    if (arr) arr.push(m);
+    else moved.set(m.accountId, [m]);
+  }
   const out: AccountFlows[] = [];
   const byId = new Map(accounts.map((x) => [x.id, x]));
   // Group each transaction under every account it touches (source + destination,
@@ -369,13 +408,15 @@ export function accountReturnFlows(
   for (const a of accounts) {
     if (!isAssetAccount(a)) continue; // ex-liabilities
     const txns = touching.get(a.id) ?? [];
+    const mine = moved.get(a.id) ?? [];
     const terminal = balNow.get(a.id) ?? 0;
-    if (terminal === 0 && txns.length === 0 && !a.openingBalance) continue; // empty account
+    if (terminal === 0 && txns.length === 0 && mine.length === 0 && !a.openingBalance) continue; // empty account
 
     // Native cashflows: cashflow = −(balance effect). Opening balance + contributions
     // negative; withdrawals positive; terminal value positive.
     let earliest: string | undefined;
     for (const t of txns) if (earliest === undefined || t.date < earliest) earliest = t.date;
+    for (const m of mine) if (earliest === undefined || m.date < earliest) earliest = m.date;
     const openDate = a.openingBalanceDate ?? earliest ?? asOf;
     // Each flow in the account's currency, unless `via` says to convert it as another amount: the
     // arriving side of a transfer from another INCLUDED account is converted as minus the leaving
@@ -402,11 +443,22 @@ export function accountReturnFlows(
       // Only when the leaving side can be converted at all: a currency with no rate anywhere would
       // otherwise take this account out of the return with it.
       const table = fxAt(t.date);
-      const via = src && isAssetAccount(src) ? { amount: -t.amount, currency: src.currency } : undefined;
+      // Only while the entry still says what the sale recorded: an entry edited since then
+      // converts at the day's rate like any other income, as it does in the same currency.
+      const credit = t.type === "income" && t.accountId === a.id ? settled?.get(t.id) : undefined;
+      const fromDeposit =
+        credit && credit.received.amount === t.amount && credit.received.currency === (t.currency ?? a.currency) ? credit : undefined;
+      const via =
+        src && isAssetAccount(src)
+          ? { amount: -t.amount, currency: src.currency }
+          : fromDeposit
+            ? { amount: -fromDeposit.amount, currency: fromDeposit.currency }
+            : undefined;
       native.push(
         via && tryConvert(via, table.base, table) !== null ? { date: t.date, amount: -delta, via } : { date: t.date, amount: -delta },
       );
     }
+    for (const m of mine) native.push({ date: m.date, amount: -m.amount });
     native.push({ date: asOf, amount: terminal });
     // Contributes nothing (empty / excluded-only / washed to zero) → skip so it
     // neither adds a stray zero flow nor inflates `included`.
@@ -454,6 +506,8 @@ export function totalReturn(
   prebuiltFlows?: AccountFlows[],
   /** The holdings' `holdingNativeFlows`, when the caller already built them. */
   prebuiltHoldings?: NativeHoldingFlows,
+  /** Linked holdings' movements, the same ones `balances` counts (cash-link `cashMovements`). */
+  movements?: readonly CashMovement[],
 ): TotalReturn {
   const toBaseAt = convert?.fxAt ?? fxAt;
   const exact = convert?.exact;
@@ -463,7 +517,9 @@ export function totalReturn(
   let included = h.included;
   let approximate = h.approximate;
 
-  for (const { account: a, flows: native, terminal } of prebuiltFlows ?? accountReturnFlows(accounts, transactions, fxAt, asOf, balances)) {
+  const accFlowsList =
+    prebuiltFlows ?? accountReturnFlows(accounts, transactions, fxAt, asOf, balances, settlementCredits(holdings, eventsByHolding), movements);
+  for (const { account: a, flows: native, terminal } of accFlowsList) {
     // Convert each to base at its date; skip the WHOLE account if any is unconvertible.
     const accFlows: Cashflow[] = [];
     let convertible = true;

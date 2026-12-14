@@ -19,6 +19,7 @@ export const toParams = (c: RetirementCalculatorConfig): RetirementCalculationPa
   investmentBuckets: c.investmentBuckets,
   monthlySavingsBuckets: c.monthlySavingsBuckets,
   oneTimeExpenses: c.oneTimeExpenses,
+  stopSavingAge: c.stopSavingAge,
   postRetirementBuckets: c.postRetirementBuckets,
   incomeStreams: c.incomeStreams,
   spendingPhases: c.spendingPhases,

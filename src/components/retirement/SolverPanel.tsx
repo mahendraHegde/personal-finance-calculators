@@ -1,7 +1,7 @@
 import { Target } from "lucide-react";
 import { useState } from "react";
 import type { MonteCarloParams } from "../../types/retirement";
-import type { GapSolution } from "../../utils/retirementSolver";
+import type { GapSolution, LeverResult } from "../../utils/retirementSolver";
 import { formatCurrency, formatPct } from "./format";
 import { HELP } from "./help";
 import type { RetirementWorkerClient } from "./workerClient";
@@ -14,6 +14,9 @@ export function SolverPanel({
   onTarget,
   plannedRetirementAge,
   alreadyRetired,
+  currentAge,
+  stopSavingAge,
+  savingStopped,
   currentSpend,
   expenseType,
 }: {
@@ -23,6 +26,11 @@ export function SolverPanel({
   onTarget: (t: number) => void;
   plannedRetirementAge: number;
   alreadyRetired: boolean;
+  currentAge: number;
+  // Age monthly saving stops at (the retirement age when no stop age is set),
+  // and whether it has already stopped (stop age at or below today's age).
+  stopSavingAge: number;
+  savingStopped: boolean;
   currentSpend: number;
   expenseType: "monthly" | "yearly";
 }) {
@@ -126,10 +134,14 @@ export function SolverPanel({
               s.extraMonthlySaving === null
                 ? alreadyRetired
                   ? "Not possible: you're already retired, so there's nothing left to save."
-                  : "Saving more alone can't reach the target (it would take over ₹50 lakh a month)."
+                  : savingStopped
+                    ? `Not possible: your monthly saving stops at age ${stopSavingAge}, which is now. Set a later stop age, or clear it, to see this option.`
+                    : "Saving more alone can't reach the target (it would take over ₹50 lakh a month)."
                 : s.extraMonthlySaving.value === 0
                   ? "No extra saving needed: you're already on target."
-                  : `Invest ${formatCurrency(s.extraMonthlySaving.value)} more a month until retirement (invested like your current monthly savings) → ${formatPct(s.extraMonthlySaving.success, 0)}.`
+                  : `Invest ${formatCurrency(s.extraMonthlySaving.value)} more a month until ${
+                      stopSavingAge < plannedRetirementAge ? `age ${stopSavingAge}, when your saving stops` : "retirement"
+                    } (invested like your current monthly savings) → ${formatPct(s.extraMonthlySaving.success, 0)}.`
             }
           />
           <SolverRow
@@ -143,6 +155,18 @@ export function SolverPanel({
                     ? `Your planned age of ${plannedRetirementAge} is the earliest that meets the target.`
                     : `Retire at ${s.earliestRetirementAge.value} instead of ${plannedRetirementAge} → ${formatPct(s.earliestRetirementAge.success, 0)}.`
             }
+          />
+          <SolverRow
+            title="Stop saving earlier"
+            body={stopSavingLine({
+              lever: s.earliestStopSavingAge,
+              alreadyRetired,
+              hasSaving: params.monthlySavingsBuckets.some((b) => b.amount > 0),
+              currentAge,
+              stopSavingAge,
+              plannedRetirementAge,
+              savingStopped,
+            })}
           />
           <SolverRow
             title="Spend a different amount"
@@ -160,6 +184,52 @@ export function SolverPanel({
       )}
     </Section>
   );
+}
+
+// The "Stop saving earlier" line (coast FIRE): the earliest age all monthly
+// saving can stop with the plan still on target.
+function stopSavingLine({
+  lever,
+  alreadyRetired,
+  hasSaving,
+  currentAge,
+  stopSavingAge,
+  plannedRetirementAge,
+  savingStopped,
+}: {
+  lever: LeverResult | null;
+  alreadyRetired: boolean;
+  hasSaving: boolean;
+  currentAge: number;
+  stopSavingAge: number;
+  plannedRetirementAge: number;
+  /** The stop age set is today's age or earlier: no more saving is counted. */
+  savingStopped: boolean;
+}): string {
+  if (alreadyRetired) return "Not possible: you're already retired, so there's no saving to stop.";
+  if (!hasSaving) return "You have no monthly savings to stop.";
+  if (lever === null) return `No stop age from now until you retire at ${plannedRetirementAge} reaches the target.`;
+  const v = lever.value;
+  const pct = formatPct(lever.success, 0);
+  if (savingStopped) {
+    if (v <= currentAge) return `Your saving has already stopped, and the plan still meets the target → ${pct}.`;
+    return v === plannedRetirementAge
+      ? `Your saving has already stopped. To meet the target, keep saving until you retire at ${plannedRetirementAge} → ${pct}.`
+      : `Your saving has already stopped. To meet the target, keep saving until ${v} → ${pct}.`;
+  }
+  const coast = stopSavingAge < plannedRetirementAge;
+  const now = coast ? `now you stop at ${stopSavingAge}` : `now you save until you retire at ${plannedRetirementAge}`;
+  if (v < stopSavingAge)
+    return v === currentAge
+      ? `You could stop all monthly saving now and still reach the target (${now}) → ${pct}.`
+      : `You could stop all monthly saving at ${v} (${now}) → ${pct}.`;
+  if (v === stopSavingAge)
+    return coast
+      ? `Your stop age of ${stopSavingAge} is the earliest that meets the target.`
+      : `You need to keep saving until you retire at ${plannedRetirementAge} to meet the target.`;
+  return v === plannedRetirementAge
+    ? `Keep saving until you retire at ${plannedRetirementAge} instead of stopping at ${stopSavingAge} → ${pct}.`
+    : `Keep saving until ${v} instead of stopping at ${stopSavingAge} → ${pct}.`;
 }
 
 function SolverRow({ title, body }: { title: string; body: string }) {

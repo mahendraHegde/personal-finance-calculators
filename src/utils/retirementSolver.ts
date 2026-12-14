@@ -27,13 +27,20 @@ export interface GapSolution {
   targetSuccess: number;
   currentSuccess: number;
   iterations: number;
-  // Extra flat monthly saving until retirement.  value 0 when the plan
-  // already meets the target.  null when it can't be reached that way
-  // (already retired, or it would take more than MAX_EXTRA_SAVING).
+  // Extra flat monthly saving until saving stops (the stop-saving age, or
+  // retirement).  value 0 when the plan already meets the target.  null when
+  // it can't be reached that way (already retired, saving already stopped,
+  // or it would take more than MAX_EXTRA_SAVING).
   extraMonthlySaving: LeverResult | null;
   // Earliest whole-year retirement age meeting the target; may be earlier
   // than planned.  null when even the latest possible age misses.
   earliestRetirementAge: LeverResult | null;
+  // Earliest whole age, from today's age to the retirement age, at which all
+  // monthly saving can stop and the plan still meets the target (coast
+  // FIRE).  The current age means no more saving is needed.  null when even
+  // saving until retirement misses, when already retired, or when there is
+  // no monthly saving to stop.
+  earliestStopSavingAge: LeverResult | null;
   // Highest base spending (same unit as the input: per month or per year,
   // today's money) meeting the target.  null when even zero misses (e.g.
   // goals or healthcare alone break the plan).
@@ -98,7 +105,9 @@ export function solveGaps(
   let extraMonthlySaving: LeverResult | null = null;
   if (meets(currentSuccess)) {
     extraMonthlySaving = { value: 0, success: currentSuccess };
-  } else if (ages.retirementAge > ages.currentAge) {
+  } else if (ages.stopSavingAge > ages.currentAge) {
+    // The extra bucket is a monthly saving like the others, so it stops at
+    // the stop-saving age too.
     const id = Math.max(0, ...params.monthlySavingsBuckets.map((b) => b.id)) + 1;
     const template = extraSavingBucket(params, id);
     const withExtra = (amount: number) =>
@@ -155,6 +164,46 @@ export function solveGaps(
     }
   }
 
+  // ---- Earliest age to stop saving --------------------------------------
+  // The earliest whole age whose success meets the target.  With a
+  // post-retirement allocation, success never fell as the stop age rose in
+  // two probes over random plans (tax, glide paths, linked goals, every
+  // strategy; over 3,000 ages): saving longer only adds money and every path
+  // draws the same markets, so a binary search finds it.  Without one, the
+  // money after retirement keeps the mix it had at retirement, so saving
+  // longer into a bucket unlike the rest changes the risk of every retired
+  // year and success can fall; there each age is tried from today up.
+  let earliestStopSavingAge: LeverResult | null = null;
+  const hasSaving = params.monthlySavingsBuckets.some((b) => finiteOr(b.amount, 0) > 0);
+  if (hasSaving && ages.retirementAge > ages.currentAge) {
+    const atStop = (age: number) =>
+      age === ages.stopSavingAge ? currentSuccess : success({ ...params, stopSavingAge: age });
+    if ((params.postRetirementBuckets ?? []).length === 0) {
+      for (let age = ages.currentAge; age <= ages.retirementAge; age++) {
+        const s = atStop(age);
+        if (meets(s)) {
+          earliestStopSavingAge = { value: age, success: s };
+          break;
+        }
+      }
+    } else {
+      let lo = ages.currentAge;
+      let hi = ages.retirementAge;
+      let sHi = atStop(hi);
+      if (meets(sHi)) {
+        while (lo < hi) {
+          const mid = Math.floor((lo + hi) / 2);
+          const s = atStop(mid);
+          if (meets(s)) {
+            hi = mid;
+            sHi = s;
+          } else lo = mid + 1;
+        }
+        earliestStopSavingAge = { value: hi, success: sHi };
+      }
+    }
+  }
+
   // ---- Highest spending -------------------------------------------------
   let maxSpend: LeverResult | null = null;
   {
@@ -202,6 +251,7 @@ export function solveGaps(
     iterations,
     extraMonthlySaving,
     earliestRetirementAge,
+    earliestStopSavingAge,
     maxSpend,
   };
 }

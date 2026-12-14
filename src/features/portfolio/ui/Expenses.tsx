@@ -437,10 +437,9 @@ export function Expenses() {
             {visible.map((t) => {
               const account = accountsById.get(t.accountId);
               const catPath = categoryPath(state, t.categoryId);
-              // Managed auto-pay transfers are derived from the card's settings —
-              // editing/deleting one here would just be reverted/recreated by the
-              // reconciler, so they're read-only and badged. Change them via the
-              // card's auto-pay settings.
+              // Managed auto-pay transfers are kept by the reconciler (their amount follows
+              // the card's statement), so they're read-only and badged here. Settings
+              // changes apply only to payments not made yet (BUG-11).
               const managed = isAutopayTransaction(t);
               const sign = t.type === "expense" ? "−" : t.type === "income" ? "+" : "";
               const part = share ? share(t) : 1;
@@ -448,7 +447,7 @@ export function Expenses() {
                 <li
                   key={t.id}
                   onClick={managed ? undefined : () => openEdit(t)}
-                  title={managed ? "Managed by the card's auto-pay — change it in the account's settings" : undefined}
+                  title={managed ? "Made by the card's auto-pay. Its amount follows the card's statement; auto-pay settings apply to later payments only." : undefined}
                   className={`flex items-center justify-between gap-3 px-4 py-3 ${
                     managed ? "" : "cursor-pointer hover:bg-slate-50"
                   }`}

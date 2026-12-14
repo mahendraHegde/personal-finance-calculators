@@ -266,3 +266,411 @@ doesn't own:
 
 No data migration is destructive; the only manual step is **reload open tabs after
 deploying v2**.
+
+---
+
+## 2026-12: A closing sale on settled fixed deposits (new optional holding event fields)
+
+### Why
+
+Settling a fixed deposit used to archive it with no exit event, so its gain dropped out of both
+return figures (BUG-10 in `docs/BUGS.md`). A deposit's events carry money amounts and no units, so
+a sale can't close it by netting units to zero the way a share sale does.
+
+### What changed in stored data
+
+Three optional fields on a holding event (`HoldingEvent` in `src/features/portfolio/model/types.ts`),
+written only on the sale that settling records:
+
+- `closes: true`: this sale ends the position.
+- `txnId`: the account entry the money arrived as (a new entry, or one the user picked).
+- `received: { amount, currency, rate }`: only when that entry is in another currency than the
+  deposit: what arrived, in the account's currency, and the rate used (account units for one unit
+  of the deposit's currency). The sale's own `amount` stays in the deposit's currency.
+
+No existing field changed meaning. Renewing also creates new holdings and `opening` events, in
+the shapes the app already uses. Nothing is deleted or rewritten, except that an existing entry
+the user links to a sale gets `excludeFromReports: true` (it was income the deposit paid out,
+not earnings).
+
+### Migration path
+
+None runs on its own. Deposits settled before this have no sale. Investments lists them and the
+user adds each sale only after checking it, one at a time: from the matching "FD settled: name"
+entry (same owner) or, with none, from a date and amount the user confirms (the maturity date and
+the value then are suggested). Until then they stay out of the returns, as before.
+
+### What an older copy of the app does with the new data
+
+- It ignores the three fields. It still sees the deposit as archived, so it leaves it out of net
+  worth and out of its return figures as it always did. The sale shows in the deposit's history.
+- Its merge view, if the fields differ between devices, names them by words made from the field
+  names ("closes", "txn", "received") instead of the labels a current copy uses.
+- If an older copy edits the closing sale and saves it, its form drops the three fields. Its form
+  needs units and a price for any sale and a deposit's sale has neither, so it opens blank and
+  saves only once those are typed: the saved sale is then units times price, without its amount
+  and note, and keeps the deposit's value only if the person types it in again. The deposit then
+  reads as an archived deposit with a plain sale and leaves the returns. A current copy notices (`unmarkedSale`: the last sale, no
+  `closes`, nothing put back in after it) and lists it in the repair notice. The same shape is
+  also what a part withdrawal looks like on a deposit the old flow settled with no sale, so the
+  app doesn't guess: the dialog shows what marking would give (put in, paid out, gain, and a
+  warning when that is a loss) and the user picks. "Mark as settlement" sets `closes` again on
+  that same sale; "Add the settlement" keeps the sale as a part withdrawal and adds a closing sale
+  on or after it, from the matching entry or a typed amount. The link to the account entry
+  (`txnId`, `received`) isn't restored: for a credit in another currency the entry then converts
+  at the day's rate, as any income does. No money figure or record is lost. The test "review
+  fixes" in `tests/fd-settle.test.ts` runs this path.
+
+### Known limits
+
+- The link to an "FD settled" entry in the repair list is found by its note and owner, so it is
+  only ever offered for review, never applied by itself.
+- An archived deposit with a part withdrawal and money added after it (no `closes` sale) is also
+  listed, with only "add the settlement": its returns were missing the exit as well.
+- If the linked entry is deleted later, the deposit stays closed with its sale, and Total return
+  then counts the sale with no matching credit (the money is no longer recorded as arriving).
+- If the linked entry's amount is edited later, it no longer cancels the sale exactly: it converts
+  at the day's rate like any other income, so the difference counts as money added or taken out,
+  as it does in the same currency. Editing only the sale's amount works the same way.
+- Renewing into a deposit dated today, west of UTC in the evening, shows the new deposit with no
+  value until local midnight. That is BUG-24 (a deposit's entry dated today), not new here.
+
+## 2026-12: Dated interest rates and tiered bands (new optional account field)
+
+### Why
+
+An account had one interest rate, applied from its opening date, so changing the rate re-priced
+every earlier month (a cut from 4% to 3% last month lowered all past interest too). Many savings
+accounts also pay by balance bands (for example up to 1L at 3%, 1L to 25L at 5%, above 25L at 3%),
+which one rate can't express.
+
+### What changed in stored data
+
+- `Account.interestHistory?: InterestPeriod[]`, a top-level field, oldest first. Each entry is
+  `{ from, ratePct, bands?, tierMethod? }`: it applies from `from` (an ISO date; `""` on the
+  first entry means "from the start") until the next entry starts, and the first entry also covers
+  any days before its date. `bands` are `{ upTo?, ratePct }` in the account's currency, ascending,
+  the last one without `upTo`. `tierMethod` is `"parts"` (each rate on its own part of the
+  balance, the default when absent) or `"whole"` (the rate of the band the balance is in, on all
+  of it).
+- `interest` is unchanged in shape and meaning. `interest.ratePct` always equals the last entry's
+  `ratePct`. For bands that is the effective rate on the balance when they were saved, rounded to
+  2 decimals (4.6 for 30L under the example bands), or the highest band rate when that is 0 (an
+  empty account), so an older copy never reads banded interest as "no interest".
+- The field is written only when it says more than `interest` does: after a dated rate change,
+  or with bands. An account with one plain rate stores no history, as before.
+- It lives at the top level rather than inside `interest` because an older copy's account form
+  rebuilds `interest` whole on save, but keeps top-level fields it doesn't know.
+
+### Migration path
+
+None. An account without the field earns its one rate on all dates, exactly as before. The
+history starts the first time the user changes the rate and picks "A new rate from" a date, or
+sets bands. "Correct the current rate" changes the latest entry in place instead.
+
+### What an older copy of the app does with the new data
+
+- It reads `interest` only, so it applies `interest.ratePct` (the current rate, or for bands the
+  rate saved with them) to all dates, as it always did. Its figures for the past differ from a
+  current copy's after a dated change; nothing is stored differently because of that.
+- Checked in `AccountForm` (Accounts.tsx): its save is `{ ...initial, ...composeAccountExtras(...) }`,
+  so `interestHistory` survives any edit there, and an unchanged rate is written back exactly
+  (the rate is shown as text and parsed back to the same number). The test "Older copies of the
+  app" in `tests/interest-terms.test.ts` runs that save path.
+- If it changes the rate, `interest.ratePct` no longer matches the last entry. Nobody recorded from
+  when, so a current copy applies that rate to all dates (what the older copy shows) and its account
+  form says so and asks for the start date. The history stays stored until then; nothing is lost.
+- If it switches interest off, `interest` is removed and nothing accrues; the history stays, and
+  switching interest back on in a current copy resumes it.
+- Its merge view names the field by words made from its name. A current copy shows each entry as
+  "from <date>: 3%" or "from <date>: 3 balance bands".
+
+### Known limits
+
+- The crediting frequency isn't dated: a change to it applies to all dates, as before.
+- A rate dated in the future is the account's `interest.ratePct` at once, so an older copy uses it
+  for all dates straight away.
+- Not covered: a broker that sets the rate by the total value of the account rather than its cash.
+  The form's help text says so.
+
+## 2026-12: A holding's cash account (new optional holding fields)
+
+### Why
+
+Buying shares through a broker took the money out of the broker's cash in real life, but the app
+only knew it if the user also typed a matching entry on the account. Without one, the account kept
+the money and net worth counted it twice; with one, the user typed every trade twice.
+
+### What changed in stored data
+
+- `Holding.cashAccountId?: ID`: the account the holding's money moves through.
+- `Holding.cashLinkFrom?: string`: an ISO date. Only the holding's events on or after it move
+  money, so a balance the user already corrected by hand for older trades isn't reduced twice.
+  The form starts it at the day the link is made.
+- Nothing is stored per trade. The movements are worked out when balances are, from the holding's
+  own events (`cashMovements` in `domain/cash-link.ts`): a buy takes its cost and fee out, a sale
+  puts its proceeds less the fee in, a dividend puts its amount in, a fixed deposit's opening takes
+  its amount out. A sale tied to an entry (`txnId`) moves nothing, since that entry already put the
+  money in.
+- `HoldingEvent.cashElsewhere?: boolean`, on a sale or a buy: its money is already on record
+  some other way, so it moves nothing in the linked account either. On a sale, only the repair of
+  a settled linked deposit sets it, when the user says the payout is already in their records. On
+  a buy, the buy form sets it when the user unticks "Take it out of" (the balance they typed
+  already allows for that buy, or the money came from somewhere else), also on a holding with no
+  link yet, so a link made later doesn't take that buy out.
+- The buy form can also make the link: a ticked buy of an unlinked holding links it to the chosen
+  account from that buy's day, in the same save as the buy.
+- Only an asset account in the holding's own currency can be linked. A link that breaks later (the
+  account deleted, turned into a card, or its currency changed) is ignored, not converted.
+- A linked deposit settles without an "FD settled" entry: its sale is the credit. Renewed deposits
+  are linked to the same account from the renewal day, and any rest simply stays there.
+
+### Migration path
+
+None. A holding without the fields moves nothing, as before. Removing the link (Not linked) takes
+every movement away again; the entries the user typed are never touched.
+
+### What an older copy of the app does with the new data
+
+- It ignores both fields, so on that device the account shows its own entries only: the money a
+  linked holding spent is still in it, the way it was before the link. Nothing is stored
+  differently because of that.
+- Its holding form saves `{ ...initial, ... }` (checked in HEAD's `Investments.tsx`), so editing a
+  holding there keeps both fields.
+- Its Settle FD records no sale for a linked deposit. Withdrawn, it writes an income entry whose
+  note the user can change; renewed, it only archives the deposit, and the new one is added by
+  hand, unlinked. A current copy then lists the deposit for repair. The repair ties the entry when
+  it finds it by its "FD settled" note (a tied sale moves nothing). When it doesn't, the repair
+  asks whether the money is already in the user's records: yes (the default) marks the sale
+  `cashElsewhere`, so the account stays as it was; no lets the sale put the payout into the
+  account. Either way the payout is counted once.
+- It ignores the link, so on that device no buy moves the account, marked or not. Its
+  transaction form rebuilds a buy from its fields, so editing a marked buy (`cashElsewhere` on a
+  buy) there drops the mark, and a current copy then takes that buy's cost out. The buy itself is
+  kept: edit it again on a current copy and untick it.
+- Its transaction form rebuilds a sale from its fields and drops `closes`, `txnId` and
+  `cashElsewhere`. Edited there, a repaired sale of a linked deposit moves money again on top of
+  the entry. The current copy lists such a deposit for repair again (its sale no longer ends it).
+  Marking the sale there restores `closes` and, for a sale with no entry while the link counts,
+  asks the same question again: yes sets `cashElsewhere` back, no leaves it off. The default keeps
+  the account as it stands, and the dialog says when the answer changes its balance.
+- Its merge view names the fields by words made from their names. A current copy shows "cash
+  account" (with the account's name) and "cash link start".
+
+### Known limits
+
+- Same currency only. A holding in USD bought from an INR account can't be linked yet.
+- A settled or archived holding can't get a new link from the form (only keep or remove one it
+  has), since its history is done and a new link could count money already entered by hand.
+- The account's ledger and reports don't list the movements; the account row says how many it
+  includes.
+- Deleting a holding whose cash is linked takes its movements out of the account. The holding's
+  Delete asks first and says by how much the balance changes; the store refuses it otherwise.
+- An account a holding's cash is linked to can't be deleted until the link is removed. A link to
+  an account deleted on an older copy shows as "An account that no longer exists" and must be
+  changed before the holding can be saved.
+- Turning a linked holding's fixed-deposit terms off or on changes the account's balance by its
+  opening amount (only a deposit's opening counts as money out). The form says so.
+- Two devices that both settle the same linked deposit, an older copy with an entry and a current
+  one through the link, merge to an entry plus a sale with no conflict shown, and the payout is
+  counted twice until one is removed.
+
+## 2026-12: An edit time on people, accounts, categories, holdings and holding entries (new optional field)
+
+### Why
+
+Only transactions recorded when they were last edited (`updatedAt`). For every other kind of record
+a merge could not tell which copy was newer, so it pre-selected this device's copy. When the other
+device had made the edit, accepting the defaults reverted it: a settled deposit came back active
+while its payout stayed, and a corrected opening balance went back (BUG-05 in docs/BUGS.md).
+
+### What changed in stored data
+
+- `editedAt?: string` (an ISO time) on `Person`, `Account`, `Category`, `Holding` and
+  `HoldingEvent`. Every write this device makes through the store stamps the records of those
+  kinds it puts: saves, deletes that rewrite other rows, settling a deposit, imports and their
+  undo, price and wallet refreshes. A merge, a pull and a restore write records exactly as they
+  arrived, so a stamp always means "edited on the device that wrote it, at that time".
+- Transactions keep their own `updatedAt`, unchanged.
+- The merge reads `editedAt` where a record has no `updatedAt`: with a stamp on both copies it
+  pre-selects the newer one, otherwise this device's, as before. `editedAt` joins `updatedAt` and
+  `author` as bookkeeping: a copy that differs only there is the same copy, in the merge and in
+  the pull review (which now ignores all three).
+
+### Migration path
+
+None. Records saved before have no stamp and behave as before until a current copy saves them.
+
+### What an older copy of the app does with the new data
+
+- Its merge doesn't read `editedAt`, so it pre-selects its own copy, as it always did. This is why
+  the field isn't named `updatedAt`: an older copy's holding and account forms save
+  `{ ...initial, ... }` and so keep the stamp they loaded, and its merge would have read that
+  stale time as the time of its own later edit.
+- Between one current copy and one older copy, a stale stamp is never later than the older
+  copy's edit, so the current copy never pre-selects the older copy's version wrongly. It also
+  never pre-selects it rightly: an edit made on the older copy keeps the stamp it found, so both
+  copies carry the same time and the current copy falls back to its own. A deposit settled on the
+  older copy (`archived: true` under the current copy's stamp) is undone that way if the current
+  copy merges with the defaults, and counted twice beside its payout. The merge view says so for
+  every such tie ("Same edit time on both: an older version of the app changed one of them",
+  found by the two-device check on 2026-12-14) and asks the person to check it. Updating every
+  device closes it. With three or more devices see Known limits.
+- Its transaction form rebuilds a holding entry from its fields, so editing one there drops the
+  stamp: that entry then has no time to compare, as before.
+- It doesn't count `editedAt` as bookkeeping. Two copies that differ only in it (saved without a
+  change on a current copy) show there as one conflict on "edited at", and as a changed record in
+  its pull review. Either choice keeps the same content.
+
+### Known limits
+
+- The stamp is the device's own clock. A device whose clock is wrong can win or lose the
+  pre-selection wrongly, as with transactions.
+- One stamp covers the whole record: two devices that edit different fields of one record still
+  get one conflict, pre-selected to the newer whole copy. The merge dialog shows both and the
+  user can choose.
+- A record last edited on an older copy carries the time of its last save on a current copy.
+  With three devices, a current copy's edit made between those two times can be pre-selected
+  over the older copy's later edit. The dialog still shows both copies.
+- A value written by a price or wallet refresh carries no stamp, so a conflict over it starts on
+  this device's copy, as before.
+
+## 2026-12: Card auto-payments, once recorded, are kept (no stored-data change)
+
+### Why
+
+BUG-11: the reconcile rebuilt every auto-pay transfer from the card's current settings, so
+turning auto-pay off or archiving the card deleted every past payment, and a new paying account
+or due day rewrote them. The card then showed its whole lifetime spending as owed.
+
+### What changed
+
+- No field and no record format changed. The rows are the same `autopay:{cardId}:{closeDate}`
+  transfers.
+- What the reconcile wants changed: every recorded payment is kept with its paying account and
+  date; its amount is still brought up to date from the card's real transactions, and it goes
+  only when its statement owes nothing. New payments follow the settings in force, only for
+  statements that close after the last recorded payment.
+- Deleting an account that has recorded auto-payments is refused (the app's delete dialog
+  already offered only Archive for it).
+
+### Migration path
+
+None. With unchanged settings the rows already stored are exactly what the new rule wants, so
+the first reconcile on a current copy writes nothing (test "no churn on existing data").
+
+### What an older copy of the app does
+
+- It still rebuilds every payment from the current settings. If someone turns auto-pay off,
+  archives the card or changes the paying account or days on an older copy, that copy deletes
+  or rewrites the past payments and syncs it, as before this fix. A current copy keeps what it
+  receives and does not bring deleted payments back. The user accepted this on 2026-12-14
+  rather than adding a version guard: update every device right after deploying.
+- A change made on a current copy (say a new paying account) reaches an older copy as settings
+  only; when it reconciles, it rewrites the past payments to the new account and syncs that.
+  Same remedy: reload every device onto the new version.
+
+### Known limits
+
+- After a statement day change, statements are counted on the new day after the last recorded
+  payment, and a new payment never falls on or before that payment's date. So the first new
+  payment can fall a few days before the change (at most one cycle), when the new days put a
+  statement between the last payment and the change. The running total keeps the money right:
+  nothing is paid twice or left unpaid.
+- Cards whose auto-pay was switched off before this fix have already lost those payments. No
+  repair is offered (the user has none).
+- A charge entered later, or a refund deleted later, that falls in a past statement with no
+  recorded payment adds its amount to the next recorded payment rather than creating one for that
+  statement. The totals are the same.
+- A payment recorded from the wrong account stays on it, and that account can't be deleted while
+  it has one (Archive works). To move it, pay that statement by hand from the right account, dated
+  on or before its closing date: the automatic payment then owes nothing and goes. The auto-pay
+  help text says so.
+
+## 2026-12: Deletions remembered, and carried in snapshots (new optional settings and snapshot field)
+
+### Why
+
+BUG-03 and BUG-04: a merge kept every record either device had, because "deleted on that device"
+and "not seen there yet" looked the same. A device with unsynced work that merged brought back
+what another device had deleted, including everything a backup restore had removed, and the device
+that deleted it then loaded it back at start-up without asking, as a plain addition.
+
+### What changed in stored data
+
+- `settings.deletions` (device-local, like the rest of settings): the records this device deleted,
+  or removed by restoring a backup, and the ones it learned other devices deleted, each as
+  `{ collection, id, at }`. Newest first, at most 3,000, and never a record that exists here
+  (putting one back, same id, takes it off). Not recorded: a card's automatic payment (every
+  device's reconcile rebuilds those) and anything in a device-local collection. Emptied when the
+  device moves to another folder, since it describes that folder's data. A list learned from
+  another device's snapshot is taken only for those same collections.
+- A snapshot this device publishes carries that list as `deletions`, next to `incorporated`, left
+  out when empty. Backups don't carry it and a restore never reads it.
+- A holding's first opening, made by "Set quantity held", gets the id `opening-{holdingId}`
+  instead of a random one (a random one if a record already has that id). Two devices that each
+  set the first quantity then write one record in two versions.
+- No schema version change: both are optional fields on existing records.
+
+### What the app does with it
+
+- A merge lists every record one device has and the other deleted ("Deleted on one device:
+  delete or keep"), suggesting delete unless:
+  - the record was edited after it was deleted;
+  - the deletion is dated more than a day ahead of this device's clock (it can't be compared);
+  - this is the device's first merge in this folder, for what the other device deleted there (a
+    device joining a folder may never have had its rows there);
+  - a record that stays in the merge points at it: an expense's account or category, a transfer's
+    destination, a split's people, a holding's owner, account or cash account, a trade's
+    investment, a card's payer, a subcategory's parent. That one is kept whatever is chosen, and
+    the row says how many records keep it, so a merge never leaves a record pointing at nothing
+    (the app's own deletes refuse to do that). A deposit sale's account entry is not counted: the
+    app lets that entry go while the sale stays;
+  - it is a trade deleted together with an investment that stays: it is suggested kept with it,
+    so the investment comes back with all its trades and the right units. A trade deleted on its
+    own earlier stays suggested for deletion.
+- A record kept although it was deleted and not changed since gets an edit time just after the
+  deletion (the current time, or one millisecond past the deletion when the deleting device's
+  clock ran ahead), so the device that deleted it loads it back without asking again.
+- The same goes for a record that a restore or a confirmed load brings back over this device's own
+  deletion: bringing it back is the later decision, so the next merge suggests keeping it instead
+  of deleting it again.
+- Start-up no longer loads by itself a snapshot that brings back a record this device deleted and
+  nobody changed since: it asks. The review says how many and offers Merge, which suggests keeping
+  them deleted.
+- Loading another device's snapshot, or merging it, adds its list to this device's, so this
+  device's next snapshot passes it on.
+
+### Migration path
+
+None. The list starts empty on every device: deletions made before this version aren't known,
+and those records can still come back in a merge, as before.
+
+### What an older copy of the app does with the new data
+
+- It ignores `deletions` in a snapshot and leaves the field out of the ones it writes. It keeps
+  `settings.deletions` as it is (its settings writes start from the stored row) without adding to
+  it or taking from it.
+- Its merge keeps every record either device has, as before, so it brings back what a current
+  copy deleted. The current copy that deleted them then asks at start-up instead of loading them,
+  and its merge suggests deleting them again. The restore confirmation says so.
+- What it deletes is not recorded, so a current copy's merge keeps those records, as before.
+- Updating every device closes both.
+
+### Known limits
+
+- Whether a record was edited after its deletion is judged on two devices' clocks; a clock that
+  is off by less than a day can flip the suggestion. The merge always shows the choice.
+- A record kept because another record uses it stays even if that record is deleted later; delete
+  it again then if it isn't wanted.
+- A device counts as joining a folder only until its first merge there. When the folder holds
+  several devices' unread snapshots, the later merges suggest deleting what those devices deleted
+  there, the device's own rows included. The dialog shows each one.
+- More than 3,000 deletions (an import of thousands of rows undone at once) keeps only the newest.
+- A backup from an unrelated set of data, restored and synced, lists every record it replaced as
+  deleted: another device that merges is offered to delete all of them, with Keep all one tap
+  away. Loading, not merging, is the right choice there.
+- A value a price refresh writes, deleted by hand and written again by a refresh, has no edit
+  time: a device that learned the deletion asks once before loading it.
+- A deletion only travels through snapshots: a device that deletes a record and never syncs
+  again leaves the other devices unaware of it.

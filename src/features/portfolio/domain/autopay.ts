@@ -1,10 +1,17 @@
 // Credit-card statement auto-pay (opt-in, per card). We DON'T invent a new kind
 // of record: a statement payment is just a `transfer` (payer → card), the same
 // shape a user would enter by hand. This module derives the SET of transfers that
-// *should* exist from each card's AutopayTerms + its real transactions; the store
-// reconciles the stored transfers to match (create / update / delete by id). So
-// the ledger, reports, and the savings-interest engine all see ordinary transfers
-// with no special-casing.
+// *should* exist from each card's AutopayTerms, the payments already recorded and
+// its real transactions; the store reconciles the stored transfers to match
+// (create / update / delete by id). So the ledger, reports, and the
+// savings-interest engine all see ordinary transfers with no special-casing.
+//
+// A payment once recorded is history (BUG-11): a change of settings (auto-pay off,
+// card archived, another paying account, statement or due day) never deletes it,
+// moves it to another account or re-dates it. The settings in force apply only to
+// statements after the last recorded payment. A recorded payment's amount still
+// follows the card's real transactions (a charge or refund entered later), and it
+// goes only when its statement owes nothing at all.
 //
 // The payoff amount is the statement balance AS OF THE CLOSING DATE — not the
 // card's live balance — so charges made after the statement closed (next cycle's)
@@ -15,6 +22,7 @@
 
 import { roundCents, type FxTable } from "../../../lib/money/currency";
 import { isoFromParts } from "../../../lib/util/date";
+import { isValidIsoDate } from "./holdings";
 import type { Account, AutopayTerms, ID, Transaction } from "../model/types";
 import { SHARED } from "../model/types";
 import { accountTxnDelta } from "./networth";
@@ -37,6 +45,16 @@ export function autopayId(cardId: ID, closeDate: string): string {
 }
 export function isAutopayTransaction(t: Pick<Transaction, "id">): boolean {
   return t.id.startsWith(AUTOPAY_PREFIX);
+}
+/** The card and the statement's closing date an auto-pay id names, or undefined when it
+ *  doesn't parse (`autopay:{cardId}:{closeDate}`; a card id may itself contain ":"). */
+export function parseAutopayId(id: string): { cardId: ID; close: string } | undefined {
+  if (!id.startsWith(AUTOPAY_PREFIX)) return undefined;
+  const rest = id.slice(AUTOPAY_PREFIX.length);
+  const cut = rest.lastIndexOf(":");
+  if (cut <= 0) return undefined;
+  const close = rest.slice(cut + 1);
+  return isValidIsoDate(close) ? { cardId: rest.slice(0, cut), close } : undefined;
 }
 
 /** Sorts before any real ISO date, so an opening balance with no explicit date is
@@ -94,11 +112,12 @@ function closedCycles(terms: AutopayTerms, asOf: string): Cycle[] {
 }
 
 /**
- * The transfers that SHOULD exist for every card with auto-pay: one per CLOSED
- * billing cycle that owes something, moving that cycle's statement balance from the
- * payer to the card, dated at the due date. Derived purely from the card's config +
- * its REAL (non-autopay) transactions, so the result is deterministic and
- * independent of previously-generated rows.
+ * The transfers that SHOULD exist for every card: the payments already recorded
+ * (history, kept with their paying account and date, the amount brought up to date),
+ * then, while auto-pay is on, one per CLOSED billing cycle after the last recorded
+ * payment that owes something, moving that cycle's statement balance from the payer
+ * to the card, dated at the due date. Deterministic from the stored rows, the card's
+ * config and its REAL (non-autopay) transactions.
  *
  * The card's balance at each cycle close is a single O(deltas) prefix-sum over the
  * card's own transactions (reusing `accountTxnDelta` for the sign rules) — NOT a
@@ -106,12 +125,16 @@ function closedCycles(terms: AutopayTerms, asOf: string): Cycle[] {
  * ledger), which matters as history grows over years.
  *
  * `owed(cycle) = max(0, -(realBalanceAtClose + priorPaid))`, where `priorPaid` is
- * the running sum of earlier cycles' payoffs. Using a running total (rather than
- * the payoffs' dates) is what makes multi-cycle netting correct even when a payoff
- * is due after the next statement closes. A cycle owing nothing generates no
- * transfer. `updatedAt` is blank — the store stamps it on persist and ignores it
- * when diffing. Cards with no config / archived / a missing / different-currency /
- * self-referential payer are skipped (a transfer can't be mis-scaled or self-paid).
+ * the running sum of earlier cycles' payoffs, recorded ones included. Using a
+ * running total (rather than the payoffs' dates) is what makes multi-cycle netting
+ * correct even when a payoff is due after the next statement closes, and what stops
+ * a statement being paid twice when auto-pay is turned on again after payments were
+ * kept. A cycle owing nothing generates no transfer (a recorded one owing nothing
+ * goes). `updatedAt` is blank for a new one: the store stamps it on persist and
+ * ignores it when diffing. New payments are skipped for cards with no config /
+ * archived / a missing / different-currency / self-referential payer (a transfer
+ * can't be mis-scaled or self-paid); their recorded payments stay. A managed row
+ * whose id doesn't parse, or that doesn't pay its own card, is returned unchanged.
  */
 export function desiredAutopayTransfers(
   accounts: Account[],
@@ -122,14 +145,46 @@ export function desiredAutopayTransfers(
   const byId = new Map(accounts.map((a) => [a.id, a]));
   const real = transactions.filter((t) => !isAutopayTransaction(t));
   const out: Transaction[] = [];
+  // The payments already recorded, by card, oldest statement first.
+  const recorded = new Map<ID, { close: string; t: Transaction }[]>();
+  // Ids held by rows left as stored: a new payment never takes one, or the reconcile would
+  // write over a row this function promises to leave alone.
+  const taken = new Set<string>();
+  for (const t of transactions) {
+    if (!isAutopayTransaction(t)) continue;
+    const named = parseAutopayId(t.id);
+    if (!named || t.type !== "transfer" || t.transferToAccountId !== named.cardId || !isValidIsoDate(t.date)) {
+      out.push(t); // not ours to judge: left exactly as stored
+      taken.add(t.id);
+      continue;
+    }
+    const list = recorded.get(named.cardId);
+    if (list) list.push({ close: named.close, t });
+    else recorded.set(named.cardId, [{ close: named.close, t }]);
+  }
 
   for (const card of accounts) {
+    const history = (recorded.get(card.id) ?? []).sort((a, b) => (a.close < b.close ? -1 : a.close > b.close ? 1 : 0));
+    const lastClose = history.length > 0 ? history[history.length - 1].close : undefined;
+    // The latest date a recorded payment fell on: a new one never falls on or before it, so after
+    // a statement day change the first new statement can't be paid back in the past (its money is
+    // carried to the next one by the running total).
+    const lastDue = history.reduce<string | undefined>((m, h) => (m === undefined || h.t.date > m ? h.t.date : m), undefined);
     const terms = card.autopay;
-    if (!terms || card.archived) continue;
-    const payer = byId.get(terms.fromAccountId);
-    if (!payer || payer.id === card.id || payer.currency !== card.currency) continue;
-
-    const cycles = closedCycles(terms, asOf);
+    const payer = terms ? byId.get(terms.fromAccountId) : undefined;
+    const canPay = terms !== undefined && !card.archived && payer !== undefined && payer.id !== card.id && payer.currency === card.currency;
+    const fresh =
+      canPay && terms
+        ? closedCycles(terms, asOf).filter(
+            (c) =>
+              (lastClose === undefined || (c.close > lastClose && lastDue !== undefined && c.due > lastDue)) &&
+              !taken.has(autopayId(card.id, c.close)),
+          )
+        : [];
+    const cycles: { close: string; due: string; kept?: Transaction }[] = [
+      ...history.map((h) => ({ close: h.close, due: h.t.date, kept: h.t })),
+      ...fresh,
+    ];
     if (cycles.length === 0) continue;
 
     // Build the card's dated balance changes once (opening balance + every real
@@ -148,7 +203,7 @@ export function desiredAutopayTransfers(
     let priorPaid = 0;
     let i = 0;
     let running = 0;
-    for (const { close, due } of cycles) {
+    for (const { close, due, kept } of cycles) {
       while (i < deltas.length && deltas[i].date <= close) running += deltas[i++].amt;
       // Amount still owed on this statement = the debt at close, less what earlier
       // cycles' payoffs already covered.
@@ -156,13 +211,20 @@ export function desiredAutopayTransfers(
       const owed = roundCents(Math.max(0, -(running + priorPaid)));
       if (owed <= 0) continue;
       priorPaid += owed;
+      if (kept) {
+        // The amount (and the card's currency, which the statement is in) follow the statement;
+        // the date and the account it was paid from are history.
+        out.push({ ...kept, amount: owed, currency: card.currency });
+        continue;
+      }
+      if (!payer) continue;
       out.push({
         id: autopayId(card.id, close),
         date: due,
         type: "transfer",
         accountId: payer.id,
         transferToAccountId: card.id,
-        personId: SHARED, // transfers net within SHARED, matching manual transfers
+        personId: SHARED, // like manual transfers; net worth by person credits each leg to its account's owner
         amount: owed,
         currency: card.currency,
         note: "Statement auto-pay",
@@ -197,8 +259,8 @@ function autopayTransferMatches(stored: Transaction, desired: Transaction): bool
  *    balance.
  *  - UPDATE an existing payoff when its statement amount changed (skip when it
  *    already matches → idempotent).
- *  - DELETE a stored payoff only when it's no longer DESIRED at all (auto-pay off,
- *    card archived, cycle fully credited, config narrowed) — NOT merely because
+ *  - DELETE a stored payoff only when it's no longer DESIRED at all (its statement
+ *    owes nothing, or its card is gone), NOT merely because
  *    this device's clock hasn't reached the due date. That asymmetry (create by the
  *    clock, delete by structural desire) is what stops multi-device ping-pong: a
  *    payoff a peer created is still in `desired` here (closedCycles doesn't filter

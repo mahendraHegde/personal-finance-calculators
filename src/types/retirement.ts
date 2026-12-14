@@ -254,6 +254,8 @@ export interface RetirementCalculationsResult {
   targetAge: number;
   // Last simulated age (targetAge + a buffer).
   horizonAge: number;
+  // Age monthly saving stops at (the retirement age when no stop age is set).
+  stopSavingAge: number;
   // Inflation the simulation actually used (the input, floored at -5%).
   inflation: number;
   // Corpus today after any one-time expenses due now.
@@ -291,6 +293,10 @@ export interface RetirementCalculationParams {
   investmentBuckets: InvestmentBucket[];
   monthlySavingsBuckets: InvestmentBucket[];
   oneTimeExpenses: OneTimeExpense[];
+  // Coast FIRE: the age all monthly saving stops.  No contributions in any
+  // year that starts at or after this age; the money already saved keeps
+  // growing until retirement.  Blank means save until retirement.
+  stopSavingAge?: number;
   targetAge?: number;
   // Post-retirement allocation.  Empty/undefined → fall back to the legacy
   // single-aggregate model (corpus grows at the value-weighted return locked

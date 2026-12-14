@@ -5,6 +5,7 @@ import type { CurrencyCode } from "../../../lib/money/currency";
 import type { Entity } from "../../../lib/storage/types";
 import type { Keyring } from "../../../lib/crypto/keyring";
 import type { GoogleAccount } from "../../../lib/google/drive-identity";
+import type { Deletion } from "../../../lib/sync/deletions";
 
 export type ID = string;
 
@@ -17,6 +18,12 @@ export interface Person {
   name: string;
   color?: string;
   archived?: boolean;
+  /** ISO time this record was last saved on a device running the current app, set by every
+   *  save (BUG-05), so a merge can pre-select the newer copy. A different name from a
+   *  transaction's `updatedAt` on purpose: an older copy keeps it unchanged when it edits the
+   *  record, and an older copy's merge doesn't read it, so a stale stamp never sways its choice.
+   *  Missing on records saved before. */
+  editedAt?: string;
 }
 
 export type AccountType =
@@ -31,6 +38,30 @@ export type AccountType =
 
 /** How often savings-account interest is credited (and thus compounds). */
 export type InterestFrequency = "monthly" | "quarterly" | "halfyearly" | "annually";
+
+/** One balance band of a tiered rate, in the account's currency. `upTo` is the band's top
+ *  (inclusive); the last band has none and covers everything above. */
+export interface InterestBand {
+  upTo?: number;
+  ratePct: number;
+}
+
+/** How tiered bands apply: "parts" pays each band's rate on the part of the balance inside
+ *  it (the default); "whole" pays the rate of the band the balance falls in on all of it. */
+export type InterestTierMethod = "parts" | "whole";
+
+/** One dated setting in an account's interest history (see `Account.interestHistory`). */
+export interface InterestPeriod {
+  /** ISO date this setting starts. "" on the first entry means "from the start". */
+  from: string;
+  /** The single rate, or for bands the effective rate on the balance when it was saved
+   *  (what an older copy of the app uses, since it doesn't know bands). */
+  ratePct: number;
+  /** Tiered bands, ascending. When present they decide the interest, not `ratePct`. */
+  bands?: InterestBand[];
+  /** How the bands apply. Absent means "parts". */
+  tierMethod?: InterestTierMethod;
+}
 
 /** OPT-IN auto-pay of a credit card's statement from another account. When set on
  *  a credit-card account, the app maintains one `transfer` (payer → card) per
@@ -68,7 +99,8 @@ export interface Account {
    *  nor any activity there's nothing to anchor to, so no interest accrues (the
    *  opening balance is still counted, it just earns nothing until anchored). */
   openingBalanceDate?: string;
-  /** Optional interest auto-accrual for a SAVINGS (bank) account — a fluctuating
+  /** Optional interest auto-accrual for a SAVINGS (bank) account or a brokerage account's
+   *  cash: a fluctuating
    *  balance earning daily interest. Computed READ-TIME by the daily-balance method
    *  (interest on each day's balance, compounded at `frequency`) and added to this
    *  account's value — an ESTIMATE (banks round / deduct TDS). For exact figures,
@@ -76,6 +108,15 @@ export interface Account {
    *  A FIXED DEPOSIT is NOT modelled this way — use a holding with `Holding.fd`
    *  (locked principal + maturity, and it counts in the portfolio return). */
   interest?: { ratePct: number; frequency: InterestFrequency };
+  /** The account's interest terms over time, oldest first: each entry applies from its
+   *  `from` date until the next one starts, and the first also covers anything before it.
+   *  Absent while the account has only ever had one plain rate (`interest.ratePct`).
+   *  `interest.ratePct` always mirrors the LAST entry's `ratePct`, so an older copy of the
+   *  app, which reads only `interest`, keeps working (it applies that rate to all dates).
+   *  When the two disagree, an older copy changed the rate; see `interestSchedule`.
+   *  Kept at the top level, not inside `interest`, because an older copy's account form
+   *  rewrites `interest` whole but keeps top-level fields it doesn't know. */
+  interestHistory?: InterestPeriod[];
   /** Opt-in auto-pay of this card's statement from another account (credit cards
    *  only). Materialised as managed `transfer` transactions — see AutopayTerms. */
   autopay?: AutopayTerms;
@@ -84,6 +125,12 @@ export interface Account {
    *  address (stored in lower case) is read on every supported EVM chain (Base, OP Mainnet). */
   wallet?: { chain: "solana" | "evm"; address: string };
   archived?: boolean;
+  /** ISO time this record was last saved on a device running the current app, set by every
+   *  save (BUG-05), so a merge can pre-select the newer copy. A different name from a
+   *  transaction's `updatedAt` on purpose: an older copy keeps it unchanged when it edits the
+   *  record, and an older copy's merge doesn't read it, so a stale stamp never sways its choice.
+   *  Missing on records saved before. */
+  editedAt?: string;
 }
 /** Categories are shared across income & expense — a transaction's own `type`
  *  distinguishes the two, so there's no per-category kind. */
@@ -96,6 +143,12 @@ export interface Category {
   /** Hidden from the Add/Edit pickers but kept for history (old transactions
    *  still resolve its name). Set when a referenced category can't be deleted. */
   archived?: boolean;
+  /** ISO time this record was last saved on a device running the current app, set by every
+   *  save (BUG-05), so a merge can pre-select the newer copy. A different name from a
+   *  transaction's `updatedAt` on purpose: an older copy keeps it unchanged when it edits the
+   *  record, and an older copy's merge doesn't read it, so a stale stamp never sways its choice.
+   *  Missing on records saved before. */
+  editedAt?: string;
 }
 
 export type TxnType = "expense" | "income" | "transfer";
@@ -235,6 +288,21 @@ export interface Holding {
   /** Set on holdings the wallet refresh created: its value comes from this link. */
   onchain?: OnchainLink;
   archived?: boolean;
+  /** The account this holding's money moves through (its broker cash, or the bank account an FD is
+   *  paid from and back into). Its balance then counts this holding's buys, sales, dividends and
+   *  deposit openings dated on or after `cashLinkFrom` (see domain/cash-link.ts). Nothing is
+   *  stored per trade. Only an account in the holding's currency, and never a wallet holding. An
+   *  older copy of the app ignores both fields (docs/MIGRATION_HISTORY.md). */
+  cashAccountId?: ID;
+  /** First day (ISO) the link counts. Events before it are left out, so a balance already
+   *  corrected by hand for them isn't reduced twice. */
+  cashLinkFrom?: string;
+  /** ISO time this record was last saved on a device running the current app, set by every
+   *  save (BUG-05), so a merge can pre-select the newer copy. A different name from a
+   *  transaction's `updatedAt` on purpose: an older copy keeps it unchanged when it edits the
+   *  record, and an older copy's merge doesn't read it, so a stale stamp never sways its choice.
+   *  Missing on records saved before. */
+  editedAt?: string;
 }
 
 export type HoldingEventType =
@@ -259,6 +327,31 @@ export interface HoldingEvent {
   /** ISO timestamp the event was recorded — breaks same-`date` ties so a later
    *  correction (e.g. a re-entered valuation for today) wins over the stale one. */
   createdAt?: string;
+  /** On a sale: it ends the position. Set when a fixed deposit is settled (withdrawn or
+   *  renewed), whose events carry money amounts and no units that could net to zero. A
+   *  unit-tracked sale never needs it. Optional: an older copy of the app ignores it. */
+  closes?: boolean;
+  /** On a deposit's closing sale: the account entry the money arrived as, either created by
+   *  settling or an existing credit the user picked. The sale stays if that entry is deleted. */
+  txnId?: ID;
+  /** On a deposit's closing sale paid into an account in another currency: what arrived, in
+   *  that account's currency, and the rate used (units of that currency for one unit of the
+   *  holding's). The sale's own `amount`, in the holding's currency, is `amount / rate`. */
+  received?: { amount: number; currency: CurrencyCode; rate: number };
+  /** On a buy or sale of a holding linked to an account (`Holding.cashAccountId`): its money is
+   *  already on record elsewhere, so it moves nothing in that account. On a sale: an entry an
+   *  older copy of the app wrote under another note, or new deposits added by hand (set by
+   *  repairing a settled deposit when the user says so). On a buy: the user unticked "Take it out
+   *  of" (the balance they typed already allows for it, or the money came from elsewhere), also
+   *  before the holding has a link, so a link made later leaves it out. Optional: an older copy
+   *  ignores it (and the link), and editing the buy there drops the mark. */
+  cashElsewhere?: boolean;
+  /** ISO time this record was last saved on a device running the current app, set by every
+   *  save (BUG-05), so a merge can pre-select the newer copy. A different name from a
+   *  transaction's `updatedAt` on purpose: an older copy keeps it unchanged when it edits the
+   *  record, and an older copy's merge doesn't read it, so a stale stamp never sways its choice.
+   *  Missing on records saved before. */
+  editedAt?: string;
 }
 
 /** What a CSV import brought in — one undo record covers either kind. */
@@ -414,6 +507,13 @@ export interface AppSettings {
    *  Device-local (stripped from snapshots, preserved across imports); pruned to entries above
    *  `lastSyncedVersion`, which subsumes everything below it. */
   seenSnapshots?: string[];
+  /** Records this device deleted, or removed by restoring a backup, and the ones it learned other
+   *  devices deleted from their snapshots, with when (BUG-03, BUG-04). A merge asks about a record
+   *  on this list instead of bringing it back, and start-up stops to ask instead of loading one.
+   *  Never holds a record that exists here, newest first, capped (see `lib/sync/deletions`).
+   *  Device-local like the rest of settings; a copy travels in each snapshot this device
+   *  publishes (`SnapshotDoc.deletions`). Emptied when the device moves to another folder. */
+  deletions?: Deletion[];
   /** Solana tokens the user added to the wallet check, on top of the built-in list.
    *  Device-local like the rest of settings; a token that already has a holding is checked on
    *  every device anyway, because the holding carries its mint. */
@@ -434,6 +534,10 @@ export interface SnapshotDoc {
    *  every other device's last file stayed "unread" forever. Absent on older snapshots and on
    *  backups; a restore never reads it. */
   incorporated?: SnapshotProvenance;
+  /** The author's deletion list (`AppSettings.deletions`) when it published this snapshot, cleaned
+   *  against `data`. Absent on older snapshots and on backups; older copies of the app ignore it.
+   *  Read as untrusted: `combineDeletions` drops anything not well formed. */
+  deletions?: Deletion[];
 }
 
 export interface SnapshotProvenance {

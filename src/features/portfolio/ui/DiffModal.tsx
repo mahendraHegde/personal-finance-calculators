@@ -8,6 +8,7 @@
 
 import { useState } from "react";
 import type { CollectionDiff, DatasetDiff, Keyed } from "../../../lib/sync/diff";
+import type { MergeDeletion } from "../../../lib/sync/merge";
 import { UI } from "../../../config";
 import { Badge, Button, Modal } from "./components";
 import { collectionLabel, humanField, money_, showValue, type DisplayContext } from "./merge-labels";
@@ -123,6 +124,7 @@ export function DiffModal({
   display,
   isRestore,
   outstandingOthers,
+  deletions = [],
 }: {
   diff: DatasetDiff;
   remoteVersion: number;
@@ -146,7 +148,19 @@ export function DiffModal({
    *  is not "up to date", and the button used to say it was — while offering no Merge, because
    *  the loss check only ever looked at OUR rows. */
   outstandingOthers?: number;
+  /** Records one device deleted (BUG-03, BUG-04), from the review check: "here" ones this
+   *  snapshot would bring back, "there" ones among those it removes. */
+  deletions?: MergeDeletion[];
 }) {
+  // What loading would bring back that this device deleted and nobody changed since: the
+  // start-up check stops for these instead of loading them, so this is where it is said.
+  const comingBack = deletions.filter((d) => d.deletedOn === "here" && d.suggestion === "delete");
+  const deletedThere = deletions.filter((d) => d.deletedOn === "there");
+  // "keep both" is only true while the merge's suggestions keep everything. The same words as the
+  // merge dialog's own button.
+  const mergeLabel = deletions.some((d) => d.suggestion === "delete") ? "Merge" : "Merge and keep both";
+  const latest = (list: MergeDeletion[]): string =>
+    list.reduce((m, d) => (d.at > m ? d.at : m), "").slice(0, 10);
   const rows = Object.entries(diff.collections).filter(
     ([, d]) => d.added.length || d.removed.length || d.modified.length,
   );
@@ -174,7 +188,9 @@ export function DiffModal({
   // reconciled-log to the one file it loaded — while a merge accumulates and clears the guard).
   // The identical-data case belongs in the second: `previewMerge` handles a zero-conflict doc
   // fine, commits dirty, and PRESERVES earlier acknowledgements, which the replace discards.
-  const mergeOffered = !!onMerge && ((diff.summary.changed && wouldLoseLocal) || moreToReconcile);
+  // And when it brings back what this device deleted: a merge keeps that deleted unless chosen.
+  const mergeOffered =
+    !!onMerge && ((diff.summary.changed && wouldLoseLocal) || moreToReconcile || comingBack.length > 0);
 
   return (
     <Modal title={isRestore ? "Restore this backup?" : `Load snapshot v${remoteVersion}?`} onClose={onCancel}>
@@ -189,13 +205,13 @@ export function DiffModal({
             stays blocked until {outstandingOthers === 1 ? "it is" : "they are"}.{" "}
             {mergeOffered ? (
               <>
-                <b>Merge — keep both</b> is the way through: it combines this snapshot with what's here and
+                <b>{mergeLabel}</b> is the way through: it combines this snapshot with what's here and
                 counts it as reconciled. Replacing only swaps which snapshot this device holds, so repeating it
                 can never finish — you'd come back to this screen every time.
               </>
             ) : (
               <>
-                Use <b>Pull latest</b> and choose <b>Merge — keep both</b> for{" "}
+                Use <b>Pull latest</b> and choose <b>Merge</b> for{" "}
                 {outstandingOthers === 1 ? "it" : "each of them"}: replacing only swaps which snapshot this
                 device holds, so it can never finish on its own.
               </>
@@ -209,7 +225,9 @@ export function DiffModal({
                 ? isRestore
                   ? "Restoring this backup replaces your local data. Tap a section to see exactly what changes:"
                   : "This will replace your local data. Tap a section to see exactly what changes:"
-                : hasLocalChanges
+                : comingBack.length > 0 && !isRestore
+                  ? "This snapshot brings back records you deleted on this device. Tap a section to see what changes:"
+                  : hasLocalChanges
                   ? // Dirty, yet nothing shows as modified/removed — the classic case is a local
                     // DELETE, which appears as an "added" record coming back. Never tell this
                     // user they have no unsynced changes — and name the right SOURCE: on a
@@ -223,7 +241,11 @@ export function DiffModal({
                         // saying the opposite. Keep the reassurance (nothing of theirs is at risk),
                         // drop the completeness claim; the note below supplies the rest.
                         "This device has no unsynced changes, so nothing of yours is at risk here. Tap a section to see what changes:"
-                      : "This device has no unsynced changes, so this just brings it up to date. Tap a section to see what changes:"}
+                      : diff.summary.modified > 0
+                        ? // BUG-05: "just brings it up to date" also stood over a merge on the other
+                          // device that kept its own copy of an edit made here.
+                          `This device has no unsynced changes. The other device changed ${diff.summary.modified === 1 ? "1 record" : `${diff.summary.modified} records`} you have here: check ${diff.summary.modified === 1 ? "it" : "them"}, since a merge there may have kept its own copy over an edit made here. Tap a section to see what changes:`
+                        : "This device has no unsynced changes, so this just brings it up to date. Tap a section to see what changes:"}
             </p>
             {/* NOT gated on `onMerge`: a restore is offered no merge, and it was exactly the
                 restore path — an older backup missing rows this device has — that showed the
@@ -241,6 +263,17 @@ export function DiffModal({
                     “{replaceLabel}” deletes {diff.summary.removed === 1 ? "it" : "them"} here, and{" "}
                     {diff.summary.removed === 1 ? "it can't" : "they can't"} be recovered from the app
                     afterwards.
+                    {deletedThere.length > 0 && (
+                      <>
+                        {" "}
+                        {deletedThere.length === diff.summary.removed
+                          ? diff.summary.removed === 1
+                            ? "It was"
+                            : "All of them were"
+                          : `${deletedThere.length} of them ${deletedThere.length === 1 ? "was" : "were"}`}{" "}
+                        deleted on the other device (the latest on {latest(deletedThere)}).
+                      </>
+                    )}
                   </>
                 ) : (
                   <>
@@ -249,7 +282,36 @@ export function DiffModal({
                     {diff.summary.modified === 1 ? "" : "s"} would be overwritten.
                   </>
                 )}
-                {onMerge && " “Merge” keeps both sides instead, asking you only about items that differ."}
+                {onMerge &&
+                  " “Merge” keeps both sides instead, asking you about items that differ and items one device deleted."}
+              </p>
+            )}
+            {/* What a restore removes is remembered as deleted and travels with this device's
+                snapshots (BUG-04). A device on an older version of the app doesn't read that, and
+                its merge still brings the records back: say so where the restore is confirmed. */}
+            {isRestore && diff.summary.removed > 0 && (
+              <p className="rounded-lg bg-amber-50 p-3 text-xs text-amber-800">
+                Your other devices still have the records this restore removes. This device remembers them as
+                deleted: if another device merges, it suggests deleting them there too, and this device asks before
+                taking any of them back. A device still on an older version of the app brings them back when it
+                merges, so update every device first.
+              </p>
+            )}
+            {comingBack.length > 0 && !isRestore && (
+              <p className="rounded-lg bg-amber-50 p-3 text-xs text-amber-800">
+                <b>
+                  {comingBack.length === 1
+                    ? "1 record it adds was"
+                    : `${comingBack.length} records it adds were`}{" "}
+                  deleted on this device
+                </b>{" "}
+                (the latest on {latest(comingBack)}): another device still had{" "}
+                {comingBack.length === 1 ? "it" : "them"}. Loading this snapshot brings{" "}
+                {comingBack.length === 1 ? "it" : "them"} back.
+                {onMerge &&
+                  (comingBack.length === 1
+                    ? " “Merge” suggests keeping it deleted, and lets you choose."
+                    : " “Merge” suggests keeping them deleted, and lets you choose for each.")}
               </p>
             )}
             <div className="flex flex-wrap gap-2">
@@ -275,7 +337,7 @@ export function DiffModal({
                   // and KEEPS what was reconciled before; loading it replaces — which changes no
                   // data here, yet resets the reconciled-log to this single file, undoing earlier
                   // merges. Say that, since the two buttons are not equivalent.
-                  "The data is identical to what you have, so there's nothing to choose. Use Merge — keep both to count this snapshot as reconciled; loading it instead would drop the record of any snapshot you'd already merged."
+                  "The data is identical to what you have, so there's nothing to choose. Use Merge and keep both to count this snapshot as reconciled; loading it instead would drop the record of any snapshot you'd already merged."
                 : 'The data is identical to what you have. You can still load it to acknowledge this newer version — that re-enables syncing (it was blocked on "Remote has newer changes").'}
           </p>
         )}
@@ -288,7 +350,7 @@ export function DiffModal({
               snapshots are still unreconciled, because there a replace cannot converge at all and
               merging is the only action that clears the guard. */}
           {mergeOffered && (
-            <Button onClick={onMerge}>Merge — keep both</Button>
+            <Button onClick={onMerge}>{mergeLabel}</Button>
           )}
           {/* Always enabled: even an identical newer version must be loadable so
               the user can acknowledge it (advancing the synced version) and
@@ -311,7 +373,7 @@ export function DiffModal({
                 ? replaceLabel
                 : isRestore
                   ? "Restore this backup"
-                  : moreToReconcile
+                  : moreToReconcile || comingBack.length > 0
                     ? "Load this snapshot"
                     : "Bring this device up to date"}
           </Button>

@@ -36,14 +36,19 @@ export const HELP = {
     "Fill these buckets from what you track in the Portfolio tab: your investments plus the balances of your bank, cash, fixed-deposit, crypto and property accounts (credit cards and loans are left out). It only reads your Portfolio data on this device; nothing there is changed.",
   importTaxToday:
     "The income-tax rate you pay on interest now. FD and bank interest is taxed every year, so the suggested return for those groups is their yearly interest minus this tax (7% a year at a 30% rate suggests 4.9%). It starts at the tax rate you set for retirement; change it if you pay a different rate today. It only changes the suggestions here.",
-  importBank: `Everything in your bank, cash and brokerage-cash accounts. The suggested return uses each account's interest rate from Portfolio, after your tax rate today. A bank account with no rate set is assumed to earn ${ASSUMED_INTEREST.bank}% (a typical savings rate), cash in hand ${ASSUMED_INTEREST.cash}% and brokerage cash ${ASSUMED_INTEREST.brokerage}%. If most of it sits in a current account that earns nothing, lower the return. If part of it is an emergency fund or money you'll spend soon, untick this, or import it and lower the amount in the bucket afterwards.`,
+  importBank: `Your bank accounts, and cash or brokerage accounts that have an interest rate set in Portfolio. The suggested return uses each account's rate from Portfolio (for rates by balance, the rate today's balance earns), after your tax rate today. A bank account with no rate set is assumed to earn ${ASSUMED_INTEREST.bank}% (a typical savings rate), and the list says which ones. If most of it sits in a current account that earns nothing, lower the return. If part of it is an emergency fund or money you'll spend soon, untick this, or import it and lower the amount in the bucket afterwards.`,
+  importActual:
+    "What the holdings in this group actually returned: the money-weighted yearly return (XIRR) of every buy, sale and dividend and what they are worth today, each converted to rupees at that day's rate (approximate when a past rate was missing and the nearest one was used). Only holdings with a known cost count; one tracked only by its value, such as a crypto wallet, leaves that part of the group out. The calculator wants returns after tax, and this figure is before tax on gains you haven't sold yet, so trim it if you will pay that tax. A few good or bad years swing it a lot, so it becomes the suggestion only with about 5 years of history, the money in it for about 3 years on average (a small buy years ago and a large one last month don't make a long record, and money taken out counts against the time it was in), a known cost for at least 80% of the group's value, and a figure between -5% and 30% a year. Otherwise the long-run figure stays, and you can still use yours.",
+  importIdleCash: `Cash in hand, and cash in brokerage accounts with no interest rate set in Portfolio. It earns nothing, so its return is 0%. If your broker pays interest on cash, set the rate on that account in Portfolio and it moves to the bank group at that rate.`,
   importFd: `Your fixed deposits, valued as Portfolio values them (FDs that reinvest their interest include the interest earned so far). The suggested return is what they earn in a year with compounding counted (7% compounded quarterly works out to 7.19%; an FD that pays its interest out earns just its rate), after your tax rate today. An FD with no rate set in Portfolio is assumed to earn ${ASSUMED_INTEREST.fd}%.`,
   importVolatility:
     "How much a single year can swing above or below the average (the standard deviation). Only the Monte Carlo simulation uses it. The suggestion is a typical figure for this kind of money. 0 means it earns exactly its average return every year, with no ups and downs, so keep a figure for shares, gold or crypto. You can change it later in the bucket.",
 
   // ---- Monthly savings -------------------------------------------------------
   savings:
-    "What you invest every month until retirement: SIPs, recurring deposits, PF contributions. Each month's amount is invested at the end of the month.",
+    "What you invest every month until retirement (or until the stop age below): SIPs, recurring deposits, PF contributions. Each month's amount is invested at the end of the month.",
+  stopSaving:
+    "Coast FIRE: the age you stop putting money aside each month, in every bucket above. From that age nothing more goes in, but what you have already saved keeps growing until you retire at your retirement age. Saving stops at the start of that year of your age: with 45, the last monthly amounts go in while you are 44. Leave it blank to keep saving until retirement.",
   monthly: "How much you invest in this bucket each month right now.",
   stepUp:
     "How much you raise this monthly amount every year, for example with pay rises. 5 to 10% is common. 0 keeps it flat for the whole time, which usually understates what you will end up saving.",
@@ -163,7 +168,7 @@ export const HELP = {
 
   // ---- Solver & scenarios ----------------------------------------------------
   solver:
-    "Works out what would change the plan enough to reach your target success rate: saving more each month, retiring at a different age, or spending less. It runs the simulation many times, so it takes a few seconds.",
+    "Works out what would change the plan enough to reach your target success rate: saving more each month, retiring at a different age, stopping your monthly saving earlier (or later), or spending less. It runs the simulation many times, so it takes a few seconds.",
   solverTarget:
     "The success rate you are aiming for. 85 to 90% is a common target; aiming for 100% means planning for the very worst case and saving far more than you probably need.",
   scenarios:

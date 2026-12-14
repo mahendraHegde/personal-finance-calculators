@@ -8,6 +8,8 @@ import type { BatchOp, Entity, StorageAdapter } from "../../../lib/storage/types
 import type { CurrencyCode, FxTable } from "../../../lib/money/currency";
 import { withOverrides } from "../../../lib/fx/fx-service";
 import { newId } from "../../../lib/util/id";
+import { combineDeletions, deletionKey, presentIn, type Deletion } from "../../../lib/sync/deletions";
+import { revived } from "../../../lib/sync/merge";
 import { todayIso } from "../../../lib/util/format";
 import { DAY_MS } from "../../../lib/util/date";
 import { Collections, SCHEMA } from "../model/schema";
@@ -26,7 +28,9 @@ import type {
   Transaction,
 } from "../model/types";
 import { createPortfolioRepo, type PortfolioRepo } from "../repo/portfolio-repo";
-import { netUnits } from "../domain/holdings";
+import { eventsInOrder, isValidIsoDate, netUnits, unitsIncomplete } from "../domain/holdings";
+import { buySource, cashLinkError, cashMovements } from "../domain/cash-link";
+import { planMarkSale, planRepairSale, planSettle, type RepairRequest, type SettleContext, type SettleRequest } from "../domain/fd-settle";
 import { autoValuationId, isAutoMark, refreshBlockedOn } from "../domain/prices";
 import type { WalletPlan } from "../domain/wallets";
 import { desiredAutopayTransfers, isAutopayTransaction, planAutopayReconcile } from "../domain/autopay";
@@ -129,6 +133,103 @@ const SEEN_SNAPSHOT_KEEP = 200;
  *  the FOLDER rather than by age. Age-capping alone re-created the very deadlock this log exists
  *  to remove: past the cap the oldest acknowledgement was discarded, so with more distinct
  *  writers than the cap the guard could never clear. */
+
+/** The record kinds whose saves carry `editedAt` (BUG-05). A transaction's save methods set its
+ *  own `updatedAt`. */
+const EDIT_STAMPED: ReadonlySet<string> = new Set([
+  Collections.people,
+  Collections.accounts,
+  Collections.categories,
+  Collections.holdings,
+  Collections.holdingEvents,
+]);
+
+/** Stamps `editedAt: now` on every record of those kinds that a local write puts, in the batch
+ *  and in the in-memory patch alike (the patch's lists are the collections' new contents), so a
+ *  merge can pre-select the newer copy and memory matches storage. Records the write doesn't
+ *  put are left as they are, and so is a value a price or wallet refresh wrote (`isAutoMark`):
+ *  it is no one's edit, and a stamp would pre-select it over a value corrected by hand on
+ *  another device. A hand edit of such a value drops its note, so it is stamped. */
+export function stampEdits(
+  ops: BatchOp[],
+  patch: Partial<PortfolioState>,
+  now: string,
+): { ops: BatchOp[]; patch: Partial<PortfolioState> } {
+  const stamped = new Map<string, Map<string, Entity>>();
+  const outOps = ops.map((op): BatchOp => {
+    if (op.op !== "put" || !EDIT_STAMPED.has(op.collection)) return op;
+    if (op.collection === Collections.holdingEvents && isAutoMark(op.value as HoldingEvent)) return op;
+    const value: Entity = { ...op.value, editedAt: now } as Entity;
+    let byId = stamped.get(op.collection);
+    if (!byId) stamped.set(op.collection, (byId = new Map()));
+    byId.set(value.id, value);
+    return { ...op, value };
+  });
+  if (stamped.size === 0) return { ops, patch };
+  const outPatch: Record<string, unknown> = { ...patch };
+  for (const [collection, byId] of stamped) {
+    const list = outPatch[collection];
+    if (Array.isArray(list)) outPatch[collection] = (list as Entity[]).map((r) => byId.get(r.id) ?? r);
+  }
+  return { ops: outOps, patch: outPatch as Partial<PortfolioState> };
+}
+
+/** Collections that never leave the device, so a deletion in one is nobody else's business. */
+const DEVICE_LOCAL = new Set<string>([Collections.settings, Collections.fxRates, Collections.importBatches]);
+
+/** The collections whose deletions are remembered: the ones a snapshot carries. Named rather than
+ *  "all but the device-local ones", so a list from another device can't fill this one's with
+ *  collections it doesn't have. */
+const REMEMBERED = new Set<string>([
+  Collections.people,
+  Collections.accounts,
+  Collections.categories,
+  Collections.transactions,
+  Collections.holdings,
+  Collections.holdingEvents,
+]);
+
+/** Is a deletion of this record worth remembering (BUG-03, BUG-04)? Only in a collection that
+ *  travels, and not a card's automatic payment, which each device's reconcile adds and removes by
+ *  itself from the same data. */
+function remembered(collection: string, id: string): boolean {
+  if (!REMEMBERED.has(collection)) return false;
+  return !(collection === Collections.transactions && isAutopayTransaction({ id }));
+}
+
+/** The deletion list after a local write: what the write deletes is added at `now`, what it puts
+ *  is taken out (a record that exists is not deleted; its id may come back, as an import undone
+ *  and made again does). Undefined when the write changes nothing in the list, so an ordinary edit
+ *  doesn't rewrite it. */
+export function deletionsAfter(
+  stored: readonly Deletion[] | undefined,
+  ops: readonly BatchOp[],
+  now: string,
+): Deletion[] | undefined {
+  // The LAST op on a record decides: a delete then a put of one id leaves it existing.
+  const last = new Map<string, { collection: string; id: string; put: boolean }>();
+  for (const op of ops) {
+    if (DEVICE_LOCAL.has(op.collection)) continue;
+    const id = op.op === "put" ? op.value.id : op.id;
+    last.set(deletionKey(op.collection, id), { collection: op.collection, id, put: op.op === "put" });
+  }
+  const added: Deletion[] = [];
+  const put = new Set<string>();
+  for (const [key, e] of last) {
+    if (e.put) put.add(key);
+    else if (remembered(e.collection, e.id)) added.push({ collection: e.collection, id: e.id, at: now });
+  }
+  const list = stored ?? [];
+  if (added.length === 0 && !list.some((d) => put.has(deletionKey(d.collection, d.id)))) return undefined;
+  return combineDeletions([added, list], (collection, id) => put.has(deletionKey(collection, id)));
+}
+
+/** Spread into a snapshot: the deletion list, left out when empty so a device with nothing
+ *  deleted publishes the same document as before. */
+function withDeletions(list: Deletion[]): { deletions?: Deletion[] } {
+  return list.length > 0 ? { deletions: list } : {};
+}
+
 export function pruneSeen(
   seen: string[] | undefined,
   watermark: number,
@@ -326,7 +427,11 @@ export class PortfolioStore {
       // `await` so a thunk MAY read storage inside the lock. Sync thunks (all the small writes)
       // are unaffected; the import's validation needs it, because checking against this tab's
       // memory let a sibling tab's delete or re-denomination slip past.
-      const { ops, patch } = await build();
+      const built = await build();
+      const now = new Date().toISOString();
+      // Every record this write puts carries the time of the edit, in storage and in memory alike
+      // (BUG-05). Only here: a merge, pull or restore writes records exactly as they arrived.
+      const { ops, patch } = stampEdits(built.ops, built.patch, now);
       // A build that resolves to NO data ops (e.g. a price refresh whose target
       // holdings were all deleted/closed during the fetch await-gap) must not bump
       // the version or mark the document dirty — there is nothing to persist or
@@ -335,7 +440,12 @@ export class PortfolioStore {
       // One read of the settings row for the whole write (floor + next row), not two.
       const stored = await this.settingsRow();
       const version = this.versionFloorFrom(stored) + 1;
-      const settings = await this.nextSettings({ localVersion: version }, { dataWrite: true, stored });
+      // What this write deletes is remembered, in the same row as the write itself (BUG-03, BUG-04).
+      const deletions = deletionsAfter((stored ?? this.state.settings).deletions, ops, now);
+      const settings = await this.nextSettings(
+        { localVersion: version, ...(deletions ? { deletions } : {}) },
+        { dataWrite: true, stored },
+      );
       await this.adapter.batch([
         ...ops,
         { collection: Collections.settings, op: "put", value: settings },
@@ -392,10 +502,9 @@ export class PortfolioStore {
     // Refuse to orphan history: deleting an account with transactions/holdings
     // would drop its balance from net worth while the rows linger as "—". Checked
     // inside the commit thunk so a concurrently-added referencing row is seen.
-    // MANAGED auto-pay transfers are exempt: they're derived, not hand-entered, so
-    // they don't block deletion — instead they're cascade-deleted in the SAME
-    // commit (otherwise a card/payer could never be deleted while auto-pay was on,
-    // and "remove them first" would be a dead end since reconcile recreates them).
+    // Recorded auto-pay transfers count too (BUG-11): they are the card's payment
+    // history, and deleting them would show the card owing everything ever paid. A
+    // payer that has none yet can go; a card's auto-pay naming it is then cleared.
     await this.commit(() => {
       const references = (t: Transaction): boolean => t.accountId === id || t.transferToAccountId === id;
       const usedByTxn = this.state.transactions.some((t) => references(t) && !isAutopayTransaction(t));
@@ -403,8 +512,14 @@ export class PortfolioStore {
       if (usedByTxn || usedByHolding) {
         throw new Error("This account has transactions or holdings — remove or reassign them first.");
       }
-      const managed = this.state.transactions.filter((t) => references(t) && isAutopayTransaction(t));
-      const managedIds = new Set(managed.map((t) => t.id));
+      // A holding's cash link counts its trades in this account's balance: deleting it would drop them unseen.
+      const cashLinked = this.state.holdings.find((h) => h.cashAccountId === id);
+      if (cashLinked) {
+        throw new Error(`The holding ${cashLinked.name} moves its money through this account. Set its Cash to Not linked first.`);
+      }
+      if (this.state.transactions.some((t) => references(t) && isAutopayTransaction(t))) {
+        throw new Error("This account has card auto-payments on record, which are part of the card's history. Archive it instead of deleting it.");
+      }
       // Any card that paid FROM this account now has a dangling payer — clear its
       // auto-pay config so it doesn't silently reference a deleted account.
       const orphanedCards = this.state.accounts.filter((a) => a.id !== id && a.autopay?.fromAccountId === id);
@@ -417,14 +532,12 @@ export class PortfolioStore {
       return {
         ops: [
           { collection: Collections.accounts, op: "delete", id },
-          ...managed.map((t): BatchOp => ({ collection: Collections.transactions, op: "delete", id: t.id })),
           ...orphanedCards.map((a): BatchOp => ({ collection: Collections.accounts, op: "put", value: clearAutopay(a) })),
         ],
         patch: {
           accounts: this.state.accounts
             .filter((x) => x.id !== id)
             .map((a) => (orphanedIds.has(a.id) ? clearAutopay(a) : a)),
-          transactions: this.state.transactions.filter((t) => !managedIds.has(t.id)),
         },
       };
     });
@@ -578,12 +691,21 @@ export class PortfolioStore {
       patch: { holdings: this.replace(this.state.holdings, h) },
     }));
   }
-  async deleteHolding(id: string): Promise<void> {
+  /** `cashChange`: the user was told that the account the holding's cash is linked to loses the
+   *  holding's movements (its balance changes), and agreed. Without it such a delete is refused,
+   *  as an account with records is (`deleteAccount`): the change would happen unseen. */
+  async deleteHolding(id: string, opts: { cashChange?: boolean } = {}): Promise<void> {
     // Delete the holding AND cascade-delete its events in ONE transaction. The
     // event list is read inside the thunk so a concurrently-added event to this
     // holding is still caught by the cascade.
     await this.commit(() => {
       const events = this.state.holdingEvents.filter((e) => e.holdingId === id);
+      const holding = this.state.holdings.find((h) => h.id === id);
+      if (holding && !opts.cashChange && cashMovements([holding], events, this.state.accounts).length > 0) {
+        throw new Error(
+          "This holding's trades move the balance of the account its cash is linked to, so deleting it changes that balance. Confirm the delete to go ahead.",
+        );
+      }
       return {
         ops: [
           { collection: Collections.holdings, op: "delete", id },
@@ -598,62 +720,105 @@ export class PortfolioStore {
       };
     });
   }
-  /** Settle (close out) a fixed deposit in ONE atomic commit. Two modes:
-   *  - `withdraw`: record the matured/broken value as an income transaction on
-   *    `toAccountId`, flagged `excludeFromReports` (so it RAISES the account balance
-   *    — net worth is unchanged, the money merely moved from FD to bank — WITHOUT
-   *    showing up as earned income; the interest already lived inside the FD's
-   *    return), then archive the FD.
-   *  - `renew`: just archive the FD. Per the chosen model no lineage is tracked —
-   *    the user records the renewed deposit(s) as fresh holdings themselves (a broken
-   *    FD may become two, or two may combine into one).
-   *  Archiving is what removes the FD from net worth, portfolio value and the default
-   *  Active view. Guarded: throws if the holding is missing, isn't an FD, or is
-   *  already settled — and, for `withdraw`, if the account is missing or the amount
-   *  isn't a positive finite number (the UI pre-fills the accrued value; the whole
-   *  thing is one transaction, so a bad input aborts with no partial write). */
-  async settleFd(
-    holdingId: string,
-    opts:
-      | { mode: "withdraw"; toAccountId: string; amount: number; note?: string }
-      | { mode: "renew" },
-  ): Promise<void> {
+  /** The records a fixed-deposit settle reads, taken from the live state inside a commit. */
+  private settleContext(holdingId: string): SettleContext {
+    const holding = this.state.holdings.find((h) => h.id === holdingId);
+    if (!holding) throw new Error("Holding not found");
+    return {
+      holding,
+      events: this.state.holdingEvents.filter((e) => e.holdingId === holdingId),
+      allEvents: this.state.holdingEvents,
+      accounts: this.state.accounts,
+      transactions: this.state.transactions,
+      today: todayIso(),
+    };
+  }
+
+  /** Settle (close out) a fixed deposit in ONE atomic commit (see domain/fd-settle). The
+   *  deposit gets a closing sale dated the settle date, for what it paid out, so its gain stays
+   *  in the returns, and it is archived, which takes it out of net worth and the Active view.
+   *  - `withdraw`: the money lands in an account: a new income entry, or an existing one the
+   *    user links (`linkTxnId`), either way flagged out of the income and expense reports.
+   *  - `renew`: the payout opens one or more new deposits (same owner, account and currency),
+   *    and any rest becomes an income entry on the chosen account, flagged the same way.
+   *  Every input is checked first; one bad input aborts the whole thing with no partial write. */
+  async settleFd(holdingId: string, req: SettleRequest): Promise<void> {
     await this.commit(() => {
-      const holding = this.state.holdings.find((h) => h.id === holdingId);
-      if (!holding) throw new Error("Holding not found");
-      if (!holding.fd) throw new Error("Only a fixed deposit can be settled");
-      if (holding.archived) throw new Error("This fixed deposit is already settled");
-
-      const archived: Holding = { ...holding, archived: true };
-      const ops: BatchOp[] = [{ collection: Collections.holdings, op: "put", value: archived }];
-      const patch: Partial<PortfolioState> = { holdings: this.replace(this.state.holdings, archived) };
-
-      if (opts.mode === "withdraw") {
-        const account = this.state.accounts.find((a) => a.id === opts.toAccountId);
-        if (!account) throw new Error("Deposit account not found");
-        if (!Number.isFinite(opts.amount) || opts.amount <= 0) {
-          throw new Error("Deposit amount must be a positive number");
-        }
-        const txn: Transaction = {
-          id: newId(),
-          date: todayIso(),
-          type: "income",
-          accountId: account.id,
-          personId: holding.personId, // the settled cash belongs to the FD's owner
-          amount: opts.amount,
-          // DERIVED from the account, never taken from the caller — a divergent currency
-          // would post `amount` raw into an account of another currency and corrupt its
-          // balance & net worth (the app's account-currency invariant).
-          currency: account.currency,
-          note: opts.note?.trim() || `FD settled: ${holding.name}`,
-          excludeFromReports: true,
-          updatedAt: new Date().toISOString(),
-          author: this.state.settings.author,
-        };
-        ops.push({ collection: Collections.transactions, op: "put", value: txn });
-        patch.transactions = this.replace(this.state.transactions, txn);
+      const plan = planSettle(req, this.settleContext(holdingId), {
+        newId,
+        now: new Date().toISOString(),
+        author: this.state.settings.author,
+      });
+      const ops: BatchOp[] = [
+        { collection: Collections.holdings, op: "put", value: plan.holding },
+        { collection: Collections.holdingEvents, op: "put", value: plan.sale },
+        ...plan.newHoldings.map((h): BatchOp => ({ collection: Collections.holdings, op: "put", value: h })),
+        ...plan.newEvents.map((e): BatchOp => ({ collection: Collections.holdingEvents, op: "put", value: e })),
+      ];
+      const patch: Partial<PortfolioState> = {
+        holdings: [...this.replace(this.state.holdings, plan.holding), ...plan.newHoldings],
+        holdingEvents: [...this.state.holdingEvents, plan.sale, ...plan.newEvents],
+      };
+      if (plan.txn) {
+        ops.push({ collection: Collections.transactions, op: "put", value: plan.txn });
+        patch.transactions = this.replace(this.state.transactions, plan.txn);
       }
       return { ops, patch };
+    });
+  }
+
+  /** Record the closing sale of a deposit settled before settling recorded one, as the user
+   *  confirmed it (the repair list). With an entry linked, that entry is flagged out of the
+   *  reports if it isn't already. One commit; nothing is written if the request is refused. */
+  async recordFdSale(holdingId: string, req: RepairRequest): Promise<void> {
+    await this.commit(() => {
+      const plan = planRepairSale(req, this.settleContext(holdingId), { newId, now: new Date().toISOString() });
+      const ops: BatchOp[] = [{ collection: Collections.holdingEvents, op: "put", value: plan.sale }];
+      const patch: Partial<PortfolioState> = { holdingEvents: [...this.state.holdingEvents, plan.sale] };
+      if (plan.txn) {
+        ops.push({ collection: Collections.transactions, op: "put", value: plan.txn });
+        patch.transactions = this.replace(this.state.transactions, plan.txn);
+      }
+      return { ops, patch };
+    });
+  }
+  /** Mark a settled deposit's last sale as the one that ended it (see `planMarkSale`).
+   *  `cashElsewhere` answers for a sale paying into a linked account; left out, it is unchanged. */
+  async markFdSale(holdingId: string, saleId: string, cashElsewhere?: boolean): Promise<void> {
+    await this.commit(() => {
+      const { holding, events, accounts } = this.settleContext(holdingId);
+      const sale = planMarkSale(holding, events, saleId, cashElsewhere === undefined ? undefined : { accounts, elsewhere: cashElsewhere });
+      return {
+        ops: [{ collection: Collections.holdingEvents, op: "put", value: sale }],
+        patch: { holdingEvents: this.replace(this.state.holdingEvents, sale) },
+      };
+    });
+  }
+  /** Save a buy and link its holding's cash to `link.accountId` from `link.from`, in one commit: the
+   *  buy form's "Paid from" for a holding with no link yet (see `buySource`). Refused when the
+   *  holding has gained a link meanwhile or the account can't be linked. */
+  async saveHoldingEventWithLink(e: HoldingEvent, link: { accountId: string; from: string }): Promise<void> {
+    await this.commit(() => {
+      const holding = this.state.holdings.find((h) => h.id === e.holdingId);
+      if (!holding) throw new Error("Holding not found");
+      if (buySource(holding, this.state.accounts, link.from).kind !== "open") {
+        throw new Error("This holding's cash can't be linked here. Open the holding and use Edit details, Cash.");
+      }
+      const problem = cashLinkError(holding, this.state.accounts.find((a) => a.id === link.accountId));
+      if (problem) throw new Error(problem);
+      if (!isValidIsoDate(link.from)) throw new Error("Enter the buy's date (dd/mm/yyyy)");
+      const rec: HoldingEvent = { ...e, createdAt: e.createdAt ?? new Date().toISOString() };
+      const linked: Holding = { ...holding, cashAccountId: link.accountId, cashLinkFrom: link.from };
+      return {
+        ops: [
+          { collection: Collections.holdingEvents, op: "put", value: rec },
+          { collection: Collections.holdings, op: "put", value: linked },
+        ],
+        patch: {
+          holdingEvents: this.replace(this.state.holdingEvents, rec),
+          holdings: this.replace(this.state.holdings, linked),
+        },
+      };
     });
   }
   async saveHoldingEvent(e: HoldingEvent): Promise<void> {
@@ -695,8 +860,10 @@ export class PortfolioStore {
         if (!holdingIds.has(e.holdingId)) continue; // holding gone → skip (no orphan)
         let rec: HoldingEvent = { ...e, createdAt: e.createdAt ?? new Date().toISOString() };
         if (rec.type === "valuation" && rec.price !== undefined) {
-          const units = netUnits(this.state.holdingEvents.filter((ev) => ev.holdingId === e.holdingId));
+          const own = this.state.holdingEvents.filter((ev) => ev.holdingId === e.holdingId);
+          const units = netUnits(own);
           if (units === null || units <= 0) continue; // no longer held / untracked → don't write a stale value
+          if (unitsIncomplete(own)) continue; // part of it has no quantity: units x price would drop the rest
           rec = { ...rec, amount: units * rec.price };
         }
         recs.push(rec);
@@ -786,14 +953,24 @@ export class PortfolioStore {
 
   /** Reconcile a holding to a known QUANTITY: replace its `opening` event(s) with
    *  a single units-bearing opening (so live pricing can value it as units ×
-   *  price). Leaves buys/sells/dividends/valuations intact. One atomic commit. */
+   *  price). Leaves buys/sells/dividends/valuations intact. One atomic commit.
+   *  The earliest opening is rewritten under its own id, not deleted and added anew: a merge
+   *  never deletes, so a new id made a device that still had the old opening count both, with
+   *  no conflict to review (BUG-03). Under the same id the two versions are one conflict. */
   async setOpeningPosition(
     holdingId: string,
     opts: { units: number; cost?: number; date: string },
   ): Promise<void> {
     await this.commit(() => {
+      const isOldOpening = (e: HoldingEvent): boolean => e.holdingId === holdingId && e.type === "opening";
+      const kept = eventsInOrder(this.state.holdingEvents.filter(isOldOpening), false)[0];
+      // A holding's first opening gets an id made from the holding's (BUG-03): two devices that
+      // each set the quantity of a holding with none then write ONE record in two versions, a
+      // conflict to choose from, instead of two openings that a merge keeps and adds up. Taken
+      // by another record already (one edited into another kind): a fresh id, as before.
+      const fixed = `opening-${holdingId}`;
       const rec: HoldingEvent = {
-        id: newId(),
+        id: kept?.id ?? (this.state.holdingEvents.some((e) => e.id === fixed) ? newId() : fixed),
         holdingId,
         date: opts.date,
         type: "opening",
@@ -801,11 +978,10 @@ export class PortfolioStore {
         amount: opts.cost,
         createdAt: new Date().toISOString(),
       };
-      const isOldOpening = (e: HoldingEvent): boolean => e.holdingId === holdingId && e.type === "opening";
       return {
         ops: [
           ...this.state.holdingEvents
-            .filter(isOldOpening)
+            .filter((e) => isOldOpening(e) && e.id !== rec.id)
             .map((e): BatchOp => ({ collection: Collections.holdingEvents, op: "delete", id: e.id })),
           { collection: Collections.holdingEvents, op: "put", value: rec },
         ],
@@ -1321,6 +1497,8 @@ export class PortfolioStore {
       }
       for (const h of this.state.holdings) {
         if (h.accountId) referencedAccountIds.add(h.accountId);
+        // A holding's cash link counts its trades in that account: removing it would drop them.
+        if (h.cashAccountId) referencedAccountIds.add(h.cashAccountId);
         referencedPersonIds.add(h.personId);
       }
       for (const a of this.state.accounts) {
@@ -1535,6 +1713,9 @@ export class PortfolioStore {
           watermark: row?.lastSyncedVersion ?? this.state.settings.lastSyncedVersion,
           seen: [...(row?.seenSnapshots ?? this.state.settings.seenSnapshots ?? [])],
         },
+        // What this device knows was deleted, so the other devices' merges can ask about it
+        // (BUG-03, BUG-04). Cleaned against the data in the same lock: never a record it holds.
+        ...withDeletions(combineDeletions([(row ?? this.state.settings).deletions], presentIn(data))),
       };
     });
   }
@@ -1594,6 +1775,15 @@ export class PortfolioStore {
        *  unless the device (as stored) is still on it: see `SyncTargetChangedError`. Not passed
        *  for a backup restore, which comes from no folder and records nothing about one. */
       stay?: SyncStay;
+      /** BACKUP RESTORE: remember every record the restore removes as deleted now, so another
+       *  device's merge suggests removing it too and this device asks before taking it back
+       *  (BUG-04). Not for a pull or merge: what those remove is already on a deletion list, and
+       *  a pull that replaces a device's data with an unrelated folder's would otherwise tell
+       *  that folder to delete all of it. */
+      recordRemoved?: boolean;
+      /** PULL or MERGE: the incoming snapshot's deletion list (`doc.deletions`, untrusted), added
+       *  to this device's so its next snapshot passes it on. */
+      learnDeletions?: unknown;
     } = {},
   ): Promise<void> {
     return this.exclusive(async () => {
@@ -1642,10 +1832,32 @@ export class PortfolioStore {
         lastSyncedVersion = opts.holdWatermark ? inheritedFloor : Math.max(inheritedFloor, doc.version);
       }
       const addSeen = [...(opts.inherit?.seen ?? []), ...(opts.seenSnapshotKey ? [opts.seenSnapshotKey] : [])];
+      // The deletion list, cleaned against the data being written (a record that exists is not
+      // deleted: a merge that keeps one, a restore that brings one back).
+      const now = new Date().toISOString();
+      const ownList = (storedRow ?? this.state.settings).deletions ?? [];
+      const incoming = this.revivedOver(this.stripLocal(doc.data), ownList, now);
+      const present = presentIn(incoming);
+      const removed: Deletion[] = [];
+      if (opts.recordRemoved) {
+        const at = now;
+        const before = this.stripLocal(await this.adapter.exportAll());
+        for (const [collection, rows] of Object.entries(before)) {
+          for (const r of rows) {
+            if (!present(collection, r.id) && remembered(collection, r.id)) removed.push({ collection, id: r.id, at });
+          }
+        }
+      }
+      // Another device's list is taken only for what this device would remember itself.
+      const deletions = combineDeletions(
+        [removed, ownList, opts.learnDeletions],
+        (collection, id) => present(collection, id) || !remembered(collection, id),
+      );
       const settings = await this.nextSettings(
         {
           lastSyncedVersion,
           localVersion: version,
+          deletions,
           // Remember the exact file this snapshot came from, so several merges in a row can add
           // up to "nothing outstanding" even when no single one clears the high-water mark.
           //
@@ -1669,12 +1881,34 @@ export class PortfolioStore {
       // bookkeeping (settings) — so a crash can't leave new data with stale
       // version info. `init()` then reloads the consistent state and derives the
       // same version/dirty (version = max(localVersion, lastSyncedVersion)).
-      await this.adapter.importAll(this.stripLocal(doc.data), "replace", {
+      await this.adapter.importAll(incoming, "replace", {
         preserve: [Collections.settings, Collections.fxRates, Collections.importBatches],
         alsoPut: [{ collection: Collections.settings, op: "put", value: settings }],
       });
       await this.init();
     });
+  }
+
+  /** `data` with each record that this device had deleted given an edit time after the deletion
+   *  (see `revived`). Writing one brings it back: a restore, a snapshot loaded with it, or a merge
+   *  that keeps it. That is a decision made now, newer than the deletion, so a device that still
+   *  remembers the deletion takes the record back without offering to delete it again, and the
+   *  next merge doesn't pre-select deleting what was just restored (BUG-04). */
+  private revivedOver(
+    data: Record<string, Entity[]>,
+    list: readonly Deletion[],
+    now: string,
+  ): Record<string, Entity[]> {
+    if (list.length === 0) return data;
+    const at = new Map(list.map((d) => [deletionKey(d.collection, d.id), d.at]));
+    const out: Record<string, Entity[]> = {};
+    for (const [collection, rows] of Object.entries(data)) {
+      out[collection] = rows.map((r) => {
+        const deletedAt = at.get(deletionKey(collection, r.id));
+        return deletedAt === undefined ? r : (revived(r, deletedAt, now) as Entity);
+      });
+    }
+    return out;
   }
 
   /** A snapshot AND the version fingerprint that describes it, taken in ONE lock.
@@ -1683,13 +1917,15 @@ export class PortfolioStore {
    *  separately (before or after) leaves a window in which a write is both absent from the
    *  plan and invisible to the compare-and-apply check, so committing the plan deletes it
    *  silently. Atomic capture makes the pair provably consistent. */
-  async exportWithFingerprint(): Promise<{ doc: SnapshotDoc; fingerprint: VersionFingerprint }> {
+  async exportWithFingerprint(): Promise<{ doc: SnapshotDoc; fingerprint: VersionFingerprint; deletions: Deletion[] }> {
     return this.exclusive(async () => {
       const data = this.stripLocal(await this.adapter.exportAll());
       const row = await this.settingsRow();
       return {
         doc: { schemaVersion: SCHEMA.version, version: this.versionFloorFrom(row), data },
         fingerprint: this.fingerprintFrom(row),
+        // This device's deletion list, read with the data it describes (a merge plans from both).
+        deletions: combineDeletions([(row ?? this.state.settings).deletions], presentIn(data)),
       };
     });
   }
@@ -1915,7 +2151,9 @@ export class PortfolioStore {
       // would hide every note there that is older than it, none of which was ever shown.
       delete drive.moveNoticeSeen;
       const settings = await this.nextSettings(
-        { drive, joinedAtVersion: reached + 1, localVersion: version, lastSyncedVersion: 0, seenSnapshots: [] },
+        // The deletion list goes too: it describes this folder's data, and carried to another it
+        // would have that folder's merges suggest deleting rows that were never deleted there.
+        { drive, joinedAtVersion: reached + 1, localVersion: version, lastSyncedVersion: 0, seenSnapshots: [], deletions: [] },
         { stored },
       );
       await this.adapter.collection<AppSettings>(Collections.settings).put(settings);

@@ -34,7 +34,9 @@ import {
   type TxnTypeMap,
   type ValueMap,
 } from "../domain/import/transactions";
-import type { AccountType, Category, Owner } from "../model/types";
+import type { AccountType, Category, ID, Owner } from "../model/types";
+import { tradeTwins } from "../domain/balance-checks";
+import { cashMovements } from "../domain/cash-link";
 import { SHARED } from "../model/types";
 import { usePortfolio } from "../state/context";
 import { Badge, Button, Field, Modal, Select, Stepper } from "./components";
@@ -381,6 +383,21 @@ export function ImportTransactions({ onClose }: { onClose: () => void }) {
     subcategoryMap, fileCurrency, reportingOnly,
     state.accounts, state.people, state.categories, state.transactions, state.settings.displayCurrency,
   ]);
+  // Rows that look like the bank's line for a trade a linked holding already takes from or pays
+  // into the account (domain/balance-checks `tradeTwins`): imported to move the balance, that
+  // money would count twice. Warn only; the user decides.
+  const tradeLike = useMemo(() => {
+    if (!plan || plan.transactions.length === 0) return 0;
+    const moves = cashMovements(state.holdings, state.holdingEvents, state.accounts);
+    if (moves.length === 0) return 0;
+    const planned = new Set(plan.transactions.map((t) => t.id));
+    const all = [...state.transactions, ...plan.transactions];
+    const ids = new Set<ID>(plan.transactions.flatMap((t) => [t.accountId, ...(t.transferToAccountId ? [t.transferToAccountId] : [])]));
+    let n = 0;
+    const accounts = [...state.accounts, ...plan.newAccounts];
+    for (const id of ids) n += tradeTwins(id, all, moves, accounts).filter((t) => planned.has(t.id)).length;
+    return n;
+  }, [plan, state.transactions, state.holdings, state.holdingEvents, state.accounts]);
 
   const accountOpts = useMemo(
     () => [
@@ -905,6 +922,12 @@ export function ImportTransactions({ onClose }: { onClose: () => void }) {
                     />
                   </Field>
                 </div>
+                {mode === "debitCredit" && (
+                  <p className="text-xs text-slate-500">
+                    A column with a minus sign on every amount is read without the sign. In a column that mixes signs, a minus is a
+                    reversal: a minus debit is money in, and a minus credit is money out.
+                  </p>
+                )}
                 {mode === "typeColumn" && (
                   <div>
                     <p className="mb-1 text-sm font-medium text-slate-600">What does each type mean?</p>
@@ -1083,6 +1106,23 @@ export function ImportTransactions({ onClose }: { onClose: () => void }) {
                 {plan.totals.duplicates > 0 && (
                   <p className="text-xs text-slate-500">
                     {plan.totals.duplicates} row{plan.totals.duplicates === 1 ? "" : "s"} already imported previously — they'll be skipped, not duplicated.
+                  </p>
+                )}
+                {plan.totals.turned > 0 && (
+                  <p className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                    {plan.totals.turned === 1
+                      ? "1 of them was imported earlier the other way round (money in instead of out, or the reverse), so it isn't imported again. Check which direction is right, and change the stored one by hand if it's wrong."
+                      : `${plan.totals.turned} of them were imported earlier the other way round (money in instead of out, or the reverse), so they aren't imported again. Check which direction is right, and change the stored ones by hand if they're wrong.`}
+                  </p>
+                )}
+                {tradeLike > 0 && (
+                  <p className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                    {tradeLike === 1 ? "1 row has" : `${tradeLike} rows have`} the same amount as an investment trade that already
+                    moves the account {tradeLike === 1 ? "it goes" : "they go"} into (through a holding's cash link), within a few days
+                    of it. If {tradeLike === 1 ? "it is the bank's line for that trade" : "they are the bank's lines for those trades"},
+                    importing {tradeLike === 1 ? "it" : "them"} to move the balance counts that money twice. Go back and tick
+                    "Reporting only", or after the import mark {tradeLike === 1 ? "that entry" : "those entries"} "For reporting
+                    only". The Dashboard lists {tradeLike === 1 ? "it" : "them"} too.
                   </p>
                 )}
                 <SkippedRowsPanel rows={skipped} open={showSkipped} onToggle={() => setShowSkipped((s) => !s)} />

@@ -42,10 +42,22 @@ function stable(value: unknown): string {
   });
 }
 
+/** Fields that record when or by whom a row was written, not what it says (the same set the
+ *  merge ignores). A row that differs only in these is the same row: counting it as changed
+ *  showed a review with nothing in it, and kept a pure addition from loading by itself. */
+const BOOKKEEPING = new Set(["updatedAt", "editedAt", "author"]);
+
+function content(rec: Keyed): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rec as unknown as Record<string, unknown>)) if (!BOOKKEEPING.has(k)) out[k] = v;
+  return out;
+}
+
 function changedFields(before: Keyed, after: Keyed): string[] {
   const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
   const out: string[] = [];
   for (const k of keys) {
+    if (BOOKKEEPING.has(k)) continue;
     const a = (before as unknown as Record<string, unknown>)[k];
     const b = (after as unknown as Record<string, unknown>)[k];
     if (stable(a) !== stable(b)) out.push(k);
@@ -65,7 +77,7 @@ export function diffCollections<T extends Keyed>(local: T[], remote: T[]): Colle
     const before = localById.get(id);
     if (!before) {
       added.push(after);
-    } else if (stable(before) !== stable(after)) {
+    } else if (stable(content(before)) !== stable(content(after))) {
       modified.push({ id, before, after, changes: changedFields(before, after) });
     }
   }

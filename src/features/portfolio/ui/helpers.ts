@@ -359,6 +359,12 @@ export function referenceSummary(
       "transactions",
     );
     add(state.holdings.filter((h) => h.accountId === id).length, "holding", "holdings");
+    // Same rule as the store's delete guard: a holding whose cash moves through it uses it too.
+    add(
+      state.holdings.filter((h) => h.cashAccountId === id && h.accountId !== id).length,
+      "holding whose cash is linked to it",
+      "holdings whose cash is linked to it",
+    );
   } else {
     add(state.transactions.filter((t) => t.categoryId === id).length, "transaction", "transactions");
     add(state.categories.filter((c) => c.parentId === id).length, "subcategory", "subcategories");

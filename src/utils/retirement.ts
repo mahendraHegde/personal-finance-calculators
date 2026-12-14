@@ -216,6 +216,9 @@ export interface SanitizedAges {
   // Last age simulated: targetAge plus a few years, so depletion just after
   // the plan age is still detected.
   horizonAge: number;
+  // Age monthly saving stops at: the stop age when one is set, else the
+  // retirement age.  Always between currentAge and retirementAge.
+  stopSavingAge: number;
 }
 
 // Simulated years beyond the plan age.
@@ -231,7 +234,7 @@ const MAX_TARGET_AGE = 120;
 export const sanitizeAges = (
   params: Pick<
     RetirementCalculationParams,
-    "currentAge" | "retirementAge" | "targetAge"
+    "currentAge" | "retirementAge" | "targetAge" | "stopSavingAge"
   >,
 ): SanitizedAges => {
   const clamp = (v: number, lo: number, hi: number) =>
@@ -251,11 +254,18 @@ export const sanitizeAges = (
     retirementAge + 1,
     MAX_TARGET_AGE,
   );
+  // A stop age outside current age to retirement age is clamped into it, so
+  // a stop age past retirement means saving until retirement.
+  const stopSavingAge =
+    params.stopSavingAge === undefined || !Number.isFinite(params.stopSavingAge)
+      ? retirementAge
+      : clamp(params.stopSavingAge, currentAge, retirementAge);
   return {
     currentAge,
     retirementAge,
     targetAge,
     horizonAge: targetAge + HORIZON_BUFFER_YEARS,
+    stopSavingAge,
   };
 };
 
@@ -377,18 +387,26 @@ const glidedRateAndVol = (
 // One year of end-of-month contributions with monthly compounding at the
 // CAGR-consistent monthly rate, then the yearly step-up.  Same formula in
 // deterministic (z = 0) and Monte Carlo paths, so MC at zero volatility
-// collapses exactly to the deterministic projection.
+// collapses exactly to the deterministic projection.  With contribute false
+// (a year at or after the stop-saving age) nothing is paid in and the
+// money already saved just grows.
 const advanceSavings = (
   buckets: SavingsBucketState[],
   z: number,
   progressById: Map<number, number>,
   fat: boolean,
+  contribute: boolean,
 ): { growth: number; contributions: number } => {
   let growth = 0;
   let contributions = 0;
   for (const b of buckets) {
     const { rate, vol } = glidedRateAndVol(b, progressById.get(b.id) ?? 0);
     const yearly = grossFactor(rate, vol, z, fat);
+    if (!contribute) {
+      growth += b.accumulated * (yearly - 1);
+      b.accumulated *= yearly;
+      continue;
+    }
     const monthly = Math.pow(yearly, 1 / 12);
     // Σ_{j=0}^{11} monthly^j: contribution j months before year end grows j
     // months.
@@ -716,7 +734,7 @@ export function simulateRetirementPath(
   opts: SimulationOptions = {},
 ): SimulationResult {
   // ---- Sanitize inputs ---------------------------------------------------
-  const { currentAge, retirementAge, targetAge, horizonAge } =
+  const { currentAge, retirementAge, targetAge, horizonAge, stopSavingAge } =
     sanitizeAges(params);
   const inflation = finiteOr(params.inflation, 0);
   const expectedInflation = Math.max(INFLATION_FLOOR, inflation / 100);
@@ -885,7 +903,15 @@ export function simulateRetirementPath(
     for (const sb of savings) {
       progress.set(sb.id, glideProgress(sb, year, nextGoalYearForSip(sb.id, year)));
     }
-    const saved = advanceSavings(savings, z, progress, fatTails);
+    // Year `year` runs from age currentAge + year - 1 to currentAge + year;
+    // it gets contributions only when it starts before the stop age.
+    const saved = advanceSavings(
+      savings,
+      z,
+      progress,
+      fatTails,
+      currentAge + year - 1 < stopSavingAge,
+    );
     growth += saved.growth;
 
     const oneTimeForYear = oneTimeByYear.get(year) ?? [];
@@ -1367,6 +1393,7 @@ export function simulateRetirementPath(
     retirementAge,
     targetAge,
     horizonAge,
+    stopSavingAge,
     steps,
     startingCorpus,
     annualExpenses,
@@ -1428,6 +1455,7 @@ export function calculateRetirement(
     retirementAge: sim.retirementAge,
     targetAge: sim.targetAge,
     horizonAge: sim.horizonAge,
+    stopSavingAge: sim.stopSavingAge,
     startingCorpus: sim.startingCorpus,
     inflation,
     yearsToRetirement: sim.yearsToRetirement,

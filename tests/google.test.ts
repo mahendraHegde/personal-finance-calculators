@@ -15,6 +15,7 @@ import { createPortfolioStore, SyncTargetChangedError } from "../src/features/po
 import type { StartupCheck } from "../src/features/portfolio/state/sync-controller";
 import { accountSwitchPlan, accountSwitchSummary, asksForFoldersPassword, humanError, syncSituation } from "../src/features/portfolio/ui/sync-readings";
 import { SyncEngine, type SyncEngineOptions } from "../src/lib/sync/engine";
+import { conflictKey } from "../src/lib/sync/merge";
 import { isNetworkFailure } from "../src/lib/util/http";
 import { API_KEY, CLIENT_ID, FakeWindow, device, memoryStorage, openAgain, pretendGoogle, settle, type Device, type FakeGoogle, type FileKind, type TokenStore } from "./_fake-google";
 import { done, eq, ok, section } from "./_harness";
@@ -1614,6 +1615,9 @@ section("[google/tabs] a sync that is waiting on Google when another tab moves t
       await pointAt(s.second, "F3");
       await reviewAndMerge(s.second);
       await afterTheAnswer("waiting on the list of files, then Merge", s, waiting, true);
+      // p1 and p2 the tablet deleted in F3, but this is the phone's first merge there: its rows were
+      // never in F3 to be deleted, so the merge suggests keeping them (BUG-03, BUG-04); p3, typed on
+      // the phone, arrives too.
       eq(await holds(s.google, s.b, "F3"), "p1,p2,p3,t1", "…and the merge went to the folder it was made for, and only there");
     }
     {
@@ -3858,6 +3862,156 @@ section("[google/auth] Google's sign-in script failing to load is not the end of
   auth = flaky();
   ok(/Couldn't load Google's sign-in/.test(text(await failure(() => auth.request()))), "a tap that can't load it says so");
   eq((await auth.request()).account.id, b.id, "…and the next tap tries again, rather than failing for good");
+}
+
+
+/** What a review knows about deleted records, as `id:where:suggestion`, sorted. */
+const deletedSeen = (r: { deletions: { id: string; deletedOn: string; suggestion: string }[] } | null): string =>
+  (r?.deletions ?? []).map((d) => `${d.id}:${d.deletedOn}:${d.suggestion}`).sort().join(",");
+/** A backup restore on `d` that keeps only `keep`, as the Restore screen applies it. */
+async function restoreKeeping(d: Device, ...keep: string[]): Promise<void> {
+  const backup = await d.store.exportDocument();
+  const doc = { ...backup, data: { ...backup.data, transactions: backup.data.transactions.filter((t) => keep.includes(t.id)) } };
+  await d.store.applyDocument(doc, { dirty: true, recordRemoved: true });
+}
+
+section("[google/deletions] BUG-04: a restore holds when another device with unsynced changes merges");
+{
+  const google = pretendGoogle();
+  const b = google.account("b@example.com");
+  google.folder("F1", "Family", b);
+  const phone = await connected(google, b, "F1", ["t1", "bad1", "bad2", "bad3"]);
+  const tablet = await connected(google, b, "F1");
+  eq(rows(tablet), "bad1,bad2,bad3,t1", "(the tablet has every row)");
+  await restoreKeeping(phone, "t1");
+  await phone.sync.syncNow();
+  await add(tablet, "tt"); // typed on the tablet meanwhile, not synced
+  eq((await tablet.sync.startupCheck()).kind, "review", "the tablet, with a row of its own, is asked");
+  const remote = await tablet.sync.checkRemote();
+  eq(deletedSeen(remote), "bad1:there:delete,bad2:there:delete,bad3:there:delete", "its review knows the phone removed the three rows");
+  await tablet.sync.commitMerge(await tablet.sync.previewMerge(remote!.doc, remote!.fileId), {});
+  await tablet.sync.syncNow();
+  eq(rows(tablet), "t1,tt", "merging with the suggestions keeps the tablet's row and leaves the three out");
+  eq((await phone.sync.startupCheck()).kind, "applied", "the phone loads the tablet's row by itself: it is only an addition");
+  eq(rows(phone), "t1,tt", "the restore holds on the phone");
+  eq(await holds(google, b, "F1"), "t1,tt", "…and in the folder");
+}
+
+section("[google/deletions] BUG-04: a device that doesn't know the deletions brings them back, and the restoring device asks");
+{
+  const google = pretendGoogle();
+  const b = google.account("b@example.com");
+  google.folder("F1", "Family", b);
+  const phone = await connected(google, b, "F1", ["t1", "bad1", "bad2", "bad3"]);
+  const tablet = await connected(google, b, "F1");
+  await restoreKeeping(phone, "t1");
+  await phone.sync.syncNow();
+  await add(tablet, "tt");
+  const remote = await tablet.sync.checkRemote();
+  // An older copy of the app reads no deletion list: its merge keeps every row, as it always did.
+  await tablet.sync.commitMerge(await tablet.sync.previewMerge({ ...remote!.doc, deletions: undefined }, remote!.fileId), {});
+  await tablet.sync.syncNow();
+  eq(rows(tablet), "bad1,bad2,bad3,t1,tt", "(the merge that knows nothing brings the three back)");
+  eq((await phone.sync.startupCheck()).kind, "review", "the phone doesn't load them by itself: it asks");
+  const back = await phone.sync.checkRemote();
+  eq(deletedSeen(back), "bad1:here:delete,bad2:here:delete,bad3:here:delete", "its review names the three rows it deleted");
+  await phone.sync.commitMerge(await phone.sync.previewMerge(back!.doc, back!.fileId), {});
+  await phone.sync.syncNow();
+  eq(rows(phone), "t1,tt", "merging with the suggestions keeps them deleted and takes the tablet's row");
+  // The tablet, on this version again and with nothing unsynced, is asked before rows go.
+  eq((await tablet.sync.startupCheck()).kind, "review", "the tablet asks before removing rows");
+  const toTablet = await tablet.sync.checkRemote();
+  eq(deletedSeen(toTablet), "bad1:there:delete,bad2:there:delete,bad3:there:delete", "…and knows the phone deleted them");
+  await tablet.sync.applyRemote(toTablet!.doc, toTablet!.fileId, toTablet!.outstandingOthers, toTablet!.base, { listing: toTablet!.listing });
+  eq(rows(tablet), "t1,tt", "loaded, the restore holds on both");
+  eq(
+    tablet.store.getState().settings.deletions?.map((d) => d.id).sort().join(","),
+    "bad1,bad2,bad3",
+    "and the tablet now remembers them too, so its own snapshots pass them on",
+  );
+}
+
+section("[google/deletions] BUG-03: a deletion reaches a device that merges; a record kept against it isn't asked about again");
+{
+  const google = pretendGoogle();
+  const b = google.account("b@example.com");
+  google.folder("F1", "Family", b);
+  const phone = await connected(google, b, "F1", ["w", "x", "y"]);
+  const tablet = await connected(google, b, "F1");
+  await phone.store.deleteTransaction("w");
+  await phone.store.deleteTransaction("x");
+  await phone.sync.syncNow();
+  await add(tablet, "z");
+  const remote = await tablet.sync.checkRemote();
+  const preview = await tablet.sync.previewMerge(remote!.doc, remote!.fileId);
+  eq(preview.plan.deletions.map((d) => `${d.id}:${d.suggestion}`).sort().join(","), "w:delete,x:delete", "the tablet's merge lists both rows the phone deleted");
+  const x = preview.plan.deletions.find((d) => d.id === "x")!;
+  await tablet.sync.commitMerge(preview, {}, { [conflictKey(x)]: "keep" });
+  await tablet.sync.syncNow();
+  eq(rows(tablet), "x,y,z", "w goes; x, kept by choice, stays");
+  eq((await phone.sync.startupCheck()).kind, "applied", "the phone loads x back by itself: keeping it was a decision made after the deletion");
+  eq(rows(phone), "x,y,z", "and both devices agree");
+  eq(phone.store.getState().settings.deletions?.map((d) => d.id).join(","), "w", "x is off the phone's list now that it exists again");
+}
+
+section("[google/deletions] r17 HIGH-1: an investment deleted on one device stays while a new buy on the other uses it");
+{
+  const google = pretendGoogle();
+  const b = google.account("b@example.com");
+  google.folder("F1", "Family", b);
+  const phone = await connected(google, b, "F1", ["t1"]);
+  await phone.store.saveHolding({ id: "H1", name: "Fund", personId: "shared", assetClass: "equity", currency: "INR", incomeMode: "accumulating" });
+  await phone.store.saveHoldingEvent({ id: "e1", holdingId: "H1", date: "2026-01-02", type: "buy", units: 10, price: 100 });
+  await phone.sync.syncNow();
+  const tablet = await connected(google, b, "F1");
+  const holdingsOf = (d: Device): string =>
+    `${d.store.getState().holdings.map((h) => h.id).join(",")}|${d.store.getState().holdingEvents.map((e) => `${e.id}->${e.holdingId}`).sort().join(",")}`;
+  eq(holdingsOf(tablet), "H1|e1->H1", "(the tablet has the investment and its trade)");
+  await phone.store.deleteHolding("H1");
+  await phone.sync.syncNow();
+  await tablet.store.saveHoldingEvent({ id: "e2", holdingId: "H1", date: "2026-01-09", type: "buy", units: 50, price: 100 });
+  eq((await tablet.sync.startupCheck()).kind, "review", "the tablet, with a buy of its own, is asked");
+  const remote = await tablet.sync.checkRemote();
+  const preview = await tablet.sync.previewMerge(remote!.doc, remote!.fileId);
+  eq(
+    preview.plan.deletions.map((d) => `${d.id}:${d.suggestion}:${d.reason}`).sort().join(","),
+    "H1:keep:used,e1:keep:with",
+    "its merge keeps the investment the new buy uses, with the trade it was deleted with",
+  );
+  await tablet.sync.commitMerge(preview, {}, {});
+  await tablet.sync.syncNow();
+  eq(holdingsOf(tablet), "H1|e1->H1,e2->H1", "merged with the suggestions, the new buy still has its investment, and the investment is whole");
+  eq((await phone.sync.startupCheck()).kind, "applied", "the phone takes the investment back by itself: it was kept after the deletion");
+  eq(holdingsOf(phone), "H1|e1->H1,e2->H1", "and both devices agree");
+}
+
+section("[google/deletions] r17 MEDIUM-1: a restore that brings back deleted rows holds against a device that learned the deletion");
+{
+  const google = pretendGoogle();
+  const b = google.account("b@example.com");
+  google.folder("F1", "Family", b);
+  const phone = await connected(google, b, "F1", ["t1", "x1", "x2"]);
+  const tablet = await connected(google, b, "F1");
+  const backup = await phone.store.exportDocument();
+  await phone.store.deleteTransaction("x1");
+  await phone.store.deleteTransaction("x2");
+  await phone.sync.syncNow();
+  eq((await tablet.sync.startupCheck()).kind, "review", "(the tablet is asked before rows go)");
+  const toTablet = await tablet.sync.checkRemote();
+  await tablet.sync.applyRemote(toTablet!.doc, toTablet!.fileId, toTablet!.outstandingOthers, toTablet!.base, { listing: toTablet!.listing });
+  await add(tablet, "tt");
+  await tablet.sync.syncNow();
+  eq(tablet.store.getState().settings.deletions?.map((d) => d.id).sort().join(","), "x1,x2", "(the tablet learned the deletions and published)");
+  // Regretted on the phone: the earlier backup restored.
+  await phone.store.applyDocument(backup, { dirty: true, recordRemoved: true });
+  eq((await phone.sync.startupCheck()).kind, "review", "the phone, holding the restore, is asked");
+  const back = await phone.sync.checkRemote();
+  eq(deletedSeen(back), "x1:there:keep,x2:there:keep", "its review suggests keeping what it just restored");
+  await phone.sync.commitMerge(await phone.sync.previewMerge(back!.doc, back!.fileId), {}, {});
+  await phone.sync.syncNow();
+  eq(rows(phone), "t1,tt,x1,x2", "merged with the suggestions, the restore holds and the tablet's row arrives");
+  eq((await tablet.sync.startupCheck()).kind, "applied", "the tablet takes them back by itself: restoring them came after the deletion");
+  eq(rows(tablet), "t1,tt,x1,x2", "and both devices agree");
 }
 
 done();

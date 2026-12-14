@@ -12,45 +12,149 @@
 > the way. Push it to this branch, never to the default branch, never with force. Never put secret
 > values or personal data in this file.
 
-> **Override decided by the user for this handoff.** The next agent cannot push to this repository.
-> Instead of one commit at the end: after each batch's review returns SHIP, make **one local commit
-> for that batch** (this file updated in the same commit), export it as a patch with
-> `git format-patch`, and share the patch file. The user applies it with `git am` and pushes to
-> `main`. Never push, never force, never rewrite or amend history. Then start the next batch.
+> **How work comes back, decided by the user.** A cloud session never commits and never pushes.
+> It hands back ONE cumulative patch: the uncommitted diff of all its work against the base below,
+> with the commit message on top, named `handoff-main-<base>-<UTC timestamp>-cumulative-<tag>.patch`.
+> A later patch supersedes an earlier one; apply only the newest. The user applies it locally:
+> `git apply --index <patch>`, then `git commit -F <(sed '/^diff --git/,$d' <patch>)`, and pushes.
+> This replaces the "one commit per batch" and "Patch per batch" agreements below.
 
-**Holder:** cloud (since `edd338d`)
+**Holder:** local (the cloud session handed back on 2026-12-13; see `Log`)
 
 ## Goal
 
 Build the 12 changes specified below, approved by the user on 2026-12-13, in six batches, in order.
 For each batch: implement it yourself (Opus 5.5), run the gate, run the adversarial review loop with
 a Fable 5.2 reviewer until it returns SHIP, commit, export the patch, then start the next batch.
-Batch 6 waits for a user decision (see `Needs the user`).
+Batch 6 is skipped by the user's decision (see `Decisions`).
 
 People make money decisions from this app. A wrong figure is worse than a missing one. Read the
 repository's `CLAUDE.md` first: its rules apply to every line of this work.
 
 ## State
 
-- Branch: `main` (also the default branch). Handoff commits: `7e55735` (this file, `CLAUDE.md`,
-  `docs/BUGS.md`) and `edd338d` (mobile-first rules), on top of `c9022a2 Portfolio: sort
-  transactions, investments and a holding's history`. If `main` has moved on since, the repository
-  wins.
-- Done before this handoff: sorting (`c9022a2`). Gate at that commit: `tsc -p tsconfig.app.json
-  --noEmit` 0 errors, `npm test` 14 suites "ALL CHECKS PASSED" (4,004 checks), lint 0, build 0.
-  Deployed by the GitHub Pages workflow.
-- `docs/BUGS.md`: audit of the Portfolio app at `3b065d6`, 79 entries with severity, effort, fix risk
-  and "worth fixing". Its line references are at `3b065d6`. The sorting commit moved lines in
-  `Expenses.tsx`, `Investments.tsx`, `transactions.ts`, `holding-filter.ts` and `holdings.ts`, so
-  recheck a reference before relying on it.
-- None of the 12 changes is started.
-- Not in the repository: the audit's probe scripts (on the owner's machine; each BUGS.md entry has
-  steps and expected figures, so they are not needed), and an untracked local `.claude/` folder
-  (Claude Code settings, not needed).
+- Base: `921e3a0` on `main`. The cloud session's work is in the newest cumulative patch it sent
+  (see `Log`). Once it is applied and committed on `main`, the repository is the state.
+- Batches 1 to 5 (items 1 to 9, 11, 12) are built, with BUG-10 marked fixed in `docs/BUGS.md`.
+  Batches 1 to 3 reached SHIP from Fable reviewers. Batches 4 and 5 were BLOCKed, fixed, and
+  re-reviewed; the outcome of the last round is in `Log`.
+- Added at the user's request during the session (not in the 12 items): on the Dashboard, the
+  "By account / broker" card got filters, account currency, cash in its own currency, the interest
+  estimate inside it and a hint for likely double counting; checks for money counted twice
+  (interest estimated and also entered, entries before an opening balance); and "Correct the
+  balance" for an account (Manage, open an account). Reviewed by Fable; outcome in `Log`.
+- Batch 6 (item 10) not started: the user decided to skip it.
+- Added at the user's request late in the session: "Paid from" on a buy (Investments, a holding,
+  Add transaction). It reuses the per-holding cash link, so nothing is stored per trade. A buy
+  shows a checkbox: "Take it out of <account>" on a linked holding (ticked for a new buy, the
+  stored state for an edited one), or "Take it out of an account" plus the account on a holding
+  with no link yet (ticked for a new buy when the account the holding is filed under can pay,
+  otherwise unticked). No box before the link start or when no account can pay. A ticked buy of
+  an unlinked holding links it from the buy's day in the same save. A buy the user unticks is
+  stored with `cashElsewhere: true` and moves nothing, now or after a later link; a box left as it
+  started on an unlinked holding marks nothing. A warning (not a block) shows
+  when the account holds less than the buy and its fee on that day, counting the trades a new link
+  pulls in. One account per holding: change the link in Edit details. A refused save keeps the
+  form open with the reason. A holding's history marks such a buy ("Not taken from X") and a
+  sale on record elsewhere ("Not paid into X").
+- From the BUGS.md list the user gave: BUG-03, 04, 05, 06, 07, 08, 09, 11 and 13 are fixed and
+  marked "Fixed" in `docs/BUGS.md`, each with a test; each Status paragraph says what is left.
+  - BUG-03 and BUG-04: every device remembers what it deleted, or removed by restoring a backup
+    (`settings.deletions`, `src/lib/sync/deletions.ts`), and its snapshots carry the list
+    (`SnapshotDoc.deletions`). A merge lists a record one device deleted with Delete or Keep,
+    suggesting delete unless it was edited after, the deletion is dated more than a day ahead,
+    or it is the device's first merge in that folder. One that a staying record points at is
+    kept whatever is chosen (`src/features/portfolio/domain/references.ts`). A Keep, and a row a
+    restore or confirmed load brings back over this device's deletion, is stamped just after the
+    deletion so it isn't asked again. Start-up asks instead of loading a record this device deleted. A holding's first opening gets
+    the id `opening-{holdingId}`. Older copies ignore the field; their merges still bring deleted
+    rows back, and the deleting device then asks. `docs/MIGRATION_HISTORY.md` has the details.
+  - BUG-11: a recorded auto-payment is history (its account and date stay; its amount follows its
+    statement), settings changes apply only to statements after the last recorded payment, and an
+    account with recorded auto-payments can't be deleted (archive it).
+  - BUG-05: people, accounts, categories, holdings and holding entries carry `editedAt` from every
+    local save, so a merge pre-selects the newer copy.
+- Two-device check on the pretend Google (2026-12-14): two current devices lost nothing and agree
+  (`tests/two-devices.test.ts`, 62 checks, in `npm test`). One current and one older copy
+  (`921e3a0`): no loss in the planned steps; one money error in a merge: an edit made on the older
+  copy keeps the edit time it found, so both copies carry the same time and the current copy keeps
+  its own by default. A deposit settled on the older copy can be undone that way and then counted
+  twice beside its payout. The merge dialog now says so for every such tie and asks to check it;
+  updating every device closes it.
+- Known limits left as they are (each one the reviewers called LOW or NIT):
+  - The average time invested (item 6) counts money taken out against the time it was in. A
+    holding sold at a loss and bought again can read as invested longer than it really was.
+  - A linked buy dated before the link start can't be taken out of the account; the form says the
+    link counts from that date. Moving the link start is done in Edit details, Cash.
+  - Correct the balance: a figure typed as "1.250,50" (comma decimals) and a part-typed date are
+    not caught specially, and its amber note can show twice when two checks fire. A correction is
+    sized against the interest estimate up to its day, so a later back-dated rate change moves
+    that day's balance again, with no hint. It is rounded to the cent, so with interest the
+    corrected day can read a fraction of a paisa off.
+  - A deposit settled on one device and renamed on another before they synced: the merge
+    pre-selects the rename's whole copy (one stamp per record), so the deposit shows as active
+    again and isn't listed for repair. The money stays right. Picking the settling device's copy
+    in the merge dialog fixes it.
+  - Undoing a holdings import deletes the holdings it created without the cash-link confirmation
+    that "Delete holding" now shows, if the user linked one after the import. Undoing a
+    transactions import, and removing one trade from a linked holding, also change the linked
+    account's balance with only the generic confirm.
+  - The check for an entry that matches a linked trade pairs by signed amount to the cent within
+    4 days. A real, unrelated entry of the same amount near a trade is flagged too (warn only,
+    and the note can't be dismissed for it yet), and a bank line that differs by a charge or
+    rounding is not. Trades are matched oldest first, so a run of equal amounts on nearby days
+    can be undercounted (never overcounted). A transfer out to another currency with no arriving
+    amount and no exchange rate is still compared, though the balance skips it until a rate exists.
+  - The correction dialog's figures come from the account as it was when the dialog opened; its
+    checks follow later changes (a sync merge while it is open). Close and reopen to refresh.
+  - A real same-day reversal arriving in a later statement without its charge is skipped as
+    "imported the other way round"; the amber note asks the user to check.
+  - Two current devices settling the same linked deposit offline merge to two closing sales, each
+    paying into the account (not a regression: the old code gave two "FD settled" entries). The
+    repair notice doesn't list a deposit with more than one closing sale yet.
+  - The suggested market return can be negative when the actual return is (inside the agreed
+    -5% to 30% band).
+- Gate at hand-back: `npx tsc -b --noEmit` clean, `npm run -s lint` clean, `npm test` 20 suites
+  "ALL CHECKS PASSED", `npm run -s build` exit 0.
 
 ## Decisions
 
 - Build the 12 changes below in the batch order below. By: user.
+- "Paid from" on a buy uses one paying account per holding (its cash link); no per-buy account. By: user, 2026-12-13.
+- Each buy has a visible checkbox to take its cost out of that account or not, ticked by default;
+  an unticked buy is marked `cashElsewhere`. It replaced the agent's idea of preselecting only for
+  recent dates. By: user, 2026-12-13.
+- BUG-05's stamp is a new field, `editedAt`, not `updatedAt`: an older copy keeps a loaded
+  `updatedAt` when its forms save, and its merge would read that stale time. By: agent, after
+  checking the older copy's code.
+- BUG-11: the fix design was agreed (past payments are history, off or archived stops only new
+  ones, new settings apply from the change, turning it on again never pays twice). By: user,
+  2026-12-13.
+- BUG-11: an older copy that still deletes or rewrites past auto-payments is accepted; no version
+  guard, and nothing brings deleted payments back automatically. Update every device after
+  deploying. No rebuild for cards already switched off (the user has none). By: user, 2026-12-14.
+- BUG-11 is built without dated auto-pay settings: a recorded payment is kept as it is and the
+  settings in force apply to statements after it. The app records each payment when it falls due,
+  so every payment before a change is already recorded when the change is saved; this gives the
+  agreed behaviour with no new stored field for older copies to drop. By: agent, 2026-12-14.
+- The user syncs several devices with one Google account, so the deleted-id record for BUG-03 and
+  BUG-04 is worth doing. By: user, 2026-12-14.
+- The deletion record travels in snapshots (an optional field older copies ignore), not only on
+  the device, so a device that merges learns what another deleted and suggests deleting it too.
+  Only deletions the user made, or a backup restore's removals, are recorded; a pull records
+  nothing of its own (a folder's data replacing another's is not a deletion), card auto-payments
+  are not recorded (every device rebuilds them), and the list empties when the device moves to
+  another folder. Capped at the newest 3,000. A record kept against a deletion gets the time it
+  was kept. By: agent, 2026-12-14.
+- A merge never deletes a record that a staying record points at (the references the app's own
+  deletes guard, plus a holding's trades); a deposit sale's account entry is not one, as the app
+  lets that entry go. A device's first merge in a folder suggests keeping what the other device
+  deleted there. A deletion dated more than a day ahead of the clock is not trusted (suggested
+  keep). Rows a restore or confirmed load brings back over this device's own deletion are stamped
+  after it. All from Fable r17. An investment kept that way keeps the trades deleted together
+  with it (same device, same moment), from Fable r18. By: agent, 2026-12-14.
+- Batch 6 (item 10, crypto history from the chain) is skipped. By: user, 2026-12-13.
+- The actual-return band stays -5% to 30% a year. By: user, 2026-12-13.
 - Models: the session doing the building runs on **Opus 5.5** (`claude-opus-5-5`). Every adversarial
   reviewer is a subagent on **Fable 5.2** (Agent tool `model: "fable"`). By: user.
 - One commit per batch after SHIP, shared as a patch; the user applies and pushes to `main`. By: user.
@@ -70,6 +174,28 @@ repository's `CLAUDE.md` first: its rules apply to every line of this work.
 - Performance and storage are a trade-off against benefit, never a reason to drop useful history
   (`CLAUDE.md`). By: user.
 - The repository is public: nothing personal or organisational in any commit (`CLAUDE.md`). By: user.
+- Data safety comes first: no change may cause accidental data loss for a user; an agreed, explicit
+  migration is fine (`CLAUDE.md`). By: user.
+- One cumulative patch instead of one per batch (see the note at the top). By: user.
+- Cash link: an account's own view says "includes N investment movements"; nothing is stored per
+  trade. A sale tied to an entry (`txnId`) or marked `cashElsewhere` moves nothing. Repairing a
+  linked deposit an older copy settled asks whether the money is already on record, default yes
+  (balances stay as they were). An account a holding's cash is linked to can't be deleted.
+  By: agent, after review.
+- Actual returns (item 6) become the default only with about 5 years of history, the money in for
+  about 3 years on average (money taken out counts against it), 80% of the group's value with a
+  known cost, and a figure between -5% and 30% a year. By: agent, after review. The 30% top end is
+  a choice the user may want lower.
+- Earliest stop age (item 9): a full scan of ages when there is no post-retirement allocation (the
+  success rate is not always monotone there), binary search otherwise. By: agent, after review.
+- By account / broker counts each account's cash plus the holdings filed under it, the same money
+  as net worth assets; Investments shows holdings only. A filter switches between the two.
+  By: agent.
+- A balance correction is one ordinary entry, out of reports (`excludeFromReports`). In Total
+  return it is money in or out, not a gain or loss; a gap from interest is fixed by changing the
+  rate instead. By: agent, explained to the user.
+- Work beyond the 12 items approved during the session: the Dashboard and correction work above,
+  "Paid from" on a buy, and BUG-03, 04, 05, 06, 07, 08, 09, 11 and 13. By: user.
 
 ## Working agreements
 
@@ -292,7 +418,7 @@ import reads account rates in `src/utils/portfolioImport.ts` (about 291 to 296).
   `docs/MIGRATION_HISTORY.md` what an older copy shows (it ignores the link, so its balances show the
   money twice until it reloads).
 
-### Batch 6: crypto history from the chain (item 10). Waits for the user.
+### Batch 6: crypto history from the chain (item 10). Skipped by the user.
 
 - Wallet holdings (`P/domain/wallets.ts`) only store dated values, so they have no cost and no XIRR.
   A "Fill in history from the chain" button would draft buys and sells from the wallet's transfers,
@@ -308,56 +434,42 @@ import reads account rates in `src/utils/portfolioImport.ts` (about 291 to 296).
 
 ## Next steps
 
-1. Read `CLAUDE.md`, this file and BUG-10 in `docs/BUGS.md`. Run `npm ci`, then the full gate on the
-   untouched checkout. Done when: the gate is green (if `tests/google.test.ts` fails, rerun it alone
-   first; see `Environment`). Side: any.
-2. Batch 1 (items 1 to 4). Done when: gate green, Fable review SHIP, one commit, BUG-10 marked fixed
-   in `docs/BUGS.md`, this file updated, `fc-batch-1.mbox` shared. Side: any.
-3. Batch 2 (item 12, then 11). Done when: as step 2, plus the `docs/MIGRATION_HISTORY.md` entry.
-   Side: any.
-4. Batch 3 (items 7, 8). Done when: as step 2. Side: any.
-5. Batch 4 (items 6, 9). Done when: as step 2. Side: any.
-6. Batch 5 (item 5). Done when: as step 2, plus the `docs/MIGRATION_HISTORY.md` entry and the design
-   choice recorded. Side: any.
-7. Combined Fable review over all batch commits. Done when: SHIP; fixes go in one extra commit and
-   patch. Side: any.
-8. Batch 6 (item 10) only after the user's answer under `Needs the user`; otherwise skip it and say so.
-9. Hand back: update this file (`State`, `Log`, `Holder: local` or `none`), included in the last
-   commit and patch. When all work has been applied on `main`, this file should be deleted in its own
-   commit (tell the user).
+1. Apply the newest cumulative patch and commit it (see the top note). Run the gate. Done when: the
+   gate is green on `main`. Side: local.
+2. Update every device right after deploying: reload each open tab and the installed app. Until
+   then an older copy can rewrite card auto-payments (BUG-11), bring deleted rows back in a merge
+   (BUG-03/04), and hide its own edits behind an equal edit time in a merge. Side: the user.
+3. Real two-device check (see `Not verified`). Side: local.
+4. If the last review round in `Log` did not end in SHIP, fix its findings and review again with a
+   Fable reviewer until SHIP. Side: any.
+5. When everything is on `main`, delete this file in its own commit.
 
 ## Needs the user
 
-- Each patch: apply with `git am` and push to `main` (the push redeploys the live site). Blocks
-  nothing; batches stack in order.
-- Before batch 6: which data sources to use, since full history needs keys. Solana: a paid indexer
-  key, or public RPC (slow, rate-limited). Base and Optimism: an explorer API key (free) or a keyless
-  explorer. Past prices: a source that reaches back far enough. Batch 6 is blocked until answered.
-- After batches 1, 2 and 5 (new stored fields): a two-device check on real data, with an older copy
-  of the app open on the second device, since the cloud cannot test real Google sync. See
-  `Not verified`.
+- Apply the newest patch and push (the push redeploys the live site).
 - Not approved, do not start: other `docs/BUGS.md` entries (BUG-01 and BUG-02 are Critical and
-  confirmed), `docs/BACKLOG.md` items B01 to B21, the sorting follow-ups (a test that Expenses passes
-  the newest-first rows to its totals; making the sort functions fail to compile on an unhandled
-  order), the test-isolation fix for `tests/google.test.ts`, and the hand checks of the Google account
-  guard (`3b065d6`) against a real Google account, which only the user can do.
+  confirmed), `docs/BACKLOG.md` items, the sorting follow-ups, the test-isolation fix for
+  `tests/google.test.ts`, and the hand checks of the Google account guard (`3b065d6`) against a
+  real Google account, which only the user can do.
 
 ## Not verified
 
-- This session changed docs only (`CLAUDE.md`, `docs/BUGS.md`, this file); the code gate was last run
-  at `c9022a2` and was green. Nothing else to verify from this session.
-- To be checked by the user after the relevant batches (the builder cannot): real sync between two
-  devices, one running the previous release. Missing: a real Google account and two devices.
-  Run: on device A (new release) settle an FD, add a rate change, link a cash account; on device B
-  (old tab, not reloaded) make an unrelated edit; sync both. Passes when: no data is lost, B's view
-  is wrong only in the documented ways, and after B reloads both agree. Side: local.
+- Real sync between two devices on a real Google account and real browsers. The pretend Google
+  covered the flows (two current devices; one current and one older), but not Drive's listing lag,
+  two pushes at the same moment, per-device key storage, Safari's IndexedDB, a service worker
+  keeping a tab on the old code, or two devices' clocks disagreeing. Run: on device A delete a
+  transaction and restore a backup that removes another; on device B add a row without syncing,
+  then sync and merge with the defaults; open A again. Passes when: the deleted rows stay deleted
+  on both, B's row is on both, and A asked nothing (or asked only about rows it deleted). Side: local.
+- Everything else was run in the cloud: the gate, hand-derived tests, the pretend-Google tests,
+  Fable reviews with probes, and headless browser checks at 390 px and 1280 px with made-up data.
 
 ## Environment
 
 - Node and npm (the project's own toolchain): `npm ci`.
-- Verify quickly: `npx tsc -p tsconfig.app.json --noEmit` (the root `tsconfig.json` checks nothing).
-- Full gate: `npx tsc -p tsconfig.app.json --noEmit`, `npm test` (14 suites, each prints
-  "ALL CHECKS PASSED"), `npm run lint`, `npm run build`. CI runs no tests.
+- Verify quickly: `npx tsc -b --noEmit` (`tsc -p .` checks nothing).
+- Full gate: `npx tsc -b --noEmit`, `npm test` (20 suites, each prints "ALL CHECKS PASSED"),
+  `npm run lint`, `npm run build`. CI runs no tests.
 - `tests/google.test.ts` takes about 35 s alone and can fail on a busy machine because stale timers
   from earlier test sections fire into later ones (test isolation, not the app). Rerun it alone with
   `npx tsx tests/google.test.ts` before treating it as a regression.
@@ -385,3 +497,28 @@ import reads account rates in `src/utils/portfolioImport.ts` (about 291 to 296).
 - local, from `c9022a2`: shipped sorting (`c9022a2`, deployed); wrote the Portfolio bug audit
   (`docs/BUGS.md`); agreed the 12 changes and their order with the user; wrote the repo rules
   (`CLAUDE.md`); wrote this handoff. Stopped before starting any of the 12 changes.
+- cloud, from `921e3a0`, 2026-12-13: built batches 1 to 5 (items 1 to 9, 11 and 12; the user
+  skipped batch 6). Added at the user's request: By account / broker filters and currency, the
+  double-count checks, Correct the balance, and "Paid from" on a buy with a per-buy checkbox.
+  Bugs: 05, 06, 07, 08, 09 and 13 fixed; 03 partly; 04 warning only; 11 help text only, with the
+  fix design agreed for a later session. Fable reviews: batches 1 to 3 SHIP; r6a SHIP (batches 4
+  and 5); r6b, r6c, r7, r8, r9 and r11 BLOCK, each fixed; r10 and r12 SHIP, their LOWs fixed;
+  two combined reviews of all the work BLOCK, each fixed (deleting a linked holding, trades
+  before an opening balance, a statement imported into a linked account); r13 (those last
+  fixes) SHIP, its LOWs fixed; r14 BLOCK (the correction dialog missed a transfer that doubles
+  a trade) fixed; r15 SHIP. Not run: the two-device check in `Not verified`. Handed back as one
+  cumulative patch, `handoff-main-921e3a0-20261213T221101Z-cumulative-final.patch`, and stopped there.
+- cloud, from `921e3a0`, 2026-12-14 (same session, after the user's answers): BUG-11 fixed to the
+  agreed design (Fable r16 SHIP; its LOWs fixed). Two-device check on the pretend Google, current
+  and older copies: findings above in `State`, the tie wording fixed, the test kept. BUG-03 and
+  BUG-04 fixed with the deletion record. Fable r17 BLOCK: a merge's default deletes could leave a
+  record pointing at a deleted parent, and a restore's rows were undone by the next merge; both
+  fixed with their LOWs (clock skew, a deleted holding's trades unnamed, joining a folder, junk in
+  learned lists) and NITs, each with a test (`tests/deletions.test.ts` "r17", `tests/google.test.ts`
+  "r17"). Fable r18 on those fixes: SHIP; its LOWs fixed (a kept investment now keeps the trades
+  deleted with it; planning no longer slows down with tens of thousands of entries on one deleted
+  record) and its NITs. Fable r19 on those: SHIP, no data defect (42,000 random merges, 0
+  violations). Its LOW (a kept investment's own trades greyed out its Delete) and NIT (the trade
+  note vanished after Keep all) fixed as it proposed, and checked with its own fuzz: 0 violations,
+  and Delete is never shown enabled when it would be overruled. Not reviewed again after that.
+  Handed back as one cumulative patch from `921e3a0` (it supersedes the 2026-12-13 one).

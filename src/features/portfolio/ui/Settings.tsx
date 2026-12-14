@@ -6,7 +6,7 @@ import { humanError, syncSituation, SYNC_TONE_COLOR } from "./sync-readings";
 import { fetchUsdRates } from "../../../lib/fx/fx-service";
 import { preloadGoogleSignIn, SignInRequiredError } from "../../../lib/google/drive-auth";
 import { diffDatasets, type DatasetDiff } from "../../../lib/sync/diff";
-import { conflictKey } from "../../../lib/sync/merge";
+import { conflictKey, mergedCount, settleDeletions, type MergeDeletion } from "../../../lib/sync/merge";
 import type { Keyed } from "../../../lib/sync/diff";
 import { makeNameResolver, type DisplayContext, type RecordResolver } from "./merge-labels";
 import { isEncryptedFile } from "../../../lib/crypto/codec";
@@ -47,6 +47,8 @@ interface PendingLoad {
   outstandingOthers?: number;
   /** From the PERSISTED row, so a sibling tab's unsynced work is visible here too. */
   hasLocalChanges?: boolean;
+  /** Records one device deleted that this snapshot brings back or removes (BUG-03, BUG-04). */
+  deletions?: MergeDeletion[];
 }
 
 /** Name/value formatter for the diff dialog: looks records up in LOCAL state first, then in
@@ -139,6 +141,7 @@ export function Settings({
           diff: remote.diff,
           outstandingOthers: remote.outstandingOthers,
           hasLocalChanges: remote.hasLocalChanges,
+          deletions: remote.deletions,
           apply: async () => {
             assertFresh();
             // `remote.base` is the real guard (persisted, revalidated in the write
@@ -208,8 +211,9 @@ export function Settings({
         diff: diffDatasets(local.data, doc.data),
         isRestore: true,
         apply: async () => {
-          // Restored state should be publishable, so keep it dirty.
-          await store.applyDocument(doc, { dirty: true });
+          // Restored state should be publishable, so keep it dirty. What it removes is remembered
+          // as deleted, so another device's merge doesn't bring it back unasked (BUG-04).
+          await store.applyDocument(doc, { dirty: true, recordRemoved: true });
           if (adopt) await adopt(); // adopt the file's vault only now
         },
       });
@@ -449,6 +453,7 @@ export function Settings({
           // must still render as a name, not a UUID.
           display={display}
           outstandingOthers={pending.outstandingOthers ?? 0}
+          deletions={pending.deletions}
           onCancel={() => setPending(null)}
           onConfirm={() => {
             const p = pending;
@@ -474,25 +479,30 @@ export function Settings({
           ackUnavailable={mergePlan.ackBlocked === "unavailable"}
           busy={busy === "merge"}
           onCancel={() => setMergePlan(null)}
-          onConfirm={(choices) => {
+          onConfirm={(choices, deletionChoices) => {
             const m = mergePlan;
             void run("merge", async () => {
-              const { publishable } = await sync.commitMerge(m, choices);
+              const { publishable } = await sync.commitMerge(m, choices, deletionChoices);
               setMergePlan(null);
               const s = m.plan.summary;
               const theirsChosen = m.plan.conflicts.filter(
                 (c) => (choices[conflictKey(c)] ?? c.suggestion) === "theirs",
               ).length;
+              // Settled as the commit did: a record that a staying record points at was kept.
+              const settled = settleDeletions(m.plan, choices, deletionChoices);
+              const removed = m.plan.deletions.filter((d) => settled.choice[conflictKey(d)] === "delete").length;
               // State the OUTCOME in totals the user can verify against the app, and be
               // explicit about how each conflict went — a merge must never be a black box.
               setMsg({
                 tone: "info",
                 text:
-                  `Merged: ${s.totalAfter} items now, including ${s.onlyOther} added from the other device.` +
+                  `Merged: ${mergedCount(m.plan, deletionChoices, choices)} items now, including ${s.onlyOther} added from the other device.` +
                   (s.conflicts > 0
                     ? ` ${s.conflicts} differed between the devices — you kept ${s.conflicts - theirsChosen} from this one and ${theirsChosen} from the other.`
                     : "") +
-                  " Nothing was deleted (anything you'd deleted here but still on the other device has come back)." +
+                  (s.deletions > 0
+                    ? ` Of the ${s.deletions} record${s.deletions === 1 ? "" : "s"} one device had deleted, ${removed} ${removed === 1 ? "was" : "were"} removed and ${s.deletions - removed} kept.`
+                    : " Nothing was deleted.") +
                   (publishable
                     ? " Tap Sync now to send the combined data to your other devices."
                     : m.ackBlocked === "outstanding"
@@ -518,7 +528,7 @@ export function Settings({
               diff: diffDatasets(local.data, doc.data),
               isRestore: true, // same roll-back as doRestore — the wording must match
               apply: async () => {
-                await store.applyDocument(doc, { dirty: true });
+                await store.applyDocument(doc, { dirty: true, recordRemoved: true });
                 if (adopt) await adopt();
               },
             });

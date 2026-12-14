@@ -42,6 +42,7 @@ import {
   desiredAutopayTransfers,
   isAutopayTransaction,
   planAutopayReconcile,
+  parseAutopayId,
 } from "../src/features/portfolio/domain/autopay";
 import {
   accountOptions,
@@ -502,6 +503,33 @@ section("[networth] valid same-currency transfer nets to zero + per-person sums 
   near(nw.total, 1000, 1e-9, "net worth = 1000 (transfer nets to zero)");
   const sumByPerson = Object.values(nw.byPerson).reduce((s, v) => s + v, 0);
   near(sumByPerson, nw.total, 1e-9, "sum(byPerson) === total");
+}
+
+section("[networth] BUG-06: money moved between two people's accounts moves between them");
+{
+  const fx = { base: "USD" as const, rates: {} };
+  // Asha earns 1,000 into her account, moves 400 to Ravi's, Ravi spends 100 (marked as his).
+  // The accounts hold 600 and 300, so that is what each person has.
+  const accounts: Account[] = [
+    { id: "A", name: "Asha bank", type: "bank", currency: "USD", personId: "asha" },
+    { id: "R", name: "Ravi bank", type: "bank", currency: "USD", personId: "ravi" },
+    { id: "J", name: "Joint", type: "bank", currency: "USD", personId: "shared" },
+  ];
+  const t = (id: string, type: Transaction["type"], accountId: string, personId: string, amount: number, to?: string): Transaction => ({
+    id, date: "2024-01-0" + id.slice(-1), type, accountId, personId, amount, currency: "USD", updatedAt: "", ...(to ? { transferToAccountId: to } : {}),
+  });
+  const case1 = [t("t1", "income", "A", "asha", 1000), t("t2", "transfer", "A", "shared", 400, "R"), t("t3", "expense", "R", "ravi", 100)];
+  const nw1 = netWorth({ accounts, balances: accountBalances(accounts, case1), balancesByPerson: accountBalancesByPerson(accounts, case1), holdings: [], holdingValues: new Map(), fx });
+  eq(`${nw1.byPerson.asha}|${nw1.byPerson.ravi}|${nw1.byPerson.shared ?? 0}|${nw1.total}`, "600|300|0|900", "Asha 600, Ravi 300, Shared 0, total 900");
+  // Asha earns 5,000, moves 2,000 to the joint account, 1,500 of shared bills are paid from it.
+  const case2 = [t("t1", "income", "A", "asha", 5000), t("t2", "transfer", "A", "shared", 2000, "J"), t("t3", "expense", "J", "shared", 1500)];
+  const nw2 = netWorth({ accounts, balances: accountBalances(accounts, case2), balancesByPerson: accountBalancesByPerson(accounts, case2), holdings: [], holdingValues: new Map(), fx });
+  eq(`${nw2.byPerson.asha}|${nw2.byPerson.shared}|${nw2.total}`, "3000|500|3500", "Asha 3,000, Shared 500 (the joint account), total 3,500");
+  // Between one owner's own accounts nothing moves between people.
+  const own: Account[] = [accounts[0], { id: "A2", name: "Asha savings", type: "bank", currency: "USD", personId: "asha" }];
+  const case3 = [t("t1", "income", "A", "asha", 1000), t("t2", "transfer", "A", "shared", 700, "A2")];
+  const nw3 = netWorth({ accounts: own, balances: accountBalances(own, case3), balancesByPerson: accountBalancesByPerson(own, case3), holdings: [], holdingValues: new Map(), fx });
+  eq(`${nw3.byPerson.asha}|${nw3.byPerson.shared ?? 0}`, "1000|0", "a transfer between one person's accounts: Asha keeps 1,000, nothing in Shared");
 }
 
 section("[portfolio] money-weighted return (XIRR) across holdings, multi-currency");
@@ -997,6 +1025,53 @@ section("[fd] a manual valuation RE-BASES (overrides) the accrual");
   ];
   // Accrues from the MANUAL 1200 @2023-01-01, NOT the 1000 opening → 1200·1.10.
   near(currentHoldingValue(withFdAccrual(h, events, "2024-01-01"))!, 1320, 1e-6, "re-based: 1200·1.10 = 1320");
+}
+
+section("[fd] BUG-08: a deposit after a typed value is added to it");
+{
+  // 10% a year, compounded annually. 1,000 on 2022-01-01, value typed as 1,100 on 2023-01-01,
+  // 500 more on 2023-01-01 recorded after the typed value, and 200 on 2023-07-02 (half a year
+  // before the end). On 2024-01-01: 1,100 x 1.1 = 1,210, plus 500 x 1.1 = 550, plus 200 grown
+  // half a year.
+  const h = fdHolding({ ratePct: 10, compounding: "annually" });
+  const typed = ev({ type: "valuation", date: "2023-01-01", amount: 1100 });
+  typed.createdAt = "2023-01-01T09:00:00.000Z";
+  const sameDayLater = ev({ type: "buy", date: "2023-01-01", amount: 500 });
+  sameDayLater.createdAt = "2023-01-01T10:00:00.000Z";
+  const sameDayEarlier = ev({ type: "buy", date: "2023-01-01", amount: 300 });
+  sameDayEarlier.createdAt = "2023-01-01T08:00:00.000Z";
+  const july = ev({ type: "buy", date: "2023-07-02", amount: 200 });
+  const opening = ev({ type: "opening", date: "2022-01-01", amount: 1000 });
+  const before = currentHoldingValue(withFdAccrual(h, [opening, typed], "2024-01-01"))!;
+  near(before, 1210, 1e-6, "the typed value alone: 1,100 x 1.1");
+  const julyGrown = fdValue(200, { ratePct: 10, compounding: "annually" }, "2023-07-02", "2024-01-01");
+  ok(julyGrown > 200 && julyGrown < 210, `200 from July grows by under 10% (${julyGrown.toFixed(2)})`);
+  near(
+    currentHoldingValue(withFdAccrual(h, [opening, sameDayEarlier, typed, sameDayLater, july], "2024-01-01"))!,
+    1210 + 550 + julyGrown,
+    1e-6,
+    "the later deposits are added, each grown from its own date; the one recorded before the typed value is in it already",
+  );
+  // A renewal writes its opening and value with one time stamp: the value stands for the opening,
+  // whichever id sorts first (it used to be counted twice when the opening's id sorted later).
+  for (const [openId, valueId] of [["a-open", "z-value"], ["z-open", "a-value"]]) {
+    const renewOpen: HoldingEvent = { id: openId, holdingId: h.id, type: "opening", date: "2023-01-01", amount: 1000, createdAt: "2023-01-01T09:00:00.000Z" };
+    const renewValue: HoldingEvent = { id: valueId, holdingId: h.id, type: "valuation", date: "2023-01-01", amount: 1000, createdAt: "2023-01-01T09:00:00.000Z" };
+    near(currentHoldingValue(withFdAccrual(h, [renewOpen, renewValue], "2024-01-01"))!, 1100, 1e-6, `same stamp, ids ${openId}/${valueId}: 1,000 x 1.1 once`);
+  }
+  const noStamp: HoldingEvent = { ...sameDayLater, createdAt: undefined };
+  near(currentHoldingValue(withFdAccrual(h, [opening, typed, noStamp], "2024-01-01"))!, 1210, 1e-6, "a same-day deposit with no time stamp isn't added");
+  // The audit's case: 1,00,000 on 2025-01-01 at 7% quarterly, typed 1,07,000 on 2026-01-01,
+  // 50,000 on 2026-06-01. Its probe expected about 1,66,037.53 on 2026-12-09, against 1,14,188.50
+  // before the top-up.
+  const rd = fdHolding({ ratePct: 7, compounding: "quarterly" });
+  const audit = [
+    ev({ type: "opening", date: "2025-01-01", amount: 100000 }),
+    ev({ type: "valuation", date: "2026-01-01", amount: 107000 }),
+    ev({ type: "buy", date: "2026-06-01", amount: 50000 }),
+  ];
+  near(currentHoldingValue(withFdAccrual(rd, audit.slice(0, 2), "2026-12-09"))!, 114188.5, 0.01, "before the top-up: 1,14,188.50");
+  near(currentHoldingValue(withFdAccrual(rd, audit, "2026-12-09"))!, 166037.53, 0.01, "after it: about 1,66,037.53, not 1,14,188.50");
 }
 
 section("[fd] non-FD holding is a no-op; FD without principal is null");
@@ -1678,6 +1753,94 @@ section("[autopay] planAutopayReconcile: create-gate, update-on-change, delete-b
   eq(p5.toPut.length, 0, "nothing to put");
 }
 
+section("[autopay] BUG-11: a recorded payment is history; settings changes apply only to later statements");
+{
+  // The app opened every day from `from` to `to`: each day's reconcile applied, as the store does.
+  const runDays = (accounts: Account[], txns: Transaction[], from: string, to: string): Transaction[] => {
+    let cur = [...txns];
+    for (let d = from; d <= to; d = addDaysIso(d, 1)) {
+      const desired = desiredAutopayTransfers(accounts, cur, d);
+      const { toPut, toDeleteIds } = planAutopayReconcile(cur.filter(isAutopayTransaction), desired, d);
+      const gone = new Set([...toDeleteIds, ...toPut.map((t) => t.id)]);
+      cur = [...cur.filter((t) => !gone.has(t.id)), ...toPut];
+    }
+    return cur;
+  };
+  const terms = { fromAccountId: "BANK", statementDay: 10, dueDay: 25, since: "2025-01-01" };
+  const bank = { ...bankAcct("BANK"), openingBalance: 10000 };
+  const bank2 = { ...bankAcct("BANK2"), openingBalance: 1000 };
+  const card = ccAcct("CC", terms);
+  const spend = ["01", "02", "03", "04", "05", "06", "07", "08", "09", "10"].map((m) => charge(`s${m}`, "CC", `2025-${m}-01`, 500));
+  const paid = runDays([card, bank, bank2], spend, "2025-01-01", "2025-11-01");
+  const auto = (txns: Transaction[]) => txns.filter(isAutopayTransaction).sort((a, b) => (a.id < b.id ? -1 : 1));
+  const show = (txns: Transaction[]) => auto(txns).map((t) => `${t.date}:${t.accountId}:${t.amount}`).join(" ");
+  const bal = (accounts: Account[], txns: Transaction[]) => {
+    const b = accountBalances(accounts, txns);
+    return accounts.map((a) => `${a.id}:${Math.round((b.get(a.id) ?? 0) * 100) / 100}`).join(" ");
+  };
+  eq(auto(paid).length, 10, "ten statements paid");
+  eq(bal([card, bank, bank2], paid), "CC:0 BANK:5000 BANK2:1000", "before: bank 5,000, card 0");
+  const before = show(paid);
+
+  const off = runDays([ccAcct("CC", undefined), bank, bank2], paid, "2025-11-02", "2025-12-31");
+  eq(show(off), before, "auto-pay off: every past payment stays as it was");
+  eq(bal([card, bank, bank2], off), "CC:0 BANK:5000 BANK2:1000", "and the balances with them");
+  const archived = runDays([{ ...card, archived: true }, bank, bank2], [...paid, charge("s11", "CC", "2025-11-01", 500)], "2025-11-02", "2025-12-31");
+  eq(show(archived), before, "card archived: the same, and no new payment for a later charge");
+
+  const moved = runDays([ccAcct("CC", { ...terms, fromAccountId: "BANK2" }), bank, bank2], [...paid, charge("s11", "CC", "2025-11-01", 500)], "2025-11-02", "2025-11-30");
+  eq(show(moved), `${before} 2025-11-25:BANK2:500`, "another paying account: past payments stay with BANK, the next one comes from BANK2");
+  eq(bal([card, bank, bank2], moved), "CC:0 BANK:5000 BANK2:500", "old bank 5,000, new bank 1,000 less the new payment");
+
+  const days = runDays([ccAcct("CC", { ...terms, statementDay: 20, dueDay: 28 }), bank], [...paid, charge("s11", "CC", "2025-11-01", 500)], "2025-11-02", "2025-11-30");
+  eq(show(days), `${before} 2025-11-28:BANK:500`, "new statement and due days: past payments keep their dates; the next statement closes on the 20th, paid the 28th");
+
+  // Statement day moved from the 20th to the 1st on 3 Feb, with the 20 Jan statement not due yet:
+  // no new payment is dated back before the last one; that statement's money goes with the next.
+  {
+    const old = { fromAccountId: "BANK", statementDay: 20, dueDay: 5, since: "2025-10-01" };
+    const sp = [charge("a", "CC", "2025-10-25", 100), charge("b", "CC", "2025-11-25", 200), charge("c", "CC", "2025-12-25", 300), charge("d", "CC", "2026-01-25", 400)];
+    const upTo = runDays([ccAcct("CC", old), bank], sp, "2025-10-01", "2026-02-03");
+    const after = runDays([ccAcct("CC", { ...old, statementDay: 1 }), bank], [...upTo, charge("e", "CC", "2026-02-10", 500)], "2026-02-03", "2026-03-31");
+    eq(show(after), "2025-12-05:BANK:100 2026-01-05:BANK:200 2026-02-05:BANK:700 2026-03-05:BANK:500", "the first new payment falls after the change and carries the 20 Jan statement");
+    eq(bal([ccAcct("CC", old), bank], after), "CC:0 BANK:8500", "everything spent (1,500) is paid once");
+  }
+  // The trap in BUG-11's status: off, two months paid by hand, then on again from 15 Jan.
+  const handPaid = [...paid, charge("s11", "CC", "2025-11-01", 500), charge("s12", "CC", "2025-12-01", 500), manualPay("m1", "BANK", "CC", "2025-12-20", 1000)];
+  const offAgain = runDays([ccAcct("CC", undefined), bank], handPaid, "2025-11-02", "2026-01-14");
+  const onAgain = runDays(
+    [ccAcct("CC", { ...terms, since: "2026-01-15" }), bank],
+    [...offAgain, charge("s13", "CC", "2026-01-01", 500), charge("s14", "CC", "2026-02-01", 500)],
+    "2026-01-15",
+    "2026-02-28",
+  );
+  eq(show(onAgain), `${before} 2026-02-25:BANK:1000`, "on again: the first statement pays only what is still owed (January and February), not the whole history");
+  eq(bal([card, bank], onAgain), "CC:0 BANK:3000", "card paid off, nothing paid twice");
+
+  // A refund entered later: the March statement then owes nothing, so its payment goes; April's follows.
+  const refunded = runDays([card, bank], [...paid, { ...charge("r1", "CC", "2025-03-05", 500), type: "income" }], "2025-11-02", "2025-11-02");
+  eq(auto(refunded).some((t) => t.id === autopayId("CC", "2025-03-10")), false, "a statement that owes nothing loses its payment");
+  eq(bal([card, bank], refunded), "CC:0 BANK:5500", "and the card is still square");
+  // A charge back-dated into March: that payment grows, nothing else moves.
+  const grown = runDays([ccAcct("CC", undefined), bank], [...paid, charge("late", "CC", "2025-03-02", 200)], "2025-11-02", "2025-11-02");
+  eq(auto(grown).find((t) => t.id === autopayId("CC", "2025-03-10"))?.amount, 700, "with auto-pay off a recorded payment still follows its statement");
+
+  // Not ours to judge: a managed row that doesn't parse, or pays another card, stays as stored.
+  const odd = [manualPay("autopay:weird", "BANK", "CC", "2025-05-05", 10), manualPay("autopay:CC:2025-04-10", "BANK", "OTHER", "2025-04-25", 10)];
+  const keptOdd = desiredAutopayTransfers([card, bank], [...spend, ...odd], "2025-11-01");
+  eq(odd.every((o) => keptOdd.some((d) => d === o)), true, "odd managed rows are returned unchanged, so never deleted");
+  eq(keptOdd.filter((d) => d.id === "autopay:CC:2025-04-10").length, 1, "no new payment takes an odd row's id");
+  const oddPlan = planAutopayReconcile([...auto(spend), ...odd], keptOdd, "2025-11-01");
+  eq(oddPlan.toPut.some((t) => odd.some((o) => o.id === t.id)) || oddPlan.toDeleteIds.some((id) => odd.some((o) => o.id === id)), false, "and the reconcile neither rewrites nor deletes them");
+  // A kept payment is in its card's currency (the statement's), whatever it was stored with.
+  const relabelled = desiredAutopayTransfers([card, bank], [...spend, { ...auto(paid)[0], currency: "EUR" }], "2025-11-01");
+  eq(relabelled.find((t) => t.id === auto(paid)[0].id)?.currency, card.currency, "a kept payment takes its card's currency");
+  eq(parseAutopayId("autopay:a:b:2025-04-10")?.cardId, "a:b", "a card id with a colon parses");
+  // Upgrade: with unchanged settings the stored rows are exactly what is desired, so nothing is rewritten.
+  const plan = planAutopayReconcile(auto(paid), desiredAutopayTransfers([card, bank, bank2], paid, "2025-11-01"), "2025-11-01");
+  eq(`${plan.toPut.length}|${plan.toDeleteIds.length}`, "0|0", "no churn on existing data");
+}
+
 section("[autopay] composeAccountExtras: parsing, drop-stray-date, since preservation");
 {
   const base = {
@@ -2029,6 +2192,20 @@ section("[helpers] split owners are named, and a split member counts as referenc
   eq(meera.total, 1, "the delete dialog counts Meera's split membership (it used to say deleting was safe)");
   ok(meera.summary.includes("shared transaction"), `…and names it (${meera.summary})`);
   eq(referenceSummary(state, "person", "asha").total, 0, "someone in no split is unreferenced");
+}
+
+section("[helpers] an account a holding's cash is linked to counts as used");
+{
+  const state = {
+    people: [], accounts: [], categories: [], transactions: [],
+    holdings: [
+      { id: "h1", name: "Fund", personId: "p1", accountId: "BROKER", cashAccountId: "BANK", assetClass: "equity", currency: "INR", incomeMode: "accumulating" },
+      { id: "h2", name: "FD", personId: "p1", accountId: "BANK", cashAccountId: "BANK", assetClass: "debt", currency: "INR", incomeMode: "accumulating" },
+    ],
+  } as unknown as PortfolioState;
+  const bank = referenceSummary(state, "account", "BANK");
+  eq(`${bank.total}|${bank.summary}`, "2|1 holding, 1 holding whose cash is linked to it", "filed under it once, linked to it once (the FD isn't counted twice)");
+  eq(referenceSummary(state, "account", "BROKER").total, 1, "the broker holds one");
 }
 
 section("[fx-entry] paid in another currency: rate and charge, either one fixed by the user");

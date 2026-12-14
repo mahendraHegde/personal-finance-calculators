@@ -132,7 +132,11 @@ const RetirementCalculator = () => {
   // ---- Input sanity notes (typed vs what the engine used) -----------------
   const inputNotes: string[] = [];
   const typed = (v: number) => (Number.isFinite(v) ? Math.round(v) : NaN);
-  if (![config.currentAge, config.retirementAge, config.targetAge].every((a) => Number.isInteger(a))) {
+  if (
+    ![config.currentAge, config.retirementAge, config.targetAge, config.stopSavingAge ?? 0].every((a) =>
+      Number.isInteger(a),
+    )
+  ) {
     inputNotes.push("Ages are rounded to whole years.");
   }
   if (calculations.currentAge !== typed(config.currentAge)) {
@@ -151,6 +155,17 @@ const RetirementCalculator = () => {
       typed(config.targetAge) <= calculations.retirementAge
         ? `"Plan until age" has to be after the retirement age (${calculations.retirementAge}), so ${planAge} is used.`
         : `"Plan until age" is capped at ${planAge}.`,
+    );
+  }
+  if (
+    config.stopSavingAge !== undefined &&
+    calculations.yearsToRetirement > 0 &&
+    calculations.stopSavingAge !== typed(config.stopSavingAge)
+  ) {
+    inputNotes.push(
+      calculations.stopSavingAge === calculations.retirementAge
+        ? `"Stop all monthly saving at age" is after retirement, so you save until you retire at ${calculations.retirementAge}.`
+        : `"Stop all monthly saving at age" is below your current age, so no more monthly saving is counted from today.`,
     );
   }
   if (calculations.yearsToRetirement === 0 && config.monthlySavingsBuckets.some((b) => b.amount > 0)) {
@@ -478,6 +493,20 @@ const RetirementCalculator = () => {
                 </BucketRow>
               );
             })}
+            {/* Also shown while a stop age is left over, so it can still be cleared: the solver reads it. */}
+            {(config.monthlySavingsBuckets.length > 0 || config.stopSavingAge !== undefined) && (
+              <div className="grid grid-cols-12 items-end gap-3">
+                <OptionalNumberField
+                  className="col-span-12 sm:col-span-6"
+                  label="Stop all monthly saving at age"
+                  help={HELP.stopSaving}
+                  step="1"
+                  placeholder="Blank: until retirement"
+                  value={config.stopSavingAge}
+                  onChange={(v) => set("stopSavingAge", v)}
+                />
+              </div>
+            )}
           </Section>
 
           {/* One-time expenses */}
@@ -1049,6 +1078,9 @@ const RetirementCalculator = () => {
             onTarget={(t) => set("solverTargetSuccess", t)}
             plannedRetirementAge={retireAge}
             alreadyRetired={calculations.yearsToRetirement === 0}
+            currentAge={calculations.currentAge}
+            stopSavingAge={calculations.stopSavingAge}
+            savingStopped={calculations.yearsToRetirement > 0 && calculations.stopSavingAge <= calculations.currentAge}
             currentSpend={config.monthlyExpenses}
             expenseType={config.expenseType}
           />

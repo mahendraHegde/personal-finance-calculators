@@ -28,17 +28,17 @@ There are 79 entries: 2 Critical, 19 High, 30 Medium and 28 Low. The entries mar
 |---|---|---|---|---|---|---|---|
 | BUG-01 | A loan or card debt typed as a normal (positive) number is counted as money you own | Net worth, Accounts | Critical | Confirmed by probe and in the browser | M | Medium (existing accounts need a one-time review, no schema change) | Yes, soon |
 | BUG-02 | Importing broker history into a holding that was added by hand doubles its units and cost, with no warning | Import, holdings | Critical | Confirmed by probe | M | Medium (replacing hand-entered buys must be an explicit, undoable choice) | Yes, soon |
-| BUG-03 | Correcting a holding's quantity on one device, then merging on another, counts the holding twice, and the first device takes the result back without asking | Sync, merge | High | Confirmed by probe | S to M for the direct causes, L for a general fix | Low for the direct fixes, High for recording deletions in general (changes stored data and merge together) | Yes, soon |
-| BUG-04 | A backup restore is undone by any other device that merges, and the restoring device takes the removed rows back without asking | Sync, restore | High | Confirmed by probe | S for the wording, M for the guard | Low | Yes |
-| BUG-05 | On merge, an edit to an account, holding, person, category or holding entry made on the other device is pre-selected to be thrown away | Sync, merge | High | Confirmed by probe | M | Medium (more starts would show a review unless bookkeeping fields are ignored in the comparison) | Yes |
-| BUG-06 | "By family member" ignores money moved between two people's accounts | Net worth by person | High | Confirmed by probe | M | Medium (changes every per-person figure, nothing stored changes) | Yes |
-| BUG-07 | A holding entered by cost only, then given a buy with units, is priced as if only the new units exist | Investments, live prices | High | Confirmed by probe | S | Low | Yes, soon |
-| BUG-08 | A fixed deposit with a value typed by hand ignores every deposit added after that value | Investments, fixed deposits | High | Confirmed by probe | S | Low | Yes |
-| BUG-09 | A holding's currency can change after it has history, and choosing an account changes it without asking | Investments, holding form | High | Confirmed in the browser | S | Low | Yes, soon |
-| BUG-10 | Settling a fixed deposit erases the interest it earned from both return figures | Returns, fixed deposits | High | Confirmed by probe | M | Medium (a repair of already settled deposits is optional and needs care) | Yes |
-| BUG-11 | Switching card auto-pay off, archiving the card or changing the paying account rewrites every past auto-payment | Accounts, card auto-pay | High | Confirmed by probe | M | Medium (every synced device rebuilds these rows, so all must run the new rule) | Yes, soon |
+| BUG-03 | Correcting a holding's quantity on one device, then merging on another, counts the holding twice, and the first device takes the result back without asking | Sync, merge | High | Confirmed by probe | S to M for the direct causes, L for a general fix | Low for the direct fixes, High for recording deletions in general (changes stored data and merge together) | Fixed |
+| BUG-04 | A backup restore is undone by any other device that merges, and the restoring device takes the removed rows back without asking | Sync, restore | High | Confirmed by probe | S for the wording, M for the guard | Low | Fixed |
+| BUG-05 | On merge, an edit to an account, holding, person, category or holding entry made on the other device is pre-selected to be thrown away | Sync, merge | High | Confirmed by probe | M | Medium (more starts would show a review unless bookkeeping fields are ignored in the comparison) | Fixed |
+| BUG-06 | "By family member" ignores money moved between two people's accounts | Net worth by person | High | Confirmed by probe | M | Medium (changes every per-person figure, nothing stored changes) | Fixed |
+| BUG-07 | A holding entered by cost only, then given a buy with units, is priced as if only the new units exist | Investments, live prices | High | Confirmed by probe | S | Low | Fixed |
+| BUG-08 | A fixed deposit with a value typed by hand ignores every deposit added after that value | Investments, fixed deposits | High | Confirmed by probe | S | Low | Fixed |
+| BUG-09 | A holding's currency can change after it has history, and choosing an account changes it without asking | Investments, holding form | High | Confirmed in the browser | S | Low | Fixed |
+| BUG-10 | Settling a fixed deposit erases the interest it earned from both return figures | Returns, fixed deposits | High | Confirmed by probe | M | Medium (a repair of already settled deposits is optional and needs care) | Fixed |
+| BUG-11 | Switching card auto-pay off, archiving the card or changing the paying account rewrites every past auto-payment | Accounts, card auto-pay | High | Confirmed by probe | M | Medium (every synced device rebuilds these rows, so all must run the new rule) | Fixed |
 | BUG-12 | Transaction import turns expenses into income for card exports and for expense sheets that contain one refund | Import, transactions | High | Confirmed by probe | S | Low | Yes, soon |
-| BUG-13 | Negative numbers in separate debit and credit columns flip the direction of every such row | Import, transactions | High | Confirmed by probe | S | Low | Yes, soon |
+| BUG-13 | Negative numbers in separate debit and credit columns flip the direction of every such row | Import, transactions | High | Confirmed by probe | S | Low | Fixed |
 | BUG-14 | Importing the same file twice doubles everything if one column is mapped differently the second time | Import, duplicates | High | Confirmed by probe | M | Low (the extra check must only warn, never drop rows) | Yes |
 | BUG-15 | An account created by an import is not remembered, so the next import can land in another person's account of the same name and add every row again | Import, transactions | High | Confirmed by probe | S | Low | Yes |
 | BUG-16 | A repeat import creates a second copy of a holding that was archived, renamed, or first imported under another account choice | Import, holdings | High | Confirmed by probe | M | Medium (a new optional field on holdings that syncs) | Yes |
@@ -186,6 +186,8 @@ Area: Sync, merge. Severity: High. Confidence: Confirmed by probe. Effort: S to 
 
 **Worth fixing.** Yes, soon. A correction made to get the number right ends with the number doubled on every device.
 
+**Status. Fixed.** "Set quantity held" rewrites the earliest opening under its own id (`setOpeningPosition` in `src/features/portfolio/state/store.ts`), so a device that still has the old opening sees one record in two versions: one conflict to review, never 22 units. A holding's first opening gets the id `opening-{holdingId}`, so two devices that each set the first quantity also write one record in two versions. Every device now remembers what it deleted (`settings.deletions`, `src/lib/sync/deletions.ts`) and its snapshots carry that list. A merge lists a record one device deleted with a delete or keep choice, suggesting delete unless it was edited after the deletion, the deletion is dated more than a day ahead of this device's clock, or this is the device's first merge in that folder. A record that a staying record points at (an expense's account, a trade's investment and the like, `src/features/portfolio/domain/references.ts`) is kept whatever is chosen, so a merge never leaves a record pointing at nothing, and an investment kept that way comes back with the trades deleted together with it. Start-up asks instead of loading a record this device deleted. That covers the holdings import that replaces a cost estimate too: it deletes through the same write path. Tests: "[store] BUG-03" in `tests/store.test.ts`, `tests/deletions.test.ts`, and "[google/deletions]" in `tests/google.test.ts` (two devices on the pretend Google). Limits: deletions made before this version, or on a device still on an older version, aren't known, so those records still come back in a merge; holdings that already have two openings from an earlier merge keep them until the next "Set quantity held". See `docs/MIGRATION_HISTORY.md`, "Deletions remembered".
+
 ### BUG-04. A backup restore is undone by any other device that merges, and the restoring device takes the removed rows back without asking
 
 Area: Sync, restore. Severity: High. Confidence: Confirmed by probe. Effort: S for the wording, M for the guard. Fix risk: Low. Worth fixing: Yes.
@@ -203,6 +205,8 @@ Area: Sync, restore. Severity: High. Confidence: Confirmed by probe. Effort: S f
 **Stored data.** No repair.
 
 **Worth fixing.** Yes. Restore is the last line of defence after a bad import, and it does not hold in a two-device household.
+
+**Status. Fixed.** A restore remembers every record it removes as deleted (`recordRemoved` in `applyDocument`), and the list travels in this device's snapshots. Another device that merges is offered to delete those records too (suggested), and the restoring device asks at start-up instead of loading them back when a device that doesn't know the list (an older version) merges them in. The restore confirmation says that a device still on an older version brings them back when it merges (`src/features/portfolio/ui/DiffModal.tsx`). The other way round holds too: rows a restore, or a load the user confirmed, brings back over this device's own deletion get an edit time after it, so the next merge suggests keeping them. Tests: "[google/deletions] BUG-04" and "r17 MEDIUM-1" in `tests/google.test.ts`. See BUG-03 for the limits.
 
 ### BUG-05. On merge, an edit to an account, holding, person, category or holding entry made on the other device is pre-selected to be thrown away
 
@@ -223,6 +227,8 @@ Area: Sync, merge. Severity: High. Confidence: Confirmed by probe. Effort: M. Fi
 **Stored data.** No migration. Records without a stamp behave as today.
 
 **Worth fixing.** Yes. The default choice is wrong exactly when two people use the app.
+
+**Status. Fixed** for records saved from now on. Every local write stamps the people, accounts, categories, holdings and holding entries it puts with `editedAt` (`stampEdits`, called from `commit` in `src/features/portfolio/state/store.ts`; a merge, pull or restore writes records as they arrived). The merge reads `editedAt` where a record has no `updatedAt`, so it pre-selects the newer copy as it does for transactions, and a copy that differs only in its edit time is no conflict and no change in the pull review (`src/lib/sync/merge.ts`, `src/lib/sync/diff.ts`). The pull review no longer says "just brings it up to date" when records changed; it asks the user to check them. A different name from `updatedAt` on purpose: an older copy keeps the stamp unchanged when its forms edit a record, and its merge would then prefer that stale time. Test "[store] BUG-05" in `tests/store.test.ts` replays the steps above: the phone's two edits and the tablet's own rename are each pre-selected. Limits: a record last saved before this change has no stamp, so it starts on this device's copy until a current copy saves it; the stamp is the device's clock; and one stamp covers the whole record, so edits to different fields of one record on two devices are still one conflict. See docs/MIGRATION_HISTORY.md.
 
 ### BUG-06. "By family member" ignores money moved between two people's accounts
 
@@ -250,6 +256,8 @@ Area: Net worth by person. Severity: High. Confidence: Confirmed by probe. Effor
 
 **Worth fixing.** Yes. A person reading "my share" gets a number that can be far from what their accounts hold, and "Shared" can show a large negative amount that is not a debt.
 
+**Status. Fixed.** Each leg of a transfer now goes to the owner of its own account (the source leg to the source account's owner, the destination leg to the destination's), so money moved between two people's accounts moves between them; income and expenses keep the person named on them. A joint account is owned by "Shared", so money paid into it moves to "Shared". That includes paying off a card owned by "Shared": Asha earns 1,000, spends 100 on the shared card (an expense in her name) and pays the card 100 from her bank, so Asha shows 800 and Shared 100 (before: 900 and 0). The total is the same. The audit's cases now give Asha 600, Ravi 300, and Asha 3,000, Shared 500; totals are unchanged. Rule in `accountBalancesByPerson` (`src/features/portfolio/domain/networth.ts`); test "[networth] BUG-06" in `tests/portfolio.test.ts`. Nothing stored changes. The Dashboard's "By account / broker" filter by person follows the same split.
+
 ### BUG-07. A holding entered by cost only, then given a buy with units, is priced as if only the new units exist
 
 Area: Investments, live prices. Severity: High. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes, soon.
@@ -275,6 +283,8 @@ Area: Investments, live prices. Severity: High. Confidence: Confirmed by probe. 
 
 **Worth fixing.** Yes, soon. A single normal action makes most of a holding vanish from net worth with no warning.
 
+**Status. Fixed.** A refresh now skips a holding when part of it has no quantity (an opening, buy or sale with an amount and no units, next to events with units), and says why: "part of it has no quantity: open the holding and add the quantity to each buy, sale or opening without one". The commit-time recompute checks the same. The audit's case is skipped instead of valued at 2,100; once the opening carries its units, the whole quantity is priced. Rule `unitsIncomplete` in `src/features/portfolio/domain/holdings.ts`, used in `domain/prices.ts` and `state/store.ts`; test "[prices] BUG-07" in `tests/prices.test.ts`. Values already saved wrongly stay as they are until the quantity is set and prices are refreshed (they are ordinary "auto: live price" valuations).
+
 ### BUG-08. A fixed deposit with a value typed by hand ignores every deposit added after that value
 
 Area: Investments, fixed deposits. Severity: High. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes.
@@ -298,6 +308,8 @@ Area: Investments, fixed deposits. Severity: High. Confidence: Confirmed by prob
 **Stored data.** No repair. The value is calculated on the fly.
 
 **Worth fixing.** Yes. The holding silently shows a large loss on a product that cannot lose money, and net worth is understated.
+
+**Status. Fixed.** A typed value is still the base, and every deposit made after it (dated later, or the same day and recorded strictly later by its time stamp; a renewal writes its opening and value with one stamp, and that value already stands for the opening) is added, each grown from its own date. The audit's case now gives 1,66,037.53. A typed value that is edited later keeps its first time stamp, so a same-day deposit recorded between the two is still added on top of the edited figure. Rule in `fdAccrualValuation` (`src/features/portfolio/domain/holdings.ts`), test "[fd] BUG-08" in `tests/portfolio.test.ts`. Nothing stored changes.
 
 ### BUG-09. A holding's currency can change after it has history, and choosing an account changes it without asking
 
@@ -326,6 +338,8 @@ Area: Investments, holding form. Severity: High. Confidence: Confirmed in the br
 
 **Worth fixing.** Yes, soon. A routine edit silently re-labels every amount of a holding.
 
+**Status. Fixed.** A holding's Currency is locked once it has any event, with a note saying why (as accounts do), and picking an account fills in the currency and owner only for a new holding. Checked in the browser at 390 px and 1280 px: the audit's USD holding stays USD after picking the INR account and saving; a holding with no events can still change. Rule in `HoldingForm` (`src/features/portfolio/ui/Investments.tsx`). Holdings already re-labelled can't be found automatically; the owner has to check them.
+
 ### BUG-10. Settling a fixed deposit erases the interest it earned from both return figures
 
 Area: Returns, fixed deposits. Severity: High. Confidence: Confirmed by probe. Effort: M. Fix risk: Medium (a repair of already settled deposits is optional and needs care). Worth fixing: Yes.
@@ -351,6 +365,8 @@ Area: Returns, fixed deposits. Severity: High. Confidence: Confirmed by probe. E
 **Stored data.** Optional repair. Deposits already settled by withdrawal could get the missing sell from their settlement transaction (same owner, note "FD settled: name"), but the link is by text only, so it should be offered for review, not applied silently.
 
 **Worth fixing.** Yes. For a household whose savings are mostly deposits, the lifetime return figure loses most of its history every time a deposit matures.
+
+**Status. Fixed.** Settling now records a closing sale on the deposit (a `sell` marked `closes`), dated the settle date, for what it paid out, and archives it. A settled deposit with that sale counts in Portfolio return and Total return as a closed position; net worth still leaves it out. The money arriving in the account cancels the sale in Total return (for a credit in another currency, through the rate saved on the sale). Renew records the same sale and opens the new deposits in the same commit. Deposits settled before this have no sale: Investments lists them and adds each sale only after the user checks and confirms it, from the matching "FD settled: name" entry or from the value at maturity. Rules in `src/features/portfolio/domain/fd-settle.ts`, tests in `tests/fd-settle.test.ts`. The stored data change is in `docs/MIGRATION_HISTORY.md`.
 
 ### BUG-11. Switching card auto-pay off, archiving the card or changing the paying account rewrites every past auto-payment
 
@@ -378,6 +394,8 @@ Area: Accounts, card auto-pay. Severity: High. Confidence: Confirmed by probe. E
 **Stored data.** People who already switched off have lost those rows on every device. Archived cards get them back when unarchived (the settings are still stored). For a card that was switched off there is no automatic repair: the start date is gone. A repair would have to ask for the date auto-pay originally began.
 
 **Worth fixing.** Yes, soon. Archiving a closed card is ordinary housekeeping, and it silently rewrites years of payments.
+
+**Status. Fixed.** A payment once recorded is history. The reconcile keeps every recorded payment with its paying account and date, and a change of settings (auto-pay off, card archived, another paying account, statement or due day) applies only to statements after the last recorded payment (`desiredAutopayTransfers` in `src/features/portfolio/domain/autopay.ts`). A recorded payment's amount still follows the card's real transactions, and it goes only when its statement owes nothing. Turning auto-pay on again counts the recorded payments in the running total, so the first new payment covers only what is still owed (the trap described before this fix). Deleting an account that has recorded auto-payments is refused with a pointer to Archive, as the delete dialog already did. The help text says this. Test "[autopay] BUG-11" in `tests/portfolio.test.ts` replays the steps above: archived or switched off, the bank stays at 5,000 and the card at 0; with another paying account the old bank stays at 5,000 and the next payment comes from the new one. The agreed design said settings would need dates; they don't, because the app records each payment when it falls due, so every payment made before a change is already recorded when the change is saved. Limits: a device still on an older version rebuilds the payments its old way and syncs that (the user accepted this on 2026-12-14: update every device after deploying); payments it deleted are not brought back. Cards switched off before this fix keep their lost payments (none in the user's data). See docs/MIGRATION_HISTORY.md.
 
 ### BUG-12. Transaction import turns expenses into income for card exports and for expense sheets that contain one refund
 
@@ -420,6 +438,8 @@ Area: Import, transactions. Severity: High. Confidence: Confirmed by probe. Effo
 **Stored data.** Undo and import again, or fix by hand.
 
 **Worth fixing.** Yes, soon. Same effect as the previous item for another common file layout.
+
+**Status. Fixed.** In debit and credit mode, a column whose every non-zero value is negative is read without the sign; a negative is a reversal only in a column that mixes signs. The audit's two files now give "expense:25000 | expense:3200.5 | income:150000" and "expense:1200 | income:800 | income:4200". Rule in `toCanonicalTxnRows` (`src/features/portfolio/domain/import/transactions.ts`); tests "[import-txn] BUG-13" and the reworked sign test in `tests/import-transactions.test.ts` (the old test pinned a file whose only debit was negative as a refund, which is the bug). A row's direction is part of its import id, so a row read from a minus sign is also matched against the same row imported earlier the other way round (before this fix, or from a file of the same month whose column read the sign differently). It is skipped like any row already imported, and the preview says how many and asks the user to check which direction is right (the stored row can be the right one, when an earlier file read its column the other way). A row this file owns under that id itself, such as a same-day reversal next to its charge, is still imported: the match counts this file's own rows first. The import screen explains the rule under "Separate debit & credit columns".
 
 ### BUG-14. Importing the same file twice doubles everything if one column is mapped differently the second time
 

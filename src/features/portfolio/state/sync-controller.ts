@@ -11,13 +11,24 @@ import { diffDatasets, type DatasetDiff } from "../../../lib/sync/diff";
 import {
   applyChoices,
   baselineClaim,
+  findDeletions,
   planMerge,
   snapshotKey,
   unincorporatedFiles,
   type OwnFiles,
   type ConflictChoice,
+  type DeletionChoice,
+  type MergeDeletion,
   type MergePlan,
 } from "../../../lib/sync/merge";
+import { combineDeletions } from "../../../lib/sync/deletions";
+import { recordRefs, recordWhole } from "../domain/references";
+
+/** Has this device never pulled or merged in its folder (a new device, or one just moved there)?
+ *  Then its first merge suggests keeping what the other device deleted there: those rows were
+ *  never in that folder to be deleted (see `MergeContext.joining`). */
+const joiningFolder = (sync: { lastSyncedVersion: number; seenSnapshots: readonly string[] }): boolean =>
+  sync.lastSyncedVersion === 0 && sync.seenSnapshots.length === 0;
 
 /** A previewed merge: the plan the user reviews, plus the version bookkeeping the commit
  *  needs (see previewMerge). Passed back to commitMerge unchanged. */
@@ -413,6 +424,9 @@ export interface RemoteCheck {
    *  loading it must not advance the synced watermark (it would jump those files), and the dialog
    *  has to say the reconciliation isn't finished — the old wording promised the opposite. */
   outstandingOthers: number;
+  /** Records one side has and the other deleted (BUG-03, BUG-04): "here" ones this snapshot would
+   *  bring back if loaded, "there" ones it removes because the other device deleted them. */
+  deletions: MergeDeletion[];
 }
 
 export class SyncController {
@@ -2459,7 +2473,13 @@ export class SyncController {
       if (!remote) return { kind: "up-to-date" };
       // Everything past here is a decision about OUR data, not transport — so a failure must fall
       // through to "a human should look at this", never to "the folder is unreachable".
-      const pureAddition = remote.diff.summary.removed === 0 && remote.diff.summary.modified === 0;
+      // An addition that is a record this device deleted is not news to catch up on: it is the
+      // deletion being undone by a merge somewhere (BUG-03, BUG-04), and it goes to the user. One
+      // edited after it was deleted is a change made since, and loads like any addition.
+      const pureAddition =
+        remote.diff.summary.removed === 0 &&
+        remote.diff.summary.modified === 0 &&
+        !remote.deletions.some((d) => d.deletedOn === "here" && d.suggestion === "delete");
       // A snapshot can carry collections this build has no store for (a peer on a newer build).
       // `importAll` SKIPS those, so applying it would drop their rows while recording the file as
       // incorporated, and our next push would publish without them. The merge path drops them too
@@ -2658,6 +2678,7 @@ export class SyncController {
     let loaded;
     let outstandingOthers = 0;
     let listing: Listing | null = null;
+    let joining = false;
     try {
       // Target the newest file that still needs reconciling, NOT unconditionally the folder's
       // max. Versions are monotonic per device, so a device can hold an unmerged file BELOW
@@ -2670,6 +2691,7 @@ export class SyncController {
       // the listings that do get recorded matters.
       const seen = this.newListing(metas);
       const sync = await this.store.persistedSyncState(); // stored, not this tab's memory
+      joining = joiningFolder(sync);
       const unmerged = this.hazards(metas, sync, [engine.getSessionFileId()]);
       const target = latestSnapshot(unmerged.length > 0 ? unmerged : metas);
       loaded = target ? await engine.loadFile(target) : null;
@@ -2701,11 +2723,18 @@ export class SyncController {
     if (!loaded) return null;
     // Data AND fingerprint in one lock, so the diff the user approves and the check that gates
     // the write describe the same reality.
-    const { doc: local, fingerprint } = await this.store.exportWithFingerprint();
+    const { doc: local, fingerprint, deletions } = await this.store.exportWithFingerprint();
     return {
       doc: loaded.doc,
       version: loaded.meta.version,
       diff: diffDatasets(local.data, loaded.doc.data),
+      deletions: [
+        ...findDeletions(local.data, loaded.doc.data, {
+          here: deletions,
+          there: combineDeletions([loaded.doc.deletions]),
+          joining,
+        }).values(),
+      ],
       fileId: loaded.meta.id,
       outstandingOthers,
       base: fingerprint,
@@ -2737,8 +2766,14 @@ export class SyncController {
     // Data AND its fingerprint together, in one lock. Captured separately, a write landing
     // between them would be both absent from the plan and invisible to the commit-time check,
     // so committing the plan would delete it silently.
-    const { doc: local, fingerprint: base } = await this.store.exportWithFingerprint();
-    const plan = planMerge(local.data, doc.data);
+    const { doc: local, fingerprint: base, deletions } = await this.store.exportWithFingerprint();
+    const plan = planMerge(local.data, doc.data, {
+      here: deletions,
+      there: combineDeletions([doc.deletions]),
+      refs: recordRefs,
+      partOf: recordWhole,
+      joining: joiningFolder(await this.store.persistedSyncState()),
+    });
     const watermark = base.lastSyncedVersion;
     const seenKey = docFileId ? snapshotKey({ id: docFileId, version: doc.version }) : null;
 
@@ -2835,9 +2870,10 @@ export class SyncController {
   async commitMerge(
     preview: MergePreview,
     choices: Record<string, ConflictChoice> = {},
+    deletionChoices: Record<string, DeletionChoice> = {},
   ): Promise<{ publishable: boolean }> {
     return this.serialize(async () => {
-      const data = applyChoices(preview.plan, choices);
+      const data = applyChoices(preview.plan, choices, deletionChoices);
       const local = await this.store.exportDocument();
       await this.store.applyDocument(
         {
@@ -2852,6 +2888,8 @@ export class SyncController {
           seenRemoteVersion: preview.seenRemoteVersion ?? undefined,
           seenSnapshotKey: preview.seenKey ?? undefined,
           inherit: preview.inherit,
+          // Their deletion list joins ours, so what either device deleted is passed on.
+          learnDeletions: preview.doc.deletions,
           stay: this.stayOf(preview.doc),
           // Compare-and-apply against PERSISTED state, inside the same lock as the write.
           // Checking here rather than out in this method is what makes it airtight: the write
@@ -2920,6 +2958,7 @@ export class SyncController {
         // file we actually loaded, and nothing else.
         holdWatermark,
         inherit,
+        learnDeletions: doc.deletions,
         // Compare-and-apply: this is a full replace and the review window is unbounded.
         expect,
         stay: this.stayOf(doc),

@@ -1,8 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  ASSUMED_INTEREST,
   buildImportPreview,
   clampTaxRate,
+  groupShortName,
   readPortfolioSnapshot,
+  yearsText,
   type ImportGroupKey,
   type PortfolioSnapshot,
 } from "../../utils/portfolioImport";
@@ -16,6 +19,7 @@ import { Field, InfoTip, NumberField } from "./ui";
 const GROUP_HELP: Partial<Record<ImportGroupKey, string>> = {
   fd: HELP.importFd,
   bank: HELP.importBank,
+  idlecash: HELP.importIdleCash,
 };
 
 export interface ImportedBucket {
@@ -171,6 +175,40 @@ export function PortfolioImportPanel({
                         ))}
                       </ul>
                     </details>
+                    {group.assumedRate && group.assumedRate.length > 0 && (
+                      <p className="ml-6 mt-1 text-xs text-amber-700">
+                        No rate set in Portfolio, so {ASSUMED_INTEREST.bank}% is assumed for: {group.assumedRate.join(", ")}.
+                      </p>
+                    )}
+                    {group.actual && (
+                      <div className="ml-6 mt-1 flex flex-wrap items-center gap-x-2 text-xs text-gray-700">
+                        <span className="flex items-center">
+                          <span>
+                            Your {groupShortName(group.key)}: {group.actual.ratePct}% a year over {yearsText(group.actual.years)}
+                            {group.actual.approximate ? " (approximate)" : ""}
+                            {group.actual.used ? "" : `. Long-run ${group.actual.longRunPct}% suggested: ${group.actual.whyNot}`}.
+                          </span>
+                          <InfoTip text={HELP.importActual} label="Your actual return" />
+                        </span>
+                        {ret !== group.actual.ratePct ? (
+                          <button
+                            type="button"
+                            onClick={() => edit(group.key, { ret: group.actual!.ratePct })}
+                            className="min-h-11 rounded px-1 font-medium text-green-800 underline hover:bg-green-50"
+                          >
+                            Use mine
+                          </button>
+                        ) : group.actual.ratePct === group.actual.longRunPct ? null : (
+                          <button
+                            type="button"
+                            onClick={() => edit(group.key, { ret: group.actual!.longRunPct })}
+                            className="min-h-11 rounded px-1 font-medium text-green-800 underline hover:bg-green-50"
+                          >
+                            Use long-run {group.actual.longRunPct}%
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
                   <Field className="col-span-6 sm:col-span-3" label="Return %" help={HELP.returnAfterTax}>
                     {(id) => (

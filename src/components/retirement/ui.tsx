@@ -22,7 +22,17 @@ interface TipAnchor {
   maxHeight: number; // visible viewport height minus margins
 }
 
-export function InfoTip({ text, label }: { text: ReactNode; label?: string }) {
+export function InfoTip({
+  text,
+  label,
+  large = false,
+}: {
+  text: ReactNode;
+  label?: string;
+  /** A tap area about 44 px square around the icon, for touch screens, without taking more
+   *  room in the line (negative margins). */
+  large?: boolean;
+}) {
   const [anchor, setAnchor] = useState<TipAnchor | null>(null);
   const [top, setTop] = useState<number | null>(null);
   const wrap = useRef<HTMLSpanElement>(null);
@@ -92,7 +102,7 @@ export function InfoTip({ text, label }: { text: ReactNode; label?: string }) {
         aria-expanded={open}
         onClick={show}
         onFocus={show}
-        className="ml-1 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-gray-400 hover:text-blue-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
+        className={`${large ? "-mx-3 -my-3.5 h-11 w-11" : "ml-1 h-4 w-4"} inline-flex shrink-0 items-center justify-center rounded-full text-gray-400 hover:text-blue-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400`}
       >
         <Info size={13} aria-hidden />
       </button>

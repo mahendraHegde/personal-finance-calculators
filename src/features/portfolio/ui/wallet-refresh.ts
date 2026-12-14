@@ -103,10 +103,11 @@ export async function deleteHolding(
   store: Pick<PortfolioStore, "getState" | "deleteHolding">,
   holding: Holding,
   refresh: (ids: string[]) => unknown,
+  opts: { cashChange?: boolean } = {},
 ): Promise<void> {
   const linked = refreshTargets([holding], store.getState().holdings)
     .map((h) => h.id)
     .filter((id) => id !== holding.id);
-  await store.deleteHolding(holding.id);
+  await store.deleteHolding(holding.id, opts);
   if (linked.length > 0) await refresh(linked);
 }

@@ -363,6 +363,29 @@ section("[store] undo KEEPS an import-created account/category you have since us
   ok(store.getState().categories.some((c) => c.id === createdCategory), "category still there");
 }
 
+section("[store] undo KEEPS an import-created account a holding's cash is linked to");
+{
+  const store = await createPortfolioStore(createMemoryStorage(SCHEMA));
+  await store.savePerson(person("p1", "Ravi"));
+  await store.saveAccount(bank("A1", "HDFC"));
+  const { rows } = parse("Date,Amount,Bank,Cat\n2026-01-05,250,Amex,Food\n", { account: "Bank", category: "Cat" });
+  const s = store.getState();
+  const plan = planTransactionImport(rows, ctx({ accounts: s.accounts, people: s.people, accountMap: { Amex: NEW_ENTITY } }));
+  const res = await store.applyTransactionImport(plan, { label: "jan.csv" });
+  const createdAccount = res.batch!.createdAccountIds![0]!;
+  const currency = store.getState().accounts.find((a) => a.id === createdAccount)!.currency;
+  // The user then links a holding's cash to the imported account: its buys count in that balance.
+  await store.saveHolding({
+    id: "H1", name: "Index fund", personId: "p1", assetClass: "equity", currency,
+    incomeMode: "accumulating", cashAccountId: createdAccount, cashLinkFrom: "2026-01-01",
+  });
+  const rev = await store.undoImportBatch(res.batch!.id);
+  eq(rev?.transactions, 1, "the imported transaction is removed");
+  eq(rev?.accounts, 0, "the account is KEPT: the holding's cash link still needs it");
+  ok(store.getState().accounts.some((a) => a.id === createdAccount), "account still there");
+  eq(store.getState().holdings[0]?.cashAccountId, createdAccount, "the link is untouched");
+}
+
 section("[store] applyTransactionImport converges on an account created concurrently");
 {
   const store = await createPortfolioStore(createMemoryStorage(SCHEMA));
@@ -583,14 +606,87 @@ section("[import-txn] an unmatched bank is SKIPPED, never silently filed in the 
   ok(plan.skippedRows.some((s) => /No account matches/.test(s.reason)), "it's reported so the money is never invisible");
 }
 
-section("[import-txn] debit/credit signs: a negative debit is a refund, not a charge");
+section("[import-txn] debit/credit signs: in a column that mixes signs, a negative is a reversal");
 {
-  const csv = "Date,Withdrawal,Deposit\n2026-01-05,-250,\n2026-01-06,,-90\n";
+  // Changed with BUG-13: this used to be a file whose only debit was negative. A column that is
+  // negative throughout is now read without the sign (next section), so the reversal rule is
+  // shown on columns that mix signs, which is where it applies.
+  const csv = "Date,Withdrawal,Deposit\n2026-01-04,500,\n2026-01-05,-250,\n2026-01-06,,-90\n2026-01-07,,900\n";
   const r = parse(csv, { amount: "Withdrawal", credit: "Deposit" }, "debitCredit");
-  eq(r.rows[0]!.kind, "income", "a NEGATIVE withdrawal is money coming back IN");
-  eq(r.rows[0]!.amount, 250, "…with a positive magnitude");
-  eq(r.rows[1]!.kind, "expense", "a NEGATIVE deposit is money going OUT");
-  eq(r.rows[1]!.amount, 90, "…with a positive magnitude");
+  eq(r.rows[0]!.kind, "expense", "a positive withdrawal is money out");
+  eq(r.rows[1]!.kind, "income", "a NEGATIVE withdrawal next to positive ones is money coming back IN");
+  eq(r.rows[1]!.amount, 250, "…with a positive magnitude");
+  eq(r.rows[2]!.kind, "expense", "a NEGATIVE deposit next to positive ones is money going OUT");
+  eq(r.rows[2]!.amount, 90, "…with a positive magnitude");
+  eq(r.rows[3]!.kind, "income", "a positive deposit is money in");
+}
+
+section("[import-txn] BUG-13: a column negative throughout is read without the sign");
+{
+  // A bank that writes every debit with a minus sign: two expenses and one income.
+  const bank = parse(
+    "Date,Withdrawal,Deposit,Note\n2026-01-05,-25000.00,,Rent\n2026-01-06,-3200.50,,Groceries\n2026-01-07,,150000.00,Salary\n",
+    { amount: "Withdrawal", credit: "Deposit" },
+    "debitCredit",
+  );
+  eq(bank.rows.map((r) => `${r.kind}:${r.amount}`).join(" | "), "expense:25000 | expense:3200.5 | income:150000", "debits negative throughout stay expenses");
+  // A card export that writes every credit with a minus sign: the refund and the payment are money in.
+  const card = parse(
+    "Date,Debit,Credit,Note\n2026-01-05,1200,,Restaurant\n2026-01-06,,-800,Refund\n2026-01-07,,-4200,Payment\n2026-01-08,0.00,,Zero\n",
+    { amount: "Debit", credit: "Credit" },
+    "debitCredit",
+  );
+  eq(card.rows.map((r) => `${r.kind}:${r.amount}`).join(" | "), "expense:1200 | income:800 | income:4200", "credits negative throughout stay income; a zero doesn't count as a sign");
+  eq(card.rows.map((r) => String(r.fromMinus === true)).join(","), "false,true,true", "the rows read from a minus sign say so");
+}
+
+section("[import-txn] BUG-13: a row imported earlier the other way round isn't imported again");
+{
+  const csv = "Date,Withdrawal,Deposit,Note\n2026-01-05,-25000.00,,Rent\n2026-01-06,-3200.50,,Groceries\n2026-01-07,,150000.00,Salary\n";
+  const rows = parse(csv, { amount: "Withdrawal", credit: "Deposit" }, "debitCredit").rows;
+  // Imported before the fix: the minus rows read as income. The owner then corrected their type by hand.
+  const flip = (k: string): "income" | "expense" => (k === "expense" ? "income" : "expense");
+  const before = planTransactionImport(rows.map((r) => (r.fromMinus ? { ...r, kind: flip(r.kind) } : r)), ctx());
+  eq(before.transactions.map((t) => t.type).join(","), "income,income,income", "the old reading: all three as income");
+  const corrected = before.transactions.map((t) => (t.note === "Salary" ? t : { ...t, type: "expense" as const }));
+  const again = planTransactionImport(rows, ctx({ transactions: corrected }));
+  eq(`${again.transactions.length}|${again.duplicates}|${again.turned}`, "0|3|2", "importing the statement again adds nothing; 2 of the 3 matched the other way round");
+  eq(again.totals.turned, 2, "and the preview can say so");
+
+  // After the fix, two files of the same month: A's debits are all negative (expenses), B adds a
+  // positive debit, so its minus debits read as reversals. A's rows aren't imported again inverted.
+  const a = parse("Date,Debit,Credit\n2026-02-01,-250,\n2026-02-02,-300,\n", { amount: "Debit", credit: "Credit" }, "debitCredit").rows;
+  const storedA = planTransactionImport(a, ctx()).transactions;
+  eq(storedA.map((t) => `${t.type}:${t.amount}`).join(" | "), "expense:250 | expense:300", "file A: two expenses");
+  const b = parse("Date,Debit,Credit\n2026-02-01,-250,\n2026-02-02,-300,\n2026-02-03,50,\n2026-02-04,-80,\n", { amount: "Debit", credit: "Credit" }, "debitCredit").rows;
+  const planB = planTransactionImport(b, ctx({ transactions: storedA }));
+  eq(planB.transactions.map((t) => `${t.type}:${t.amount}`).join(" | "), "expense:50 | income:80", "file B adds only its new rows");
+  eq(`${planB.duplicates}|${planB.turned}`, "2|2", "the two from A are skipped, matched the other way round");
+
+  // A charge and its reversal with the same date, amount and note, both new: both are imported.
+  const pair = parse("Date,Debit,Credit,Note\n2026-03-01,500,,Shop\n2026-03-01,-500,,Shop\n", { amount: "Debit", credit: "Credit", note: "Note" }, "debitCredit").rows;
+  const planPair = planTransactionImport(pair, ctx());
+  eq(planPair.transactions.map((t) => `${t.type}:${t.amount}`).join(" | "), "expense:500 | income:500", "a new charge and its reversal both land");
+  eq(planTransactionImport(pair, ctx({ transactions: planPair.transactions })).transactions.length, 0, "and importing them again adds nothing");
+
+  // The charge imported in the morning, its same-day reversal in the evening's export: the
+  // reversal is new, not the charge turned round (the evening file has the charge itself too).
+  const dc = { amount: "Debit", credit: "Credit", note: "Note" };
+  const am = parse("Date,Debit,Credit,Note\n2026-03-01,500,,Shop\n2026-03-01,40,,Tea\n", dc, "debitCredit").rows;
+  const morning = planTransactionImport(am, ctx()).transactions;
+  for (const [label, csv] of [
+    ["charge first", "Date,Debit,Credit,Note\n2026-03-01,500,,Shop\n2026-03-01,40,,Tea\n2026-03-01,-500,,Shop\n"],
+    ["reversal first", "Date,Debit,Credit,Note\n2026-03-01,-500,,Shop\n2026-03-01,500,,Shop\n2026-03-01,40,,Tea\n"],
+  ]) {
+    const evening = planTransactionImport(parse(csv, dc, "debitCredit").rows, ctx({ transactions: morning }));
+    eq(`${evening.transactions.map((t) => `${t.type}:${t.amount}`).join(" | ")}|${evening.duplicates}|${evening.turned}`, "income:500|2|0", `a same-day reversal is imported (${label})`);
+  }
+  // Money in and the same amount out on one day, in a debit column negative throughout.
+  const c1 = parse("Date,Debit,Credit,Note\n2026-04-01,,5000,\n2026-04-01,-20,,\n", dc, "debitCredit").rows;
+  const first = planTransactionImport(c1, ctx()).transactions;
+  const c2 = parse("Date,Debit,Credit,Note\n2026-04-01,,5000,\n2026-04-01,-20,,\n2026-04-01,-5000,,\n", dc, "debitCredit").rows;
+  const second = planTransactionImport(c2, ctx({ transactions: first }));
+  eq(`${second.transactions.map((t) => `${t.type}:${t.amount}`).join(" | ")}|${second.turned}`, "expense:5000|0", "a payment out of the same amount as a receipt that day is imported");
 }
 
 section("[import-txn] ids ignore mapping choices, so re-mapping cannot double-import");

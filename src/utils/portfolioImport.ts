@@ -8,8 +8,20 @@
 // same ones its Dashboard uses), grouping them into retirement buckets.
 // Nothing here writes anywhere.
 
-import { currentHoldingValue, dataQuality, withFdAccrual } from "../features/portfolio/domain/holdings";
+import {
+  currentHoldingValue,
+  dataQuality,
+  holdingCashflows,
+  holdingPnl,
+  usedFallbackRate,
+  withFdAccrual,
+} from "../features/portfolio/domain/holdings";
+import { rateIsExact, snapshotDates, withRateHistory, type RateHistory } from "../features/portfolio/domain/fx-history";
+import { loadRateCache } from "../features/portfolio/services/fx-history-service";
+import { daysBetweenIso } from "../lib/util/date";
+import { xirr, type Cashflow } from "../lib/money/xirr";
 import { accountBalances } from "../features/portfolio/domain/networth";
+import { cashMovements } from "../features/portfolio/domain/cash-link";
 import { Collections, DB_NAME } from "../features/portfolio/model/schema";
 import {
   SHARED,
@@ -26,7 +38,8 @@ import {
 import { makeFxAt } from "../features/portfolio/ui/helpers";
 import { withOverrides } from "../lib/fx/fx-service";
 import { tryConvert, type FxTable } from "../lib/money/currency";
-import { compoundValue, type Compounding } from "../lib/money/interest";
+import { compoundValue, effectiveRatePct, type Compounding } from "../lib/money/interest";
+import { settingOn, storedSchedule } from "../features/portfolio/domain/interest-terms";
 import { clampNum, finiteOr } from "./retirement";
 
 export interface PortfolioSnapshot {
@@ -38,14 +51,22 @@ export interface PortfolioSnapshot {
   // Optional so older callers (and tests) without accounts still work.
   accounts?: Account[];
   transactions?: Transaction[];
+  // Past exchange rates the Portfolio fetched for its returns (its rate
+  // cache), per date and currency per 1 USD.  Optional: without them a past
+  // date uses the nearest cached snapshot, as the Portfolio does.
+  rateHistory?: RateHistory;
 }
 
-// "bank": balances of bank, cash and brokerage-cash accounts, kept apart
-// from invested holdings so an emergency fund is easy to leave out.
-export type ImportGroupKey = AssetClass | "fd" | "bank";
+// "bank": balances of bank accounts, and of cash and brokerage accounts
+// with an interest rate, kept apart from invested holdings so an emergency
+// fund is easy to leave out.  "idlecash": cash in hand and brokerage cash
+// with no rate set, which earns nothing.
+export type ImportGroupKey = AssetClass | "fd" | "bank" | "idlecash";
 
 // Which import group an account's positive balance belongs to.  Credit cards
 // and loans are debts, not retirement money, so they're left out (null).
+// Cash and brokerage accounts with no interest rate go to "idlecash"
+// instead (see `accountGroup`).
 // Every account type is listed, so a new type in the Portfolio is a compile
 // error here until someone decides where it goes.
 const ACCOUNT_GROUP: Record<AccountType, ImportGroupKey | null> = {
@@ -70,7 +91,45 @@ export interface ImportGroup {
   suggestedVolatility: number;
   // Real estate is usually not money you draw on in retirement.
   includeByDefault: boolean;
+  // Items of an interest group with no rate set in Portfolio, which count at
+  // the group's assumed rate (bank group only).
+  assumedRate?: string[];
+  // Market groups: what the group's holdings actually returned (see
+  // `ActualReturn`).  Absent when no holding has a known cost or it can't be
+  // worked out.
+  actual?: ActualReturn;
 }
+
+// The money-weighted yearly return (XIRR, before tax) of a market group's
+// holdings with a known cost: every buy, sale and dividend and today's value,
+// each converted to INR at its own date.
+export interface ActualReturn {
+  ratePct: number; // % a year, 1 decimal
+  years: number; // from the first buy to today
+  // How long the money has been invested, on average, weighted by amount: a
+  // small buy years ago and a large one last month average out at about a
+  // month. Money taken out (a sale, a payout) counts against it for as long as
+  // it has been out, so a holding sold years ago and bought again last month
+  // doesn't read as invested all along. Below 0 when more came out earlier.
+  avgYears: number;
+  coveredPct: number; // share of the group's value with a known cost, 0 to 100
+  // A past exchange rate was missing and the nearest one was used.
+  approximate: boolean;
+  // It became the suggested return (enough history and coverage); otherwise
+  // `whyNot` says why the long-run figure was kept.
+  used: boolean;
+  whyNot?: string;
+  // The long-run figure the group suggests otherwise (% a year).
+  longRunPct: number;
+}
+
+// When an actual return becomes the suggestion: at least this much history,
+// the money in it this long on average, this share of the group's value with
+// a known cost, and a figure inside the band a long plan can sensibly assume.
+export const ACTUAL_MIN_YEARS = 5;
+export const ACTUAL_MIN_AVG_YEARS = 3;
+export const ACTUAL_MIN_COVERED_PCT = 80;
+export const ACTUAL_BAND_PCT = { min: -5, max: 30 };
 
 export interface ImportPreview {
   groups: ImportGroup[];
@@ -90,20 +149,27 @@ export type OwnerFilter = string;
 // Listed in the order the groups are shown.  `ret` is the suggested return
 // (% a year); for FD and bank groups it is the rate assumed for anything
 // without an interest rate in Portfolio, before tax.
+// `short` names a market group in "Your equity: 10.2% a year"; only market
+// groups (priced holdings) have one, and only they get an actual return.
 const GROUP_INFO: Record<
   ImportGroupKey,
-  { label: string; ret: number; vol: number; include: boolean }
+  { label: string; ret: number; vol: number; include: boolean; short?: string }
 > = {
-  equity: { label: "Equity (shares & equity funds)", ret: 11, vol: 16, include: true },
-  debt: { label: "Debt funds & bonds", ret: 6.5, vol: 3, include: true },
+  equity: { label: "Equity (shares & equity funds)", ret: 11, vol: 16, include: true, short: "equity" },
+  debt: { label: "Debt funds & bonds", ret: 6.5, vol: 3, include: true, short: "debt funds" },
   fd: { label: "Fixed deposits", ret: 6, vol: 0, include: true },
   bank: { label: "Bank & cash accounts", ret: 3, vol: 0, include: true },
-  cash: { label: "Cash-type holdings (liquid funds etc.)", ret: 3.5, vol: 0.5, include: true },
-  gold: { label: "Gold", ret: 8, vol: 15, include: true },
-  crypto: { label: "Crypto", ret: 12, vol: 60, include: true },
-  other: { label: "Other investments", ret: 8, vol: 10, include: true },
+  idlecash: { label: "Cash earning nothing", ret: 0, vol: 0, include: true },
+  cash: { label: "Cash-type holdings (liquid funds etc.)", ret: 3.5, vol: 0.5, include: true, short: "liquid funds" },
+  gold: { label: "Gold", ret: 8, vol: 15, include: true, short: "gold" },
+  crypto: { label: "Crypto", ret: 12, vol: 60, include: true, short: "crypto" },
+  other: { label: "Other investments", ret: 8, vol: 10, include: true, short: "other investments" },
   realestate: { label: "Real estate", ret: 6, vol: 10, include: false },
 };
+
+// "Your equity" and so on, for the preview line; undefined for groups with
+// no actual return.
+export const groupShortName = (key: ImportGroupKey): string | undefined => GROUP_INFO[key].short;
 
 // Derived, so a group can't be added to GROUP_INFO and then never shown.
 const GROUP_ORDER = Object.keys(GROUP_INFO) as ImportGroupKey[];
@@ -111,17 +177,19 @@ const GROUP_ORDER = Object.keys(GROUP_INFO) as ImportGroupKey[];
 // Groups whose suggested return is the interest they earn, after tax.
 const INTEREST_GROUPS: ReadonlySet<ImportGroupKey> = new Set<ImportGroupKey>(["fd", "bank"]);
 
-// Rates assumed for accounts with no interest rate in Portfolio, by type
-// (the Portfolio can't store a 0% rate).  Cash in hand and brokerage cash
-// earn nothing; other bank and FD accounts fall back to their group's rate.
-const UNRATED_ACCOUNT_RATE: Partial<Record<AccountType, number>> = { cash: 0, brokerage: 0 };
+// Account types whose money earns nothing unless an interest rate is set
+// (the Portfolio can't store a 0% rate): cash in hand and brokerage cash.
+// Without a rate they go to "idlecash"; with one, to "bank" at that rate.
+const EARNS_ONLY_WITH_A_RATE: ReadonlySet<AccountType> = new Set<AccountType>(["cash", "brokerage"]);
+
+// The import group of an account with a positive balance.
+const accountGroup = (a: Account): ImportGroupKey | null | undefined =>
+  EARNS_ONLY_WITH_A_RATE.has(a.type) && !a.interest ? "idlecash" : ACCOUNT_GROUP[a.type];
 
 // The assumed rates (% a year, before tax), for the help text.
 export const ASSUMED_INTEREST = {
   bank: GROUP_INFO.bank.ret,
   fd: GROUP_INFO.fd.ret,
-  cash: UNRATED_ACCOUNT_RATE.cash ?? GROUP_INFO.bank.ret,
-  brokerage: UNRATED_ACCOUNT_RATE.brokerage ?? GROUP_INFO.bank.ret,
 };
 
 // The tax rate (%) actually applied to interest: 0 to 100, anything that
@@ -133,6 +201,15 @@ export const clampTaxRate = (pct: number): number => clampNum(finiteOr(pct, 0), 
 // Portfolio's own interest maths over one 365-day year.  The calculator's
 // returns are yearly growth rates, so this is what it needs.  A non-number
 // rate gives undefined (treated as unknown).
+/** The rate an interest account's balance earns today, before compounding: its single rate,
+ *  or for tiered bands the interest they pay on `balance` divided by it (4.6% for 30L on
+ *  1L at 3%, 1L to 25L at 5%, above at 3%, each rate on its own part). */
+const rateToday = (a: Account, balance: number, asOf: string): number => {
+  const s = storedSchedule(a);
+  // No usable terms (a NaN rate in a hand-edited backup): NaN, which counts as unknown.
+  return s ? effectiveRatePct(balance, settingOn(s, asOf)) : Number.NaN;
+};
+
 const effectiveAnnualPct = (ratePct: number, compounding: Compounding): number | undefined =>
   Number.isFinite(ratePct)
     ? (compoundValue(1, ratePct, compounding, "2001-01-01", "2002-01-01") - 1) * 100
@@ -188,6 +265,19 @@ export function buildImportPreview(
     owners.add(ownerId);
     return owner === "all" || ownerId === owner;
   };
+  // Past-date rates for actual returns: the cached snapshots plus the
+  // Portfolio's fetched past rates, the same lookup its returns use.
+  const pastFx = withRateHistory(
+    makeFxAt(snapshot.fxRates, fx.base, fx),
+    snapshot.rateHistory ?? {},
+    fx.base,
+    snapshotDates(snapshot.fxRates),
+    asOf,
+  );
+  const exact = (date: string, ccy: string) =>
+    rateIsExact(snapshot.rateHistory ?? {}, snapshotDates(snapshot.fxRates), date, ccy);
+  // Per market group: the INR flows of holdings with a known cost.
+  const actualFlows = new Map<ImportGroupKey, { flows: Cashflow[]; covered: number; first: string; approximate: boolean; putIn: number; putInYears: number }>();
   const groups = new Map<ImportGroupKey, ImportGroup & { rateWeight: number; ratedAmount: number }>();
   const skipped: ImportPreview["skipped"] = [];
   // Add `inr` to a group; `ratePct` (FD or savings interest) feeds the
@@ -204,6 +294,7 @@ export function buildImportPreview(
         suggestedReturn: info.ret,
         suggestedVolatility: info.vol,
         includeByDefault: info.include,
+        ...(key === "bank" ? { assumedRate: [] as string[] } : {}),
         rateWeight: 0,
         ratedAmount: 0,
       };
@@ -252,6 +343,36 @@ export function buildImportPreview(
       ? effectiveAnnualPct(h.fd.ratePct, h.incomeMode === "payout" ? "simple" : h.fd.compounding)
       : undefined;
     addTo(key, label(h.name, h.personId), inr, fdRate);
+    // A market holding with a known cost adds its flows to the group's actual
+    // return; one with none (a wallet tracked by value) leaves that part of
+    // the group uncovered.
+    if (GROUP_INFO[key].short !== undefined && holdingPnl(events).invested > 0) {
+      const flows: Cashflow[] = [];
+      for (const cf of holdingCashflows(events, { asOf })) {
+        const date = String(cf.date);
+        const v = tryConvert({ amount: cf.amount, currency: h.currency }, "INR", pastFx(date));
+        if (v === null || !Number.isFinite(v)) {
+          flows.length = 0;
+          break;
+        }
+        flows.push({ date, amount: v });
+      }
+      if (flows.length >= 2) {
+        const a = actualFlows.get(key) ?? { flows: [], covered: 0, first: asOf, approximate: false, putIn: 0, putInYears: 0 };
+        a.flows.push(...flows);
+        a.covered += inr;
+        for (const f of flows) {
+          if (String(f.date) < a.first) a.first = String(f.date);
+          // Money in adds its amount times its age; money out takes its own off. Today's value is
+          // 0 years old, so it adds nothing.
+          a.putInYears -= f.amount * (Math.max(0, daysBetweenIso(String(f.date), asOf)) / 365.25);
+          if (f.amount < 0) a.putIn -= f.amount;
+        }
+        // A flow of 0 converts nothing, so its date needs no rate.
+        if (usedFallbackRate(flows.filter((f) => f.amount !== 0).map((f) => ({ ...f, amount: 1, currency: h.currency })), "INR", asOf, exact)) a.approximate = true;
+        actualFlows.set(key, a);
+      }
+    }
   }
 
   // Account balances, computed exactly as the Portfolio's Dashboard does
@@ -264,11 +385,22 @@ export function buildImportPreview(
   const accounts = snapshot.accounts ?? [];
   if (accounts.length > 0) {
     const fxAt = makeFxAt(snapshot.fxRates, fx.base, fx);
-    const balances = accountBalances(accounts, snapshot.transactions ?? [], fxAt, asOf);
+    // Linked holdings' buys, sales and payouts move their accounts' cash, as in the Portfolio.
+    const moved = cashMovements(snapshot.holdings, snapshot.holdingEvents, accounts);
+    const balances = accountBalances(accounts, snapshot.transactions ?? [], fxAt, asOf, moved);
     for (const a of accounts) {
-      const key: ImportGroupKey | null | undefined = ACCOUNT_GROUP[a.type];
+      const key: ImportGroupKey | null | undefined = accountGroup(a);
       if (key === null) continue; // credit card or loan
       const native = balances.get(a.id) ?? 0;
+      if (Number.isFinite(native) && native <= -0.005 && key !== undefined && mine(a.personId)) {
+        // Below zero, often a linked holding's buy with no money recorded coming in: say so rather
+        // than drop it quietly (only money held counts here).
+        skipped.push({
+          name: label(a.name, a.personId),
+          reason: `its balance is below zero (${a.currency} ${native.toFixed(2)}), so it isn't counted: check its entries and any investment trades linked to it`,
+        });
+        continue;
+      }
       if (!(native > 0) || !Number.isFinite(native)) continue;
       if (key === undefined) {
         // A type from a newer Portfolio version: say so rather than drop it.
@@ -288,12 +420,12 @@ export function buildImportPreview(
         continue;
       }
       if (!mine(a.personId)) continue;
-      const ratePct = INTEREST_GROUPS.has(key)
-        ? a.interest
-          ? effectiveAnnualPct(a.interest.ratePct, a.interest.frequency)
-          : UNRATED_ACCOUNT_RATE[a.type]
-        : undefined;
-      addTo(key, label(a.name, a.personId), inr, ratePct);
+      const ratePct =
+        INTEREST_GROUPS.has(key) && a.interest ? effectiveAnnualPct(rateToday(a, native, asOf), a.interest.frequency) : undefined;
+      const name = label(a.name, a.personId);
+      addTo(key, name, inr, ratePct);
+      // A bank account with no rate counts at the group's assumed rate: the preview says so.
+      if (key === "bank" && !a.interest) groups.get(key)!.assumedRate!.push(name);
     }
   }
   const out: ImportGroup[] = [];
@@ -304,6 +436,43 @@ export function buildImportPreview(
     // Interest-bearing groups suggest the value-weighted rate actually
     // earned (anything without a known rate counts at the group default),
     // after income tax on the interest.
+    const a = actualFlows.get(key);
+    const r = a ? xirr(a.flows) : null;
+    if (a && r !== null && Number.isFinite(r)) {
+      const ratePct = Math.round(r * 1000) / 10;
+      const years = Math.max(0, daysBetweenIso(a.first, asOf)) / 365.25;
+      const avgYears = a.putIn > 0 ? a.putInYears / a.putIn : 0;
+      const coveredPct = Math.min(100, (a.covered / g.amount) * 100);
+      // Figures are floored, so one just short of a threshold never reads as
+      // meeting it ("only 79%", not "only 80%").
+      const whyNot =
+        years < ACTUAL_MIN_YEARS
+          ? `only ${yearsText(years)} of history; it takes about ${ACTUAL_MIN_YEARS} for a fair figure`
+          : avgYears < ACTUAL_MIN_AVG_YEARS
+            ? `${
+                avgYears >= 1 / 12
+                  ? `the money has been invested for about ${yearsText(avgYears)} on average, counting what was taken out`
+                  : avgYears > 0
+                    ? "the money has been invested for under a month on average, counting what was taken out"
+                    : "more was taken out than stayed in, counting how long each was invested"
+              }; it takes about ${ACTUAL_MIN_AVG_YEARS} years on average for a fair figure`
+            : coveredPct < ACTUAL_MIN_COVERED_PCT
+              ? `only ${Math.floor(coveredPct)}% of this group's value has a known cost`
+              : ratePct < ACTUAL_BAND_PCT.min || ratePct > ACTUAL_BAND_PCT.max
+                ? `${ratePct}% a year is too far from what a long plan can count on`
+                : undefined;
+      group.actual = {
+        ratePct,
+        years,
+        avgYears,
+        coveredPct,
+        approximate: a.approximate,
+        used: whyNot === undefined,
+        ...(whyNot ? { whyNot } : {}),
+        longRunPct: GROUP_INFO[key].ret,
+      };
+      if (whyNot === undefined) group.suggestedReturn = ratePct;
+    }
     if (INTEREST_GROUPS.has(key)) {
       const blended = (rateWeight + (g.amount - ratedAmount) * GROUP_INFO[key].ret) / g.amount;
       // An absurd stored rate can overflow; fall back to the group default.
@@ -329,6 +498,17 @@ export function buildImportPreview(
     ],
   };
 }
+
+// "6 years", "1 year", "8 months": how long an actual return covers. Whole
+// units, rounded down, so 4.99 years reads "4 years" next to "about 5".
+export const yearsText = (years: number): string => {
+  if (years < 1) {
+    const months = Math.max(1, Math.floor(years * 12));
+    return months === 1 ? "1 month" : `${months} months`;
+  }
+  const y = Math.floor(years);
+  return y === 1 ? "1 year" : `${y} years`;
+};
 
 const request = <T,>(req: IDBRequest<T>): Promise<T> =>
   new Promise((resolve, reject) => {
@@ -390,7 +570,10 @@ export async function readPortfolioSnapshot(): Promise<PortfolioSnapshot | null>
         all<Account>(Collections.accounts),
         all<Transaction>(Collections.transactions),
       ]);
-    return { holdings, holdingEvents, people, fxRates, settings: settingsRows[0], accounts, transactions };
+    // The Portfolio's fetched past rates live in this browser's storage; read
+    // only (loadRateCache never writes).
+    const rateHistory = loadRateCache().rates;
+    return { holdings, holdingEvents, people, fxRates, settings: settingsRows[0], accounts, transactions, rateHistory };
   } finally {
     db.close();
   }

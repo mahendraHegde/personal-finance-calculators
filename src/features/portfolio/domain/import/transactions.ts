@@ -115,6 +115,10 @@ export interface TxnCanonicalRow {
   personRaw?: string;
   accountRaw?: string;
   currencyRaw?: string;
+  /** Its direction came from a minus sign in a debit or credit column. How that sign reads
+   *  depends on the rest of the column (BUG-13), and read differently before that fix, so the
+   *  plan also matches it against a row imported earlier the other way round. */
+  fromMinus?: true;
 }
 
 const cell = (rec: Record<string, string>, col: string | undefined): string =>
@@ -166,6 +170,23 @@ export function toCanonicalTxnRows(
 ): { rows: TxnCanonicalRow[]; skipped: SkippedImportRow[] } {
   const rows: TxnCanonicalRow[] = [];
   const skipped: SkippedImportRow[] = [];
+  // Debit/credit mode: a column whose every non-zero value is negative is a bank writing all
+  // its debits (or a card all its credits) with a minus sign, not a column of reversals, so its
+  // values are read without the sign. Only a column that mixes signs has reversals (BUG-13).
+  const allNegative = (column: string | undefined): boolean => {
+    let any = false;
+    for (const rec of table.rows) {
+      const raw = cell(rec, column);
+      if (raw === "") continue;
+      const n = parseImportNumber(raw);
+      if (n === null || n === 0) continue;
+      if (n > 0) return false;
+      any = true;
+    }
+    return any;
+  };
+  const unsignedDebit = opts.mode === "debitCredit" && allNegative(map.amount);
+  const unsignedCredit = opts.mode === "debitCredit" && allNegative(map.credit);
 
   table.rows.forEach((rec, i) => {
     const row = i + 1;
@@ -199,6 +220,7 @@ export function toCanonicalTxnRows(
     // Direction + magnitude, per mode.
     let kind: ImportedTxnKind;
     let magnitude: number;
+    let fromMinus = false;
     if (opts.mode === "debitCredit") {
       const debit = rawAmount === "" ? null : parseImportNumber(rawAmount);
       const credit = rawCredit === "" ? null : parseImportNumber(rawCredit);
@@ -210,8 +232,8 @@ export function toCanonicalTxnRows(
         skip(`Couldn't read the credit "${rawCredit}"`);
         return;
       }
-      const d = debit ?? 0;
-      const c = credit ?? 0;
+      const d = unsignedDebit ? Math.abs(debit ?? 0) : (debit ?? 0);
+      const c = unsignedCredit ? Math.abs(credit ?? 0) : (credit ?? 0);
       if (d === 0 && c === 0) {
         skip("No amount in either the debit or credit column");
         return;
@@ -222,11 +244,13 @@ export function toCanonicalTxnRows(
         skip(`Both debit (${rawAmount}) and credit (${rawCredit}) are filled — split it by hand`);
         return;
       }
-      // The SIGN still matters: a negative debit is a reversal (money back IN), and a
-      // negative credit is money OUT. Taking |value| would book a refund as a charge.
+      // In a column that mixes signs, the SIGN still matters: a negative debit is a reversal
+      // (money back IN), and a negative credit is money OUT. Taking |value| would book a refund
+      // as a charge. A column that is negative throughout was made unsigned above.
       const signed = d !== 0 ? d : -c; // >0 = money out, <0 = money in
       kind = signed > 0 ? "expense" : "income";
       magnitude = Math.abs(signed);
+      fromMinus = (d !== 0 ? (debit ?? 0) : (credit ?? 0)) < 0;
     } else {
       const n = parseImportNumber(rawAmount);
       if (n === null) {
@@ -273,6 +297,7 @@ export function toCanonicalTxnRows(
       personRaw: cell(rec, map.person) || undefined,
       accountRaw: cell(rec, map.account) || undefined,
       currencyRaw: cell(rec, map.currency) || undefined,
+      ...(fromMinus ? { fromMinus: true as const } : {}),
     });
   });
 
@@ -329,12 +354,16 @@ export interface TxnImportPlan {
   transactions: Transaction[];
   /** Rows whose transaction id already exists (a previous import of the same file). */
   duplicates: number;
+  /** Of `duplicates`, the rows found imported earlier the other way round (money in rather
+   *  than out, or the reverse): see TxnCanonicalRow.fromMinus. Skipped like any duplicate. */
+  turned: number;
   /** Rows that could not be imported, each with a reason. */
   skippedRows: SkippedImportRow[];
   totals: {
     rows: number;
     imported: number;
     duplicates: number;
+    turned: number;
     skipped: number;
     expense: number;
     income: number;
@@ -426,6 +455,7 @@ export function planTransactionImport(rows: TxnCanonicalRow[], ctx: TxnImportCon
   const transactions: Transaction[] = [];
   const skippedRows: SkippedImportRow[] = [...(ctx.parseSkipped ?? [])];
   let duplicates = 0;
+  let turned = 0;
 
   // Live sets, extended as the plan creates entities — so two rows naming the same new
   // bank share ONE created account instead of making a duplicate per row.
@@ -438,6 +468,8 @@ export function planTransactionImport(rows: TxnCanonicalRow[], ctx: TxnImportCon
   // idempotent (the same file yields the same counters in the same order).
   const counters = new Map<string, Map<string, number>>();
   const usedIds = new Set<string>();
+  /** New rows read from a minus sign, with what their id would be the other way round. */
+  const maybeTurned: { id: string; accountId: string; prefix: string; otherKey: string; n: number }[] = [];
 
   const skip = (r: TxnCanonicalRow, reason: string): void => {
     skippedRows.push({
@@ -668,6 +700,11 @@ export function planTransactionImport(rows: TxnCanonicalRow[], ctx: TxnImportCon
       continue;
     }
     usedIds.add(id);
+    // Checked once the whole file is counted (below): was this row imported earlier the other way round?
+    if (r.fromMinus) {
+      const otherKind: ImportedTxnKind = r.kind === "expense" ? "income" : "expense";
+      maybeTurned.push({ id, accountId: account.id, prefix, otherKey: rowContentKey({ ...r, kind: otherKind }), n });
+    }
 
     transactions.push({
       id,
@@ -686,17 +723,34 @@ export function planTransactionImport(rows: TxnCanonicalRow[], ctx: TxnImportCon
     });
   }
 
+  // A row read from a minus sign that was stored earlier with the other direction (before BUG-13's
+  // fix, or from a file whose column read the sign the other way) would count twice. Its stored id
+  // is the other-direction key, numbered after the rows of THIS file that have that key themselves:
+  // a genuine same-day reversal next to its charge owns its own number and is still imported.
+  const turnedIds = new Set<string>();
+  for (const c of maybeTurned) {
+    const k = counters.get(c.accountId)?.get(c.otherKey) ?? 0;
+    if (existingTxnIds.has(`${c.prefix}${c.otherKey}#${k + c.n}`)) turnedIds.add(c.id);
+  }
+  if (turnedIds.size > 0) {
+    turned = turnedIds.size;
+    duplicates += turned;
+    for (let i = transactions.length - 1; i >= 0; i--) if (turnedIds.has(transactions[i]!.id)) transactions.splice(i, 1);
+  }
+
   return {
     newAccounts,
     newPeople,
     newCategories,
     transactions,
     duplicates,
+    turned,
     skippedRows,
     totals: {
       rows: rows.length,
       imported: transactions.length,
       duplicates,
+      turned,
       skipped: skippedRows.length,
       expense: transactions.filter((t) => t.type === "expense").length,
       income: transactions.filter((t) => t.type === "income").length,

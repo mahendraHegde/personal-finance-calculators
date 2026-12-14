@@ -7,6 +7,7 @@ import type { ChangeEvent, KeyboardEvent, ReactNode } from "react";
 import { ChevronDown, ChevronUp, Eye, EyeOff, SlidersHorizontal } from "lucide-react";
 import { ddmmyyyyToIso, formatDdmmyyyy, isoToDdmmyyyy } from "../../../lib/util/date";
 import { ALL, choiceSummary, normalizeChoice, picker, setPicked, type Choice } from "../domain/choice";
+import { InfoTip } from "../../../components/retirement/ui";
 
 export function Button({
   children,
@@ -393,21 +394,27 @@ export function Badge({
 }
 
 /** A labelled form control. `error` (shown in red, replacing the hint) marks a
- *  field that blocks Save, so the user sees which input is missing and why. */
+ *  field that blocks Save, so the user sees which input is missing and why. `info` adds an ⓘ
+ *  after the label that explains the field, opened by a tap. */
 export function Field({
   label,
   children,
   hint,
   error,
+  info,
 }: {
   label: string;
   children: ReactNode;
   hint?: string;
   error?: string;
+  info?: ReactNode;
 }) {
   return (
     <label className="block">
-      <span className={`mb-1 block text-xs font-medium ${error ? "text-red-600" : "text-slate-500"}`}>{label}</span>
+      <span className={`mb-1 flex items-center text-xs font-medium ${error ? "text-red-600" : "text-slate-500"}`}>
+        {label}
+        {info !== undefined && <InfoTip text={info} label={label} large />}
+      </span>
       {children}
       {error ? (
         <span className="mt-1 block text-xs font-normal text-red-600" role="alert">
@@ -429,6 +436,7 @@ export function TextInput({
   placeholder,
   type = "text",
   ariaLabel,
+  clearWhilePartial,
 }: {
   value: string;
   onChange: (v: string) => void;
@@ -436,11 +444,16 @@ export function TextInput({
   type?: string;
   /** For a field with no visible label (the placeholder disappears once it is filled). */
   ariaLabel?: string;
+  /** Dates only: while the text isn't a whole real date, emit "" instead of holding the last
+   *  date, so a form whose date has a default can't save that default by mistake. */
+  clearWhilePartial?: boolean;
 }) {
   // A native <input type="date"> renders its display format from the BROWSER's
   // locale (Chrome ignores the element `lang`), so DD/MM can't be forced there.
   // Use an explicit DD/MM/YYYY text field instead — storage stays ISO yyyy-mm-dd.
-  if (type === "date") return <DateInput value={value} onChange={onChange} placeholder={placeholder} ariaLabel={ariaLabel} />;
+  if (type === "date") {
+    return <DateInput value={value} onChange={onChange} placeholder={placeholder} ariaLabel={ariaLabel} clearWhilePartial={clearWhilePartial} />;
+  }
   return (
     <input
       type={type}
@@ -463,11 +476,13 @@ function DateInput({
   onChange,
   placeholder,
   ariaLabel,
+  clearWhilePartial,
 }: {
   value: string;
   onChange: (v: string) => void;
   placeholder?: string;
   ariaLabel?: string;
+  clearWhilePartial?: boolean;
 }) {
   const [text, setText] = useState(() => isoToDdmmyyyy(value));
   const emitted = useRef(value);
@@ -482,7 +497,7 @@ function DateInput({
   const handle = (raw: string): void => {
     const formatted = formatDdmmyyyy(raw);
     setText(formatted);
-    const iso = ddmmyyyyToIso(formatted);
+    const iso = ddmmyyyyToIso(formatted) ?? (clearWhilePartial ? "" : null);
     if (iso !== null && iso !== emitted.current) {
       emitted.current = iso;
       onChange(iso);

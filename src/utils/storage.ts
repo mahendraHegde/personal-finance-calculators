@@ -155,10 +155,14 @@ export const normalizeConfig = (
     if (sameType) out[key] = value;
   }
   const merged = out as unknown as RetirementCalculatorConfig;
+  // stopSavingAge is optional with no default (blank means save until
+  // retirement), so the loop above skips it: keep it when it is a number.
+  const stop = (parsed as Record<string, unknown>).stopSavingAge;
   return {
     ...merged,
     healthcare: { ...defaultConfig.healthcare, ...merged.healthcare },
     tax: { ...defaultConfig.tax, ...merged.tax },
+    ...(typeof stop === "number" && Number.isFinite(stop) ? { stopSavingAge: stop } : {}),
   };
 };
 
