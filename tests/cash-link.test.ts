@@ -2,7 +2,7 @@
 // its account. Expected figures are worked out by hand in the comments, never taken from the
 // code's output. Run with tsx (see package.json).
 
-import { alsoLinkedFrom, buyPayers, buySource, cashEffect, cashLinkError, cashMovements, linkedAccountOn, movementCounts } from "../src/features/portfolio/domain/cash-link";
+import { alsoLinkedFrom, buyPayers, buySource, cashEffect, cashLinkError, cashMovements, dividendMarked, linkedAccountOn, movementCounts } from "../src/features/portfolio/domain/cash-link";
 import {
   markSaleLinkedAccount,
   planMarkSale,
@@ -121,6 +121,41 @@ section("[cash-link] balances");
   const viaEntries = accountBalances([earning], asEntries, inrAt, "2026-01-01").get("BRK")!;
   near(viaLink, viaEntries, 1e-9, "interest: the same as with the movements typed in as entries");
   ok(viaLink > 96270, "and some interest was earned");
+}
+
+section("[cash-link] a dividend whose credit is already an entry (unticked Put it into)");
+{
+  const marked = { ...div, cashElsewhere: true };
+  eq(cashEffect({}, marked), 0, "marked: it moves nothing in the account");
+  eq(cashEffect({}, { ...div, cashElsewhere: false }), 300, "a false mark is no mark");
+  const m = cashMovements([stock()], [before, buy, sell, marked, value], [broker]);
+  eq(m.map((x) => x.eventId).join(","), "b1,s1", "the movements leave it out");
+  // 100,000 - 10,020 + 5,990 = 95,980: the 300 is the entry the bank statement brought in.
+  const credit: Transaction = { id: "t1", date: "2025-07-02", type: "income", accountId: "BRK", personId: "p1", amount: 300, currency: "INR", updatedAt: "" };
+  eq(accountBalances([broker], [credit], undefined, undefined, m).get("BRK"), 96270, "with the bank's own entry, the 300 counts once: 100,000 - 10,020 + 5,990 + 300");
+  // A deposit's interest payout is a dividend too: the same rule.
+  const fd = stock({ id: "FD", fd: { ratePct: 7, compounding: "annually", maturityDate: "2027-01-01" } });
+  const payout = ev({ id: "d2", holdingId: "FD", date: "2025-08-01", type: "dividend", amount: 1750, cashElsewhere: true });
+  eq(cashMovements([fd], [payout], [broker]).length, 0, "a deposit's interest payout marked the same way moves nothing");
+}
+
+section("[cash-link] what a dividend saved from the form is marked");
+{
+  // Every case of the four inputs, with what the form must store (true = marked, moves nothing).
+  const cases: [boolean, boolean, boolean, boolean, boolean, string][] = [
+    // boxShown, payIn, touched, wasMarked => marked
+    [true, true, false, false, false, "box shown and ticked: goes into the account"],
+    [true, true, false, true, false, "box shown ticked on a marked one: the box as shown wins"],
+    [true, false, false, false, true, "box shown and unticked: marked"],
+    [true, false, true, false, true, "box shown, unticked by the user: marked"],
+    [true, true, true, true, false, "box shown, ticked by the user on a marked one: not marked"],
+    [false, false, true, false, true, "unticked by the user, then a date before the link hid the box: still marked"],
+    [false, true, true, true, false, "ticked by the user, then hidden: the user's tick holds"],
+    [false, true, false, true, true, "no box and never touched: an edited marked one keeps its mark"],
+    [false, true, false, false, false, "no box and never touched: a new one has no mark"],
+    [false, false, false, false, false, "no box and never touched: what was stored decides, not the hidden box"],
+  ];
+  for (const [boxShown, payIn, touched, wasMarked, want, what] of cases) eq(dividendMarked({ boxShown, payIn, touched, wasMarked }), want, what);
 }
 
 section("[cash-link] total return: money moved between a holding and its account cancels");

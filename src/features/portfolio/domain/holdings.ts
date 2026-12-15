@@ -133,6 +133,12 @@ export function isClosed(events: readonly HoldingEvent[]): boolean {
   return closingSale(events) !== undefined;
 }
 
+/** A holding still held: not settled or archived, and not sold out or ended by a closing sale
+ *  (`isClosed`). The Investments tab's open list, and the investments an account's summary values. */
+export function isHeld(holding: Pick<Holding, "archived">, events: readonly HoldingEvent[]): boolean {
+  return !holding.archived && !isClosed(events);
+}
+
 /** The sale that ended an amount-only position (a settled deposit): the latest sale marked
  *  `closes`, provided no money went back in after it. Undefined when there is none. */
 export function closingSale(events: readonly HoldingEvent[]): HoldingEvent | undefined {

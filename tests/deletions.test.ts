@@ -7,8 +7,9 @@ import { SCHEMA } from "../src/features/portfolio/model/schema";
 import { createPortfolioStore, deletionsAfter } from "../src/features/portfolio/state/store";
 import type { HoldingEvent, SnapshotDoc, Transaction } from "../src/features/portfolio/model/types";
 import { combineDeletions, DELETION_CAP, presentIn, type Deletion } from "../src/lib/sync/deletions";
-import { applyChoices, conflictKey, mergedCount, planMerge, revived, settleDeletions } from "../src/lib/sync/merge";
+import { applyChoices, conflictKey, deleteAllChoices, mergedCount, planMerge, revived, settleDeletions, type MergeDeletion } from "../src/lib/sync/merge";
 import { recordRefs, recordWhole } from "../src/features/portfolio/domain/references";
+import { deletionNote } from "../src/features/portfolio/ui/merge-labels";
 import type { Keyed } from "../src/lib/sync/diff";
 import { netUnits } from "../src/features/portfolio/domain/holdings";
 import { done, eq, section } from "./_harness";
@@ -206,6 +207,105 @@ section("[deletions] r17 HIGH-1: a record that stays never points at one that go
   const own = settleDeletions(plan, {}, { "holdings:H1": "keep" });
   eq(`${own.choice["holdingEvents:e1"]}|${own.keptWith["holdingEvents:e1"]}|${own.keptForUse["holdings:H1"] ?? 0}`, "keep|holdings:H1|0", "Keep on the investment brings its trade, and the trade doesn't lock the investment");
   eq(ids(applyChoices(plan, {}, { "holdings:H1": "delete" }).holdingEvents), "", "Delete on it then takes the trade too");
+  eq(settleDeletions(plan, {}, { "holdingEvents:e1": "delete", "holdings:H1": "delete" }).keptForUse["holdings:H1"] ?? 0, 0, "both chosen Delete: nothing that stays uses the investment, so its Delete isn't locked");
+
+  // The trade row's "comes back with its investment" note (`withWhole`) describes the suggestion,
+  // judged without the row's own choice, and never stands in for another reason.
+  const withNote = (s: { withWhole: Record<string, string> }): string =>
+    Object.entries(s.withWhole).map(([part, whole]) => `${part}>${whole}`).sort().join(",") || "none";
+  eq(withNote(settleDeletions(plan, {}, {})), "none", "nothing chosen: both go, no note");
+  eq(withNote(settleDeletions(plan, {}, { "holdingEvents:e1": "keep", "holdings:H1": "keep" })), "holdingEvents:e1>holdings:H1", "Keep all: the trade still says it comes back with its investment (r19 NIT)");
+  eq(withNote(settleDeletions(plan, {}, { "holdings:H1": "keep" })), "holdingEvents:e1>holdings:H1", "Keep on the investment: the note shows on its trade");
+  eq(withNote(settleDeletions(plan, {}, { "holdingEvents:e1": "delete", "holdings:H1": "keep" })), "holdingEvents:e1>holdings:H1", "…and stays when the trade is then chosen Delete: it describes the suggestion");
+  eq(withNote(settleDeletions(plan, {}, { "holdingEvents:e1": "keep" })), "none", "Keep on the trade alone: its investment stays only because of that Keep, so no circular note");
+  const usedPlan = planMerge(tablet, phone, ctx);
+  eq(withNote(settleDeletions(usedPlan, {}, {})), "holdingEvents:e1>holdings:H1", "the new buy keeps the investment: the old trade's note says it comes back with it");
+  eq(withNote(settleDeletions(usedPlan, {}, { "holdingEvents:e1": "keep" })), "holdingEvents:e1>holdings:H1", "…also once the trade is chosen Keep, as the new buy keeps the investment anyway");
+  // A trade changed after the deletion is kept for that reason; its investment stays because of it.
+  const editedPlan = planMerge({ holdings: [H("H1")], holdingEvents: [E("e1", "H1", T("01-09"))] }, phone, ctx);
+  eq(order(editedPlan), "holdingEvents/e1:keep:edited-after,holdings/H1:keep:used", "the edited trade is suggested kept, and its investment kept for it");
+  eq(withNote(settleDeletions(editedPlan, {}, {})), "none", "…and the trade shows its own reason, not the note");
+
+  // The lock's exclusion, on hand-built plans: a part kept only with this record doesn't lock it;
+  // one kept with ANOTHER record, or that a staying record uses, does, as its Delete would be
+  // overruled.
+  const row = (collection: string, id: string): MergeDeletion => ({ collection, id, record: { id } as unknown as Keyed, deletedOn: "there", at: T("01-05"), suggestion: "delete", reason: "deleted" });
+  const handPlan = (deletions: MergeDeletion[], usedBy: Record<string, { key: string; side?: "mine" | "theirs" }[]>, wholes: Record<string, string>) => ({ conflicts: [], deletions, usedBy, wholes });
+  // W1 kept by choice; its part p also points at W2.
+  const twoWholes = handPlan([row("holdings", "W1"), row("holdingEvents", "p"), row("accounts", "W2")], { "holdings:W1": [{ key: "holdingEvents:p" }], "accounts:W2": [{ key: "holdingEvents:p" }] }, { "holdingEvents:p": "holdings:W1" });
+  const s1 = settleDeletions(twoWholes, {}, { "holdings:W1": "keep" });
+  eq(`${s1.choice["accounts:W2"]}|${s1.keptForUse["holdings:W1"] ?? 0}|${s1.keptForUse["accounts:W2"] ?? 0}`, "keep|0|1", "p comes back with W1 and doesn't lock W1, but it keeps W2, whose Delete is locked");
+  // W kept by choice, its part p used by u, a part of W2 (also kept by choice).
+  const chain = handPlan(
+    [row("holdings", "W"), row("holdingEvents", "p"), row("accounts", "W2"), row("transactions", "u")],
+    { "holdings:W": [{ key: "holdingEvents:p" }], "holdingEvents:p": [{ key: "transactions:u" }] },
+    { "holdingEvents:p": "holdings:W", "transactions:u": "accounts:W2" },
+  );
+  eq(settleDeletions(chain, {}, { "holdings:W": "keep", "accounts:W2": "keep" }).keptForUse["holdings:W"] ?? 0, 1, "p has a staying user of its own, so it locks W");
+  eq(settleDeletions(chain, {}, { "holdings:W": "delete", "accounts:W2": "keep" }).choice["holdings:W"], "keep", "…rightly: choosing Delete on W is overruled");
+  // W kept by choice; its part p is used only by u, which is chosen Delete: p comes only with W.
+  const goneUser = handPlan(
+    [row("holdings", "W"), row("holdingEvents", "p"), row("transactions", "u")],
+    { "holdings:W": [{ key: "holdingEvents:p" }], "holdingEvents:p": [{ key: "transactions:u" }] },
+    { "holdingEvents:p": "holdings:W" },
+  );
+  const s3 = settleDeletions(goneUser, {}, { "holdings:W": "keep", "transactions:u": "delete" });
+  eq(`${s3.choice["holdingEvents:p"]}|${s3.keptForUse["holdings:W"] ?? 0}`, "keep|0", "a part whose only user goes is kept only with W, so it doesn't lock W (r20 N2)");
+
+  // The note's other two tests (r20 L1). Delete on the old trade while the new buy keeps the
+  // investment: the note still says what the suggestion was.
+  eq(withNote(settleDeletions(usedPlan, {}, { "holdingEvents:e1": "delete" })), "holdingEvents:e1>holdings:H1", "the trade chosen Delete still shows that its suggestion was to come back");
+  // The investment edited after the deletion (kept for its own reason), its unchanged trade chosen Keep.
+  const editedWhole = planMerge({ holdings: [{ id: "H1", name: "H1", personId: "shared", editedAt: T("01-09") } as unknown as Keyed], holdingEvents: [E("e1", "H1")] }, phone, ctx);
+  eq(order(editedWhole), "holdingEvents/e1:keep:with,holdings/H1:keep:edited-after", "the edited investment is suggested kept, its trade with it");
+  eq(withNote(settleDeletions(editedWhole, {}, { "holdingEvents:e1": "keep" })), "holdingEvents:e1>holdings:H1", "Keep on the trade: the investment stays for its own reason, so the note shows");
+
+  // "Delete all" (deleteAllChoices): Delete on every row, except a trade of an investment that stays
+  // anyway, which comes back with it.
+  const both = (data: ReturnType<typeof applyChoices>): string => `${ids(data.holdings)}|${ids(data.holdingEvents)}`;
+  const shown = (c: Record<string, string>): string => Object.entries(c).map(([k, v]) => `${k}=${v}`).sort().join(",") || "none";
+  let all = deleteAllChoices(usedPlan);
+  eq(shown(all), "holdings:H1=delete", "the new buy keeps the investment: its old trade gets no Delete");
+  eq(`${both(applyChoices(usedPlan, {}, all))}|${mergedCount(usedPlan, all)}`, "H1|e1,e2|3", "so the investment comes back whole, with the new buy");
+  eq(withNote(settleDeletions(usedPlan, {}, all)), "holdingEvents:e1>holdings:H1", "…and the trade's note says why");
+  all = deleteAllChoices(usedPlan, {}, { "holdingEvents:e1": "delete" });
+  eq(`${shown(all)}|${both(applyChoices(usedPlan, {}, all))}`, "holdingEvents:e1=delete,holdings:H1=delete|H1|e2", "Delete tapped on the trade afterwards deletes that trade alone");
+  all = deleteAllChoices(planMerge({ holdings: [H("H1")], holdingEvents: [E("e1", "H1")] }, phone, ctx));
+  eq(shown(all), "holdingEvents:e1=delete,holdings:H1=delete", "nothing keeps the investment: both are deleted");
+  eq(shown(deleteAllChoices(editedPlan)), "holdingEvents:e1=delete,holdings:H1=delete", "a trade changed after the deletion is deleted too: only its own Keep kept the investment");
+  // Two old trades: one picked Keep keeps the investment, so the other comes back with it.
+  const twoTrades = planMerge({ holdings: [H("H1")], holdingEvents: [E("e1", "H1"), E("e3", "H1")] }, phone, { ...ctx, there: [...gone, del("e3", T("01-05"), "holdingEvents")] });
+  all = deleteAllChoices(twoTrades, {}, { "holdingEvents:e1": "keep" });
+  eq(`${shown(all)}|${both(applyChoices(twoTrades, {}, all))}`, "holdingEvents:e1=keep,holdings:H1=delete|H1|e1,e3", "Keep picked on one trade: the investment stays, with both trades");
+  eq(both(applyChoices(twoTrades, {}, { "holdingEvents:e1": "keep", "holdingEvents:e3": "delete", "holdings:H1": "delete" })), "H1|e1", "the old Delete all, for comparison, left the investment with part of its trades");
+  // A conflict decides whether W is used: only the copy chosen counts, so Delete all depends on it.
+  const sided = {
+    ...handPlan([row("holdings", "W"), row("holdingEvents", "p")], { "holdings:W": [{ key: "holdingEvents:p" }, { key: "transactions:c", side: "mine" as const }] }, { "holdingEvents:p": "holdings:W" }),
+    conflicts: [{ collection: "transactions", id: "c", suggestion: "mine" }] as unknown as ReturnType<typeof planMerge>["conflicts"],
+  };
+  eq(shown(deleteAllChoices(sided)), "holdings:W=delete", "this device's copy, which uses W, is chosen: W stays and p comes back with it");
+  eq(shown(deleteAllChoices(sided, { "transactions:c": "theirs" })), "holdingEvents:p=delete,holdings:W=delete", "the other copy chosen: nothing keeps W, so both are deleted");
+  // A part let back that points at another deleted record keeps it, and so that record's own part
+  // comes back too: worked out again until nothing changes. (The app's trades point only at their
+  // investment, so only a hand-built plan has this shape.)
+  const chained = handPlan(
+    [row("holdings", "W1"), row("holdingEvents", "p"), row("accounts", "W2"), row("transactions", "q")],
+    { "holdings:W1": [{ key: "transactions:new" }, { key: "holdingEvents:p" }], "accounts:W2": [{ key: "holdingEvents:p" }] },
+    { "holdingEvents:p": "holdings:W1", "transactions:q": "accounts:W2" },
+  );
+  eq(shown(deleteAllChoices(chained)), "accounts:W2=delete,holdings:W1=delete", "W1 stays for a new record, p with it, W2 for p, and q with W2");
+
+  // The line under each row (deletionNote): the first reason that applies, in this order.
+  const why = (reason: MergeDeletion["reason"], usedBy = 0, whole = false, deletedOn: MergeDeletion["deletedOn"] = "there"): string =>
+    deletionNote({ reason, deletedOn }, usedBy, whole).split(".")[0] ?? "";
+  eq(why("edited-after", 2, true), "Kept: 2 records that stay use it, and would point at nothing without it", "used: kept, whatever else applies");
+  eq(why("deleted", 1), "Kept: a record that stays uses it, and would point at nothing without it", "one user, said in the singular");
+  eq(deletionNote({ reason: "edited-after", deletedOn: "there" }, 0, true), "Suggested: keep it. It was deleted together with its investment, which stays, so the investment comes back whole.", "comes back whole, before its own reason");
+  eq(deletionNote({ reason: "edited-after", deletedOn: "there" }, 0, false), "Suggested: keep it. It was changed on this device after it was deleted.", "changed after: deleted on the other device, so changed on this one");
+  eq(deletionNote({ reason: "edited-after", deletedOn: "here" }, 0, false), "Suggested: keep it. It was changed on the other device after it was deleted.", "…and the other way round");
+  eq(why("clock"), "Suggested: keep it", "a clock running ahead: keep");
+  eq(deletionNote({ reason: "joining", deletedOn: "there" }, 0, false).includes("first sync"), true, "joining: says it is this device's first sync");
+  eq(deletionNote({ reason: "with", deletedOn: "there" }, 0, false), "Suggested: delete it, as it was deleted and not changed since.", "otherwise: delete");
 
   // Accounts and categories, both ways. The phone deleted account A2 and category cGifts, both
   // unused there; the tablet's new expense uses both.

@@ -55,6 +55,19 @@ function ownerShare(owners: Choice | undefined): ShareOf {
   };
 }
 
+/** Whether a transaction touches an account `ok` accepts: its own account, or a transfer's
+ *  receiving one. The account filter and one account's ledger both go by it. */
+export function touchesAccount(t: Pick<Transaction, "type" | "accountId" | "transferToAccountId">, ok: (accountId: string) => boolean): boolean {
+  return ok(t.accountId) || (t.type === "transfer" && t.transferToAccountId !== undefined && ok(t.transferToAccountId));
+}
+
+/** Whether the filter has a period at all: any of the fields `inPeriod` goes by. */
+export const hasPeriod = (f: Pick<TxnFilter, "from" | "to" | "month">): boolean => !!(f.from || f.to || f.month);
+
+/** Whether `date` is in the filter's period: its inclusive bounds and its month of the year. */
+export const inPeriod = (f: Pick<TxnFilter, "from" | "to" | "month">, date: string): boolean =>
+  !(f.from && date < f.from) && !(f.to && date > f.to) && !(f.month && date.slice(5, 7) !== f.month);
+
 /** The filter as one predicate plus the share function, built ONCE per pass: every pick turns
  *  into a Set lookup and the account→holder map is built a single time, so a pass over the
  *  whole ledger stays O(transactions) whatever is ticked. */
@@ -70,20 +83,16 @@ export function compileTxnFilter(
   const holder = f.holders ? picker(f.holders) : null;
   const holderOf = holder ? new Map(accounts.map((a) => [a.id, a.personId])) : null;
   const share = ownerShare(f.owners);
-  const endMatches = (t: Transaction, ok: (accountId: string) => boolean): boolean =>
-    ok(t.accountId) || (t.type === "transfer" && t.transferToAccountId !== undefined && ok(t.transferToAccountId));
   // An account that's gone has no holder: it is "No account", as on the Investments tab, so an
   // "all except" pick keeps it and an "only" pick doesn't.
   const held = (id: string): boolean => holder!(holderOf!.get(id) ?? NO_ACCOUNT);
   const matches = (t: Transaction): boolean => {
     if (type && !type(t.type)) return false;
-    if (f.from && t.date < f.from) return false;
-    if (f.to && t.date > f.to) return false;
-    if (f.month && t.date.slice(5, 7) !== f.month) return false;
+    if (!inPeriod(f, t.date)) return false;
     if (category && !category(t.categoryId ?? NO_CATEGORY)) return false;
     if (currency && !currency(paidCurrency(t))) return false;
-    if (account && !endMatches(t, account)) return false;
-    if (holder && !endMatches(t, held)) return false;
+    if (account && !touchesAccount(t, account)) return false;
+    if (holder && !touchesAccount(t, held)) return false;
     if (f.owners && share(t) === 0) return false;
     if (text && !(t.note ?? "").toLowerCase().includes(text)) return false;
     return true;
@@ -172,8 +181,11 @@ export type TxnSort = "newest" | "oldest" | "largest" | "smallest";
 /** Whether an order ranks by amount, and so compares amounts in the display currency. */
 export const isAmountOrder = (order: TxnSort): boolean => order === "largest" || order === "smallest";
 
+/** What the ledger orders by: an entry, or a row an account's ledger lists beside them. */
+type Sortable = Pick<Transaction, "id" | "date" | "amount" | "currency">;
+
 /** Newest first by date. Equal dates go by id, so every render and every device agree. */
-function newestFirst(a: Transaction, b: Transaction): number {
+function newestFirst(a: Sortable, b: Sortable): number {
   return a.date < b.date ? 1 : a.date > b.date ? -1 : a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
 }
 
@@ -184,12 +196,12 @@ function newestFirst(a: Transaction, b: Transaction): number {
  *  counts: a 500 refund and a 500 purchase rank together (the type filter separates them). Equal
  *  sizes stay newest first. A transaction with no rate to `base` has no size to rank by, so it goes
  *  after all the others in both amount orders, newest first among themselves. */
-export function sortTransactions(
-  txns: readonly Transaction[],
+export function sortTransactions<T extends Sortable>(
+  txns: readonly T[],
   order: TxnSort,
   base: CurrencyCode,
   fx: FxTable,
-): Transaction[] {
+): T[] {
   if (order === "newest") return [...txns].sort(newestFirst);
   if (order === "oldest") return [...txns].sort((a, b) => newestFirst(b, a));
   // Each size is worked out once, not once per comparison.

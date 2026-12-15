@@ -10,6 +10,7 @@ import React, { memo, useCallback, useMemo, useState, useTransition } from "reac
 import type { Keyed } from "../../../lib/sync/diff";
 import {
   conflictKey,
+  deleteAllChoices,
   mergedCount,
   settleDeletions,
   type ConflictChoice,
@@ -20,6 +21,7 @@ import {
 } from "../../../lib/sync/merge";
 import { Badge, Button, Modal } from "./components";
 import {
+  deletionNote,
   describe,
   describeChanges,
   humanField,
@@ -68,22 +70,26 @@ export function MergeModal({
   // The same for records one device deleted (BUG-03, BUG-04): start from the suggestions. What
   // happens to each is settled with every choice made, as one that a staying record points at is
   // kept whatever its own choice (see `settleDeletions`).
-  const [deletionChoices, setDeletionChoices] = useState<Record<string, DeletionChoice>>({});
+  // "Delete all" and "Keep all" set a mode, and a row tapped afterwards is a pick on top of it. The
+  // mode is worked out again when a conflict choice changes, as "Delete all" lets a trade come back
+  // with its investment only while something keeps the investment (see `deleteAllChoices`).
+  const [bulk, setBulk] = useState<DeletionChoice | null>(null);
+  const [picked, setPicked] = useState<Record<string, DeletionChoice>>({});
+  const deletionChoices = useMemo<Record<string, DeletionChoice>>(() => {
+    if (bulk === "delete") return deleteAllChoices(plan, choices, picked);
+    if (bulk === "keep") return { ...Object.fromEntries(plan.deletions.map((d) => [conflictKey(d), "keep" as const])), ...picked };
+    return picked;
+  }, [bulk, picked, plan, choices]);
   const settled = useMemo(() => settleDeletions(plan, choices, deletionChoices), [plan, choices, deletionChoices]);
   const deletionFor = (d: MergeDeletion): DeletionChoice => settled.choice[conflictKey(d)] ?? d.suggestion;
   const setDeletion = useCallback((d: MergeDeletion, v: DeletionChoice): void => {
-    setDeletionChoices((prev) => ({ ...prev, [conflictKey(d)]: v }));
+    setPicked((prev) => ({ ...prev, [conflictKey(d)]: v }));
   }, []);
   const setAllDeletions = (v: DeletionChoice): void => {
     startApplying(() => {
-      setDeletionChoices(Object.fromEntries(plan.deletions.map((d) => [conflictKey(d), v])));
+      setBulk(v);
+      setPicked({});
     });
-  };
-  // A part of a record that stays, deleted together with it (a trade of a kept investment). Said
-  // whatever the row's own choice: the note describes the suggestion.
-  const keptWithWhole = (d: MergeDeletion): boolean => {
-    const whole = plan.wholes?.[conflictKey(d)];
-    return whole !== undefined && settled.choice[whole] === "keep";
   };
   const deleting = plan.deletions.filter((d) => deletionFor(d) === "delete").length;
   // A deletion choice changes the counts; a conflict choice swaps one copy for another, and
@@ -338,7 +344,7 @@ export function MergeModal({
                   deletion={d}
                   chosen={deletionFor(d)}
                   usedBy={settled.keptForUse[conflictKey(d)] ?? 0}
-                  keptWith={keptWithWhole(d)}
+                  comesBackWhole={settled.withWhole[conflictKey(d)] !== undefined}
                   onChoose={setDeletion}
                   display={display}
                 />
@@ -424,37 +430,26 @@ export function MergeModal({
 
 /** One record a device deleted, with its two outcomes. Memoised like a conflict row. `usedBy`:
  *  how many records staying in the merge point at it, which keeps it whatever is chosen (0: none
- *  do). `keptWith`: kept with the record it was deleted with (a trade with its investment). */
+ *  do). `comesBackWhole`: suggested to come back with the investment it was deleted with, which
+ *  stays (see `deletionNote`). */
 const DeletionRow = memo(function DeletionRow({
   deletion: d,
   chosen,
   usedBy,
-  keptWith,
+  comesBackWhole,
   onChoose,
   display,
 }: {
   deletion: MergeDeletion;
   chosen: DeletionChoice;
   usedBy: number;
-  keptWith: boolean;
+  comesBackWhole: boolean;
   onChoose: (d: MergeDeletion, v: DeletionChoice) => void;
   display: DisplayContext;
 }) {
   const where = d.deletedOn === "here" ? "this device" : "the other device";
   const day = d.at.slice(0, 10);
-  const other = d.deletedOn === "here" ? "the other device" : "this device";
-  const note =
-    usedBy > 0
-      ? `Kept: ${usedBy === 1 ? "a record that stays uses it" : `${usedBy} records that stay use it`}, and would point at nothing without it.`
-      : keptWith
-        ? "Suggested: keep it. It was deleted together with its investment, which stays, so the investment comes back whole."
-        : d.reason === "edited-after"
-          ? `Suggested: keep it. It was changed on ${other} after it was deleted.`
-          : d.reason === "clock"
-            ? "Suggested: keep it. The deletion is dated ahead of this device's clock, so which came last can't be told."
-            : d.reason === "joining"
-              ? "Suggested: keep it. This is this device's first sync with this folder, so its rows may never have been in it."
-              : "Suggested: delete it, as it was deleted and not changed since.";
+  const note = deletionNote(d, usedBy, comesBackWhole);
   return (
     <li className="rounded-lg border border-slate-200 p-3">
       <div className="flex flex-wrap items-center gap-2">

@@ -1193,8 +1193,8 @@ section("[interest] constant balance: more-frequent crediting earns more (compou
 
 section("[interest] exactly one year, no crediting boundary → simple over the year");
 {
-  // Annually-credited, exactly 365 days: the only crediting date is asOf itself
-  // (excluded), so it's plain balance·rate·1yr.
+  // Annually-credited, exactly 365 days: the only crediting date is asOf itself, with
+  // no day after it to earn on the credit, so it's plain balance·rate·1yr.
   near(accruedInterest(1000, "2025-01-01", [], 12, "annually", "2026-01-01"), 120, 1e-9, "1000·12%·1yr = 120");
   eq(accruedInterest(1000, "2025-01-01", [], 0, "annually", "2026-01-01"), 0, "0% rate → no interest");
   eq(accruedInterest(1000, "2026-01-01", [], 12, "annually", "2025-06-01"), 0, "asOf before opening → 0");
@@ -1531,6 +1531,19 @@ section("[date] isoFromParts clamps day to the month; daysInMonth handles Feb");
   eq(isoFromParts(2025, 4, 31), "2025-04-30", "day 31 in April clamps to the 30th");
   eq(isoFromParts(2025, 5, 10), "2025-05-10", "a normal day is unchanged");
   eq(addMonthsIso("2025-05-10", 1), "2025-06-10", "addMonthsIso rolls the month");
+}
+
+section("[date] addMonthsIso holds to the end of a shorter month");
+{
+  const from = (iso: string, ...months: number[]): string => months.map((n) => addMonthsIso(iso, n)).join(" ");
+  eq(from("2026-01-31", 1, 2, 3, 4), "2026-02-28 2026-03-31 2026-04-30 2026-05-31", "the 31st: the last day of a short month, the 31st again after it");
+  eq(from("2024-01-30", 1, 2), "2024-02-29 2024-03-30", "the 30th in a leap year: 29 Feb, then the 30th");
+  eq(from("2026-01-29", 1), "2026-02-28", "the 29th: 28 Feb");
+  eq(from("2026-01-28", 1, 2), "2026-02-28 2026-03-28", "the 28th is in every month");
+  eq(from("2025-11-30", 1, 2, 3), "2025-12-30 2026-01-30 2026-02-28", "over the year end");
+  eq(from("2024-02-29", 12, 24, 48), "2025-02-28 2026-02-28 2028-02-29", "29 Feb by whole years: back on the 29th in the next leap year");
+  eq(from("2026-03-31", 0, -1, -3, -4, -15), "2026-03-31 2026-02-28 2025-12-31 2025-11-30 2024-12-31", "none, and backwards");
+  eq(from("2026-01-31T10:30:00Z", 1), "2026-02-28", "a time after the date is ignored");
 }
 
 section("[date] dd/mm/yyyy <-> ISO (the date field's parsing)");
@@ -2476,6 +2489,7 @@ section("[addTenureIso] deposit tenure → maturity date");
   eq(addTenureIso("2025-01-15", 7974, "years"), "9999-01-15", "year 9999 still allowed");
   eq(addTenureIso("9999-12-30", 1, "days"), "9999-12-31", "last representable day");
   eq(addTenureIso("9999-12-31", 1, "days"), null, "day into year 10000 → null (not '+010000-…')");
+  eq(addTenureIso("9999-11-15", 1, "months"), "9999-12-15", "a term ending in the last month that can be stored");
   eq(addTenureIso("9999-12-15", 1, "months"), null, "month into year 10000 → null");
   eq(addTenureIso("2025-01-15", 3_000_000, "days"), null, "finite but 5-digit-year days → null");
 }

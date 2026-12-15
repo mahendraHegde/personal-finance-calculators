@@ -420,8 +420,16 @@ async function start(google: FakeGoogle, on?: Device, restoreKey = false): Promi
     fetchImpl: google.fetch,
   });
   // Saving in the background is not what these tests are about: a device publishes only when a
-  // test asks it to, so every file in a folder can be accounted for.
-  (sync as unknown as { autosaveDebounceMs: number }).autosaveDebounceMs = 2 ** 30;
+  // test asks it to, so every file in a folder can be accounted for. That goes for the save after an
+  // edit and for the one more try 30 s after a sync that failed. A device outlives its section and
+  // the app calls whatever `fetch` is there by then, so that try used to write the device's own
+  // password file and data into a later section's folder of the same name.
+  const background = sync as unknown as { autosaveDebounceMs: number; scheduleRetry: () => void };
+  if (typeof background.autosaveDebounceMs !== "number" || typeof background.scheduleRetry !== "function") {
+    throw new Error("SyncController's background saving was renamed: switch it off here under its new name");
+  }
+  background.autosaveDebounceMs = 2 ** 30;
+  background.scheduleRetry = () => {};
   if (!on) await store.saveSettings({ drive: { clientId: CLIENT_ID, apiKey: API_KEY } });
   // In the order the app starts in (PortfolioProvider): the key the browser kept is taken up
   // first, and only then is Drive set up. (The app then also compares the phone's password file

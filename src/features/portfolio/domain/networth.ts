@@ -6,7 +6,7 @@
 
 import type { CurrencyCode, FxTable } from "../../../lib/money/currency";
 import { tryConvert } from "../../../lib/money/currency";
-import { accruedInterest, type BalanceDelta } from "../../../lib/money/interest";
+import { accruedInterest, type BalanceDelta, type InterestCredit } from "../../../lib/money/interest";
 import { interestSchedule } from "./interest-terms";
 import { xirr, type Cashflow } from "../../../lib/money/xirr";
 import { holdingReturnFlows, settlementCredits, usedFallbackRate, type NativeHoldingFlows, type RateExact, type SettlementCredit } from "./holdings";
@@ -47,6 +47,22 @@ function transferCredit(t: Transaction, dest: Account, fx?: FxTable): number | n
     return tryConvert({ amount: t.amount, currency: t.currency }, dest.currency, fx);
   }
   return t.amount;
+}
+
+/** Where a transfer's money lands, or why the balances leave the whole transfer out: an end
+ *  account that is gone ("account"), or a cross-currency transfer with no rate that day ("rate").
+ *  One rule for the balances and for an account's ledger, which marks what they leave out. */
+export function transferEnds(
+  t: Transaction,
+  byId: ReadonlyMap<ID, Account>,
+  fx?: FxTable,
+): { dest: Account; credit: number } | { skip: "account" | "rate" } {
+  const toId = t.transferToAccountId;
+  if (!toId || !byId.has(t.accountId)) return { skip: "account" };
+  const dest = byId.get(toId);
+  if (!dest) return { skip: "account" };
+  const credit = transferCredit(t, dest, fx);
+  return credit === null ? { skip: "rate" } : { dest, credit };
 }
 
 /** Signed effect of transaction `t` on `account`'s own-currency balance: income
@@ -134,6 +150,9 @@ export function accountBalancesByPerson(
   /** When given, filled with each account's read-time interest (the estimate already in the
    *  balances), so a caller can show how much of a balance it is. */
   interestOut?: Map<ID, number>,
+  /** When given, filled with each interest-earning account's interest per crediting period
+   *  (`accruedInterest`'s `creditsOut`): what that interest adds up from. */
+  creditsOut?: Map<ID, InterestCredit[]>,
 ): Map<ID, Map<Owner, number>> {
   const byId = new Map(accounts.map((a) => [a.id, a]));
   const out = new Map<ID, Map<Owner, number>>();
@@ -180,15 +199,13 @@ export function accountBalancesByPerson(
       // one leg — half-applying silently loses money from net worth (missing dest)
       // or fabricates it (missing source). Same for an unconvertible cross-currency
       // transfer (transferCredit → null).
-      const toId = t.transferToAccountId;
-      if (!toId || !byId.has(t.accountId)) continue;
-      const dest = byId.get(toId);
-      if (!dest) continue;
       // Credit at the transfer's OWN date when a resolver is supplied — so the
       // dest-currency amount is locked to the transfer-date rate, not re-derived at
       // today's rate on every read.
-      const credit = transferCredit(t, dest, fxFor(fx, t.date));
-      if (credit === null) continue;
+      const ends = transferEnds(t, byId, fxFor(fx, t.date));
+      if ("skip" in ends) continue;
+      const { dest, credit } = ends;
+      const toId = dest.id;
       // Each leg goes to the owner of its own account, so money moved between two people's
       // accounts moves between them, as it does between the accounts (BUG-06). Transfers are
       // stored as "Shared", so going by the entry's person would leave the sender with the
@@ -219,6 +236,7 @@ export function accountBalancesByPerson(
     for (const a of accounts) {
       const schedule = interestAccts.get(a.id);
       if (!schedule || !a.interest) continue;
+      const credits: InterestCredit[] | undefined = creditsOut ? [] : undefined;
       const interest = accruedInterest(
         a.openingBalance ?? 0,
         a.openingBalanceDate,
@@ -226,10 +244,12 @@ export function accountBalancesByPerson(
         schedule,
         a.interest.frequency,
         asOf,
+        credits,
       );
       if (interest) {
         bump(a.id, a.personId, interest);
         interestOut?.set(a.id, interest);
+        if (credits && credits.length > 0) creditsOut?.set(a.id, credits);
       }
     }
   }

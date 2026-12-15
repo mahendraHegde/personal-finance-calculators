@@ -11,6 +11,7 @@ import type {
   AutopayTerms,
   DataQuality,
   FxRateSnapshot,
+  Holding,
   HoldingEvent,
   InterestFrequency,
   Owner,
@@ -18,7 +19,11 @@ import type {
 } from "../model/types";
 import { sharedMembers } from "../domain/choice";
 import { newestOnOrBefore, snapshotDates, sortedByDate } from "../domain/fx-history";
-import { isAssetAccount } from "../domain/networth";
+import { accountBalancesByPerson, isAssetAccount, sumAccountBalances } from "../domain/networth";
+import { withoutResidue } from "../../../lib/util/format";
+import { cashMovements } from "../domain/cash-link";
+import { currentHoldingValue, withFdAccrual } from "../domain/holdings";
+import type { InterestCredit } from "../../../lib/money/interest";
 import { isAmountOrder, type TxnSort } from "../domain/transactions";
 import { isValueOrder, type HoldingSort } from "../domain/holding-filter";
 
@@ -234,6 +239,15 @@ export function accountOptions(
  *  accounts the total return counts as assets. */
 export const canHoldHoldings = (a: Pick<Account, "type">): boolean => isAssetAccount(a);
 
+/** How an account's balance is shown: the figure to print, whether it is below 0 (red), and what
+ *  it is then called after the figure: owed on a card or loan, overdrawn on any other account. One
+ *  that prints as 0.00 is 0 in all three, so a card paid in full never reads as a debt. */
+export function shownBalance(a: Pick<Account, "type">, balance: number): { amount: number; below: boolean; word: string } {
+  const amount = withoutResidue(balance);
+  const below = amount < 0;
+  return { amount, below, word: below ? (isAssetAccount(a) ? " overdrawn" : " owed") : "" };
+}
+
 /** A return card's sub-label, marked "approx." when `approximate` of the figures behind it used a
  *  later exchange rate for some past day (the note under the card says which). */
 export const approxSub = (sub: string | undefined, approximate: number): string | undefined =>
@@ -428,4 +442,41 @@ export function missingRateNote(count: number, order: HoldingSort): string {
   const it = one ? "it" : "them";
   const excluded = `${count} holding${one ? "" : "s"} excluded from totals: no exchange rate for ${one ? "its" : "their"} currency. Add one under Settings to include ${it}.`;
   return isValueOrder(order) ? `${excluded} Sorting by value puts ${it} at the end, with any holding that shows no value.` : excluded;
+}
+
+/** The one transaction scan (+ interest pass) the net-worth sections, the returns, the past-rate
+ *  planner, the Accounts list and an account's ledger share. Derives the totals by summing the
+ *  per-person breakdown rather than scanning twice, and credits a cross-currency transfer at its
+ *  own date's rate (`fxAt`) instead of drifting with today's. */
+export function scanBalances(state: PortfolioState, today: string) {
+  const { fx, base } = displayFx(state);
+  const fxAt = makeFxAt(state.fxRates, base, fx);
+  // Money linked holdings moved in and out of their accounts (cash-link): in the balances, net
+  // worth and Total return alike.
+  const movements = cashMovements(state.holdings, state.holdingEvents, state.accounts);
+  const interestByAccount = new Map<string, number>();
+  // Each interest-earning account's estimate per crediting period, for the reports and the ledger.
+  const credits = new Map<string, InterestCredit[]>();
+  const balancesByPerson = accountBalancesByPerson(state.accounts, state.transactions, fxAt, today, movements, interestByAccount, credits);
+  return {
+    fx,
+    base,
+    fxAt,
+    movements,
+    interestByAccount,
+    credits,
+    balancesByPerson,
+    balances: sumAccountBalances(balancesByPerson),
+    byHolding: eventsByHolding(state),
+  };
+}
+
+/** Each holding's value today in its own currency (a fixed deposit grown to today), or null when
+ *  it has none. */
+export function holdingValuesToday(
+  holdings: readonly Holding[],
+  byHolding: ReadonlyMap<string, HoldingEvent[]>,
+  today: string,
+): Map<string, number | null> {
+  return new Map(holdings.map((h) => [h.id, currentHoldingValue(withFdAccrual(h, byHolding.get(h.id) ?? [], today))]));
 }

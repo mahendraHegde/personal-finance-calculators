@@ -117,8 +117,6 @@ figure or a missing feature.
   - `npx tsc -p tsconfig.app.json --noEmit` (the root `tsconfig.json` checks nothing)
   - `npm test` (each suite prints "ALL CHECKS PASSED"; CI runs no tests, so this is the only run)
   - `npm run lint` and `npm run build`
-- `tests/google.test.ts` can fail on a busy machine because of test isolation, not the app. Rerun
-  it alone before treating it as a regression.
 - Work on the Portfolio tab (`src/features/portfolio/`) and on items in `docs/BACKLOG.md` or
   `docs/BUGS.md` starts only after the owner approves it, by item id.
 - New UI text, comments and docs use no em or en dashes as punctuation.

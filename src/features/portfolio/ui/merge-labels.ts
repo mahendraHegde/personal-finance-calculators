@@ -4,6 +4,7 @@
 // transactions" — and so the component files export only components (fast refresh).
 
 import type { Keyed } from "../../../lib/sync/diff";
+import type { MergeDeletion } from "../../../lib/sync/merge";
 import { formatMoneyExact, parseStoredDate } from "../../../lib/util/format";
 
 /** Human names for the storage collections — "transactions", not "txn rows". */
@@ -24,6 +25,20 @@ export const label = (collection: string, n: number): string => {
 /** Plural human name for a collection, shared with DiffModal so the same data isn't called
  *  "HoldingEvents" in one dialog and "investment transactions" in the next. */
 export const collectionLabel = (collection: string): string => label(collection, 2);
+
+/** The line under a record one device deleted, in the merge dialog: why it is kept, or what is
+ *  suggested and why. First match wins. `usedBy`: how many records staying in the merge point at
+ *  it, which keeps it whatever is chosen. `comesBackWhole`: its suggestion is to come back with the
+ *  investment it was deleted with, which stays (`settleDeletions`' `withWhole`). */
+export function deletionNote(d: Pick<MergeDeletion, "deletedOn" | "reason">, usedBy: number, comesBackWhole: boolean): string {
+  const other = d.deletedOn === "here" ? "the other device" : "this device";
+  if (usedBy > 0) return `Kept: ${usedBy === 1 ? "a record that stays uses it" : `${usedBy} records that stay use it`}, and would point at nothing without it.`;
+  if (comesBackWhole) return "Suggested: keep it. It was deleted together with its investment, which stays, so the investment comes back whole.";
+  if (d.reason === "edited-after") return `Suggested: keep it. It was changed on ${other} after it was deleted.`;
+  if (d.reason === "clock") return "Suggested: keep it. The deletion is dated ahead of this device's clock, so which came last can't be told.";
+  if (d.reason === "joining") return "Suggested: keep it. This is this device's first sync with this folder, so its rows may never have been in it.";
+  return "Suggested: delete it, as it was deleted and not changed since.";
+}
 
 export const str = (v: unknown): string => (typeof v === "string" ? v : v == null ? "" : String(v));
 const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);

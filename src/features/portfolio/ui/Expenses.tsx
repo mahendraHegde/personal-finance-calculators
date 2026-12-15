@@ -2,12 +2,15 @@
 
 import { useDeferredValue, useMemo, useState } from "react";
 import type { BadgeTone } from "./components";
-import { formatDate, formatMoney, todayIso } from "../../../lib/util/format";
+import { formatDate, formatMoney, todayIso, withoutResidue } from "../../../lib/util/format";
 import { tryConvert } from "../../../lib/money/currency";
 import { newId } from "../../../lib/util/id";
+import { accountExtraRows, extraRowsShown, ledgerAccount, ledgerFacts, listNarrowedBy, transferDirection, yearChoices, type AccountExtraRow } from "../domain/account-view";
+import { InfoTip } from "../../../components/retirement/ui";
 import {
   compileTxnFilter,
   flowSummary,
+  inPeriod,
   ledgerView,
   LEDGER_CUSTOM as CUSTOM,
   ledgerFilter,
@@ -20,7 +23,7 @@ import { NO_CATEGORY, paidCurrency, sharedMembers } from "../domain/choice";
 import { formatRate, fxEntry, postedAmounts } from "../domain/fx-entry";
 import { isAutopayTransaction } from "../domain/autopay";
 import { usePortfolio } from "../state/context";
-import type { Category, Transaction, TxnType } from "../model/types";
+import type { Category, HoldingEventType, Transaction, TxnType } from "../model/types";
 import { SHARED } from "../model/types";
 import {
   Badge,
@@ -49,6 +52,8 @@ import {
   displayFx,
   ledgerOrderNote,
   peopleChoices,
+  scanBalances,
+  shownBalance,
   subcategoryOptions,
   txnOwnerLabel,
 } from "./helpers";
@@ -92,13 +97,6 @@ export function Expenses() {
   const [editing, setEditing] = useState<Transaction | null>(null);
   const [showForm, setShowForm] = useState(false);
   const [showImport, setShowImport] = useState(false);
-
-  // Years present in the data, plus the current year, newest first.
-  const years = useMemo(() => {
-    const set = new Set<string>([todayIso().slice(0, 4)]);
-    for (const t of state.transactions) set.add(t.date.slice(0, 4));
-    return [...set].sort((a, b) => (a < b ? 1 : -1));
-  }, [state.transactions]);
 
   // Currencies PAID in across the ledger (the merchant's when it differs from the account's).
   const currencies = useMemo(
@@ -179,7 +177,47 @@ export function Expenses() {
   // Secondary filters live behind the Filters button; count the EFFECTIVE ones, so a value that
   // no longer resolves can't leave a phantom count with nothing to clear.
   const secondaryCount = secondaryFilterCount(effFilter);
-  const visible = rows.slice(0, limit);
+
+  // One account on its own (picked, or the only one): its balance today, and the money its linked
+  // investments and its interest estimate moved, which aren't entries. Those rows are listed among
+  // the entries in the order picked, unless a filter they can't match is set; they never count in
+  // the totals. One balance scan, only in this view.
+  const soleId = ledgerAccount(appliedFilter, state.accounts.map((a) => a.id));
+  const sole = soleId ? accountsById.get(soleId) : undefined;
+  const accountView = useMemo(() => {
+    if (!sole) return null;
+    const today = todayIso();
+    const scan = scanBalances(state, today);
+    const types = new Map(state.holdingEvents.map((e) => [e.id, e.type]));
+    const extra = accountExtraRows(sole, scan.movements, scan.credits.get(sole.id), (id) => types.get(id));
+    return {
+      shown: shownBalance(sole, scan.balances.get(sole.id) ?? 0),
+      interest: withoutResidue(scan.interestByAccount.get(sole.id) ?? 0),
+      extra,
+      // Transfers the balance leaves out (marked in the list), and what it counts from after today.
+      ...ledgerFacts(sole, state.transactions, extra, state.accounts, scan.fxAt, today),
+    };
+  }, [sole, state]);
+  // The years with something to list: entries, and one account's investment and interest rows.
+  const years = useMemo(
+    () => yearChoices([state.transactions, accountView?.extra ?? NO_EXTRA], [todayIso().slice(0, 4), year]),
+    [state.transactions, accountView, year],
+  );
+  const extraShown = accountView !== null && extraRowsShown(appliedFilter);
+  // The extra rows in the period picked; listed only when no other filter rules them out.
+  const periodExtra = useMemo(
+    () => (accountView ? accountView.extra.filter((r) => inPeriod(appliedFilter, r.date)) : []),
+    [accountView, appliedFilter],
+  );
+  const extra = extraShown ? periodExtra : NO_EXTRA;
+  const narrowed = listNarrowedBy(appliedFilter);
+  const listed = useMemo<Array<Transaction | AccountExtraRow>>(
+    () => (extra.length === 0 ? rows : sortTransactions<Transaction | AccountExtraRow>([...rows, ...extra], sortOrder, rates.base, rates.fx)),
+    [rows, extra, sortOrder, rates],
+  );
+  const extraCounts = { investment: extra.filter((r) => r.kind === "investment").length, interest: extra.filter((r) => r.kind === "interest").length };
+  const holdingsById = useMemo(() => new Map(state.holdings.map((h) => [h.id, h])), [state.holdings]);
+  const visible = listed.slice(0, limit);
 
   // Income/expense totals for the current view (year + any other filters), in the
   // display currency. Counts `excludeFromBalance` transactions (reporting-only — real
@@ -399,6 +437,71 @@ export function Expenses() {
         )}
       </Card>
 
+      {sole && accountView && (
+        <Card className="space-y-1 py-3">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <span className="flex items-center text-sm font-medium text-slate-600">
+              Balance of {sole.name}
+              <InfoTip
+                label="Balance"
+                large
+                text={`What the app counts in ${sole.name}: its opening balance, its entries (those marked "not in reports" too, but not those marked "reporting only")${sole.interest ? ", the money its linked investments moved, and the interest the app estimates up to today" : ", and the money its linked investments moved"}. It counts every date, whatever period or filters the list shows, and entries dated after today too. ${sole.interest ? "A period's interest that rounds to 0.00 counts but isn't listed. " : ""}The same figure as in net worth. A transfer marked "not in balance" is left out, as its other account is gone or it has no exchange rate. Investments filed under the account are not in it: they are valued in Investments.`}
+              />
+            </span>
+            <span className={`text-sm font-semibold ${accountView.shown.below ? "text-red-600" : "text-slate-800"}`}>
+              {formatMoney(accountView.shown.amount, sole.currency)}
+              {accountView.shown.word}
+            </span>
+          </div>
+          {(sole.openingBalance ?? 0) !== 0 && (
+            <p className="text-xs text-slate-500">
+              It starts from an opening balance of {formatMoney(sole.openingBalance ?? 0, sole.currency)}
+              {sole.openingBalanceDate ? ` on ${formatDate(sole.openingBalanceDate)}` : ""}, which is not in the list.
+            </p>
+          )}
+          {narrowed && (
+            <p className="text-xs text-slate-500">
+              {narrowed === "period"
+                ? "The list shows only the period picked. The balance counts every date."
+                : narrowed === "filters"
+                  ? "The list shows only what the filters let through. The balance ignores the filters."
+                  : "The list shows only what the period and the filters let through. The balance ignores both."}
+            </p>
+          )}
+          {accountView.interest > 0 && (
+            <p className="text-xs text-slate-500">Of it {formatMoney(accountView.interest, sole.currency)} is the app's interest estimate.</p>
+          )}
+          {accountView.laterEntries + accountView.laterMoves > 0 && (
+            <p className="text-xs text-slate-500">
+              It counts{" "}
+              {[
+                accountView.laterEntries > 0 ? (accountView.laterEntries === 1 ? "1 entry" : `${accountView.laterEntries} entries`) : "",
+                accountView.laterMoves > 0 ? (accountView.laterMoves === 1 ? "1 investment movement" : `${accountView.laterMoves} investment movements`) : "",
+              ]
+                .filter(Boolean)
+                .join(" and ")}{" "}
+              dated after today.
+            </p>
+          )}
+          {periodExtra.length > 0 && (() => {
+            const kinds = new Set(periodExtra.map((r) => r.kind));
+            const what =
+              kinds.size === 2
+                ? "the money its linked investments moved and the interest the app estimates"
+                : kinds.has("investment")
+                  ? "the money its linked investments moved"
+                  : "the interest the app estimates";
+            return (
+              <p className="text-xs text-slate-500">
+                {extraShown
+                  ? `The list also shows ${what}, marked as such. ${kinds.size === 2 ? "They count" : "It counts"} in the balance but not in the totals above, and ${kinds.size === 2 ? "they aren't entries" : "isn't an entry"}: change ${kinds.size === 2 ? "them" : "it"} ${kinds.size === 2 ? "in Investments or under the account's Earns interest" : kinds.has("investment") ? "in Investments" : "under the account's Earns interest"}.`
+                  : `Other filters hide ${what}. Clear them to see ${kinds.size === 2 ? "those" : "it"} in the list.`}
+              </p>
+            );
+          })()}
+        </Card>
+      )}
+
       {totals.unconvertible.length > 0 && (
         <p className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-700">
           No exchange rate for {totals.unconvertible.join(", ")} → those transactions count as 0 in
@@ -407,11 +510,13 @@ export function Expenses() {
       )}
 
       {/* The order sits with the list it changes, out of the way of the filters above. */}
-      {rows.length > 0 && (
+      {listed.length > 0 && (
         <div className="space-y-1">
           <div className="flex items-center justify-between gap-2">
             <span className="text-xs text-slate-400">
               {rows.length} transaction{rows.length === 1 ? "" : "s"}
+              {extraCounts.investment > 0 ? `, ${extraCounts.investment} investment movement${extraCounts.investment === 1 ? "" : "s"}` : ""}
+              {extraCounts.interest > 0 ? `, ${extraCounts.interest} interest estimate${extraCounts.interest === 1 ? "" : "s"}` : ""}
             </span>
             <div className="w-48">
               <Select
@@ -435,13 +540,17 @@ export function Expenses() {
         <Card className="p-0">
           <ul className="divide-y divide-slate-100">
             {visible.map((t) => {
+              if ("kind" in t) return <ExtraRow key={t.id} row={t} holdingName={t.kind === "investment" ? holdingsById.get(t.holdingId)?.name : undefined} />;
               const account = accountsById.get(t.accountId);
               const catPath = categoryPath(state, t.categoryId);
               // Managed auto-pay transfers are kept by the reconciler (their amount follows
               // the card's statement), so they're read-only and badged here. Settings
               // changes apply only to payments not made yet (BUG-11).
               const managed = isAutopayTransaction(t);
-              const sign = t.type === "expense" ? "−" : t.type === "income" ? "+" : "";
+              // In one account's view a transfer says which way it went: into this account, or out.
+              const way = sole ? transferDirection(t, sole.id) : undefined;
+              const sign = t.type === "expense" || way === "out" ? "−" : t.type === "income" || way === "in" ? "+" : "";
+              const skip = accountView?.skipped.get(t.id);
               const part = share ? share(t) : 1;
               return (
                 <li
@@ -453,11 +562,14 @@ export function Expenses() {
                   }`}
                 >
                   <div className="min-w-0">
-                    <div className="flex items-center gap-2">
+                    {/* Wraps, so several badges on a phone don't squeeze each other or the note. */}
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                       <Badge tone={TYPE_TONE[t.type]}>{t.type}</Badge>
                       {managed && <Badge>auto-pay</Badge>}
                       {t.excludeFromReports && <Badge>not in reports</Badge>}
-                      <span className="truncate text-sm font-medium text-slate-700">
+                      {t.excludeFromBalance && <Badge>reporting only</Badge>}
+                      {skip && <Badge tone="amber">{skip === "rate" ? "not in balance: no rate" : "not in balance"}</Badge>}
+                      <span className="min-w-0 max-w-full truncate text-sm font-medium text-slate-700">
                         {t.note || catPath || account?.name || "—"}
                       </span>
                     </div>
@@ -503,10 +615,10 @@ export function Expenses() {
         </Card>
       )}
 
-      {rows.length > limit && (
+      {listed.length > limit && (
         <div className="text-center">
           <Button variant="ghost" onClick={() => setLimit((l) => l + PAGE)}>
-            Load more ({rows.length - limit} more)
+            Load more ({listed.length - limit} more)
           </Button>
         </div>
       )}
@@ -532,6 +644,52 @@ export function Expenses() {
         />
       )}
     </div>
+  );
+}
+
+/** How a linked investment's money row is named, by the event behind it. */
+const EXTRA_EVENT_LABEL: Partial<Record<HoldingEventType, string>> = {
+  buy: "Buy of",
+  sell: "Sale of",
+  dividend: "Payout from",
+  opening: "Money put into",
+};
+
+const NO_EXTRA: AccountExtraRow[] = [];
+
+/** A row of an account's ledger that is not an entry (`accountExtraRows`): money a linked
+ *  investment moved, or the interest the app estimates. Read-only: it is changed where it comes
+ *  from, so it opens no form. */
+function ExtraRow({ row, holdingName }: { row: AccountExtraRow; holdingName?: string }) {
+  const what =
+    row.kind === "interest"
+      ? row.credited
+        ? "Interest (estimated)"
+        : "Interest so far (estimated)"
+      : `${(row.eventType && EXTRA_EVENT_LABEL[row.eventType]) ?? "Money moved by"} ${holdingName ?? "an investment"}`;
+  const how =
+    row.kind === "interest"
+      ? row.credited
+        ? "credited on this day, as the app works it out"
+        : "earned up to today, credited at the end of the period"
+      : "from Investments, not an entry";
+  return (
+    <li className="flex items-center justify-between gap-3 bg-slate-50/60 px-4 py-3">
+      <div className="min-w-0">
+        <div className="flex flex-wrap items-center gap-2">
+          <Badge tone="blue">{row.kind === "interest" ? "estimated" : "investment"}</Badge>
+          {row.kind === "investment" && <Badge>not in reports</Badge>}
+          <span className="min-w-0 break-words text-sm font-medium text-slate-700">{what}</span>
+        </div>
+        <div className="mt-0.5 text-xs text-slate-400">
+          {formatDate(row.date)} · {how}
+        </div>
+      </div>
+      <div className={`shrink-0 text-right text-sm font-semibold ${row.delta > 0 ? "text-green-600" : "text-slate-800"}`}>
+        {row.delta > 0 ? "+" : "−"}
+        {formatMoney(row.amount, row.currency)}
+      </div>
+    </li>
   );
 }
 

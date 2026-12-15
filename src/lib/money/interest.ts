@@ -130,14 +130,23 @@ export interface BalanceDelta {
   amount: number;
 }
 
+/** The interest of one crediting period, in the account's currency: `credited` on its crediting
+ *  date (`asOf` included), or, for the period still running, what it has earned up to `asOf`
+ *  (`credited` false). */
+export interface InterestCredit {
+  date: string;
+  amount: number;
+  credited: boolean;
+}
+
 /**
  * Interest earned up to `asOf` on a FLUCTUATING balance, by the daily-balance
  * method compounded at `frequency`. `openingBalance` is the balance at
  * `openingDate`; `deltas` are later signed changes (each ISO date + amount in the
  * account's own currency). Returns ONLY the accrued interest — add it to the plain
  * balance for the total. Interest-on-interest accrues at each crediting boundary
- * (openingDate + k periods); between boundaries the balance is constant so each
- * segment earns balance·rate·days/365.
+ * (openingDate + k periods, on the last day of a month too short for its day); between
+ * boundaries the balance is constant so each segment earns balance·rate·days/365.
  *
  * `rate` is one plain rate for all dates, or a schedule of dated settings (see
  * RatePeriod): a rate change is one more boundary in the walk, and the crediting
@@ -146,6 +155,9 @@ export interface BalanceDelta {
  * Returns 0 when the rate is non-positive, dates are unusable, or no time has
  * elapsed. An ESTIMATE — for exact figures leave interest off and record interest
  * credits as income instead.
+ *
+ * When `creditsOut` is given, each period's interest is pushed onto it, oldest first, with
+ * nothing for a period that earned nothing. They add up to the result (bar rounding).
  */
 export function accruedInterest(
   openingBalance: number,
@@ -154,6 +166,7 @@ export function accruedInterest(
   rate: number | readonly RatePeriod[],
   frequency: CreditFrequency,
   asOf: string,
+  creditsOut?: InterestCredit[],
 ): number {
   // One plain rate is a schedule of one setting from the start. Otherwise each setting
   // applies from its date until the next one's; the first also covers anything before it.
@@ -195,9 +208,10 @@ export function accruedInterest(
   // inside (start, asOf], ending at asOf. Balance and rate are constant between them.
   const periodMonths = MONTHS_PER_PERIOD[frequency];
   const credits: number[] = [];
+  // One that falls on `asOf` counts: the period it ends is credited, not still running.
   for (let k = 1; ; k++) {
     const b = Date.parse(addMonthsIso(start, periodMonths * k));
-    if (!Number.isFinite(b) || b >= endMs) break;
+    if (!Number.isFinite(b) || b > endMs) break;
     credits.push(b);
   }
   const creditSet = new Set(credits);
@@ -217,6 +231,7 @@ export function accruedInterest(
   let total = 0;
   let periodAccrued = 0;
   let prev = startMs;
+  const pushedFrom = creditsOut?.length ?? 0;
   for (const p of points) {
     const days = (p - prev) / DAY_MS;
     // No interest is earned while the account is over-drawn — a savings account
@@ -229,6 +244,7 @@ export function accruedInterest(
     periodAccrued += seg;
     // At a crediting boundary the period's interest joins the balance (compounds).
     if (creditSet.has(p)) {
+      if (creditsOut && periodAccrued > 0) creditsOut.push({ date: isoDay(p), amount: periodAccrued, credited: true });
       balance += periodAccrued;
       periodAccrued = 0;
     }
@@ -236,5 +252,13 @@ export function accruedInterest(
     balance += futureByMs.get(p) ?? 0;
     prev = p;
   }
-  return Number.isFinite(total) ? total : 0;
+  if (!Number.isFinite(total)) {
+    if (creditsOut) creditsOut.length = pushedFrom;
+    return 0;
+  }
+  if (creditsOut && periodAccrued > 0) creditsOut.push({ date: isoDay(endMs), amount: periodAccrued, credited: false });
+  return total;
 }
+
+/** The ISO day of a UTC-midnight timestamp. */
+const isoDay = (ms: number): string => new Date(ms).toISOString().slice(0, 10);

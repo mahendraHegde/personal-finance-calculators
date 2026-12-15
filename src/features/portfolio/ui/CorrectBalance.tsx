@@ -4,7 +4,7 @@
 
 import { useMemo, useState } from "react";
 import { newId } from "../../../lib/util/id";
-import { formatMoneyExact, todayIso } from "../../../lib/util/format";
+import { formatMoneyExact, todayIso, withoutResidue } from "../../../lib/util/format";
 import { balanceChecks } from "../domain/balance-checks";
 import { cashMovements } from "../domain/cash-link";
 import { balanceOn, correctionAmount, correctionEntry, CORRECTION_NOTE, laterOn } from "../domain/balance-correction";
@@ -12,7 +12,8 @@ import { isValidIsoDate } from "../domain/holdings";
 import type { Account } from "../model/types";
 import { usePortfolio } from "../state/context";
 import { Button, Field, Modal, NumberInput, TextInput } from "./components";
-import { displayFx, makeFxAt } from "./helpers";
+import { displayFx, eventsByHolding, makeFxAt } from "./helpers";
+import { heldByAccount } from "../domain/account-view";
 
 export function CorrectBalanceModal({ account, onClose }: { account: Account; onClose: () => void }) {
   const { state, store } = usePortfolio();
@@ -23,6 +24,8 @@ export function CorrectBalanceModal({ account, onClose }: { account: Account; on
   // Phone keypads for decimals have no minus key, so an overdrawn figure is a tick, not a sign.
   const [overdrawn, setOverdrawn] = useState(false);
   const [busy, setBusy] = useState(false);
+  // Investments still held that are filed under this account (a broker's holdings): not in its balance.
+  const filed = useMemo(() => heldByAccount(state.holdings, eventsByHolding(state)).get(account.id)?.length ?? 0, [state, account.id]);
   const [err, setErr] = useState<string | null>(null);
 
   const opened = account.openingBalanceDate && isValidIsoDate(account.openingBalanceDate) ? account.openingBalanceDate : undefined;
@@ -78,6 +81,12 @@ export function CorrectBalanceModal({ account, onClose }: { account: Account; on
           as money put in or taken out, not as a gain or loss.
           {account.interest ? " If the gap is interest the bank paid at another rate, change the rate under Earns interest instead, so your returns show it." : ""}
         </p>
+        {filed > 0 && (
+          <p className="text-sm text-slate-500">
+            This is the account's cash only. The {filed === 1 ? "investment" : `${filed} investments`} filed under it{" "}
+            {filed === 1 ? "is" : "are"} valued separately in Investments, so type the cash figure, not the account's total.
+          </p>
+        )}
         {checks.length > 0 && (
           <div className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800">
             Check this first: this account{" "}
@@ -100,7 +109,7 @@ export function CorrectBalanceModal({ account, onClose }: { account: Account; on
           <Field
             label={`The bank shows (${ccy})`}
             error={actualError}
-            info="The balance on the bank's statement or app at the end of that day. If the bank shows it overdrawn (a minus figure), type the amount and tick Overdrawn."
+            info="The balance on the bank's statement or app at the end of that day. For a broker, the cash it holds, not the value of your investments there. If the bank shows it overdrawn (a minus figure), type the amount and tick Overdrawn."
           >
             <NumberInput value={actualText} onChange={setActualText} placeholder="e.g. 125000.50" />
             <label className="mt-1 flex min-h-11 cursor-pointer items-center gap-2 text-sm text-slate-600">
@@ -111,12 +120,12 @@ export function CorrectBalanceModal({ account, onClose }: { account: Account; on
         </div>
         {appBalance !== null && (
           <p className="text-sm text-slate-700">
-            The app has {formatMoneyExact(Math.round(appBalance * 100) / 100, ccy)} at the end of that day
+            The app has {formatMoneyExact(withoutResidue(Math.round(appBalance * 100) / 100), ccy)} at the end of that day
             {account.interest ? ", including its interest estimate" : ""}.
             {difference !== null &&
               (difference === 0
                 ? " That matches: nothing to correct."
-                : ` A correction of ${difference > 0 ? "+" : "-"}${formatMoneyExact(Math.abs(difference), ccy)} (${difference > 0 ? "money in" : "money out"}) brings it to ${formatMoneyExact(actual, ccy)}.`)}
+                : ` A correction of ${difference > 0 ? "+" : "-"}${formatMoneyExact(Math.abs(difference), ccy)} (${difference > 0 ? "money in" : "money out"}) brings it to ${formatMoneyExact(withoutResidue(actual), ccy)}.`)}
           </p>
         )}
         {later && later.count > 0 && (

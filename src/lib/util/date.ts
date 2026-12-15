@@ -25,29 +25,29 @@ export function daysInMonth(year: number, month1to12: number): number {
 
 /** ISO date for (year, month 1-12, day), with the day CLAMPED to the month's
  *  length — e.g. day 31 in February becomes the 28th/29th, never rolling into the
- *  next month. Use this for a fixed day-of-month that must stay in its month. */
+ *  next month. Use this for a fixed day-of-month that must stay in its month. A
+ *  month past 12 (or below 1) counts on into the years after (or before). */
 export function isoFromParts(year: number, month1to12: number, day: number): string {
   const dim = daysInMonth(year, month1to12);
   const d = Math.min(Math.max(1, day), dim);
   return new Date(Date.UTC(year, month1to12 - 1, d)).toISOString().slice(0, 10);
 }
 
-/** ISO date `months` after `iso` (UTC). Reads only the YYYY-MM-DD head, so a value
- *  carrying a time component doesn't parse to NaN and throw. A clamped day-of-month
- *  rolls into the next month (JS Date semantics) — fine where only the resulting
- *  instant matters (e.g. a compounding boundary), not the day-of-month. */
+/** ISO date `months` after `iso` (before it when negative), UTC: the same day of the month, or
+ *  the last day of a shorter one, as banks count it (31 Jan + 1 month = 28/29 Feb). For a series,
+ *  count every date from the first (`iso` + 1, + 2, ...): stepping from the previous one would
+ *  stay on the 28th after February. Reads only the YYYY-MM-DD head, so a value carrying a time
+ *  component doesn't parse to NaN and throw. */
 export function addMonthsIso(iso: string, months: number): string {
   const [y, m, d] = iso.slice(0, 10).split("-").map(Number);
-  return new Date(Date.UTC(y, m - 1 + months, d)).toISOString().slice(0, 10);
+  return isoFromParts(y, m + months, d);
 }
 
 export type TenureUnit = "days" | "months" | "years";
 
 /** End date of a term of `n` `unit`s starting on `iso` (a deposit tenure → its
- *  maturity date). Months/years keep the day-of-month, CLAMPED to the target
- *  month's length (31 Jan + 1 month = 28/29 Feb, as banks count it) rather than
- *  rolling into the next month like `addMonthsIso`. Null for a non-positive or
- *  non-integer `n`, or an unparseable start. */
+ *  maturity date). Months/years are counted by `addMonthsIso`. Null for a
+ *  non-positive or non-integer `n`, or an unparseable start. */
 export function addTenureIso(iso: string, n: number, unit: TenureUnit): string | null {
   if (!Number.isInteger(n) || n <= 0) return null;
   const [y, m, d] = iso.slice(0, 10).split("-").map(Number);
@@ -58,12 +58,11 @@ export function addTenureIso(iso: string, n: number, unit: TenureUnit): string |
     if (!Number.isFinite(ms) || new Date(ms).getUTCFullYear() > 9999) return null;
     end = new Date(ms).toISOString().slice(0, 10);
   } else {
-    const total = m - 1 + (unit === "years" ? 12 * n : n);
-    const year = y + Math.floor(total / 12);
+    const months = unit === "years" ? 12 * n : n;
     // Same 4-digit year bound as the date input: beyond it toISOString emits
     // "+012025-…" or throws, neither of which is a date the app can store.
-    if (year > 9999) return null;
-    end = isoFromParts(year, (total % 12) + 1, d);
+    if (y + Math.floor((m - 1 + months) / 12) > 9999) return null;
+    end = addMonthsIso(iso, months);
   }
   return end;
 }

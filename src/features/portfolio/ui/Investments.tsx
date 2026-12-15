@@ -17,7 +17,7 @@ import {
   holdingXirr,
   closingSale,
   countsInReturns,
-  isClosed,
+  isHeld,
   isFdDueSoon,
   keptSaleFields,
   isValidIsoDate,
@@ -77,7 +77,7 @@ import {
 } from "./components";
 import { FdRepairNotice, SettleFdModal } from "./SettleFd";
 import { repairCandidates } from "../domain/fd-settle";
-import { alsoLinkedFrom, buyPayers, buySource, cashLinkError, cashMovements, linkedAccountOn } from "../domain/cash-link";
+import { alsoLinkedFrom, buyPayers, buySource, cashLinkError, cashMovements, dividendMarked, linkedAccountOn } from "../domain/cash-link";
 import { balanceBeforeBuy } from "../domain/balance-correction";
 import { isAssetAccount } from "../domain/networth";
 import {
@@ -286,10 +286,10 @@ export function Investments() {
         // A holding is "inactive" (out of the Active view) when it's a fully-exited
         // position OR has been settled/archived:
         //  - closed: units tracked, netted to zero, AND a sell on record (a sold-out
-        //    stock or matured T-bill). Reuses the domain's `isClosed` so the definitions
+        //    stock or matured T-bill). Reuses the domain's `isHeld` so the definitions
         //    can't drift; value-only and still-held holdings stay active.
         //  - archived: an FD that was withdrawn/renewed (its cash moved to an account).
-        const inactive = isClosed(events) || archived;
+        const inactive = !isHeld(h, events);
         return [h.id, { value, baseValue, xirr, quality: dataQuality(events), inactive, archived }] as const;
       }),
     );
@@ -1597,9 +1597,9 @@ function HoldingDetail({
                     <Badge>{EVENT_TYPE_LABELS[e.type]}</Badge>{" "}
                     <span className="ml-2 text-slate-400">{formatDate(e.date)}</span>
                     {(() => {
-                      // A buy or sale the link would count but that is marked as on record
-                      // elsewhere (`cashElsewhere`): say so, or it looks like any other.
-                      if (!e.cashElsewhere || (e.type !== "buy" && e.type !== "sell")) return null;
+                      // A buy, sale or dividend the link would count but that is marked as on
+                      // record elsewhere (`cashElsewhere`): say so, or it looks like any other.
+                      if (!e.cashElsewhere || (e.type !== "buy" && e.type !== "sell" && e.type !== "dividend")) return null;
                       const linked = linkedAccountOn(holding, state.accounts, e.date);
                       if (!linked) return null;
                       return (
@@ -1855,6 +1855,12 @@ function EventForm({
     });
   }, [payer, date, state, initial?.id, source.kind, holdingId]);
   const shortBy = before !== null && cost !== null && before - cost < -0.005 ? cost - before : 0;
+  // Paid into: a dividend (or a deposit's interest payout) of a holding linked on its day goes
+  // into that account, unless the box is unticked because the credit is already an entry there
+  // (marked `cashElsewhere`). A new one starts ticked; an edited one as it was stored.
+  const paidTo = holding && type === "dividend" && isValidIsoDate(date) ? linkedAccountOn(holding, state.accounts, date) : undefined;
+  const [payIn, setPayIn] = useState(() => !(initial?.type === "dividend" && initial.cashElsewhere === true));
+  const [payTouched, setPayTouched] = useState(false);
   const alsoCounted = holding && source.kind === "open" && payer && isValidIsoDate(date) ? alsoLinkedFrom(holding, state.holdingEvents, date, initial?.id) : 0;
 
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -1871,7 +1877,13 @@ function EventForm({
     const kept = initial?.type === "buy" && initial.cashElsewhere ? mark : {};
     const boxShown = source.kind === "linked" || (source.kind === "open" && payers.length > 0);
     const asShown = source.kind === "linked" || touched || (initial?.type !== "buy" && boxShown);
-    const elsewhere = type !== "buy" ? {} : asShown ? (takeOut ? {} : mark) : kept;
+    const dividendMark = dividendMarked({
+      boxShown: paidTo !== undefined,
+      payIn,
+      touched: payTouched,
+      wasMarked: initial?.type === "dividend" && initial.cashElsewhere === true,
+    });
+    const elsewhere = type === "buy" ? (asShown ? (takeOut ? {} : mark) : kept) : type === "dividend" && dividendMark ? mark : {};
     setSaveError(null);
     try {
       await onSave({
@@ -1962,6 +1974,32 @@ function EventForm({
               />
             )}
           </Field>
+        )}
+        {paidTo && (
+          <Field
+            label="Paid into"
+            info={`Tick it to put this payout into ${paidTo.name}, the account this holding's money moves through, so its balance goes up by it. Untick it when the credit is already an entry on that account, for example from a bank statement import, so it isn't counted twice. Either way it counts in this holding's return.`}
+          >
+            <label className="flex min-h-11 cursor-pointer items-center gap-2 text-sm text-slate-700">
+              <input
+                type="checkbox"
+                className="h-4 w-4"
+                checked={payIn}
+                onChange={(e) => {
+                  setPayIn(e.target.checked);
+                  setPayTouched(true);
+                }}
+              />
+              {`Put it into ${accountLabel(state, paidTo)}`}
+            </label>
+          </Field>
+        )}
+        {paidTo && (
+          <p className="text-xs text-slate-600">
+            {payIn
+              ? `${paidTo.name}'s balance goes up by this payout. Don't also enter it as income there.`
+              : `${paidTo.name} stays as it is: the credit is already an entry there.`}
+          </p>
         )}
         {source.kind === "open" && payers.length === 0 && (
           <p className="text-xs text-slate-500">

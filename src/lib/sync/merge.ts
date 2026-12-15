@@ -444,8 +444,20 @@ export interface SettledDeletions {
    *  is kept, whatever its own choice. Its own parts kept only with it don't count: they would
    *  go with it (a kept investment's trades don't stop the investment being deleted). */
   keptForUse: Record<string, number>;
-  /** By `conflictKey`, for each part kept with the record it was deleted with: that record's key. */
+  /** By `conflictKey`, for each part kept by settling, with no choice of its own, because the
+   *  record it was deleted with stays: that record's key. What settling did; for the dialog's note
+   *  read `withWhole`, which also covers a part the user chose for. */
   keptWith: Record<string, string>;
+  /** By `conflictKey`, for each part whose SUGGESTION is to keep it with the record it was deleted
+   *  with, because that record stays (the dialog's "comes back whole" note): that record's key.
+   *  Judged without the part's own choice, so the note doesn't change when the user taps Keep or
+   *  Delete on it, and never claims a reason the part doesn't have: a part kept for its own reason
+   *  (changed after it was deleted) isn't listed, and neither is one whose own Keep is all that
+   *  keeps its record. That holds for the app's records, where a part always points at its whole,
+   *  a whole is never itself a part, and nothing points at a part (a trade, its investment). A plan
+   *  without that shape, which only a hand-built plan can have, may get the note wrong; what
+   *  settling keeps doesn't depend on it. */
+  withWhole: Record<string, string>;
 }
 
 /** The suggestion a deletion has before anything that uses it, or that it is part of, counts. */
@@ -503,7 +515,57 @@ export function settleDeletions(
     const n = new Set(list.filter((u) => stays(u) && !onlyWith(u, key)).map((u) => u.key)).size;
     if (n > 0) keptForUse[key] = n;
   }
-  return { choice, keptForUse, keptWith };
+  // The note's question: without this part's own choice, would settling keep it with its record?
+  // Only when its own suggestion is delete (else its own reason is the one to show) and its record
+  // would still stay: the part's choice isn't Keep (a Delete on a part never keeps its record), or
+  // the record stays on its own account (its own choice or suggestion is keep), or something other
+  // than this part keeps it (a second staying user; this part, chosen Keep, is one of them).
+  const deletion = new Map((plan.deletions ?? []).map((d) => [conflictKey(d), d]));
+  const withWhole: Record<string, string> = {};
+  for (const [part, whole] of parts) {
+    const partRow = deletion.get(part);
+    const wholeRow = deletion.get(whole);
+    if (!partRow || !wholeRow || choice[whole] !== "keep" || ownSuggestion(partRow) !== "delete") continue;
+    // The third test leans on `keptForUse`: it counts a part chosen Keep and leaves out a part kept
+    // only with its record (`onlyWith`). Change either and this threshold changes with it.
+    const wholeStaysAnyway =
+      deletionChoices[part] !== "keep" ||
+      (deletionChoices[whole] ?? ownSuggestion(wholeRow)) === "keep" ||
+      (keptForUse[whole] ?? 0) > 1;
+    if (wholeStaysAnyway) withWhole[part] = whole;
+  }
+  return { choice, keptForUse, keptWith, withWhole };
+}
+
+/**
+ * The choices the merge dialog's "Delete all" makes: Delete on every record one device deleted,
+ * on top of the ones the user picked row by row (`picked`, kept as they are), except a part whose
+ * record stays anyway, such as a trade of an investment that a new buy on the other device still
+ * uses. That part gets no choice, so it comes back with its record as suggested: "Delete all"
+ * never brings an investment back without the trades it was deleted with. Delete tapped on one of
+ * those rows afterwards is a pick, and deletes that row alone.
+ */
+export function deleteAllChoices(
+  plan: Pick<MergePlan, "conflicts" | "deletions" | "usedBy" | "wholes">,
+  choices: Record<string, ConflictChoice> = {},
+  picked: Record<string, DeletionChoice> = {},
+): Record<string, DeletionChoice> {
+  const out: Record<string, DeletionChoice> = {};
+  for (const d of plan.deletions ?? []) out[conflictKey(d)] = "delete";
+  Object.assign(out, picked);
+  const parts = Object.entries(plan.wholes ?? {}).filter(([part]) => picked[part] === undefined);
+  // A part let back can keep more (what it points at, and that record's own parts), so repeat until
+  // nothing changes. A pass only ever clears a Delete, so it ends.
+  for (let changed = true; changed; ) {
+    changed = false;
+    const { choice } = settleDeletions(plan, choices, out);
+    for (const [part, whole] of parts) {
+      if (out[part] !== "delete" || choice[whole] !== "keep") continue;
+      delete out[part];
+      changed = true;
+    }
+  }
+  return out;
 }
 
 /**

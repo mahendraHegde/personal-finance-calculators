@@ -4,7 +4,10 @@
 
 import { useMemo, useState } from "react";
 import { newId } from "../../../lib/util/id";
-import { todayIso } from "../../../lib/util/format";
+import { formatMoney, todayIso, withoutResidue } from "../../../lib/util/format";
+import { Eye, EyeOff } from "lucide-react";
+import { InfoTip } from "../../../components/retirement/ui";
+import { accountSummaries, type AccountSummary } from "../domain/account-view";
 import { EVM_CHAINS_TEXT } from "../domain/evm";
 import { accountsWithWallet, readerOf, walletChainOf, walletKey } from "../domain/wallets";
 import { usePortfolio } from "../state/context";
@@ -19,10 +22,13 @@ import {
   composeAccountExtras,
   CURRENCY_CHOICES,
   holdingAccountOptions,
+  holdingValuesToday,
   INTEREST_FREQUENCY_OPTIONS,
   ownerLabel,
   personOptions,
   referenceSummary,
+  scanBalances,
+  shownBalance,
 } from "./helpers";
 
 type EntityKind = "person" | "account" | "category";
@@ -51,6 +57,53 @@ const ACCOUNT_TYPE_LABELS: Record<AccountType, string> = {
   liability: "liability",
 };
 
+/** One account's balance on the Accounts list (`accountSummaries`): the balance in its own
+ *  currency (and the display one), red with "overdrawn" or "owed" below 0, the interest estimate
+ *  inside it, and for an account with investments filed under it, cash, holdings and the total. */
+function BalanceLine({ account: a, summary: s, base }: { account: Account; summary: AccountSummary; base: string }) {
+  const shown = shownBalance(a, s.cash);
+  const cashText =
+    formatMoney(shown.amount, a.currency) +
+    (a.currency === base ? "" : s.cashBase === null ? ` (no rate to ${base})` : ` (${formatMoney(shown.amount === 0 ? 0 : s.cashBase, base)})`);
+  const cash = (
+    <span className={shown.below ? "text-red-600" : "text-slate-700"}>
+      {cashText}
+      {shown.word}
+    </span>
+  );
+  const interest = withoutResidue(s.interest) > 0 ? <span className="text-slate-400"> · of it {formatMoney(s.interest, a.currency)} estimated interest</span> : null;
+  if (s.holdings === 0) {
+    return (
+      <span className="block text-xs">
+        {cash}
+        {interest}
+      </span>
+    );
+  }
+  const missing = [
+    s.noValue > 0 ? `${s.noValue === 1 ? "1 investment has" : `${s.noValue} investments have`} no value today` : "",
+    s.noRate > 0 ? `no exchange rate to ${base} for ${s.noRate === 1 ? "1 investment" : `${s.noRate} investments`}` : "",
+  ]
+    .filter(Boolean)
+    .join("; ");
+  return (
+    <span className="block text-xs text-slate-500">
+      <span className="mr-2 inline-block">Cash {cash}</span>
+      <span className="mr-2 inline-block">
+        Holdings{" "}
+        <span className="text-slate-700">{s.holdingsBase === null ? `— (${missing})` : formatMoney(s.holdingsBase, base)}</span>
+      </span>
+      <span className="inline-block">
+        Total{" "}
+        <span className="font-medium text-slate-800">
+          {s.totalBase === null ? (s.holdingsBase === null ? "—" : `— (no rate to ${base})`) : formatMoney(withoutResidue(s.totalBase), base)}
+        </span>
+      </span>
+      {interest}
+    </span>
+  );
+}
+
 type FormState =
   | { kind: "person"; rec?: Person }
   | { kind: "account"; rec?: Account }
@@ -65,6 +118,28 @@ export function Accounts() {
     () => movementCounts(cashMovements(state.holdings, state.holdingEvents, state.accounts)),
     [state.holdings, state.holdingEvents, state.accounts],
   );
+  // Each account's balance, and for one with investments filed under it its cash, holdings and
+  // total: hidden until the eye is tapped (like net worth on Home), and worked out only then, with
+  // the same balance scan as net worth.
+  const [showBalances, setShowBalances] = useState(false);
+  const summaries = useMemo(() => {
+    if (!showBalances) return null;
+    const today = todayIso();
+    const scan = scanBalances(state, today);
+    const held = state.holdings.filter((h) => !h.archived);
+    return {
+      base: scan.base,
+      rows: accountSummaries({
+        accounts: state.accounts,
+        balances: scan.balances,
+        interestByAccount: scan.interestByAccount,
+        holdings: held,
+        byHolding: scan.byHolding,
+        holdingValues: holdingValuesToday(held, scan.byHolding, today),
+        fx: scan.fx,
+      }),
+    };
+  }, [showBalances, state]);
   const [form, setForm] = useState<FormState>(null);
   const [error, setError] = useState<string | null>(null);
   const [del, setDel] = useState<{ kind: EntityKind; rec: Entity } | null>(null);
@@ -160,12 +235,37 @@ export function Accounts() {
       </Card>
 
       <Card>
-        <div className="mb-3 flex items-center justify-between">
-          <SectionTitle>Accounts</SectionTitle>
-          <Button variant="ghost" onClick={() => setForm({ kind: "account" })}>
-            + Account
-          </Button>
+        <div className="mb-3 flex items-center justify-between gap-2">
+          <span className="flex items-center">
+            <SectionTitle>Accounts</SectionTitle>
+          </span>
+          <span className="flex items-center gap-1">
+            {state.accounts.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowBalances((v) => !v)}
+                aria-pressed={showBalances}
+                className="flex min-h-11 items-center gap-1 rounded-lg px-2 text-xs font-medium text-slate-500 hover:bg-slate-50"
+              >
+                {showBalances ? <EyeOff size={18} /> : <Eye size={18} />}
+                {showBalances ? "Hide balances" : "Show balances"}
+              </button>
+            )}
+            <Button variant="ghost" onClick={() => setForm({ kind: "account" })}>
+              + Account
+            </Button>
+          </span>
         </div>
+        {summaries && (
+          <p className="-mt-1 mb-2 flex items-center text-xs text-slate-500">
+            Balances, as counted in net worth
+            <InfoTip
+              label="Balances"
+              large
+              text={`An account's balance is its opening balance, its entries (not those ticked "For reporting only"), the money its linked investments moved and, if it earns interest, the app's estimate of that interest up to today, in the account's own currency (and in ${summaries.base} when that differs, at today's rate). Entries dated after today count too, as in net worth. A minus means overdrawn, or owed on a card or loan. An account with investments filed under it that are still held (not sold out, settled or archived) also shows their value today in ${summaries.base}, and the total with its cash. A dash means a figure can't be worked out, with the reason.`}
+            />
+          </p>
+        )}
         {state.accounts.length === 0 ? (
           <EmptyState>Add bank, cash, brokerage, or liability accounts.</EmptyState>
         ) : (
@@ -178,6 +278,9 @@ export function Accounts() {
                     {a.type} · {a.currency} · {ownerLabel(state, a.personId)}
                     {moves.get(a.id) ? ` · includes ${moves.get(a.id)} investment movement${moves.get(a.id) === 1 ? "" : "s"}` : ""}
                   </span>
+                  {summaries && summaries.rows.get(a.id) && (
+                    <BalanceLine account={a} summary={summaries.rows.get(a.id)!} base={summaries.base} />
+                  )}
                 </span>
                 {actions("account", a)}
               </li>
@@ -555,7 +658,10 @@ function AccountForm({
               <>
                 {terms.view}
                 <div className="mt-2">
-                  <Field label="Credited">
+                  <Field
+                    label="Credited"
+                    info={`How often the interest joins the balance and starts earning interest itself. The months are counted from the "As of" date of the opening balance or, if that is empty, from the first day an entry or a linked investment changed the balance. The credit falls on that day of the month. Example: from the 31st, credited monthly, it falls on the 31st, or on the last day of a shorter month.`}
+                  >
                     <Select
                       value={interestFreq}
                       onChange={(v) => setInterestFreq(v as InterestFrequency)}

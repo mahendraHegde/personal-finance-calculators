@@ -338,13 +338,15 @@ export interface HoldingEvent {
    *  that account's currency, and the rate used (units of that currency for one unit of the
    *  holding's). The sale's own `amount`, in the holding's currency, is `amount / rate`. */
   received?: { amount: number; currency: CurrencyCode; rate: number };
-  /** On a buy or sale of a holding linked to an account (`Holding.cashAccountId`): its money is
-   *  already on record elsewhere, so it moves nothing in that account. On a sale: an entry an
-   *  older copy of the app wrote under another note, or new deposits added by hand (set by
-   *  repairing a settled deposit when the user says so). On a buy: the user unticked "Take it out
-   *  of" (the balance they typed already allows for it, or the money came from elsewhere), also
-   *  before the holding has a link, so a link made later leaves it out. Optional: an older copy
-   *  ignores it (and the link), and editing the buy there drops the mark. */
+  /** On a buy, sale or dividend of a holding linked to an account (`Holding.cashAccountId`): its
+   *  money is already on record elsewhere, so it moves nothing in that account. On a sale: an
+   *  entry an older copy of the app wrote under another note, or new deposits added by hand (set
+   *  by repairing a settled deposit when the user says so). On a buy: the user unticked "Take it
+   *  out of" (the balance they typed already allows for it, or the money came from elsewhere),
+   *  also before the holding has a link, so a link made later leaves it out. On a dividend: the
+   *  user unticked "Put it into" (the credit is already an entry, say from a bank statement
+   *  import). Optional: an older copy ignores it (and the link), and editing the buy or dividend
+   *  there drops the mark. */
   cashElsewhere?: boolean;
   /** ISO time this record was last saved on a device running the current app, set by every
    *  save (BUG-05), so a merge can pre-select the newer copy. A different name from a

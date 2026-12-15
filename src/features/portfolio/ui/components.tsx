@@ -6,6 +6,7 @@ import { createPortal } from "react-dom";
 import type { ChangeEvent, KeyboardEvent, ReactNode } from "react";
 import { ChevronDown, ChevronUp, Eye, EyeOff, SlidersHorizontal } from "lucide-react";
 import { ddmmyyyyToIso, formatDdmmyyyy, isoToDdmmyyyy } from "../../../lib/util/date";
+import { withoutResidue } from "../../../lib/util/format";
 import { ALL, choiceSummary, normalizeChoice, picker, setPicked, type Choice } from "../domain/choice";
 import { InfoTip } from "../../../components/retirement/ui";
 
@@ -786,7 +787,8 @@ export function BarTrend({
   height = 140,
   format,
 }: {
-  data: Array<{ month: string; income: number; expense: number }>;
+  /** `interest`: the part of `income` that is the app's interest estimate, said in the read-out. */
+  data: Array<{ month: string; income: number; expense: number; interest?: number }>;
   width?: number;
   height?: number;
   /** Formats income/expense for the hover read-out (e.g. money). */
@@ -817,6 +819,7 @@ export function BarTrend({
             <span className="font-medium">{monthLong(active.month)}</span> ·{" "}
             <span className="text-green-600">+{fmt(active.income)}</span> /{" "}
             <span className="text-red-600">−{fmt(active.expense)}</span>
+            {withoutResidue(active.interest ?? 0) > 0 && <span className="text-slate-400"> (income with {fmt(active.interest ?? 0)} estimated interest)</span>}
           </span>
         )}
       </div>
@@ -829,7 +832,7 @@ export function BarTrend({
           // and cross year boundaries), so "Mar" is never ambiguous on the axis.
           const showYear = i === 0 || d.month.slice(0, 4) !== recent[i - 1].month.slice(0, 4);
           return (
-            <g key={d.month} onMouseEnter={() => setHi(i)} onMouseLeave={() => setHi(null)}>
+            <g key={d.month} onMouseEnter={() => setHi(i)} onMouseLeave={() => setHi(null)} onClick={() => setHi(i)}>
               {/* full-height hit area so hovering anywhere in the column works */}
               <rect x={i * groupW} y={0} width={groupW} height={height} fill="transparent" />
               <rect x={cx - barW - 1} y={height - ih} width={barW} height={ih} fill="#16a34a" rx={2}

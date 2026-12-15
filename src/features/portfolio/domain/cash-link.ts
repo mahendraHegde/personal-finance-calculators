@@ -77,8 +77,9 @@ export function alsoLinkedFrom(holding: Holding, events: readonly HoldingEvent[]
 
 /** What one event does to the linked account: a buy takes its cost and fee out (unless it is
  *  marked `cashElsewhere`: the user unticked "Take it out of"), a sale puts its
- *  proceeds less the fee in, a dividend (or a deposit's interest payout) puts its amount in, and a
- *  fixed deposit's opening takes its amount out. Anything else moves nothing: a valuation, an
+ *  proceeds less the fee in, a dividend (or a deposit's interest payout) puts its amount in
+ *  (unless it is marked `cashElsewhere`: the user unticked "Put it into", as the credit is already
+ *  an entry), and a fixed deposit's opening takes its amount out. Anything else moves nothing: a valuation, an
  *  adjustment, the opening of any other holding (money invested before it was tracked), and a sale
  *  tied to an entry (`txnId`: a settled deposit's "FD settled" entry, which already put the money
  *  in; an older copy of the app writes one even for a linked deposit) or marked `cashElsewhere`
@@ -90,12 +91,21 @@ export function cashEffect(holding: Pick<Holding, "fd">, e: HoldingEvent): numbe
     case "sell":
       return e.txnId || e.cashElsewhere ? 0 : grossAmount(e) - (e.fee ?? 0);
     case "dividend":
-      return e.amount ?? 0;
+      return e.cashElsewhere ? 0 : (e.amount ?? 0);
     case "opening":
       return holding.fd ? -(grossAmount(e) + (e.fee ?? 0)) : 0;
     default:
       return 0;
   }
+}
+
+/** Whether a dividend saved from the form is marked `cashElsewhere` (moves nothing in the linked
+ *  account). The "Put it into" box decides when it shows (the holding's link counts on the
+ *  dividend's day), and so does the user's own tick or untick in this form when a date change hid
+ *  it afterwards, so that choice isn't lost and a link moved earlier later still respects it.
+ *  Otherwise an edited dividend keeps the mark it had, and a new one has none. */
+export function dividendMarked(input: { boxShown: boolean; payIn: boolean; touched: boolean; wasMarked: boolean }): boolean {
+  return input.boxShown || input.touched ? !input.payIn : input.wasMarked;
 }
 
 /** Every movement linked holdings make on their accounts, oldest first. Archived holdings count

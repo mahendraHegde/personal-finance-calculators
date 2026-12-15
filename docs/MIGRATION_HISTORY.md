@@ -674,3 +674,48 @@ and those records can still come back in a merge, as before.
   time: a device that learned the deletion asks once before loading it.
 - A deletion only travels through snapshots: a device that deletes a record and never syncs
   again leaves the other devices unaware of it.
+
+## 2026-12: A dividend can say its credit is already an entry (an existing field on one more kind of record)
+
+### Why
+
+A dividend (or a deposit's interest payout) on a holding linked to an account always put its
+amount into that account. When the user's bank statement import had already brought the same
+credit in as an entry, the money counted twice, and the app could only warn about it. A buy
+already had a way out ("Take it out of", unticked); a dividend had none.
+
+### What changed in stored data
+
+- No new field. `HoldingEvent.cashElsewhere?: boolean`, so far set on a buy or a sale, can now
+  also be set on a dividend: the dividend form's "Put it into" box, unticked. A marked dividend
+  moves nothing in the linked account (`cashEffect` in `domain/cash-link.ts`); it still counts in
+  the holding's return, as before.
+- The box shows only when the holding's cash link counts on the dividend's day. A dividend with no
+  link that day keeps whatever mark it has when edited, unless the user ticked or unticked the box
+  in that form before a date change hid it: then that choice is saved (`dividendMarked`).
+
+### Migration path
+
+None. No stored dividend has the mark, so every account balance stays as it was until the user
+unticks the box on one.
+
+### What an older copy of the app does with the new data
+
+- A copy from before the cash link (the live site before this release, which other devices may
+  still run during the rollout) ignores the link and the mark alike: no dividend moves an account
+  there. But its transaction form rebuilds an edited event from its fields (checked in
+  `921e3a0`'s `Investments.tsx`), so editing a marked dividend there drops the mark, and a current
+  copy then puts that dividend into the account again, counting the money twice next to the
+  bank's entry. The dividend itself is kept: edit it again on a current copy and untick the box.
+  Reloading every device onto the new version right after the push closes this, as for a marked
+  buy.
+- A copy from f0c9f00, the release that added the cash link, reads the mark on a buy or sale only,
+  and its form drops it the same way. It is meant to ship in the same push as this change, so no
+  device should run it alone.
+- Its merge view names the field by words made from its name, as for a buy.
+
+### Known limits
+
+- The mark says the credit is on record somewhere; the app doesn't check that the entry exists.
+  The double-count check in Correct the balance and on Home no longer sees that dividend as a
+  movement, so it can't warn about it either.

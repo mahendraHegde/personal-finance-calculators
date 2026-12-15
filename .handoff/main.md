@@ -19,7 +19,7 @@
 > `git apply --index <patch>`, then `git commit -F <(sed '/^diff --git/,$d' <patch>)`, and pushes.
 > This replaces the "one commit per batch" and "Patch per batch" agreements below.
 
-**Holder:** local (the cloud session handed back on 2026-12-13; see `Log`)
+**Holder:** local (since `f0c9f00`, the cloud hand-back applied on 2026-12-14; see `Log`)
 
 ## Goal
 
@@ -33,8 +33,13 @@ repository's `CLAUDE.md` first: its rules apply to every line of this work.
 
 ## State
 
-- Base: `921e3a0` on `main`. The cloud session's work is in the newest cumulative patch it sent
-  (see `Log`). Once it is applied and committed on `main`, the repository is the state.
+- `main` is at `f0c9f00`, the cloud session's newest cumulative patch
+  (`handoff-main-921e3a0-20261214T100541Z-cumulative-deletions.patch`) applied on `921e3a0` as one
+  commit, plus the commit that carries this version of the file. Both pushed together on
+  2026-12-15 at the owner's word. The repository is the state.
+- Gate run locally on `f0c9f00` (2026-12-14): `npm ci`, `npx tsc -b --noEmit` 0, `tsc -p
+  tsconfig.app.json --noEmit` 0, lint 0, `npm test` 20 of 20 suites "ALL CHECKS PASSED" (google
+  suite passed in the full run), `npm run build` 0 (only the usual chunk-size warning).
 - Batches 1 to 5 (items 1 to 9, 11, 12) are built, with BUG-10 marked fixed in `docs/BUGS.md`.
   Batches 1 to 3 reached SHIP from Fable reviewers. Batches 4 and 5 were BLOCKed, fixed, and
   re-reviewed; the outcome of the last round is in `Log`.
@@ -44,6 +49,13 @@ repository's `CLAUDE.md` first: its rules apply to every line of this work.
   (interest estimated and also entered, entries before an opening balance); and "Correct the
   balance" for an account (Manage, open an account). Reviewed by Fable; outcome in `Log`.
 - Batch 6 (item 10) not started: the user decided to skip it.
+- Committed on top of `f0c9f00` (local, 2026-12-14 and 15) and shipped in the same push: the fixes
+  after Fable r19 (reviewed by Opus r19 rounds 1 and 2, both SHIP) and six changes the user asked
+  for (see `Decisions`, 2026-12-14): balances on the Accounts list, an account's own ledger with
+  its balance and the rows that make it up, a "Put it into" box on a dividend, the interest
+  estimate in the Home reports, the cash-only note in Correct the balance, and "Delete all" in the
+  merge dialog keeping a kept investment whole. Gate green with 21 suites. Opus r20 reviewed all of
+  it: round 1 BLOCK (fixed), every later round SHIP, each round's cheap findings taken (see `Log`).
 - Added at the user's request late in the session: "Paid from" on a buy (Investments, a holding,
   Add transaction). It reuses the per-holding cash link, so nothing is stored per trade. A buy
   shows a checkbox: "Take it out of <account>" on a linked holding (ticked for a new buy, the
@@ -158,6 +170,34 @@ repository's `CLAUDE.md` first: its rules apply to every line of this work.
 - Models: the session doing the building runs on **Opus 5.5** (`claude-opus-5-5`). Every adversarial
   reviewer is a subagent on **Fable 5.2** (Agent tool `model: "fable"`). By: user.
 - One commit per batch after SHIP, shared as a patch; the user applies and pushes to `main`. By: user.
+- From 2026-12-14 every adversarial review uses an **Opus** reviewer, no longer Fable (this replaces
+  the Fable 5.2 part of the models decision above). By: user.
+- 2026-12-14, after questions about seeing balances: six changes approved ("implement those and
+  review until SHIP"). By: user. How each was built, decided by the agent:
+  1. Accounts list: a "Show balances" eye; each account's balance in its own currency (and the
+     display one), red with "overdrawn" or "owed" below 0, the interest estimate inside it; an
+     account with investments filed under it that are still held (not sold out, settled or
+     archived, the Investments open list) shows cash, holdings and total. Hidden until tapped,
+     worked out only then, with the same scan as net worth. A figure that can't be worked out is a
+     dash with the reason.
+  2. Transactions filtered to one account (or the only account): its balance today on top; the
+     money linked investments moved and the interest estimate per crediting period listed among
+     the entries, read-only, sorted by the same rule. They never count in the totals above, and
+     any filter they can't match (type, category, owner, holder, currency, search) hides them,
+     which the header says.
+  3. A dividend of a linked holding gets "Put it into <account>" (ticked for a new one). Unticked
+     stores the existing `cashElsewhere` field on the dividend, so it moves nothing in the
+     account. Recorded in `docs/MIGRATION_HISTORY.md`.
+  4. The interest estimate counts as income in the monthly chart, in the category list as
+     "Interest (estimated)", and in the Net worth card's "This month", each saying how much of it
+     is estimated: only credited periods, on their crediting day, like a bank's credit entry (the
+     running period is in the balance; booking it on today put months of interest in one month,
+     Opus r20 HIGH-2). Chart at each day's rate, the other two at today's, as for entries. The
+     Transactions totals stay entries only.
+  5. Correct the balance says it is for the account's cash only when investments are filed under it.
+  6. "Delete all" in the merge dialog no longer sets Delete on a trade whose investment stays
+     anyway (`deleteAllChoices`), so the investment comes back whole; Delete tapped on that trade
+     afterwards still deletes it alone. Worked out again when a conflict choice changes.
 - Keep today's 9 retirement import buckets; no cap. Item 7 adds at most one more (10). By: user.
 - Brokerage accounts can earn interest, like bank accounts. By: user.
 - Tiered interest applies to bank and brokerage accounts. Default method: each rate on its own part of
@@ -434,23 +474,29 @@ import reads account rates in `src/utils/portfolioImport.ts` (about 291 to 296).
 
 ## Next steps
 
-1. Apply the newest cumulative patch and commit it (see the top note). Run the gate. Done when: the
-   gate is green on `main`. Side: local.
+1. Done: patch applied as `f0c9f00` on 2026-12-14, the later work committed and both pushed on
+   2026-12-15.
 2. Update every device right after deploying: reload each open tab and the installed app. Until
    then an older copy can rewrite card auto-payments (BUG-11), bring deleted rows back in a merge
    (BUG-03/04), and hide its own edits behind an equal edit time in a merge. Side: the user.
 3. Real two-device check (see `Not verified`). Side: local.
-4. If the last review round in `Log` did not end in SHIP, fix its findings and review again with a
-   Fable reviewer until SHIP. Side: any.
+4. Opus r20 ended in SHIP at round 8 (2026-12-15), month-end crediting included. Open, optional:
+   - `withInterest` in `account-view.ts`: the `i.amount === 0` line is redundant now.
+   - No test covers the app's 30 s retry after a failed sync (none did before either). One that does
+     has to undo the switch-off in `tests/_fake-google.ts`.
+   - Not taken, deliberately: a NaN balance from corrupt data shows the wrong reason (V9); a
+     transfer row in one account's ledger is titled with its source account; no ⓘ on Delete all
+     or the Home results (none before); chart months narrower than 44 px at 390 px; older
+     duplication in `Dashboard.tsx` (`computeHeavy` revalues holdings, `balanceChecks` recomputes
+     movements).
 5. When everything is on `main`, delete this file in its own commit.
 
 ## Needs the user
 
-- Apply the newest patch and push (the push redeploys the live site).
+- Reload every device and open tab, then the two-device check (see `Not verified`).
 - Not approved, do not start: other `docs/BUGS.md` entries (BUG-01 and BUG-02 are Critical and
-  confirmed), `docs/BACKLOG.md` items, the sorting follow-ups, the test-isolation fix for
-  `tests/google.test.ts`, and the hand checks of the Google account guard (`3b065d6`) against a
-  real Google account, which only the user can do.
+  confirmed), `docs/BACKLOG.md` items, the sorting follow-ups, and the hand checks of the Google
+  account guard (`3b065d6`) against a real Google account, which only the user can do.
 
 ## Not verified
 
@@ -468,11 +514,10 @@ import reads account rates in `src/utils/portfolioImport.ts` (about 291 to 296).
 
 - Node and npm (the project's own toolchain): `npm ci`.
 - Verify quickly: `npx tsc -b --noEmit` (`tsc -p .` checks nothing).
-- Full gate: `npx tsc -b --noEmit`, `npm test` (20 suites, each prints "ALL CHECKS PASSED"),
+- Full gate: `npx tsc -b --noEmit`, `npm test` (21 suites, each prints "ALL CHECKS PASSED"),
   `npm run lint`, `npm run build`. CI runs no tests.
-- `tests/google.test.ts` takes about 35 s alone and can fail on a busy machine because stale timers
-  from earlier test sections fire into later ones (test isolation, not the app). Rerun it alone with
-  `npx tsx tests/google.test.ts` before treating it as a regression.
+- `tests/google.test.ts` takes about 35 s. Its stale-timer failures were fixed on 2026-12-15, so a
+  failure now points to a real problem.
 - UI checks: `npm run dev` (Vite) for the check only, a headless Chrome or Chromium with a throwaway
   profile, made-up data, 390 px wide. If no headless browser is available, list the UI checks under
   `Not verified` for the local side.
@@ -522,3 +567,79 @@ import reads account rates in `src/utils/portfolioImport.ts` (about 291 to 296).
   note vanished after Keep all) fixed as it proposed, and checked with its own fuzz: 0 violations,
   and Delete is never shown enabled when it would be overruled. Not reviewed again after that.
   Handed back as one cumulative patch from `921e3a0` (it supersedes the 2026-12-13 one).
+- local, from `921e3a0`, 2026-12-14: applied the newest cumulative patch as one commit `f0c9f00`
+  (owner's identity, no attribution) and ran the full gate: green. Took the handoff over. Not
+  pushed (the owner pushes). Not done here: the real two-device check (owner only), and no review
+  of the LOW and NIT fixes made after Fable r19 (out of the scope the owner gave this session).
+- local, 2026-12-14 (continued): the user asked for an Opus review of the fixes made after Fable
+  r19. Opus r19 round 1: SHIP; its LOW findings fixed (the "comes back whole" note judged in
+  `settleDeletions` as `withWhole`; tests for the lock and the note). Round 2: SHIP; its test gaps,
+  doc and naming notes taken. Then the six changes in `Decisions` (2026-12-14), built locally, gate
+  green (21 suites), own mutation run: 20 mutants, all killed after three more tests. Measured on
+  10 years, 20,000 entries, 300 holdings: balance scan about 5 ms with or without the per-period
+  interest; an account's ledger rows 0.8 ms; Delete all over 3,000 deletions 5.8 ms.
+- local, 2026-12-14 to 2026-12-15: Opus r20 on the six changes and the merge fixes, in the sibling
+  worktree `financial-calculators-review-r19` (removed afterwards). Round 1 BLOCK: a sold-out but
+  unarchived holding made a broker's Holdings and Total a dash, and Home booked the whole running
+  interest period as this month's income; both fixed (`isHeld`, `heldByAccount`; `creditedInterest`
+  counts only credited periods), with its LOWs (the ledger now adds up by eye: opening balance,
+  "reporting only" and "not in balance" badges, transfer direction, entries after today; clipped
+  text; the dividend entry in MIGRATION_HISTORY) and tests. Round 2 SHIP: its LOWs taken (badges
+  wrap; `dividendMarked` and `transferDirection` as tested pure functions; an untick kept when the
+  box is hidden; tests). Round 3 SHIP: its test gap (the shared scan at each day's rate) and
+  wording NITs taken; `isHeld` and `touchesAccount` shared. Round 4 SHIP, findings in `Next steps`.
+  Gate green after each round (21 suites); own mutation runs killed every mutant they added. The
+  reviewers fuzzed Delete all end to end (no lost or dangling records) and checked the ledger,
+  Accounts and Home figures by hand at 390 px and desktop width. Stopped here for the day at the
+  owner's request; nothing committed or pushed.
+- local, 2026-12-15: resumed at the owner's word. Took round 4's findings: the account card says when
+  the period or other filters keep rows the balance counts out of the list (`listNarrowedBy`), and its
+  help text says the balance counts every date; one rule for "owed" or "overdrawn" (`belowZeroWord`);
+  `ExtraRow`'s comment back on the function; the dividend entry in MIGRATION_HISTORY; each "This
+  month" figure keeps its sign when the line wraps. Own mutation run: 7 mutants, all killed. Type
+  checks, lint and build green; 20 of 21 suites pass. The google suite failed on and off, on `f0c9f00` too (fixed later, below).
+- local, 2026-12-15 (continued): Opus r20 round 5 SHIP (review worktree made again for it). Taken: a
+  balance that prints as 0.00 is shown as 0, not as a red "-0.00 owed" (`withoutResidue`,
+  `shownBalance`, which replaced `belowZeroWord`), and a period whose interest prints as 0.00 has no
+  ledger row; the year lists on Transactions and Home's categories offer years that hold only
+  interest or investment rows (`yearChoices`); the card's filter lines say the balance ignores the
+  filters; one `hasPeriod`. Gate green, 21 of 21 suites each run by itself; own mutation run: 14
+  mutants, all killed.
+- local, 2026-12-15 (continued): Opus r20 round 6 SHIP, NITs only (in `Next steps`). Reviewed copy
+  checked identical to the checkout; review worktree removed. Nothing committed or pushed.
+- local, 2026-12-15 (continued): the owner approved the google test fix and round 6's NITs. The
+  pretend devices in `tests/_fake-google.ts` no longer schedule the app's 30 s retry after a failed
+  sync (it wrote a leftover device's password file and data into a later section's folder). With
+  retries made to come back early at random, the old suite failed 8 of 12 runs on more than a dozen
+  different checks; the fixed one schedules none and passed 7 of 7. Also: no chart months or
+  category years for interest that prints as 0.00 (`withInterest`, `interestYears`); Correct the
+  balance never says "-0"; interest is "credited" on its crediting day, not the day after
+  (`accruedInterest` now counts a boundary on `asOf`; totals bit for bit the same over 60,000 random
+  cases, 14,719 of them ending on a crediting day). `npm test` green as one chain, 21 of 21.
+- local, 2026-12-15 (continued): Opus r20 round 7 SHIP. It reproduced round 6's google failure with
+  the old helper, and found no request or key access crossing sections with the new one. One LOW for
+  the owner to decide (crediting days at a month's end; decided since, next entry). Review worktree
+  removed. Nothing committed or pushed.
+- local, 2026-12-15 (continued): the owner approved month-end crediting. An account opened on the
+  29th, 30th or 31st is now credited on the last day of a shorter month instead of early in the next
+  one, so Home has interest in every month. `addMonthsIso` (`src/lib/util/date.ts`) holds to the
+  month's end and `addTenureIso` (deposits) counts by it: one rule. The "Credited" field has an ⓘ that
+  says when interest is credited. Accounts opened on the 1st to 28th: bit for bit as before (19,579
+  random cases). Deposit dates: as before (300,000 cases). The new totals and dates match a separate
+  day-by-day count (12,000 cases). Balances of the affected accounts move a little, and by how much
+  depends on the day: on 100,000 at 6%, at most 1.86 (31 Aug 2021, half-yearly), 1.32 (29 Feb 2020,
+  yearly), 0.96 (31 Aug 2021, quarterly), 0.31 (31 Jan 2021, monthly), and 0.00 to 0.31 on
+  2026-12-15. With a rate that applies to the whole balance by band it can be far more when a credit
+  lands near a band's edge. An account corrected to 0 under the old rule can show a small balance
+  now. An older copy on another device differs by as much until it is reloaded. No stored data
+  changed.
+- local, 2026-12-15 (continued): Opus r20 round 8 SHIP. Taken after it, not reviewed again: the new
+  ⓘ said "the account's first entry" where the count starts on the first day an entry or a linked
+  investment changed the balance (reworded, checked at 390 and 1280 px), one test line for a deposit
+  ending in December 9999, and these notes. Gate green, 21 of 21 suites. Review worktree removed.
+  Nothing committed or pushed.
+- local, 2026-12-15 (continued): the owner asked for the outdated google line to go from `CLAUDE.md`,
+  and for the commit and push. Before it: data saved by the live version (`921e3a0`) opened in the
+  production build of this one, made-up data, 390 px: no stored record changed, no errors, balances
+  as counted by hand. Noted, not changed: `CLAUDE.md` and `docs/PLAN.md` speak of a strict CSP, but the
+  app ships none (the live version neither).
