@@ -13,7 +13,7 @@ import { SyncController } from "./sync-controller";
 import { isAutopayTransaction } from "../domain/autopay";
 import { fetchUsdRates } from "../../../lib/fx/fx-service";
 import { FX } from "../../../config";
-import { PortfolioContext, usePortfolio, type PortfolioContextValue } from "./context";
+import { PortfolioContext, usePortfolio, useSyncStatus, type PortfolioContextValue } from "./context";
 
 /** Refresh FX at most once per interval. The throttle key is `settings.fxUpdatedAt`,
  *  which is PERSISTED — so the window also holds across reloads, not just within
@@ -22,6 +22,10 @@ const FX_MAX_AGE_MS = FX.REFRESH_INTERVAL_MS;
 
 /** Collapse a burst of edits into a single auto-pay reconcile (see AutopayReconciler). */
 const RECONCILE_DEBOUNCE_MS = 300;
+
+/** The longest auto-pay's first catch-up waits for the first look at the sync folder (see
+ *  `SyncController.afterFirstLook`). The look gives up on the folder after 8 seconds by itself. */
+const FIRST_LOOK_WAIT_MS = 30_000;
 
 function fxIsStale(updatedAt: string | undefined): boolean {
   if (!updatedAt) return true; // never fetched
@@ -37,6 +41,7 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     let active = true;
     let stopAutosave: (() => void) | undefined;
+    let stopLooking: (() => void) | undefined;
     let fxTimer: ReturnType<typeof setInterval> | undefined;
     let fxFetching = false;
     (async () => {
@@ -59,6 +64,25 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
         // Best-effort durable storage so mobile browsers don't evict us.
         void navigator.storage?.persist?.();
         setCtx({ store, sync });
+        // Whether this device's last merge can still be undone (Settings offers it).
+        void sync.loadUndo();
+        // Another tab may have written meanwhile (an edit, a merge, an Undo merge): when this tab is
+        // looked at again, it reloads the stored data if that changed (one small read otherwise).
+        const lookedAtAgain = () => {
+          if (!active || document.visibilityState !== "visible") return;
+          void store
+            .reloadIfChangedElsewhere()
+            // The sync status is recounted too: a merge the other tab made took in the snapshot
+            // this tab still counts as waiting.
+            .then((reloaded) => (reloaded && active ? Promise.all([sync.loadUndo(), sync.recount()]) : undefined))
+            .catch(() => undefined);
+        };
+        document.addEventListener("visibilitychange", lookedAtAgain);
+        window.addEventListener("focus", lookedAtAgain);
+        stopLooking = () => {
+          document.removeEventListener("visibilitychange", lookedAtAgain);
+          window.removeEventListener("focus", lookedAtAgain);
+        };
 
         // Lazily refresh FX on load if the cached rates are missing/stale, then
         // re-check hourly while the tab stays open. Fire-and-forget: a failed
@@ -85,6 +109,7 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
     return () => {
       active = false;
       stopAutosave?.();
+      stopLooking?.();
       if (fxTimer !== undefined) clearInterval(fxTimer);
     };
   }, []);
@@ -107,8 +132,9 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
   );
 }
 
-/** Keeps the managed credit-card auto-pay transfers in sync: reconciles on load
- *  (catching up any statements that came due while the app was closed) and after
+/** Keeps the managed credit-card auto-pay transfers in sync: reconciles on load, once the first
+ *  look at the sync folder is done (catching up any statements that came due while the app was
+ *  closed) and after
  *  any transaction/account/config change. Reconcile is idempotent — when nothing
  *  changed it writes nothing, so this settles after one pass and never loops.
  *
@@ -116,16 +142,36 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
  *  when the feature is unused (no auto-pay config AND no managed rows to clean up),
  *  and a short debounce collapses a burst of edits into a single reconcile. */
 function AutopayReconciler(): null {
-  const { state, store } = usePortfolio();
-  const ready = state.ready;
+  const { state, store, sync } = usePortfolio();
+  // Not before this app start's first look at the sync folder: a payment recorded first marks the
+  // device as changed, and a device with changes of its own is asked to merge what it would
+  // otherwise load by itself.
+  const [looked, setLooked] = useState(false);
+  useEffect(() => {
+    let live = true;
+    void sync.afterFirstLook(FIRST_LOOK_WAIT_MS).then(() => {
+      if (live) setLooked(true);
+    });
+    return () => {
+      live = false;
+    };
+  }, [sync]);
+  // Nor while a review of another device's data is open, or the look has just asked for one
+  // (BUG-81): the payment is recorded after the review, from the card settings the device then
+  // holds. A Merge records it in its own write; after Load or Not now it is recorded here.
+  const held = useSyncStatus().autopayHeld === true;
+  const ready = state.ready && looked && !held;
   const active = useMemo(
     () => state.accounts.some((a) => a.autopay) || state.transactions.some(isAutopayTransaction),
     [state.accounts, state.transactions],
   );
   useEffect(() => {
     if (!ready || !active) return;
-    const id = setTimeout(() => void store.reconcileAutopay(todayIso()), RECONCILE_DEBOUNCE_MS);
+    // Checked again when the wait is over: a review can have opened during it.
+    const id = setTimeout(() => {
+      if (sync.getStatus().autopayHeld !== true) void store.reconcileAutopay(todayIso());
+    }, RECONCILE_DEBOUNCE_MS);
     return () => clearTimeout(id);
-  }, [ready, active, state.transactions, state.accounts, state.fx, store]);
+  }, [ready, active, state.transactions, state.accounts, state.fx, store, sync]);
   return null;
 }

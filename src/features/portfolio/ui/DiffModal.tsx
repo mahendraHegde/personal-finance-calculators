@@ -6,12 +6,27 @@
 // bounded, scrollable box (with a "+N more" note), so the DOM stays small and
 // scrolling stays smooth even for thousands of changes.
 
-import { useState } from "react";
-import type { CollectionDiff, DatasetDiff, Keyed } from "../../../lib/sync/diff";
-import type { MergeDeletion } from "../../../lib/sync/merge";
+import { useMemo, useState } from "react";
+import type { CollectionDiff, DatasetDiff, Keyed, Modified } from "../../../lib/sync/diff";
+import { clockUnclear, clockUnclearIn, newerHere, newerHereIn, type MergeDeletion } from "../../../lib/sync/merge";
+import { recomputedFields } from "../state/store";
+import { DELETION_CAP } from "../../../lib/sync/deletions";
+import { formatDate } from "../../../lib/util/format";
+import { forgottenAddition } from "../state/sync-controller";
 import { UI } from "../../../config";
 import { Badge, Button, Modal } from "./components";
-import { collectionLabel, humanField, money_, showValue, type DisplayContext } from "./merge-labels";
+import {
+  collectionLabel,
+  day,
+  humanField,
+  latestDeletionDay,
+  money_,
+  savedAtText,
+  sectionCounts,
+  showValue,
+  SYNC_HELP,
+  type DisplayContext,
+} from "./merge-labels";
 
 const ROW_CAP = UI.DIFF_ROW_CAP; // max records rendered per section — keeps the DOM bounded
 
@@ -33,7 +48,7 @@ function val(v: unknown): string {
 function summarize(rec: Keyed, display?: DisplayContext): string {
   const r = rec as unknown as Record<string, unknown>;
   const parts: string[] = [];
-  if (typeof r.date === "string") parts.push(r.date);
+  if (typeof r.date === "string" && r.date) parts.push(day(r.date));
   if (typeof r.name === "string" && r.name) parts.push(r.name);
   if (typeof r.type === "string") parts.push(r.type);
   if (typeof r.amount === "number") {
@@ -44,47 +59,85 @@ function summarize(rec: Keyed, display?: DisplayContext): string {
   return parts.length ? parts.join(" · ") : rec.id;
 }
 
-function MoreNote({ count }: { count: number }) {
+function MoreNote({ count, newer = 0 }: { count: number; /** Of the rows not shown, how many are newer here. */ newer?: number }) {
   if (count <= ROW_CAP) return null;
-  return <li className="py-1 italic text-slate-400">+{count - ROW_CAP} more not shown</li>;
+  return (
+    <li className="py-1 italic text-slate-400">
+      {count - ROW_CAP} more not shown{newer > 0 && ` (${newer} of them newer here)`}
+    </li>
+  );
 }
 
 function CollectionSection({
   name,
   d,
   display,
+  markNewer,
+  mayBeDeleted,
 }: {
   name: string;
   d: CollectionDiff<Keyed>;
   display?: DisplayContext;
+  /** Mark, and list first, the changed records whose copy here is the newer one, so the ones the
+   *  warning counts can be found among the others. Off for a restore. */
+  markNewer?: boolean;
+  /** Mark, and list first, the added records that may be ones this device deleted and no longer
+   *  lists (see `forgottenAddition`). */
+  mayBeDeleted?: (collection: string, record: Keyed) => boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const added = useMemo(() => {
+    if (!open || !mayBeDeleted) return d.added.map((r) => ({ r, flagged: false }));
+    const rows = d.added.map((r) => ({ r, flagged: mayBeDeleted(name, r) }));
+    return [...rows.filter((x) => x.flagged), ...rows.filter((x) => !x.flagged)];
+  }, [open, mayBeDeleted, name, d.added]);
+  // Worked out only once the section is opened: a closed section renders no rows.
+  const modified = useMemo(() => {
+    // A field auto-pay writes again (a card payment's amount) gets a note: it isn't a change to keep.
+    const worked = (m: Modified<Keyed>) => recomputedFields(name, m.before, m.after);
+    if (!open || !markNewer) return d.modified.map((m) => ({ m, newer: false, unclear: false, worked: open ? worked(m) : undefined }));
+    const rows = d.modified.map((m) => ({
+      m,
+      newer: newerHereIn(name, m, recomputedFields),
+      unclear: clockUnclearIn(name, m, recomputedFields),
+      worked: worked(m),
+    }));
+    const first = (r: (typeof rows)[number]): boolean => r.newer || r.unclear;
+    return [...rows.filter(first), ...rows.filter((r) => !first(r))];
+  }, [open, markNewer, name, d.modified]);
   return (
     <li className="py-2">
       <button
         onClick={() => setOpen((o) => !o)}
-        className="flex w-full items-center justify-between text-left"
+        className="flex min-h-11 w-full items-center justify-between gap-2 text-left"
       >
         <span className="text-slate-700">
           <span className="mr-1 inline-block w-3 text-slate-400">{open ? "▾" : "▸"}</span>
           {collectionLabel(name)}
         </span>
-        <span className="text-xs text-slate-500">
-          +{d.added.length} / ~{d.modified.length} / −{d.removed.length}
-        </span>
+        <span className="text-xs text-slate-500">{sectionCounts(d)}</span>
       </button>
       {open && (
         <div className="mt-2 max-h-64 overflow-y-auto rounded-md bg-slate-50 p-2 text-xs">
           <ul className="space-y-0.5">
-            {d.added.slice(0, ROW_CAP).map((r) => (
+            {added.slice(0, ROW_CAP).map(({ r, flagged }) => (
               <li key={`a-${r.id}`} className="text-green-700">
-                + {summarize(r, display)}
+                <span className="font-medium">New:</span> {summarize(r, display)}
+                {flagged && (
+                  <span className="ml-1 rounded bg-amber-100 px-1 font-semibold text-amber-900">may have been deleted</span>
+                )}
               </li>
             ))}
             <MoreNote count={d.added.length} />
-            {d.modified.slice(0, ROW_CAP).map((m) => (
+            {modified.slice(0, ROW_CAP).map(({ m, newer, unclear, worked }) => (
               <li key={`m-${m.id}`} className="text-amber-700">
-                ~ {summarize(m.after, display)}
+                <span className="font-medium">Changed:</span> {summarize(m.after, display)}
+                {newer && (
+                  <span className="ml-1 rounded bg-amber-100 px-1 font-semibold text-amber-900">newer here</span>
+                )}
+                {unclear && (
+                  <span className="ml-1 rounded bg-amber-100 px-1 font-semibold text-amber-900">can't tell which is newer</span>
+                )}
                 <ul className="ml-4 text-slate-500">
                   {m.changes.map((f) => {
                     const before = (m.before as unknown as Record<string, unknown>)[f];
@@ -94,16 +147,22 @@ function CollectionSection({
                         {display ? humanField(f) : f}:{" "}
                         {display ? showValue(f, before, m.before, display, after) : val(before)} →{" "}
                         {display ? showValue(f, after, m.after, display, before) : val(after)}
+                        {worked?.has(f) && (
+                          <>
+                            {" "}
+                            <span className="text-slate-400">(auto-pay works this out again)</span>
+                          </>
+                        )}
                       </li>
                     );
                   })}
                 </ul>
               </li>
             ))}
-            <MoreNote count={d.modified.length} />
+            <MoreNote count={d.modified.length} newer={modified.slice(ROW_CAP).filter((r) => r.newer).length} />
             {d.removed.slice(0, ROW_CAP).map((r) => (
               <li key={`r-${r.id}`} className="text-red-700">
-                − {summarize(r, display)}
+                <span className="font-medium">Removed:</span> {summarize(r, display)}
               </li>
             ))}
             <MoreNote count={d.removed.length} />
@@ -116,7 +175,6 @@ function CollectionSection({
 
 export function DiffModal({
   diff,
-  remoteVersion,
   onConfirm,
   onMerge,
   onCancel,
@@ -125,9 +183,14 @@ export function DiffModal({
   isRestore,
   outstandingOthers,
   deletions = [],
+  forgotten,
+  savedAt,
 }: {
   diff: DatasetDiff;
-  remoteVersion: number;
+  /** When this snapshot was saved to the shared folder (its listing's `savedAt`), shown under the
+   *  title in place of the version number it used to show. Absent, or unreadable, when the listing
+   *  didn't say: then nothing is shown. */
+  savedAt?: string;
   onConfirm: () => void;
   /** Keep BOTH sides instead of replacing local (see planMerge). Offered when this device
    *  has unsynced work the incoming snapshot would overwrite or drop. */
@@ -151,16 +214,26 @@ export function DiffModal({
   /** Records one device deleted (BUG-03, BUG-04), from the review check: "here" ones this
    *  snapshot would bring back, "there" ones among those it removes. */
   deletions?: MergeDeletion[];
+  /** This device's deletion list was cut at the cap: up to when, and how many records this snapshot
+   *  adds may be ones deleted here (`RemoteCheck.forgotten`). */
+  forgotten?: { before: string; added: number };
 }) {
   // What loading would bring back that this device deleted and nobody changed since: the
   // start-up check stops for these instead of loading them, so this is where it is said.
   const comingBack = deletions.filter((d) => d.deletedOn === "here" && d.suggestion === "delete");
+  // Additions that may be deletions this device no longer lists. Not for a restore: what it adds
+  // back is what the person chose to restore.
+  const forgottenCount = !isRestore && forgotten ? forgotten.added : 0;
+  const mayBeDeleted = useMemo(
+    () => (!isRestore && forgotten && forgotten.added > 0 ? forgottenAddition(deletions, forgotten.before) : undefined),
+    [isRestore, forgotten, deletions],
+  );
   const deletedThere = deletions.filter((d) => d.deletedOn === "there");
   // "keep both" is only true while the merge's suggestions keep everything. The same words as the
   // merge dialog's own button.
   const mergeLabel = deletions.some((d) => d.suggestion === "delete") ? "Merge" : "Merge and keep both";
-  const latest = (list: MergeDeletion[]): string =>
-    list.reduce((m, d) => (d.at > m ? d.at : m), "").slice(0, 10);
+  const latest = latestDeletionDay;
+  const saved = isRestore ? undefined : savedAtText(savedAt);
   const rows = Object.entries(diff.collections).filter(
     ([, d]) => d.added.length || d.removed.length || d.modified.length,
   );
@@ -182,7 +255,28 @@ export function DiffModal({
   const moreToReconcile = (outstandingOthers ?? 0) > 0;
   const snapshotMissesRecords = diff.summary.removed > 0;
   const wouldOverwriteOurEdits = !!hasLocalChanges && diff.summary.modified > 0;
-  const wouldLoseLocal = snapshotMissesRecords || wouldOverwriteOurEdits;
+  // Records whose copy HERE is the newer one by the merge's own rule. A clean device is no proof
+  // that replacing is safe: a merge on another device that kept its older copy (picked, or the
+  // default of an older version of the app) publishes it, and loading it here undid the newer edit
+  // on the one device that still had it. Not for a restore: rolling back is what it is for.
+  const keptHere = useMemo(() => (isRestore ? 0 : newerHere(diff, recomputedFields)), [diff, isRestore]);
+  // The changed records worth a check: not one whose only change is a value the app works out
+  // again (a card payment's amount), which its row says auto-pay writes again anyway.
+  const toCheck = useMemo(() => {
+    let n = 0;
+    for (const [name, d] of Object.entries(diff.collections)) {
+      for (const m of d.modified) {
+        const worked = recomputedFields(name, m.before, m.after);
+        if (!worked || m.changes.some((f) => !worked.has(f))) n++;
+      }
+    }
+    return n;
+  }, [diff]);
+  const newerOnThisDevice = keptHere > 0;
+  // Records whose edit times can't be compared (a clock set more than a day ahead): loading may put
+  // an older copy back, so the review says so and offers Merge, as for a newer copy here.
+  const unclear = useMemo(() => (isRestore ? 0 : clockUnclear(diff, recomputedFields)), [diff, isRestore]);
+  const wouldLoseLocal = snapshotMissesRecords || wouldOverwriteOurEdits || newerOnThisDevice || unclear > 0;
   // Merge is worth offering in two situations: replacing would lose our rows, OR other snapshots
   // are still unreconciled (there a replace provably cannot converge — it resets the
   // reconciled-log to the one file it loaded — while a merge accumulates and clears the guard).
@@ -193,21 +287,31 @@ export function DiffModal({
     !!onMerge && ((diff.summary.changed && wouldLoseLocal) || moreToReconcile || comingBack.length > 0);
 
   return (
-    <Modal title={isRestore ? "Restore this backup?" : `Load snapshot v${remoteVersion}?`} onClose={onCancel}>
+    <Modal
+      title={isRestore ? "Restore this backup?" : "Load the newest snapshot?"}
+      onClose={onCancel}
+      info={isRestore ? SYNC_HELP.restore : SYNC_HELP.load}
+    >
       <div className="space-y-4">
+        {!isRestore && (
+          <p className="text-xs text-slate-500">
+            A snapshot is the copy of your data that your devices share through your Google Drive folder.
+            {saved && ` This one was saved ${saved}.`}
+          </p>
+        )}
         {/* Rendered for BOTH branches: the identical-data case needs it MOST, because there the
             only other text says the load unblocks syncing — which it doesn't while anything is
             still unreconciled. */}
         {moreToReconcile && (
           <p className="rounded-lg bg-blue-50 p-3 text-xs text-blue-900">
-            Heads up: {outstandingOthers} other snapshot{outstandingOthers === 1 ? "" : "s"} in the shared folder
-            {outstandingOthers === 1 ? " hasn't" : " haven't"} been reconciled on this device yet, and syncing
-            stays blocked until {outstandingOthers === 1 ? "it is" : "they are"}.{" "}
+            {outstandingOthers === 1 ? "1 more snapshot" : `${outstandingOthers} more snapshots`} in the shared
+            folder still {outstandingOthers === 1 ? "needs" : "need"} merging on this device, and this device can't
+            send its changes until {outstandingOthers === 1 ? "it is" : "they are"}.{" "}
             {mergeOffered ? (
               <>
                 <b>{mergeLabel}</b> is the way through: it combines this snapshot with what's here and
-                counts it as reconciled. Replacing only swaps which snapshot this device holds, so repeating it
-                can never finish — you'd come back to this screen every time.
+                counts it as merged. Replacing only swaps which snapshot this device holds, so repeating it
+                can never finish: you'd come back to this screen every time.
               </>
             ) : (
               <>
@@ -241,10 +345,10 @@ export function DiffModal({
                         // saying the opposite. Keep the reassurance (nothing of theirs is at risk),
                         // drop the completeness claim; the note below supplies the rest.
                         "This device has no unsynced changes, so nothing of yours is at risk here. Tap a section to see what changes:"
-                      : diff.summary.modified > 0
+                      : toCheck > 0
                         ? // BUG-05: "just brings it up to date" also stood over a merge on the other
                           // device that kept its own copy of an edit made here.
-                          `This device has no unsynced changes. The other device changed ${diff.summary.modified === 1 ? "1 record" : `${diff.summary.modified} records`} you have here: check ${diff.summary.modified === 1 ? "it" : "them"}, since a merge there may have kept its own copy over an edit made here. Tap a section to see what changes:`
+                          `This device has no unsynced changes. The other device changed ${toCheck === 1 ? "1 record" : `${toCheck} records`} you have here: check ${toCheck === 1 ? "it" : "them"}, since a merge there may have kept its own copy over an edit made here. Tap a section to see what changes:`
                         : "This device has no unsynced changes, so this just brings it up to date. Tap a section to see what changes:"}
             </p>
             {/* NOT gated on `onMerge`: a restore is offered no merge, and it was exactly the
@@ -275,15 +379,67 @@ export function DiffModal({
                       </>
                     )}
                   </>
-                ) : (
+                ) : wouldOverwriteOurEdits ? (
                   <>
                     <b>You have changes on this device that haven't synced yet.</b> “{replaceLabel}”
-                    discards them — {diff.summary.modified} record
+                    discards them: {diff.summary.modified} record
                     {diff.summary.modified === 1 ? "" : "s"} would be overwritten.
+                  </>
+                ) : null}
+                {newerOnThisDevice &&
+                  (!snapshotMissesRecords && wouldOverwriteOurEdits ? (
+                    // The same records were just counted as overwritten: say how many of THEM are
+                    // newer here, rather than a second count that reads as more records.
+                    <>
+                      {" "}
+                      <b>
+                        {keptHere === diff.summary.modified
+                          ? keptHere === 1
+                            ? "It looks"
+                            : "All of them look"
+                          : `${keptHere} of them ${keptHere === 1 ? "looks" : "look"}`}{" "}
+                        newer here than in this {fileNoun}
+                      </b>
+                      , going by when {keptHere === 1 ? "it was" : "each was"} last changed (marked “newer here” in the list
+                      below).
+                    </>
+                  ) : (
+                    <>
+                      {(snapshotMissesRecords || wouldOverwriteOurEdits) && " "}
+                      <b>
+                        {keptHere === 1 ? "1 record here looks" : `${keptHere} records here look`} newer than{" "}
+                        {keptHere === 1 ? "its copy" : "their copies"} in this {fileNoun}
+                      </b>
+                      , going by when {keptHere === 1 ? "it was" : "each was"} last changed (marked “newer here” in the list
+                      below). “{replaceLabel}”
+                      puts the older {keptHere === 1 ? "copy" : "copies"} back here.
+                      {!hasLocalChanges &&
+                        " This usually means a merge on another device kept its own copy. If that was chosen on purpose, or the change there was made with an older version of the app (which saves no edit time), the snapshot's copy is the right one."}
+                    </>
+                  ))}
+                {unclear > 0 && (
+                  <>
+                    {" "}
+                    <b>
+                      {/* Counted among the records just said to be overwritten: "of them", so it
+                          doesn't read as more records. */}
+                      {!snapshotMissesRecords && wouldOverwriteOurEdits
+                        ? `${unclear} of them can't`
+                        : unclear === 1
+                          ? "1 record can't"
+                          : `${unclear} records can't`}{" "}
+                      be compared with {unclear === 1 ? "its copy" : "their copies"} in this {fileNoun}
+                    </b>
+                    : an edit time is more than a day later than this device's clock, so a clock is set wrong and
+                    nothing says which copy is newer (marked “can't tell which is newer” in the list below). “
+                    {replaceLabel}” may put an older copy back here: check this device's date and time, then compare
+                    both copies.
                   </>
                 )}
                 {onMerge &&
-                  " “Merge” keeps both sides instead, asking you about items that differ and items one device deleted."}
+                  (newerOnThisDevice
+                    ? ` “${mergeLabel}” instead asks you about items that differ (suggesting the newer copy${unclear > 0 ? " where the edit times can tell" : ""}) and items one device deleted, and keeps everything else from both sides.`
+                    : ` “${mergeLabel}” instead asks you about items that differ and items one device deleted, and keeps everything else from both sides.`)}
               </p>
             )}
             {/* What a restore removes is remembered as deleted and travels with this device's
@@ -314,14 +470,36 @@ export function DiffModal({
                     : " “Merge” suggests keeping them deleted, and lets you choose for each.")}
               </p>
             )}
+            {forgottenCount > 0 && forgotten && (
+              <p className="rounded-lg bg-amber-50 p-3 text-xs text-amber-800">
+                This device remembers only its latest {DELETION_CAP.toLocaleString()} deletions, and no longer lists
+                ones made on or before {formatDate(forgotten.before)}.{" "}
+                <b>
+                  {forgottenCount === 1 ? "1 record" : `${forgottenCount} records`} this snapshot adds{" "}
+                  {forgottenCount === 1 ? "was" : "were"} last changed by then
+                </b>{" "}
+                or {forgottenCount === 1 ? "was" : "were"} saved without a date of change, so{" "}
+                {forgottenCount === 1 ? "it" : "some"} may be {forgottenCount === 1 ? "one" : "ones"} deleted before
+                then, here or on another device (marked “may have been deleted” in the list below). Loading brings{" "}
+                {forgottenCount === 1 ? "it" : "them"} back: check {forgottenCount === 1 ? "it" : "them"} afterwards
+                and delete any you don't want.
+              </p>
+            )}
             <div className="flex flex-wrap gap-2">
-              <Badge tone="green">+{diff.summary.added} added</Badge>
-              <Badge tone="amber">{diff.summary.modified} modified</Badge>
-              <Badge tone="red">−{diff.summary.removed} removed</Badge>
+              <Badge tone="green">{diff.summary.added} new</Badge>
+              <Badge tone="amber">{diff.summary.modified} changed</Badge>
+              <Badge tone="red">{diff.summary.removed} removed</Badge>
             </div>
             <ul className="divide-y divide-slate-100 text-sm">
               {rows.map(([name, d]) => (
-                <CollectionSection key={name} name={name} d={d} display={display} />
+                <CollectionSection
+                  key={name}
+                  name={name}
+                  d={d}
+                  display={display}
+                  markNewer={!isRestore}
+                  mayBeDeleted={mayBeDeleted}
+                />
               ))}
             </ul>
           </>
@@ -337,20 +515,22 @@ export function DiffModal({
                   // and KEEPS what was reconciled before; loading it replaces — which changes no
                   // data here, yet resets the reconciled-log to this single file, undoing earlier
                   // merges. Say that, since the two buttons are not equivalent.
-                  "The data is identical to what you have, so there's nothing to choose. Use Merge and keep both to count this snapshot as reconciled; loading it instead would drop the record of any snapshot you'd already merged."
-                : 'The data is identical to what you have. You can still load it to acknowledge this newer version — that re-enables syncing (it was blocked on "Remote has newer changes").'}
+                  "The data is identical to what you have, so there's nothing to choose. Use Merge and keep both to count this snapshot as merged; loading it instead would drop the record of any snapshot you'd already merged."
+                : "The data is identical to what you have. Load it anyway so this device counts as up to date. If syncing was waiting on this, it can carry on."}
           </p>
         )}
         <div className="flex flex-col gap-2 sm:flex-row sm:justify-end">
-          <Button variant="ghost" onClick={onCancel}>
-            Keep local
+          <Button variant="ghost" className="min-h-11" onClick={onCancel}>
+            Not now
           </Button>
           {/* Offered whenever replacing would LOSE something — including on a clean device, where a
               snapshot missing our records is exactly the unrecoverable case — AND whenever other
               snapshots are still unreconciled, because there a replace cannot converge at all and
               merging is the only action that clears the guard. */}
           {mergeOffered && (
-            <Button onClick={onMerge}>{mergeLabel}</Button>
+            <Button className="min-h-11" onClick={onMerge}>
+              {mergeLabel}
+            </Button>
           )}
           {/* Always enabled: even an identical newer version must be loadable so
               the user can acknowledge it (advancing the synced version) and
@@ -360,6 +540,7 @@ export function DiffModal({
               it sat last (thumb-reachable on mobile) in the same blue as the action the note says
               "can never finish". */}
           <Button
+            className="min-h-11"
             variant={wouldLoseLocal ? "danger" : mergeOffered ? "ghost" : "primary"}
             onClick={onConfirm}
           >
@@ -368,7 +549,7 @@ export function DiffModal({
                 ? "Restore this backup"
                 : moreToReconcile
                   ? "Load this snapshot" // nothing is acknowledged while the watermark is held
-                  : "Acknowledge version"
+                  : "Load it"
               : wouldLoseLocal
                 ? replaceLabel
                 : isRestore

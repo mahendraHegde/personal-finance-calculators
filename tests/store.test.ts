@@ -1,8 +1,8 @@
 // Tests for PortfolioStore invariants (runs against the in-memory adapter).
 
 import { createMemoryStorage } from "../src/lib/storage/memory-adapter";
-import { SCHEMA } from "../src/features/portfolio/model/schema";
-import { createPortfolioStore, stampEdits, SyncTargetChangedError, type PortfolioStore, type SyncStay } from "../src/features/portfolio/state/store";
+import { Collections, SCHEMA } from "../src/features/portfolio/model/schema";
+import { createPortfolioStore, isStaleReview, isWrittenButNotReloaded, stampEdits, SyncTargetChangedError, type PortfolioStore, type SyncStay } from "../src/features/portfolio/state/store";
 import type { Account, Holding, HoldingEvent, Person, SnapshotDoc, Transaction } from "../src/features/portfolio/model/types";
 import { cashMovements } from "../src/features/portfolio/domain/cash-link";
 import { accountBalances } from "../src/features/portfolio/domain/networth";
@@ -10,7 +10,9 @@ import { netUnits } from "../src/features/portfolio/domain/holdings";
 import { AUTO_VALUATION_NOTE } from "../src/features/portfolio/domain/prices";
 import { applyChoices, conflictKey, planMerge } from "../src/lib/sync/merge";
 import { diffDatasets, type Keyed } from "../src/lib/sync/diff";
+import { reviewRestore } from "../src/features/portfolio/ui/restore-review";
 import { done, eq, ok, section } from "./_harness";
+import { readFileSync } from "node:fs";
 
 /** The folder, and the stay in it, that the device is on as stored: what a tab's push or pull
  *  names as the thing it is working against. */
@@ -392,9 +394,13 @@ section("[store] BUG-05: every save stamps an edit time, so a merge pre-selects 
     "2500|true|Asha K",
     "accepting the pre-selected choices keeps all three edits",
   );
-  // A copy saved before this change has no edit time: it still starts on this device's copy.
+  // A copy saved before this change has no edit time. Changed on purpose (BUG-71): this used to
+  // assert "mine", which undid the phone's edit. Only the phone's copy has an edit time, so it is
+  // the one saved since, and it is pre-selected.
   const oldTablet = { ...tablet, accounts: [{ ...(tablet.accounts[0] as unknown as Account), editedAt: undefined, openingBalance: 999 }] as unknown as Keyed[] };
-  eq(planMerge(oldTablet, phoneDoc).conflicts.find((c) => c.id === "A1")?.suggestion, "mine", "no edit time on one side: this device's copy, as before");
+  const oneSided = planMerge(oldTablet, phoneDoc).conflicts.find((c) => c.id === "A1");
+  eq(oneSided?.suggestion, "theirs", "no edit time on this device's copy: the phone's stamped edit is pre-selected");
+  ok(oneSided?.suggestionFromOneTimestamp === true, "…flagged as decided by the only edit time");
   // A copy that differs only in its edit time is the same copy: no conflict, and the pull review counts no change.
   const resaved = { ...phoneDoc, accounts: [{ ...(phoneDoc.accounts[0] as unknown as Account), editedAt: "2030-01-01T00:00:00.000Z" }] as unknown as Keyed[] };
   eq(planMerge(phoneDoc, resaved).summary.conflicts, 0, "an edit time alone is no conflict");
@@ -564,6 +570,47 @@ section("[store] applyDocument (pull) marks synced + clean; never regresses the 
   await store.applyDocument(emptyDoc(3));
   s = store.getState();
   ok(s.version >= 6, "loading an older snapshot does not regress the working version");
+}
+
+section("[store] applyDocument: a reload that fails after the write says the write happened");
+{
+  // The merge dialog used to read any failure as "nothing was written", so a reload failing
+  // after the write invited the person to merge again. The data is on disk; say so.
+  const adapter = createMemoryStorage(SCHEMA);
+  const store = await createPortfolioStore(adapter);
+  await store.savePerson({ id: "p1", name: "A" });
+  const reload = store.init.bind(store);
+  store.init = async () => {
+    throw new Error("disk went away");
+  };
+  let caught: unknown;
+  try {
+    await store.applyDocument({ ...emptyDoc(9), data: { ...emptyDoc(0).data, people: [{ id: "p2", name: "B" }] } });
+  } catch (e) {
+    caught = e;
+  }
+  ok(isWrittenButNotReloaded(caught), "the error is marked as after the write");
+  ok(/saved/.test((caught as Error).message) && /reopen/.test((caught as Error).message), `it says the change was saved and what to do (${(caught as Error).message})`);
+  eq(((caught as Error).cause as Error).message, "disk went away", "the reload's own error is kept as the cause");
+  const reopened = await createPortfolioStore(adapter);
+  eq(reopened.getState().people.map((p) => p.id).join(","), "p2", "the write is on disk: a fresh start shows the loaded data");
+  store.init = reload;
+
+  // A failure before the write is not marked, so the dialog still says nothing was written.
+  const fresh = await createPortfolioStore(createMemoryStorage(SCHEMA));
+  await fresh.savePerson({ id: "p1", name: "A" });
+  const stale = { localVersion: -1, lastSyncedVersion: -1, dataSeq: -1 };
+  let before: unknown;
+  try {
+    await fresh.applyDocument(emptyDoc(9), { expect: stale });
+  } catch (e) {
+    before = e;
+  }
+  ok(before instanceof Error && !isWrittenButNotReloaded(before), "a stale-data refusal is not marked as written");
+  ok(isStaleReview(before), "and is marked as a stale review, so the merge dialog can say what to do from inside it");
+  ok(!isStaleReview(caught), "a failed reload is not a stale review");
+  eq(fresh.getState().people.length, 1, "and it wrote nothing");
+  ok(!isWrittenButNotReloaded(undefined) && !isWrittenButNotReloaded("written") && !isWrittenButNotReloaded({ written: "yes" }), "only the marked error counts");
 }
 
 section("[store] applyDocument(dirty) keeps a restore publishable (strictly above lastSynced)");
@@ -1181,6 +1228,171 @@ section("[store] work begun in a folder can't be finished there once the device 
   eq((await tabA.persistedSyncState()).lastSyncedVersion, 41, "…and record its push");
   // Work that names no folder (a backup, a look at the data) is never refused on these grounds.
   eq((await tabB.exportForPublish()).version, 41, "an export that is for no folder is given as before");
+}
+
+section("[store] BUG-74: a restore is refused when the data changed while its list was open");
+{
+  // A device with an account and two expenses. The backup holds only "keep" and an older amount.
+  const setUp = async (adapter = createMemoryStorage(SCHEMA)): Promise<PortfolioStore> => {
+    const s = await createPortfolioStore(adapter);
+    await s.savePerson({ id: "p1", name: "Asha" });
+    await s.saveAccount({ id: "A1", name: "Bank", type: "bank", currency: "INR", personId: "p1", openingBalance: 1000 });
+    for (const [id, amount] of [["keep", 100], ["gone", 200]] as const) {
+      await s.saveTransaction({ id, date: "2026-03-01", type: "expense", accountId: "A1", personId: "p1", amount, currency: "INR", updatedAt: "" });
+    }
+    return s;
+  };
+  const backupOf = async (s: PortfolioStore): Promise<SnapshotDoc> => {
+    const now = await s.exportDocument();
+    const keep = now.data.transactions.filter((t) => t.id === "keep").map((t) => ({ ...t, amount: 90 }));
+    return { ...now, data: { ...now.data, transactions: keep } };
+  };
+  const amounts = (s: PortfolioStore): string => s.getState().transactions.map((t) => `${t.id}:${t.amount}`).sort().join(",");
+
+  // Nothing changes while the list is open: the restore goes through, as before.
+  let store = await setUp();
+  let review = await reviewRestore(store, await backupOf(store));
+  eq(`${review.diff.summary.removed}|${review.diff.summary.modified}`, "1|1", "(the list: 'gone' removed, 'keep' back to 90)");
+  await review.restore();
+  eq(amounts(store), "keep:90", "nothing changed meanwhile: restored");
+  eq((await store.exportWithFingerprint()).deletions.map((d) => d.id).join(","), "gone", "…and what it removed is remembered as deleted (BUG-04), as before");
+  eq(store.getState().dirty, true, "…and left to be published");
+
+  // An edit in this tab while the list is open: refused, and nothing is written.
+  const own = createMemoryStorage(SCHEMA);
+  const storedSettings = async (): Promise<string> => JSON.stringify(await own.collection(Collections.settings).getAll());
+  store = await setUp(own);
+  review = await reviewRestore(store, await backupOf(store));
+  await store.saveTransaction({ id: "new", date: "2026-03-02", type: "expense", accountId: "A1", personId: "p1", amount: 55, currency: "INR", updatedAt: "" });
+  const before = { amounts: amounts(store), version: store.getState().version, deletions: (await store.exportWithFingerprint()).deletions.length, row: await storedSettings() };
+  let refused = "";
+  await review.restore().catch((e: unknown) => (refused = String(e)));
+  ok(refused.includes("changed while you were reviewing this backup, so nothing was restored"), "an edit made while the list was open: the restore is refused, and says why");
+  eq(amounts(store), before.amounts, "…the edit (never listed) is still there, and nothing was restored");
+  eq(`${store.getState().version}|${(await store.exportWithFingerprint()).deletions.length}`, `${before.version}|${before.deletions}`, "…and no version or deletion was recorded");
+  eq(await storedSettings(), before.row, "…and the settings as stored are untouched");
+  let adopted = false;
+  const withVault = await reviewRestore(store, await backupOf(store), async () => {
+    adopted = true;
+  });
+  await store.deleteTransaction("new");
+  await withVault.restore().catch(() => undefined);
+  eq(adopted, false, "a refused restore doesn't switch to the backup's vault either");
+
+  // An edit in ANOTHER tab (same database, its own copy in memory): refused too.
+  const adapter = createMemoryStorage(SCHEMA);
+  const tabA = await setUp(adapter);
+  const tabB = await createPortfolioStore(adapter);
+  review = await reviewRestore(tabA, await backupOf(tabA));
+  await tabB.saveTransaction({ id: "from-b", date: "2026-03-02", type: "income", accountId: "A1", personId: "p1", amount: 5000, currency: "INR", updatedAt: "" });
+  refused = "";
+  await review.restore().catch((e: unknown) => (refused = String(e)));
+  ok(refused.includes("nothing was restored"), "an edit in another tab: refused");
+  const reread = await createPortfolioStore(adapter);
+  eq(reread.getState().transactions.some((t) => t.id === "from-b"), true, "…and the other tab's income is still stored");
+
+  // What isn't a change to the data doesn't refuse it: settings, rates, and a push finishing.
+  store = await setUp();
+  review = await reviewRestore(store, await backupOf(store));
+  await store.saveSettings({ displayCurrency: "USD" });
+  await store.cacheFxRates({ base: "USD", rates: { USD: 1, INR: 83 } });
+  await store.markSynced(store.getState().version);
+  await review.restore();
+  eq(`${amounts(store)}|${store.getState().settings.displayCurrency}`, "keep:90|USD", "a settings change, a rate refresh and a finished push meanwhile: restored, and the setting kept");
+}
+
+
+section("[store] another tab's write is picked up when this tab is looked at again (reloadIfChangedElsewhere)");
+{
+  // Two tabs: two stores over one database.
+  const db = createMemoryStorage(SCHEMA);
+  const tabA = await createPortfolioStore(db);
+  const tabB = await createPortfolioStore(db);
+  const txOf = (id: string): Transaction => ({ id, date: "2026-06-01", type: "expense", accountId: "A1", personId: "p1", amount: 10, currency: "INR", updatedAt: "" });
+  const ids = (st: PortfolioStore): string => st.getState().transactions.map((t) => t.id).sort().join(",");
+  eq(await tabA.reloadIfChangedElsewhere(), false, "nothing written anywhere: nothing to reload");
+  await tabA.saveTransaction(txOf("a-1"));
+  eq(await tabA.reloadIfChangedElsewhere(), false, "this tab's own write is already in its memory: no reload");
+  await tabB.saveTransaction(txOf("b-1"));
+  eq(ids(tabA), "a-1", "(tab A still shows what it loaded)");
+  const before = tabA.getState();
+  eq(await tabA.reloadIfChangedElsewhere(), true, "tab B's write is found");
+  eq(ids(tabA), "a-1,b-1", "and tab A shows both");
+  ok(tabA.getState() !== before, "(its memory was replaced from the database)");
+  eq(tabA.getState().settings.dataSeq, tabB.getState().settings.dataSeq, "with the stored write counter");
+  eq(tabA.getState().dirty, true, "and still counts the unsent changes as unsent");
+  // A sync recorded in another tab moves only the synced mark: the tab picks that up too, or it
+  // keeps showing changes as unsent that are already sent.
+  await tabB.reloadIfChangedElsewhere();
+  await tabB.markSynced(tabB.getState().version);
+  eq(await tabA.reloadIfChangedElsewhere(), true, "a sync recorded in tab B is found");
+  eq(tabA.getState().dirty, false, "and tab A no longer counts those changes as unsent");
+  eq(await tabA.reloadIfChangedElsewhere(), false, "(and once caught up, nothing more to reload)");
+  // A sync in another tab can move only the local version (the version catch-up after another
+  // device's newer upload), with no data written: the tab picks that up too, or it shows the
+  // data as sent when it isn't.
+  await tabB.reloadIfChangedElsewhere();
+  await tabB.reconcileVersion(tabB.getState().version + 40);
+  eq(tabA.getState().dirty, false, "(tab A still shows nothing unsent)");
+  eq(await tabA.reloadIfChangedElsewhere(), true, "a version catch-up recorded in tab B is found");
+  eq(tabA.getState().version, tabB.getState().version, "tab A now holds the caught-up version");
+  eq(tabA.getState().dirty, true, "and counts it as unsent, as tab B does");
+
+  // The sync marks alone (another tab's upload): taken from the stored row, no reload.
+  await tabB.reloadIfChangedElsewhere();
+  await tabB.saveTransaction(txOf("b-2"));
+  await tabA.reloadIfChangedElsewhere();
+  const loaded = tabA.getState().transactions;
+  await tabB.markSynced(tabB.getState().version);
+  eq(await tabA.reloadIfChangedElsewhere(), true, "an upload recorded in tab B changes tab A's sync state");
+  ok(tabA.getState().transactions === loaded, "without loading the data again: nothing in it changed");
+  eq(tabA.getState().dirty, false, "(nothing counts as unsent)");
+
+  // This tab's own settings writes copy the stored counters into its memory without loading the
+  // data they count. They must not hide another tab's write.
+  const absorbed: Array<[string, (t: PortfolioStore) => Promise<void>]> = [
+    ["the hourly exchange-rate refresh", (t) => t.cacheFxRates({ base: "USD", rates: { USD: 1, INR: 83 } })],
+    ["a settings change", (t) => t.saveSettings({ displayCurrency: "INR" })],
+    ["an exchange-rate override", (t) => t.setFxOverride("INR", 80)],
+    ["an upload of its own", async (t) => void (await t.markSynced(t.getState().version))],
+  ];
+  let n = 0;
+  for (const [what, write] of absorbed) {
+    const id = `b-abs-${++n}`;
+    await tabB.reloadIfChangedElsewhere();
+    await tabB.saveTransaction(txOf(id));
+    await write(tabA);
+    eq(await tabA.reloadIfChangedElsewhere(), true, `after ${what} in tab A, tab B's write is still found`);
+    ok(tabA.getState().transactions.some((t) => t.id === id), `(and shown: ${what})`);
+  }
+  // An edit of this tab's own after another tab's write: both are there once it reloads.
+  await tabB.saveTransaction(txOf("b-3"));
+  await tabA.saveTransaction(txOf("a-2"));
+  ok(!tabA.getState().transactions.some((t) => t.id === "b-3"), "(tab A's own edit doesn't load tab B's)");
+  eq(await tabA.reloadIfChangedElsewhere(), true, "tab B's write is still found after tab A's own edit");
+  ok(["a-2", "b-3"].every((id) => tabA.getState().transactions.some((t) => t.id === id)), "and tab A then shows both");
+  eq(await tabA.reloadIfChangedElsewhere(), false, "(and is caught up)");
+  // Its own edits alone never make it reload.
+  await tabA.saveTransaction(txOf("a-3"));
+  await tabA.cacheFxRates({ base: "USD", rates: { USD: 1, INR: 84 } });
+  eq(await tabA.reloadIfChangedElsewhere(), false, "a tab's own edits and settings writes need no reload");
+
+  // An upload of data another tab wrote is recorded as sent in this tab too, even though this
+  // tab's memory is behind: it used to stay "unsent" and upload the same data again and again.
+  await tabB.reloadIfChangedElsewhere();
+  await tabA.saveTransaction(txOf("a-4"));
+  await tabB.saveTransaction(txOf("b-4"));
+  ok(tabA.getState().version < tabB.getState().version, "(tab A's memory is a version behind what is stored)");
+  const stored = await tabA.versionFingerprint();
+  await tabA.markSynced(Math.max(stored.localVersion, stored.lastSyncedVersion));
+  eq(tabA.getState().dirty, false, "after an upload of everything stored, tab A counts nothing as unsent");
+  eq(tabA.getState().version, tabB.getState().version, "and holds the version it sent");
+
+  // The page asks when the tab comes back into view or gets focus, and stops asking when it closes.
+  const provider = readFileSync(new URL("../src/features/portfolio/state/PortfolioProvider.tsx", import.meta.url), "utf8");
+  ok(/addEventListener\("visibilitychange", lookedAtAgain\)/.test(provider) && /addEventListener\("focus", lookedAtAgain\)/.test(provider), "the app asks when the tab is shown again or focused");
+  ok(/removeEventListener\("visibilitychange", lookedAtAgain\)/.test(provider) && /removeEventListener\("focus", lookedAtAgain\)/.test(provider) && /stopLooking\?\.\(\)/.test(provider), "and stops asking when the app closes");
+  ok(/reloaded && active \? Promise\.all\(\[sync\.loadUndo\(\), sync\.recount\(\)\]\)/.test(provider), "after a reload it checks again whether a merge can be undone, and recounts what is waiting");
 }
 
 done();

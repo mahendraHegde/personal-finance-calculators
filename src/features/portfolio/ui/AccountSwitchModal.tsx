@@ -186,34 +186,34 @@ export function AccountSwitchModal({
 
         <div className="flex flex-wrap justify-end gap-2 pt-1">
           {step.at === "done" ? (
-            <Button onClick={onClose}>Done</Button>
+            <Button className="min-h-11" onClick={onClose}>Done</Button>
           ) : (
-            <Button variant="ghost" onClick={close} disabled={busy && step.at === "confirm"}>
+            <Button variant="ghost" className="min-h-11" onClick={close} disabled={busy && step.at === "confirm"}>
               Cancel
             </Button>
           )}
           {step.at === "intro" && step.unsettled && (
-            <Button variant="ghost" disabled={busy} onClick={() => setStep({ at: "choose" })}>
+            <Button variant="ghost" className="min-h-11" disabled={busy} onClick={() => setStep({ at: "choose" })}>
               Continue anyway
             </Button>
           )}
           {step.at === "intro" && (
-            <Button disabled={busy} onClick={checkSettled}>
+            <Button className="min-h-11" disabled={busy} onClick={checkSettled}>
               {busy ? "Checking…" : step.unsettled ? "Check again" : "Continue"}
             </Button>
           )}
           {step.at === "choose" && (
-            <Button disabled={busy} onClick={choose}>
+            <Button className="min-h-11" disabled={busy} onClick={choose}>
               {busy ? "Waiting for Google…" : "Choose account"}
             </Button>
           )}
           {step.at === "folder" && (
-            <Button disabled={busy} onClick={() => pickFolder(step.choice)}>
+            <Button className="min-h-11" disabled={busy} onClick={() => pickFolder(step.choice)}>
               {busy ? "Waiting for Google…" : "Pick folder"}
             </Button>
           )}
           {step.at === "confirm" && (
-            <Button disabled={busy} onClick={() => confirm(step.choice, step.folder)}>
+            <Button className="min-h-11" disabled={busy} onClick={() => confirm(step.choice, step.folder)}>
               {busy ? "Switching…" : "Switch account"}
             </Button>
           )}

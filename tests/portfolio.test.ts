@@ -43,6 +43,7 @@ import {
   isAutopayTransaction,
   planAutopayReconcile,
   parseAutopayId,
+  withDuePayments,
 } from "../src/features/portfolio/domain/autopay";
 import {
   accountOptions,
@@ -61,6 +62,7 @@ import {
   txnOwnerLabel,
 } from "../src/features/portfolio/ui/helpers";
 import { formatRate, fxEntry, postedAmounts, type FxEntryInput } from "../src/features/portfolio/domain/fx-entry";
+import { planSettle } from "../src/features/portfolio/domain/fd-settle";
 import {
   accountRatePoints,
   HISTORY_SINCE,
@@ -74,6 +76,9 @@ import {
   type RateHistory,
 } from "../src/features/portfolio/domain/fx-history";
 import type { PortfolioState } from "../src/features/portfolio/state/store";
+import { balanceNote, changeText, figuresForMerge, figuresOf, listedNames, mergeFigures, netWorthNote, stateAfterMerge, type MergeFigures } from "../src/features/portfolio/ui/merge-figures";
+import { planMerge, type MergePlan } from "../src/lib/sync/merge";
+import type { Keyed } from "../src/lib/sync/diff";
 import { accruedInterest, compoundValue } from "../src/lib/money/interest";
 import { xirr, type Cashflow } from "../src/lib/money/xirr";
 import { addDaysIso, addMonthsIso, addTenureIso, daysBetweenIso, daysInMonth, ddmmyyyyToIso, formatDdmmyyyy, isoFromParts, isoToDdmmyyyy } from "../src/lib/util/date";
@@ -1766,6 +1771,46 @@ section("[autopay] planAutopayReconcile: create-gate, update-on-change, delete-b
   eq(p5.toPut.length, 0, "nothing to put");
 }
 
+section("[autopay] withDuePayments: the payments a merge records in its own write (BUG-81)");
+{
+  const terms = { fromAccountId: "BANK", statementDay: 10, dueDay: 5, since: "2025-01-01" };
+  const accounts = [ccAcct("CC", terms), bankAcct("BANK")];
+  const txns = [charge("c1", "CC", "2025-05-05", 500)];
+  const stamp = { updatedAt: "2025-07-01T09:00:00.000Z", author: "phone" };
+  ok(withDuePayments(accounts, txns, "2025-05-31", undefined, stamp) === txns, "nothing due yet: the same list back, so the merge writes it as it is");
+  const paid = withDuePayments(accounts, txns, "2025-07-01", undefined, stamp);
+  eq(paid.length, 2, "once due, the payment is added");
+  const payment = paid.find(isAutopayTransaction)!;
+  eq(payment.amount, 500, "for the statement's charges");
+  eq(payment.accountId, "BANK", "from the paying account the card has");
+  eq(payment.updatedAt, stamp.updatedAt, "with the edit time the store would give it");
+  eq(payment.author, "phone", "and the author");
+  ok(paid[0] === txns[0], "the other records are passed through untouched");
+
+  const more = [...paid, charge("c2", "CC", "2025-05-07", 300)];
+  const later = { updatedAt: "2025-07-02T09:00:00.000Z", author: "tablet" };
+  const updated = withDuePayments(accounts, more, "2025-07-02", undefined, later);
+  eq(updated.filter(isAutopayTransaction).length, 1, "a charge added to the statement: still one payment");
+  eq(updated.find(isAutopayTransaction)!.amount, 800, "its amount brought up to date");
+  eq(updated.findIndex(isAutopayTransaction), more.findIndex(isAutopayTransaction), "in its place in the list");
+  eq(updated.find(isAutopayTransaction)!.updatedAt, later.updatedAt, "and stamped as an edit");
+
+  const moved = [ccAcct("CC", { ...terms, fromAccountId: "BANK2" }), bankAcct("BANK"), bankAcct("BANK2")];
+  eq(withDuePayments(moved, txns, "2025-07-01", undefined, stamp).find(isAutopayTransaction)?.accountId, "BANK2", "a card whose payments moved pays from the new account");
+  ok(withDuePayments([ccAcct("CC"), bankAcct("BANK")], txns, "2025-07-01", undefined, stamp) === txns, "a card with auto-pay off: nothing recorded");
+  ok(withDuePayments(accounts, paid, "2025-07-03", undefined, later) === paid, "a payment already recorded and right is left as it is, not stamped again");
+  const eur = { id: "EURACC", name: "EURACC", type: "bank" as const, currency: "EUR", personId: "p1" };
+  const fx = { base: "USD", rates: { USD: 1, EUR: 0.5 } };
+  const paidInEuros: Transaction = { ...manualPay("eur-pay", "EURACC", "CC", "2025-05-06", 100), currency: "EUR" };
+  eq(
+    withDuePayments([...accounts, eur], [...txns, paidInEuros], "2025-07-01", fx, stamp).find(isAutopayTransaction)?.amount,
+    300,
+    "a payment onto the card in another currency is converted with the exchange rates given: 500 less 100 EUR at 0.5 (200)",
+  );
+  const refunded = paid.filter((t) => t.id !== "c1");
+  ok(withDuePayments(accounts, refunded, "2025-07-01", undefined, stamp) === refunded, "a payment no longer owed is left in place: removing it is the reconcile's, which records it as deleted");
+}
+
 section("[autopay] BUG-11: a recorded payment is history; settings changes apply only to later statements");
 {
   // The app opened every day from `from` to `to`: each day's reconcile applied, as the store does.
@@ -2852,6 +2897,453 @@ section("[sort] a holding's history: same-day events in the order they were reco
   eq(ids(false), "4321675", "oldest first: by date, then record time, then id");
   eq(ids(true), "5761234", "newest first is the exact reverse");
   eq(events.map((x) => x.id).join(), "e1,e2,e3,e4,e5,e6,e7", "the events passed in are left as they were");
+}
+
+
+section("[merge figures] what a merge does to net worth and balances, as the dashboard works them out (item F)");
+{
+  const T1 = "2025-06-02T09:00:00.000Z";
+  const T2 = "2025-06-20T09:00:00.000Z";
+  const today = "2025-07-01";
+  const bank = (id: string, opening: number, currency = "USD"): Account => ({ ...bankAcct(id, currency), name: `Bank ${id}`, openingBalance: opening, openingBalanceDate: "2025-01-01", editedAt: T1 });
+  const spend = (id: string, accountId: string, date: string, amount: number, updatedAt = T1): Transaction => ({ ...charge(id, accountId, date, amount), updatedAt });
+  const usd: FxTable = { base: "USD", rates: { USD: 1, EUR: 0.5 } };
+  const stateOf = (accounts: Account[], transactions: Transaction[], fx: FxTable = usd): PortfolioState =>
+    ({
+      ready: true,
+      people: [],
+      accounts,
+      categories: [],
+      transactions,
+      holdings: [],
+      holdingEvents: [],
+      fxRates: [],
+      settings: { id: "app", displayCurrency: "USD", deviceId: "d1", author: "me", fxOverrides: {}, lastSyncedVersion: 0, localVersion: 1 },
+      fx,
+      version: 1,
+      dirty: true,
+    }) as PortfolioState;
+  const data = (st: PortfolioState): Record<string, Keyed[]> =>
+    ({ people: st.people, accounts: st.accounts, categories: st.categories, transactions: st.transactions, holdings: st.holdings, holdingEvents: st.holdingEvents }) as unknown as Record<string, Keyed[]>;
+  const planOf = (mine: PortfolioState, theirs: PortfolioState, there: { collection: string; id: string; at: string }[] = []): MergePlan =>
+    planMerge(data(mine), data(theirs), { there, now: "2025-07-01T09:00:00.000Z" });
+  const row = (f: ReturnType<typeof mergeFigures>): string =>
+    f.changed.map((c) => `${c.id} ${c.before ?? "none"}>${c.after ?? "none"}${c.currencyBefore ? ` ${c.currencyBefore}>${c.currency}` : ""}`).join(", ");
+  const total = (f: ReturnType<typeof mergeFigures>): string => {
+    const nw = f.netWorth;
+    if ("before" in nw) return `${nw.before}>${nw.after}${nw.leftOut ? ` leaving out ${nw.leftOut.join()}` : ""}`;
+    if ("missingRates" in nw) return `missing ${nw.missingRates.join()}`;
+    if ("unknownBalances" in nw) return `unknown ${nw.unknownBalances.join()}`;
+    if ("unknownValues" in nw) return `one side only ${nw.unknownValues.join()}`;
+    return `moved ${nw.movedUnvalued.join()}`;
+  };
+
+  // This device spent 70; the other device changed it to 50 later and spent 30 more.
+  const mine = stateOf([bank("BANK", 10000)], [spend("e1", "BANK", "2025-06-02", 70)]);
+  const theirs = stateOf([bank("BANK", 10000)], [spend("e1", "BANK", "2025-06-02", 50, T2), spend("e2", "BANK", "2025-06-03", 30)]);
+  const plan = planOf(mine, theirs);
+  const byDefault = mergeFigures(mine, plan, {}, {}, today);
+  eq(total(byDefault), "9930>9920", "net worth now 10,000 less 70, after 10,000 less 50 (the newer copy) and 30");
+  eq(row(byDefault), "BANK 9930>9920", "the bank's balance, the only one that changes");
+  eq(byDefault.base, "USD", "net worth in the display currency");
+  const keepMine = mergeFigures(mine, plan, { "transactions:e1": "mine" }, {}, today);
+  eq(total(keepMine), "9930>9900", "keeping this device's 70: 10,000 less 70 and 30");
+
+  // A card payment falls due: the merge records it, and the figures include it.
+  const terms = { fromAccountId: "BANK", statementDay: 10, dueDay: 5, since: "2025-01-01" };
+  const card = { ...ccAcct("CC", terms), editedAt: T1 };
+  const cardMine = stateOf([card, bank("BANK", 10000)], [spend("c1", "CC", "2025-05-05", 500)]);
+  const cardTheirs = stateOf([card, bank("BANK", 10000)], [spend("c1", "CC", "2025-05-05", 500), spend("c2", "CC", "2025-05-07", 300)]);
+  const cardFigures = mergeFigures(cardMine, planOf(cardMine, cardTheirs), {}, {}, today);
+  eq(row(cardFigures), "CC -500>0, BANK 10000>9200", "May's 500 and 300 on the card, paid from the bank on 5 June: the card back to 0, the bank 800 less");
+  eq(total(cardFigures), "9500>9200", "net worth: 10,000 less the 500 owed now; 10,000 less 800 after");
+
+  // The other device deleted the charge, so the payment recorded for it is no longer owed: auto-pay's
+  // pass after the merge removes it, and the figures are of the data after that pass.
+  const [payment] = desiredAutopayTransfers([card, bank("BANK", 10000)], [spend("c1", "CC", "2025-05-05", 500)], today);
+  eq(payment.amount, 500, "(the payment this device recorded for May's 500)");
+  const paidHere = stateOf([card, bank("BANK", 10000)], [spend("c1", "CC", "2025-05-05", 500), { ...payment, updatedAt: T1 }]);
+  const chargeGone = stateOf([card, bank("BANK", 10000)], [{ ...payment, updatedAt: T1 }]);
+  const refundPlan = planOf(paidHere, chargeGone, [{ collection: "transactions", id: "c1", at: T2 }]);
+  eq(refundPlan.deletions.map((d) => `${d.id} ${d.suggestion}`).join(), "c1 delete", "(the merge suggests deleting the charge the other device deleted)");
+  const refund = mergeFigures(paidHere, refundPlan, {}, {}, today);
+  eq(row(refund), "BANK 9500>10000", "the payment goes with its charge: the bank back to 10,000, the card at 0 before and after");
+  eq(total(refund), "9500>10000", "and net worth with it");
+  const keptCharge = mergeFigures(paidHere, refundPlan, {}, { "transactions:c1": "keep" }, today);
+  eq(row(keptCharge), "", "keeping the charge: nothing changes");
+
+  // Accounts the merge adds or removes, and one whose currency it changes.
+  const old = bank("OLD", 100);
+  const addMine = stateOf([bank("BANK", 10000), old, bank("FX", 40)], []);
+  const addTheirs = stateOf([bank("BANK", 10000), bank("NEW", 200), { ...bank("FX", 40, "EUR"), editedAt: T2 }], []);
+  const accountsPlan = planOf(addMine, addTheirs, [{ collection: "accounts", id: "OLD", at: T2 }]);
+  const accountsFigures = mergeFigures(addMine, accountsPlan, {}, {}, today);
+  eq(
+    row(accountsFigures),
+    "FX 40>40 USD>EUR, NEW none>200, OLD 100>none",
+    "one whose currency changes (same figure, another currency), one added, one removed: in the merged list's order (this device's, then the other's new ones), the removed last",
+  );
+  eq(total(accountsFigures), "10140>10280", "net worth: 10,000, 100 and 40 dollars now; 10,000, 200 and 40 euros after, which is 80 dollars (the table holds 0.5 euros to the dollar)");
+  const newRow = accountsFigures.changed.find((c) => c.id === "NEW")!;
+  eq(`${newRow.name}|${newRow.currency}|${newRow.before}`, "Bank NEW · Shared|USD|undefined", "named as the app names accounts, with its owner");
+
+  // No exchange rate for a currency: net worth isn't worked out, the balances still are.
+  const noEuro = stateOf([bank("BANK", 10000), bank("EU", 50, "EUR")], [], { base: "USD", rates: { USD: 1 } });
+  const noEuroTheirs = stateOf([bank("BANK", 10000), bank("EU", 50, "EUR")], [spend("e3", "BANK", "2025-06-03", 30)], { base: "USD", rates: { USD: 1 } });
+  const noRate = mergeFigures(noEuro, planOf(noEuro, noEuroTheirs), {}, {}, today);
+  eq(total(noRate), "missing EUR", "no rate for euros: net worth isn't given, rather than one that leaves the euros out");
+  eq(row(noRate), "BANK 10000>9970", "the balances, each in its own currency, still are");
+  const rateOnlyAfter = stateOf([bank("BANK", 10000)], [], { base: "USD", rates: { USD: 1 } });
+  const euroArrives = stateOf([bank("BANK", 10000), bank("EU", 50, "EUR")], [], { base: "USD", rates: { USD: 1 } });
+  eq(total(mergeFigures(rateOnlyAfter, planOf(rateOnlyAfter, euroArrives), {}, {}, today)), "missing EUR", "nor when only the merged data has that currency");
+
+  // A difference smaller than a cent is rounding, not a change.
+  const cents = stateOf([bank("BANK", 10000)], [spend("e4", "BANK", "2025-06-02", 70)]);
+  const centsTheirs = stateOf([bank("BANK", 10000)], [spend("e4", "BANK", "2025-06-02", 70.001, T2)]);
+  eq(row(mergeFigures(cents, planOf(cents, centsTheirs), {}, {}, today)), "", "a balance that moves by a tenth of a cent isn't listed");
+  const cent = stateOf([bank("BANK", 10000)], [spend("e4", "BANK", "2025-06-02", 70.01, T2)]);
+  eq(row(mergeFigures(cents, planOf(cents, cent), {}, {}, today)), "BANK 9930>9929.99", "one that moves by a cent is");
+
+  // A holding the other device settled (archived) leaves the live picture, as on the dashboard.
+  const fund = { id: "H", name: "Fund", personId: "shared", currency: "USD", assetClass: "equity", incomeMode: "accumulating", editedAt: T1 } as unknown as Holding;
+  const fundEvents = [
+    { id: "hb", holdingId: "H", date: "2025-02-01", type: "buy", units: 10, price: 100, editedAt: T1 },
+    { id: "hv", holdingId: "H", date: "2025-06-01", type: "valuation", amount: 1200, editedAt: T1 },
+  ] as unknown as HoldingEvent[];
+  const withFund = (st: PortfolioState, archived: boolean): PortfolioState => ({
+    ...st,
+    holdings: [archived ? { ...fund, archived: true, editedAt: T2 } : fund],
+    holdingEvents: fundEvents,
+  });
+  const fundHere = withFund(stateOf([bank("BANK", 10000)], []), false);
+  const fundSettled = withFund(stateOf([bank("BANK", 10000)], []), true);
+  const settled = mergeFigures(fundHere, planOf(fundHere, fundSettled), {}, {}, today);
+  eq(total(settled), "11200>10000", "net worth: the bank's 10,000 and the fund's 1,200 now; the bank alone once the merge settles the fund");
+  eq(row(settled), "", "(no account balance changes)");
+
+  // A balance that can't be worked out (an entry with no amount): listed with the no-value mark,
+  // and no net worth, rather than one that leaves the account out.
+  const noAmount = stateOf([bank("BANK", 10000)], [{ ...spend("e7", "BANK", "2025-06-03", 0, T2), amount: undefined } as unknown as Transaction]);
+  const blank = mergeFigures(cents, planOf(cents, noAmount), { "transactions:e4": "mine" }, {}, today);
+  eq(row(blank), "BANK 9930>NaN", "the bank, worked out before, can't be after");
+  eq(total(blank), "unknown Bank BANK · Shared", "net worth isn't given, and the account is named");
+  eq(figuresOf(stateAfterMerge(cents, data(noAmount)), today).total, 0, "(the dashboard leaves the account out, and would say 0)");
+
+  // Card auto-pay settles over more than one pass after the merge, as the app runs it (a review
+  // found the screen stopping after one). The card pays from the bank; it used to close on the
+  // 10th (due the 5th of the next month), and this device moved that to the 20th (due the 2nd).
+  //   c1 500 on 1 May, paid by the recorded payment for the 10 May statement on 5 June.
+  //   c2 300 on 15 May: after 10 May; under the new terms its statement (20 June) is due 2 July,
+  //   after today (1 July), so not paid yet.
+  // Now: bank 10,000 less 500 = 9,500; card 500 and 300 owed, 500 paid = 300 owed; net worth 9,200.
+  // The other device deleted c1 (a duplicate). After the merge the 10 May payment owes nothing and
+  // goes; with no payment left, auto-pay looks again from `since` under the new terms, and the
+  // 20 May statement (c2's 300) was due 2 June: it records 300 from the bank.
+  // After: bank 9,700, card 0, net worth 9,700.
+  {
+    const D0 = "2026-04-01T00:00:00.000Z";
+    const D1 = "2026-05-16T00:00:00.000Z";
+    const payer = { ...bank("BANK", 10000), openingBalanceDate: "2026-01-01", editedAt: D0 };
+    const cardOld = {
+      id: "CARD", name: "Card", type: "creditcard", currency: "USD", personId: "shared",
+      autopay: { fromAccountId: "BANK", statementDay: 10, dueDay: 5, dueNextMonth: true, since: "2026-04-01" }, editedAt: D0,
+    } as unknown as Account;
+    const cardNew = { ...cardOld, autopay: { ...cardOld.autopay!, statementDay: 20, dueDay: 2 }, editedAt: D1 } as Account;
+    const c1 = { ...spend("c1", "CARD", "2026-05-01", 500, D0) };
+    const c2 = { ...spend("c2", "CARD", "2026-05-15", 300, D1) };
+    const paid = {
+      id: "autopay:CARD:2026-05-10", date: "2026-06-05", type: "transfer", accountId: "BANK", transferToAccountId: "CARD",
+      personId: "shared", amount: 500, currency: "USD", note: "Statement auto-pay", updatedAt: D0,
+    } as unknown as Transaction;
+    const cardsHere = stateOf([payer, cardNew], [c1, c2, paid]);
+    const cardsThere = stateOf([payer, cardOld], [c2, paid]);
+    const cardPlan = planMerge(data(cardsHere), data(cardsThere), { there: [{ collection: "transactions", id: "c1", at: "2026-06-20T09:00:00.000Z" }], now: "2026-07-01T09:00:00.000Z" });
+    const twoPasses = mergeFigures(cardsHere, cardPlan, {}, {}, "2026-07-01");
+    eq(row(twoPasses), "BANK 9500>9700, CARD -300>0", "the bank pays the 20 May statement's 300 once the 10 May payment goes: bank 9,500 to 9,700, card 300 owed to nothing");
+    eq(total(twoPasses), "9200>9700", "net worth 9,200 to 9,700");
+  }
+
+  // An investment whose value is known on one side of the merge only: no net worth, rather than one
+  // that counts its whole value as a change (a review found 11,200 to 10,000 here, with nothing lost).
+  const fundBought = withFund(stateOf([bank("BANK", 10000)], []), false);
+  const fundBoughtMore = { ...fundBought, holdingEvents: [...fundEvents, { id: "hb2", holdingId: "H", date: "2025-06-15", type: "buy", units: 2, price: 110, editedAt: T2 } as unknown as HoldingEvent] };
+  const traded = mergeFigures(fundBought, planOf(fundBought, fundBoughtMore), {}, {}, today);
+  eq(total(traded), "one side only Fund · Shared", "the other device's buy after the fund's last value: its value isn't known after, so no net worth, and the fund is named with its owner");
+  eq(row(traded), "", "(no account balance changes)");
+  eq(total(mergeFigures(fundBoughtMore, planOf(fundBoughtMore, { ...fundBoughtMore, holdingEvents: fundEvents.concat({ id: "hv2", holdingId: "H", date: "2025-06-20", type: "valuation", amount: 1500, editedAt: T2 } as unknown as HoldingEvent) }), {}, {}, today)), "one side only Fund · Shared", "nor the other way: a value arriving for a fund with none here");
+  // The same investments with no value on both sides: the change is right, and they are named.
+  const noValue = { ...stateOf([bank("BANK", 10000)], []), holdings: [fund], holdingEvents: [fundEvents[0]!] };
+  const noValueTheirs = { ...noValue, transactions: [spend("e8", "BANK", "2025-06-05", 30)] };
+  eq(total(mergeFigures(noValue, planOf(noValue, noValueTheirs), {}, {}, today)), "10000>9970 leaving out Fund · Shared", "a fund with no value on either side that the merge leaves as it is: net worth 10,000 to 9,970, the fund named as left out, as the dashboard leaves it out");
+  eq(figuresOf(noValue, today).total, 10000, "(the dashboard's net worth leaves it out too)");
+  // One with no value here that the other device settled, with no money moved: named as left out.
+  const noValueSettled = { ...noValue, holdings: [{ ...fund, archived: true, editedAt: T2 }] };
+  eq(total(mergeFigures(noValue, planOf(noValue, noValueSettled), {}, {}, today)), "10000>10000 leaving out Fund · Shared", "a fund with no value here, settled by the other device: net worth stays 10,000, the fund named as left out");
+  const unlinkedBuy = { ...noValue, holdingEvents: [fundEvents[0]!, { id: "hb3", holdingId: "H", date: "2025-06-15", type: "buy", units: 5, price: 100, editedAt: T2 } as unknown as HoldingEvent] };
+  eq(total(mergeFigures(noValue, planOf(noValue, unlinkedBuy), {}, {}, today)), "moved Fund · Shared", "a buy there into a fund linked to no account: its money came from somewhere this screen can't see (an entry, another investment sold), so no net worth");
+  // A switch there: all of a fund with a value sold, and the money put into one with none. Nothing
+  // is linked, so only the trades say money moved (a review found "Down 1,200" here, with nothing lost).
+  const other = { ...fund, id: "A", name: "Other fund" } as unknown as Holding;
+  const otherEvents = [
+    { id: "ab", holdingId: "A", date: "2025-02-01", type: "buy", units: 10, price: 100, editedAt: T1 },
+    { id: "av", holdingId: "A", date: "2025-05-01", type: "valuation", amount: 1200, editedAt: T1 },
+  ] as unknown as HoldingEvent[];
+  const beforeSwitch = { ...noValue, holdings: [fund, other], holdingEvents: [fundEvents[0]!, ...otherEvents] };
+  eq(figuresOf(beforeSwitch, today).total, 11200, "(the bank's 10,000 and the other fund's 1,200: the fund with no value left out)");
+  const switched = {
+    ...beforeSwitch,
+    holdingEvents: [
+      ...beforeSwitch.holdingEvents,
+      { id: "as", holdingId: "A", date: "2025-06-10", type: "sell", units: 10, price: 120, editedAt: T2 },
+      { id: "hb4", holdingId: "H", date: "2025-06-10", type: "buy", units: 12, price: 100, editedAt: T2 },
+    ] as unknown as HoldingEvent[],
+  };
+  eq(total(mergeFigures(beforeSwitch, planOf(beforeSwitch, switched), {}, {}, today)), "moved Fund · Shared", "the 1,200 switched there into the fund with no value: no net worth, rather than a fall of 1,200");
+  // A top-up recorded as an adjustment (signed money in, as the returns read it), paid by an entry.
+  const adjusted = {
+    ...noValue,
+    holdingEvents: [fundEvents[0]!, { id: "ha", holdingId: "H", date: "2025-06-10", type: "adjustment", amount: -1000, editedAt: T2 } as unknown as HoldingEvent],
+    transactions: [spend("ha-entry", "BANK", "2025-06-10", 1000, T2)],
+  };
+  eq(total(mergeFigures(noValue, planOf(noValue, adjusted), {}, {}, today)), "moved Fund · Shared", "an adjustment there to the fund with no value, paid from the bank: no net worth, rather than a fall of 1,000");
+  // One with no value that the merge moves money into or out of: that money would read as a gain
+  // or a loss, so no net worth (a review found each of these shown as a change).
+  const linked = { ...fund, cashAccountId: "BANK", cashLinkFrom: "2025-01-01" } as unknown as Holding;
+  const linkedBuy = { id: "lb", holdingId: "H", date: "2025-02-01", type: "buy", units: 10, price: 100, editedAt: T1 } as unknown as HoldingEvent;
+  const unvaluedHere = { ...stateOf([bank("BANK", 10000)], []), holdings: [linked], holdingEvents: [linkedBuy] };
+  eq(figuresOf(unvaluedHere, today).total, 9000, "(a fund bought for 1,000 from the bank, with no value: net worth 9,000, as on the dashboard)");
+  const boughtMore = { ...unvaluedHere, holdingEvents: [linkedBuy, { id: "lb2", holdingId: "H", date: "2025-06-15", type: "buy", units: 5, price: 100, editedAt: T2 } as unknown as HoldingEvent] };
+  const more = mergeFigures(unvaluedHere, planOf(unvaluedHere, boughtMore), {}, {}, today);
+  eq(total(more), "moved Fund · Shared", "the other device buys 500 more from the bank: no net worth, rather than a fall of 500");
+  eq(row(more), "BANK 9000>8500", "(the bank's balance still shows the 500 going out)");
+  const soldThere = { ...unvaluedHere, holdings: [{ ...linked, archived: true, editedAt: T2 }], holdingEvents: [linkedBuy, { id: "ls", holdingId: "H", date: "2025-06-15", type: "sell", units: 10, price: 130, editedAt: T2 } as unknown as HoldingEvent] };
+  eq(total(mergeFigures(unvaluedHere, planOf(unvaluedHere, soldThere), {}, {}, today)), "moved Fund · Shared", "sold for 1,300 and settled there: no net worth, rather than a gain of 1,300");
+  const noFund = stateOf([bank("BANK", 10000)], []);
+  const newThere = { ...noFund, holdings: [{ ...linked, editedAt: T2 }], holdingEvents: [{ ...linkedBuy, editedAt: T2 }] };
+  eq(total(mergeFigures(noFund, planOf(noFund, newThere), {}, {}, today)), "moved Fund · Shared", "a new fund from the other device, bought from the bank with no value yet: no net worth, rather than a fall of 1,000");
+  const goneThere = planOf(unvaluedHere, noFund, [{ collection: "holdings", id: "H", at: T2 }, { collection: "holdingEvents", id: "lb", at: T2 }]);
+  eq(total(mergeFigures(unvaluedHere, goneThere, {}, {}, today)), "moved Fund · Shared", "deleted there with its buy: no net worth, rather than a gain of 1,000");
+  const unlinkedThere = { ...unvaluedHere, holdings: [{ ...fund, editedAt: T2 }] };
+  const unlinked = mergeFigures(unvaluedHere, planOf(unvaluedHere, unlinkedThere), {}, {}, today);
+  eq(row(unlinked), "BANK 9000>10000", "(unlinked from the bank there: its buy no longer comes out of the bank)");
+  eq(total(unlinked), "moved Fund · Shared", "the fund itself changed, its trades not: no net worth, rather than a gain of 1,000");
+  const repricedThere = { ...unvaluedHere, holdingEvents: [{ ...linkedBuy, price: 120, editedAt: T2 } as unknown as HoldingEvent] };
+  const repriced = mergeFigures(unvaluedHere, planOf(unvaluedHere, repricedThere), {}, {}, today);
+  eq(row(repriced), "BANK 9000>8800", "(the buy's price corrected there to 120: 1,200 out of the bank, not 1,000)");
+  eq(total(repriced), "moved Fund · Shared", "a different amount moved on the same day: no net worth, rather than a fall of 200");
+  const twoBanks = { ...unvaluedHere, accounts: [bank("BANK", 10000), bank("BANK2", 500)] };
+  const relinkedThere = { ...twoBanks, holdings: [{ ...linked, cashAccountId: "BANK2", editedAt: T2 }] };
+  eq(row(mergeFigures(twoBanks, planOf(twoBanks, relinkedThere), {}, {}, today)), "BANK 9000>10000, BANK2 500>-500", "(linked to the other bank there: the buy comes out of that one instead)");
+  eq(total(mergeFigures(twoBanks, planOf(twoBanks, relinkedThere), {}, {}, today)), "moved Fund · Shared", "the same money from another account: no net worth either");
+  const renamedThere = { ...unvaluedHere, holdings: [{ ...linked, name: "Fund (growth)", editedAt: T2 }], transactions: [spend("e8", "BANK", "2025-06-05", 30)] };
+  eq(total(mergeFigures(unvaluedHere, planOf(unvaluedHere, renamedThere), {}, {}, today)), "9000>8970 leaving out Fund (growth) · Shared", "renamed there, no money moved: the figures given, the fund named as it will be called");
+  // A deposit with no value that the other device settles or renews, as the Settle dialog writes it
+  // (planSettle): its money leaves through a sale, tied to an entry or starting new deposits, not
+  // through a link (a review found each of these shown as a gain of the whole deposit).
+  const deposit = { id: "D", name: "Deposit", personId: "shared", currency: "USD", assetClass: "debt", incomeMode: "payout", fd: { ratePct: 6, compounding: "quarterly", maturityDate: "2025-06-15" }, editedAt: T1 } as unknown as Holding;
+  const depositEvents = [
+    { id: "do", holdingId: "D", date: "2025-01-15", type: "opening", amount: 10000, createdAt: T1 },
+    { id: "dv", holdingId: "D", date: "2025-01-15", type: "valuation", amount: 10000, createdAt: T1 },
+    { id: "dp", holdingId: "D", date: "2025-04-15", type: "dividend", amount: 150, createdAt: T1 },
+  ] as unknown as HoldingEvent[];
+  const depositHere = { ...stateOf([bank("BANK", 5000)], []), holdings: [deposit], holdingEvents: depositEvents };
+  eq(figuresOf(depositHere, today).total, 5000, "(a payout deposit with an interest payout after its last value: no value, net worth 5,000, as on the dashboard)");
+  let settleIds = 0;
+  const settleTools = { newId: () => `s${++settleIds}`, now: T2, author: "other" };
+  const settleCtx = { holding: deposit, events: depositEvents, allEvents: depositEvents, accounts: [bank("BANK", 5000)], transactions: [], today };
+  const settledThere = (p: ReturnType<typeof planSettle>): PortfolioState => ({
+    ...depositHere,
+    holdings: [{ ...p.holding, editedAt: T2 }, ...p.newHoldings],
+    holdingEvents: [...depositEvents, { ...p.sale, editedAt: T2 }, ...p.newEvents],
+    transactions: p.txn ? [p.txn] : [],
+  });
+  const withdrawnThere = settledThere(planSettle({ mode: "withdraw", date: "2025-06-15", accountId: "BANK", amount: 10000, rate: 1 }, settleCtx, settleTools));
+  const withdrawn = mergeFigures(depositHere, planOf(depositHere, withdrawnThere), {}, {}, today);
+  eq(row(withdrawn), "BANK 5000>15000", "(settled there into the bank: the 10,000 arrives as an entry tied to the deposit's sale)");
+  eq(total(withdrawn), "moved Deposit · Shared", "no net worth, rather than a gain of 10,000");
+  const renewedThere = (rest: boolean): PortfolioState =>
+    settledThere(
+      planSettle(
+        {
+          mode: "renew",
+          date: "2025-06-15",
+          payout: 10150,
+          deposits: [{ name: "Deposit 2", amount: rest ? 10000 : 10150, ratePct: 6.5, compounding: "quarterly", startDate: "2025-06-15", maturityDate: "2026-06-15" }],
+          ...(rest ? { rest: { accountId: "BANK", rate: 1 } } : {}),
+        },
+        settleCtx,
+        settleTools,
+      ),
+    );
+  eq(total(mergeFigures(depositHere, planOf(depositHere, renewedThere(true)), {}, {}, today)), "moved Deposit · Shared", "renewed there, the rest of 150 into the bank: no net worth, rather than a gain of 10,150");
+  eq(total(mergeFigures(depositHere, planOf(depositHere, renewedThere(false)), {}, {}, today)), "moved Deposit · Shared", "renewed there with nothing left over, so with no entry at all: no net worth either");
+  // An older copy of the app settles even a linked deposit with an entry and a sale tied to it.
+  const linkedDeposit = { ...deposit, cashAccountId: "BANK", cashLinkFrom: "2025-01-01" } as unknown as Holding;
+  const linkedDepositHere = { ...depositHere, holdings: [linkedDeposit] };
+  const oldCopySettled = {
+    ...linkedDepositHere,
+    holdings: [{ ...linkedDeposit, archived: true }],
+    holdingEvents: [...depositEvents, { id: "old-sale", holdingId: "D", date: "2025-06-15", type: "sell", amount: 10000, txnId: "old-entry", createdAt: T2 } as unknown as HoldingEvent],
+    transactions: [{ ...spend("old-entry", "BANK", "2025-06-15", 0, T2), type: "income", amount: 10000, note: "FD settled: Deposit" } as Transaction],
+  };
+  eq(total(mergeFigures(linkedDepositHere, planOf(linkedDepositHere, oldCopySettled), {}, {}, today)), "moved Deposit · Shared", "a linked deposit settled there by an older copy: no net worth, rather than a gain of 10,000");
+  // Settled on both sides already: the same money, so the figures are given.
+  const spentThere = { ...withdrawnThere, transactions: [...withdrawnThere.transactions, spend("e9", "BANK", "2025-06-25", 30)] };
+  eq(total(mergeFigures(withdrawnThere, planOf(withdrawnThere, spentThere), {}, {}, today)), "15000>14970", "a deposit settled on both sides, and a spend there: the figures given");
+  // The entry it was settled into, corrected there: that money changes, so no figure.
+  const entryFixed = { ...withdrawnThere, transactions: withdrawnThere.transactions.map((t) => ({ ...t, amount: 10150, updatedAt: "2025-06-28T09:00:00.000Z", editedAt: "2025-06-28T09:00:00.000Z" })) };
+  const fixed = mergeFigures(withdrawnThere, planOf(withdrawnThere, entryFixed), {}, {}, today);
+  eq(row(fixed), "BANK 15000>15150", "(the settled entry corrected there to 10,150)");
+  eq(total(fixed), "15000>15150", "(the settled deposit holds nothing on either side: not one with no value, so the figures are given)");
+  // Still open with no value here, with a sale an older copy tied to an entry: that entry
+  // corrected there is money out of the deposit changing, so no figure.
+  const openTied = {
+    ...depositHere,
+    holdingEvents: [...depositEvents, { id: "part", holdingId: "D", date: "2025-06-15", type: "sell", amount: 2000, txnId: "part-entry", createdAt: T1 } as unknown as HoldingEvent],
+    transactions: [{ ...spend("part-entry", "BANK", "2025-06-15", 0, T1), type: "income", amount: 2000 } as Transaction],
+  };
+  const openTiedThere = { ...openTied, transactions: openTied.transactions.map((t) => ({ ...t, amount: 2100, updatedAt: "2025-06-28T09:00:00.000Z", editedAt: "2025-06-28T09:00:00.000Z" })) };
+  const tied = mergeFigures(openTied, planOf(openTied, openTiedThere), {}, {}, today);
+  eq(row(tied), "BANK 7000>7100", "(a part withdrawal's entry corrected there from 2,000 to 2,100)");
+  eq(total(tied), "moved Deposit · Shared", "the deposit still open with no value: no net worth, rather than a gain of 100");
+  // A fund linked to a bank whose currency changes there with the fund's, the same amounts: the
+  // money it moved is now in another currency, so no figure.
+  const euroThere = {
+    ...unvaluedHere,
+    accounts: [{ ...bank("BANK", 10000, "EUR"), editedAt: T2 }],
+    holdings: [{ ...linked, currency: "EUR", editedAt: T2 }],
+  };
+  eq(total(mergeFigures(unvaluedHere, planOf(unvaluedHere, euroThere), {}, {}, today)), "moved Fund · Shared", "the bank and the fund both in euros there: no net worth from the same amounts in another currency");
+  const typeFixed = { ...openTied, transactions: openTied.transactions.map((t) => ({ ...t, type: "expense", updatedAt: "2025-06-28T09:00:00.000Z", editedAt: "2025-06-28T09:00:00.000Z" })) } as unknown as PortfolioState;
+  eq(total(mergeFigures(openTied, planOf(openTied, typeFixed), {}, {}, today)), "moved Deposit · Shared", "the entry turned into a spending there, the same amount: no figure either");
+  const euroBank = { ...openTied, accounts: [{ ...bank("BANK", 5000, "EUR"), editedAt: T2 }] };
+  eq(total(mergeFigures(openTied, planOf(openTied, euroBank), {}, {}, today)), "moved Deposit · Shared", "the entry's account moved to euros there: the same amount in another currency, so no figure");
+  // A buy into a fund linked to the bank, its money already on record as an entry (the buy marked
+  // so): nothing moves through the link, but money still went in.
+  const elsewhereBuy = {
+    ...unvaluedHere,
+    holdingEvents: [linkedBuy, { id: "lb3", holdingId: "H", date: "2025-06-15", type: "buy", units: 10, price: 100, cashElsewhere: true, editedAt: T2 } as unknown as HoldingEvent],
+    transactions: [spend("lb3-entry", "BANK", "2025-06-15", 1000, T2)],
+  };
+  const elsewhere = mergeFigures(unvaluedHere, planOf(unvaluedHere, elsewhereBuy), {}, {}, today);
+  eq(row(elsewhere), "BANK 9000>8000", "(the 1,000 out of the bank as an entry)");
+  eq(total(elsewhere), "moved Fund · Shared", "no net worth, rather than a fall of 1,000");
+  // A payout deposit added there by hand, paid for with an entry: an opening and no value yet.
+  const addedByHand = {
+    ...noFund,
+    holdings: [{ ...deposit, id: "D2", name: "New deposit", editedAt: T2 }],
+    holdingEvents: [{ id: "d2o", holdingId: "D2", date: "2025-06-15", type: "opening", amount: 3000, createdAt: T2 } as unknown as HoldingEvent],
+    transactions: [spend("d2-entry", "BANK", "2025-06-15", 3000, T2)],
+  };
+  eq(total(mergeFigures(noFund, planOf(noFund, addedByHand), {}, {}, today)), "moved New deposit · Shared", "a deposit added there and paid from the bank by an entry: no net worth, rather than a fall of 3,000");
+  // With a current value, the settled deposit is counted now and the entry after: no change.
+  const valuedEvents = [...depositEvents, { id: "dv2", holdingId: "D", date: "2025-05-01", type: "valuation", amount: 10000, createdAt: T1 } as unknown as HoldingEvent];
+  const valuedHere = { ...depositHere, holdingEvents: valuedEvents };
+  const valuedPlan = planSettle({ mode: "withdraw", date: "2025-06-15", accountId: "BANK", amount: 10000, rate: 1 }, { ...settleCtx, events: valuedEvents, allEvents: valuedEvents }, settleTools);
+  const valuedThere = { ...valuedHere, holdings: [{ ...valuedPlan.holding, editedAt: T2 }], holdingEvents: [...valuedEvents, { ...valuedPlan.sale, editedAt: T2 }], transactions: [valuedPlan.txn!] };
+  eq(total(mergeFigures(valuedHere, planOf(valuedHere, valuedThere), {}, {}, today)), "15000>15000", "a deposit with a value, settled there into the bank: net worth unchanged, as it should be");
+  // Two people's funds of the same name are two investments, told apart by owner.
+  const twoFunds = { ...noValue, people: [{ id: "asha", name: "Asha" }], holdings: [fund, { ...fund, id: "H2", personId: "asha" }], holdingEvents: [fundEvents[0]!, { ...fundEvents[0]!, id: "hb-2", holdingId: "H2" }] } as unknown as PortfolioState;
+  const twoFundsTheirs = { ...twoFunds, transactions: [spend("e8", "BANK", "2025-06-05", 30)] };
+  const both = mergeFigures(twoFunds, planOf(twoFunds, twoFundsTheirs), {}, {}, today);
+  eq(total(both), "10000>9970 leaving out Fund · Asha,Fund · Shared", "two funds named Fund, each named with its owner");
+  ok(netWorthNote(both).includes("Leaves out 2 investments"), "and counted as two");
+  // A currency with no rate counts only for what the dashboard counts: not a settled investment.
+  const settledPounds = { ...noValue, holdings: [{ ...fund, currency: "GBP", archived: true }] };
+  const settledPoundsTheirs = { ...settledPounds, transactions: [spend("e8", "BANK", "2025-06-05", 30)] };
+  eq(total(mergeFigures(settledPounds, planOf(settledPounds, settledPoundsTheirs), {}, {}, today)), "10000>9970", "a settled investment in pounds, with no pound rate, doesn't hold net worth back");
+  // One fully sold holds nothing: not left out.
+  const sold = { ...noValue, holdingEvents: [fundEvents[0]!, { id: "hs", holdingId: "H", date: "2025-05-01", type: "sell", units: 10, price: 120, editedAt: T1 } as unknown as HoldingEvent] };
+  const soldTheirs = { ...sold, transactions: [spend("e8", "BANK", "2025-06-05", 30)] };
+  eq(total(mergeFigures(sold, planOf(sold, soldTheirs), {}, {}, today)), "10000>9970", "a fund sold in full isn't named as left out");
+
+  // A rate missing only now, and a balance unknown only now, withhold net worth too.
+  const gbpHere = stateOf([bank("BANK", 10000), bank("GB", 50, "GBP")], []);
+  const gbpGone = stateOf([bank("BANK", 10000)], []);
+  eq(total(mergeFigures(gbpHere, planOf(gbpHere, gbpGone, [{ collection: "accounts", id: "GB", at: T2 }]), {}, {}, today)), "missing GBP", "a currency with no rate here now, gone after the merge");
+  const blankHere = stateOf([bank("BANK", 10000)], [{ ...spend("e7", "BANK", "2025-06-03", 0, T1), amount: undefined } as unknown as Transaction]);
+  const blankGone = stateOf([bank("BANK", 10000)], []);
+  const mended = mergeFigures(blankHere, planOf(blankHere, blankGone, [{ collection: "transactions", id: "e7", at: T2 }]), {}, {}, today);
+  eq(total(mended), "unknown Bank BANK · Shared", "a balance that can't be worked out now, only after");
+  eq(row(mended), "BANK NaN>10000", "(the bank is listed)");
+  // An entry in a currency with no rate counts, whatever account it is on.
+  const gbpEntry = stateOf([bank("BANK", 10000)], [{ ...spend("e9", "BANK", "2025-06-04", 20, T2), currency: "GBP" }]);
+  eq(total(mergeFigures(blankGone, planOf(blankGone, gbpEntry), {}, {}, today)), "missing GBP", "an entry in pounds on the dollar bank");
+  // A display currency the rate table lacks: the dashboard's fallback, the table's own base.
+  const rupees = { ...mine, settings: { ...mine.settings, displayCurrency: "INR" } };
+  eq(mergeFigures(rupees, plan, {}, {}, today).base, "USD", "no rate for the display currency: net worth in the table's base, as on the dashboard");
+
+  // What the screen says, word for word.
+  eq(changeText(100, 150, "USD"), "Up $50.00", "a rise");
+  eq(changeText(150, 100, "USD"), "Down $50.00", "a fall");
+  eq(changeText(100, 100.004, "USD"), "No change", "less than a cent: no change");
+  eq(changeText(-300, -100, "USD", " owed"), "$200.00 less owed", "owed on both sides, less after");
+  eq(changeText(-100, -300, "USD", " owed"), "$200.00 more owed", "owed on both sides, more after");
+  eq(changeText(-100, 50, "USD", " owed"), "Up $150.00", "owed now, not after: up");
+  eq(listedNames(["A", "B", "C", "D"]), "A, B, C, D", "four names, all of them");
+  eq(listedNames(["A", "B", "C", "D", "E"]), "A, B, C and 2 more", "five: the first three and how many more");
+  const nwNote = (netWorth: MergeFigures["netWorth"]): string => netWorthNote({ base: "USD", netWorth, changed: [] });
+  eq(nwNote({ before: 100, after: 80 }), "Down $20.00", "net worth's change");
+  eq(nwNote({ before: 100, after: 80, leftOut: ["Fund · Asha"] }), "Down $20.00. Leaves out 1 investment with no current value, as the dashboard does: Fund · Asha.", "one investment left out");
+  eq(nwNote({ before: 100, after: 100, leftOut: ["A", "B"] }), "No change. Leaves out 2 investments with no current value, as the dashboard does: A, B.", "two left out");
+  eq(nwNote({ missingRates: ["GBP"] }), "No exchange rate for GBP, so net worth isn't worked out here. Refresh rates in Settings.", "a missing rate");
+  eq(nwNote({ unknownBalances: ["Bank · Asha"] }), "The balance of Bank · Asha can't be worked out, so net worth isn't worked out here.", "an unknown balance");
+  eq(nwNote({ unknownBalances: ["A", "B"] }), "The balances of A, B can't be worked out, so net worth isn't worked out here.", "two");
+  eq(
+    nwNote({ unknownValues: ["Fund · Asha"] }),
+    "Fund · Asha has a current value on only one side of the merge (a trade after the last value, say), so net worth isn't worked out here: comparing would count its whole value as a change.",
+    "a value on one side only",
+  );
+  eq(
+    nwNote({ movedUnvalued: ["Fund · Asha"] }),
+    "Fund · Asha has no current value, and the merge moves money into or out of it, so net worth isn't worked out here: that money could show as a gain or a loss. Updating its current value usually brings the figure back.",
+    "an investment with no value that the merge moves money into or out of",
+  );
+  eq(
+    nwNote({ movedUnvalued: ["A", "B"] }),
+    "A, B have no current value, and the merge moves money into or out of them, so net worth isn't worked out here: that money could show as a gain or a loss. Updating their current values usually brings the figure back.",
+    "two",
+  );
+  const note = (c: Partial<Parameters<typeof balanceNote>[0]>): string => balanceNote({ id: "X", name: "X", type: "bank", currency: "USD", ...c });
+  eq(note({ after: 10 }), "An account the merge adds.", "an account added");
+  eq(note({ before: 10 }), "An account the merge removes.", "removed");
+  eq(note({ before: 10, after: 10, currencyBefore: "EUR" }), "The merge changes its currency from EUR to USD.", "its currency changed");
+  eq(note({ before: 10, after: Number.NaN }), "Can't be worked out after the merge.", "unknown after");
+  eq(note({ before: Number.NaN, after: 10 }), "Can't be worked out now; after the merge it can.", "unknown now");
+  eq(note({ before: 10, after: 25 }), "Up $15.00", "a bank balance up");
+  eq(note({ type: "creditcard", before: -300, after: -100 }), "$200.00 less owed", "a card owed less");
+  eq(note({ type: "bank", before: -300, after: -100 }), "$200.00 less overdrawn", "a bank overdrawn less");
+
+  // The "now" figures follow the day (interest earned up to today).
+  {
+    const saver = stateOf([{ ...bank("SAV", 1000), interest: { ratePct: 10, frequency: "annually" } } as Account], []);
+    const saverTheirs = { ...saver, transactions: [spend("s1", "SAV", "2025-06-05", 10)] };
+    let day = "2025-07-01";
+    const askDaily = figuresForMerge(saver, planOf(saver, saverTheirs), () => day);
+    const first = askDaily({}, {});
+    day = "2025-12-31";
+    const later = askDaily({}, {});
+    ok("before" in first.netWorth && "before" in later.netWorth && later.netWorth.before > first.netWorth.before, "half a year later, \"now\" includes the interest earned meanwhile");
+    eq("before" in later.netWorth ? later.netWorth.before : -1, figuresOf(saver, day).total, "(the dashboard's figure on that day)");
+  }
+
+  // What the dialog asks for: the figures for the data the review opened on, worked out again for
+  // each set of choices.
+  const ask = figuresForMerge(mine, plan, () => today);
+  eq(total(ask({}, {})), "9930>9920", "the same figures as above");
+  eq(total(ask({ "transactions:e1": "mine" }, {})), "9930>9900", "and again for other choices");
+  // Choices that change which investments have no value: what each moved here is worked out when
+  // it first counts, not only for the first choices.
+  const third = { ...fund, id: "H3", name: "Third fund" } as unknown as Holding;
+  const thirdBuy = { ...fundEvents[0]!, id: "h3b", holdingId: "H3" } as unknown as HoldingEvent;
+  const shelved = { ...noValue, holdings: [{ ...fund, archived: true, editedAt: T1 }, third], holdingEvents: [fundEvents[0]!, thirdBuy] };
+  const unshelved = { ...shelved, holdings: [{ ...fund, editedAt: T2 }, third], transactions: [spend("e8", "BANK", "2025-06-05", 30)] };
+  const shelfPlan = planOf(shelved, unshelved);
+  const askShelf = figuresForMerge(shelved, shelfPlan, () => today);
+  eq(total(askShelf({ "holdings:H": "mine" }, {})), "10000>9970 leaving out Third fund · Shared", "a fund put away here and back in use there: kept put away, only the third fund left out");
+  eq(total(askShelf({ "holdings:H": "theirs" }, {})), "10000>9970 leaving out Fund · Shared,Third fund · Shared", "back in use: left out too, its buy the same on both sides, so the figures are given");
+  eq(total(askShelf({ "holdings:H": "theirs" }, {})), total(mergeFigures(shelved, shelfPlan, { "holdings:H": "theirs" }, {}, today)), "(the same as working it out afresh)");
+  eq(figuresOf(mine, today).total, 9930, "(the dashboard's net worth for this device's data)");
 }
 
 done();

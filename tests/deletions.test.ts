@@ -6,13 +6,14 @@ import { createMemoryStorage } from "../src/lib/storage/memory-adapter";
 import { SCHEMA } from "../src/features/portfolio/model/schema";
 import { createPortfolioStore, deletionsAfter } from "../src/features/portfolio/state/store";
 import type { HoldingEvent, SnapshotDoc, Transaction } from "../src/features/portfolio/model/types";
-import { combineDeletions, DELETION_CAP, presentIn, type Deletion } from "../src/lib/sync/deletions";
-import { applyChoices, conflictKey, deleteAllChoices, mergedCount, planMerge, revived, settleDeletions, type MergeDeletion } from "../src/lib/sync/merge";
+import { combineDeletions, combineDeletionsCut, DELETION_CAP, laterForgotten, presentIn, type Deletion } from "../src/lib/sync/deletions";
+import { applyChoices, conflictKey, deleteAllChoices, deleteTheseChoices, deletionBatches, dialogDeletionChoices, forgottenInstant, mayBeForgotten, mergedCount, NO_DELETION_PICKS, pickDeletions, planMerge, revived, settleDeletions, stayAnyway, type ConflictChoice, type DeletionChoice, type DeletionPicks, type MergeDeletion } from "../src/lib/sync/merge";
 import { recordRefs, recordWhole } from "../src/features/portfolio/domain/references";
 import { deletionNote } from "../src/features/portfolio/ui/merge-labels";
 import type { Keyed } from "../src/lib/sync/diff";
 import { netUnits } from "../src/features/portfolio/domain/holdings";
-import { done, eq, section } from "./_harness";
+import { forgottenAddition } from "../src/features/portfolio/state/sync-controller";
+import { done, eq, ok, section } from "./_harness";
 
 const T = (day: string): string => `2026-${day}T00:00:00.000Z`;
 const del = (id: string, at: string, collection = "transactions"): Deletion => ({ collection, id, at });
@@ -295,6 +296,239 @@ section("[deletions] r17 HIGH-1: a record that stays never points at one that go
   );
   eq(shown(deleteAllChoices(chained)), "accounts:W2=delete,holdings:W1=delete", "W1 stays for a new record, p with it, W2 for p, and q with W2");
 
+  // UX C: "Delete these" on one batch (records one device deleted at the same moment) is "Delete
+  // all" for those records alone. On a plan whose deletions are all one batch, the two agree, with
+  // and without a conflict choice that decides whether a record stays.
+  const keysOf = (p: { deletions: readonly MergeDeletion[] }): Set<string> => new Set(p.deletions.map((d) => conflictKey(d)));
+  const samePlans: Array<[string, Parameters<typeof deleteAllChoices>[0], Record<string, "mine" | "theirs">]> = [
+    ["usedPlan", usedPlan, {}],
+    ["editedPlan", editedPlan, {}],
+    ["twoTrades", twoTrades, {}],
+    ["sided, this device's copy", sided, {}],
+    ["sided, the other copy", sided, { "transactions:c": "theirs" }],
+    ["chained", chained, {}],
+  ];
+  for (const [name, p, c] of samePlans) {
+    eq(shown(deleteTheseChoices(p, c, {}, keysOf(p))), shown(deleteAllChoices(p, c)), `one batch, ${name}: "Delete these" is "Delete all"`);
+  }
+  // Two batches: "Delete these" on one leaves the other as it was, and every choice already made.
+  const rowAt = (collection: string, id: string, at: string, deletedOn: MergeDeletion["deletedOn"] = "there"): MergeDeletion => ({ ...row(collection, id), at, deletedOn });
+  const twoBatches = handPlan(
+    [rowAt("holdings", "W", T("01-05")), rowAt("holdingEvents", "p", T("01-05")), rowAt("transactions", "x", T("01-07")), rowAt("transactions", "y", T("01-07")), rowAt("transactions", "z", T("01-05"), "here")],
+    { "holdings:W": [{ key: "holdingEvents:p" }, { key: "transactions:new" }] },
+    { "holdingEvents:p": "holdings:W" },
+  );
+  const batches = deletionBatches(twoBatches.deletions);
+  eq(batches.map((b) => `${b.items.map((d) => d.id).join("+")}`).join(" / "), "W+p / x+y / z", "batches: same device and same moment, in the plan's order; the same moment on the other device is its own batch");
+  const first = new Set(batches[0]!.items.map((d) => conflictKey(d)));
+  const fixed = { "transactions:x": "keep" as const, "transactions:z": "keep" as const };
+  eq(shown(deleteTheseChoices(twoBatches, {}, fixed, first)), "holdings:W=delete,transactions:x=keep,transactions:z=keep", "only its own batch changes: W is used by a new record and stays, so p comes back with it, as Delete all would");
+  const second = new Set(batches[1]!.items.map((d) => conflictKey(d)));
+  eq(shown(deleteTheseChoices(twoBatches, {}, fixed, second)), "transactions:x=delete,transactions:y=delete,transactions:z=keep", "the other batch: both deleted, the earlier choices elsewhere untouched");
+  eq(shown(deleteTheseChoices(twoBatches, {}, { "holdingEvents:p": "keep" }, second)), "holdingEvents:p=keep,transactions:x=delete,transactions:y=delete", "a pick in another batch stays as it was");
+  eq(shown(deleteTheseChoices(twoBatches, {}, {}, new Set())), "none", "an empty batch changes nothing");
+  // The dialog's layers: Delete all or Keep all, then a batch's mode, then rows picked one by one.
+  const layered = (bulk: "delete" | "keep" | null, picked: Record<string, "delete" | "keep">, modes: Record<string, "delete" | "keep">): string =>
+    shown(dialogDeletionChoices(twoBatches, {}, bulk, picked, batches, modes));
+  const [b1, b2] = [batches[0]!.key, batches[1]!.key];
+  eq(layered(null, {}, {}), "none", "nothing chosen: every row keeps its suggestion");
+  eq(layered("delete", {}, {}), shown(deleteAllChoices(twoBatches)), "Delete all alone is unchanged");
+  eq(layered(null, { "holdings:W": "keep" }, {}), "holdings:W=keep", "a pick alone is unchanged");
+  eq(layered("delete", {}, { [b2]: "keep" }), "holdings:W=delete,transactions:x=keep,transactions:y=keep,transactions:z=delete", "Delete all, then Keep these on one batch: only that batch is kept");
+  eq(layered("keep", {}, { [b1]: "delete" }), "holdings:W=delete,transactions:x=keep,transactions:y=keep,transactions:z=keep", "Keep all, then Delete these on the investment's batch: its used investment's trade gets no Delete, as with Delete all");
+  eq(layered("keep", { "transactions:x": "delete" }, { [b2]: "keep" }), "holdingEvents:p=keep,holdings:W=keep,transactions:x=delete,transactions:y=keep,transactions:z=keep", "a row picked in a batch wins over the batch's mode");
+  eq(layered(null, {}, { [b1]: "delete", [b2]: "delete" }), shown(deleteAllChoices({ ...twoBatches, deletions: twoBatches.deletions.filter((d) => d.deletedOn === "there") })), "Delete these on every batch of one device is Delete all on that device's records");
+
+  // A later batch holding a record that uses an earlier batch's record (review round 2, LOW 1). The
+  // other device deleted trade x at one moment, then investment W with its last trade p; this
+  // device edited p and x since, so both are suggested back. Done batch by batch, the first pass saw
+  // x (still suggested back) keep W, so it let p back; the second deleted x, and p, back, kept W.
+  const reasonAt = (collection: string, id: string, at: string, reason: MergeDeletion["reason"]): MergeDeletion => ({
+    ...row(collection, id),
+    at,
+    reason,
+    suggestion: reason === "deleted" ? "delete" : "keep",
+  });
+  const userLater = handPlan(
+    [reasonAt("holdings", "W", T("01-07"), "deleted"), reasonAt("holdingEvents", "p", T("01-07"), "edited-after"), reasonAt("holdingEvents", "x", T("01-05"), "edited-after")],
+    { "holdings:W": [{ key: "holdingEvents:p" }, { key: "holdingEvents:x" }] },
+    { "holdingEvents:p": "holdings:W" },
+  );
+  const ulBatches = deletionBatches(userLater.deletions);
+  eq(ulBatches.length, 2, "(two batches: W and p, then x)");
+  const everyBatch = (b: typeof ulBatches): Record<string, "delete"> => Object.fromEntries(b.map((x) => [x.key, "delete" as const]));
+  const outcome = (p: Parameters<typeof settleDeletions>[0], c: Record<string, DeletionChoice>): string => shown(settleDeletions(p, {}, c).choice);
+  eq(
+    outcome(userLater, dialogDeletionChoices(userLater, {}, null, {}, ulBatches, everyBatch(ulBatches))),
+    "holdingEvents:p=delete,holdingEvents:x=delete,holdings:W=delete",
+    "Delete these on both batches deletes all three, as Delete all does",
+  );
+  eq(outcome(userLater, deleteAllChoices(userLater)), "holdingEvents:p=delete,holdingEvents:x=delete,holdings:W=delete", "(Delete all, worked out by hand: nothing that stays uses W)");
+  eq(
+    outcome(userLater, dialogDeletionChoices(userLater, {}, null, {}, ulBatches, { [ulBatches[0]!.key]: "delete" })),
+    "holdingEvents:p=keep,holdingEvents:x=keep,holdings:W=keep",
+    "Delete these on W's batch alone: x is still suggested back and uses W, so W stays and p comes back with it",
+  );
+
+  // The same over many plans: random investments, their trades in the same batch or another, other
+  // rows, both devices, up to three moments, a conflict side that decides a user. With every batch
+  // set to delete, the outcome is Delete all's, with and without rows picked one by one.
+  let seed = 20261218;
+  const rnd = (): number => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff), seed / 0x7fffffff);
+  const ri = (n: number): number => Math.floor(rnd() * n);
+  const any = <V,>(a: readonly V[]): V => a[ri(a.length)]!;
+  const reasons = ["deleted", "deleted", "deleted", "edited-after", "clock", "joining"] as const;
+  let differ = 0;
+  let firstDiff = "";
+  for (let i = 0; i < 1500; i++) {
+    const moments = [T("01-02"), T("01-03"), T("01-04")].slice(0, 1 + ri(3));
+    const dels: MergeDeletion[] = [];
+    const usedBy: Record<string, { key: string; side?: ConflictChoice }[]> = {};
+    const wholes: Record<string, string> = {};
+    const mk = (collection: string, id: string, on: MergeDeletion["deletedOn"], at: string): MergeDeletion => ({ ...reasonAt(collection, id, at, any(reasons)), deletedOn: on });
+    for (let w = 0, nW = 1 + ri(3); w < nW; w++) {
+      const on = any(["here", "there"] as const);
+      const at = any(moments);
+      const W = mk("holdings", `W${w}`, on, at);
+      dels.push(W);
+      for (let k = 0, nP = ri(4); k < nP; k++) {
+        const same = rnd() < 0.7;
+        const P = mk("holdingEvents", `p${w}_${k}`, same ? on : any(["here", "there"] as const), same ? at : any(moments));
+        dels.push(P);
+        (usedBy[conflictKey(W)] ??= []).push({ key: conflictKey(P) });
+        if (P.deletedOn === on && P.at === at) wholes[conflictKey(P)] = conflictKey(W);
+      }
+      if (rnd() < 0.3) (usedBy[conflictKey(W)] ??= []).push({ key: `transactions:new${w}` });
+      if (rnd() < 0.3) (usedBy[conflictKey(W)] ??= []).push({ key: "transactions:c1", side: any(["mine", "theirs"] as const) });
+    }
+    for (let x = 0, nX = ri(4); x < nX; x++) dels.push(mk("transactions", `x${x}`, any(["here", "there"] as const), any(moments)));
+    for (let j = dels.length - 1; j > 0; j--) {
+      const k = ri(j + 1);
+      [dels[j], dels[k]] = [dels[k]!, dels[j]!];
+    }
+    const plan = { ...handPlan(dels, usedBy, wholes), conflicts: [{ collection: "transactions", id: "c1", suggestion: any(["mine", "theirs"] as const) }] } as unknown as Parameters<typeof settleDeletions>[0];
+    const choices: Record<string, ConflictChoice> = rnd() < 0.5 ? { "transactions:c1": any(["mine", "theirs"] as const) } : {};
+    const picked: Record<string, DeletionChoice> = {};
+    if (rnd() < 0.5) for (const d of dels) if (rnd() < 0.2) picked[conflictKey(d)] = any(["delete", "keep"] as const);
+    const bs = deletionBatches(dels);
+    const viaBatches = shown(settleDeletions(plan, choices, dialogDeletionChoices(plan, choices, null, picked, bs, everyBatch(bs))).choice);
+    const viaAll = shown(settleDeletions(plan, choices, deleteAllChoices(plan, choices, picked)).choice);
+    if (viaBatches !== viaAll) {
+      differ++;
+      firstDiff ||= `${viaBatches} vs ${viaAll}`;
+    }
+  }
+  eq(differ, 0, `1,500 random plans: Delete these on every batch settles as Delete all${firstDiff ? ` (first: ${firstDiff})` : ""}`);
+
+  // What a batch's card says stays even with its Delete these (review round 3, MEDIUM 1). The other
+  // device deleted investment W with its trades p, q and r at one moment; this device changed p
+  // since, so p is suggested back and, as things stand, keeps W. But Delete these deletes p as
+  // well, and then nothing keeps W: the card must not say W stays whatever is chosen.
+  const editedTrade = handPlan(
+    [reasonAt("holdings", "W", T("01-07"), "deleted"), reasonAt("holdingEvents", "p", T("01-07"), "edited-after"), reasonAt("holdingEvents", "q", T("01-07"), "deleted"), reasonAt("holdingEvents", "r", T("01-07"), "deleted")],
+    { "holdings:W": [{ key: "holdingEvents:p" }, { key: "holdingEvents:q" }, { key: "holdingEvents:r" }] },
+    { "holdingEvents:p": "holdings:W", "holdingEvents:q": "holdings:W", "holdingEvents:r": "holdings:W" },
+  );
+  const etBatches = deletionBatches(editedTrade.deletions);
+  const said = (a: ReturnType<typeof stayAnyway>): string => `used ${a.used.join("+") || "none"}; with ${a.withWhole.join("+") || "none"} (${a.wholes}); other ${a.other.join("+") || "none"}`;
+  eq(outcome(editedTrade, {}), "holdingEvents:p=keep,holdingEvents:q=keep,holdingEvents:r=keep,holdings:W=keep", "(as things stand p keeps W, and q and r come back with it)");
+  eq(said(stayAnyway(editedTrade, {}, NO_DELETION_PICKS, etBatches, etBatches[0]!)), "used none; with none (0); other none", "with Delete these all four go, so the card says none stays");
+  // A new buy recorded since (not a deletion, so no button here deletes it) does keep W.
+  const newBuy = { ...editedTrade, usedBy: { "holdings:W": [...editedTrade.usedBy["holdings:W"]!, { key: "holdingEvents:new" }] } };
+  eq(said(stayAnyway(newBuy, {}, NO_DELETION_PICKS, etBatches, etBatches[0]!)), "used holdings:W; with holdingEvents:p+holdingEvents:q+holdingEvents:r (1); other none", "a new buy keeps W, and the three trades come back with it");
+  // Rows picked inside the card, and the card's own button, don't change the answer, so a row tapped
+  // there doesn't move.
+  const tapped = pickDeletions(pickDeletions(NO_DELETION_PICKS, { kind: "batch", batch: etBatches[0]!.key, keys: [], choice: "keep" }), { kind: "row", key: "holdingEvents:q", choice: "delete" });
+  eq(said(stayAnyway(newBuy, {}, tapped, etBatches, etBatches[0]!)), said(stayAnyway(newBuy, {}, NO_DELETION_PICKS, etBatches, etBatches[0]!)), "the same after Keep these and a row tapped inside the card");
+  // A record kept by a pick in ANOTHER batch is used by a record that stays: the user is outside.
+  const twoMoments = handPlan(
+    [reasonAt("holdings", "W", T("01-07"), "deleted"), reasonAt("holdingEvents", "p", T("01-07"), "deleted"), reasonAt("holdingEvents", "x", T("01-05"), "deleted"), reasonAt("transactions", "a", T("01-07"), "deleted"), reasonAt("transactions", "b", T("01-07"), "deleted"), reasonAt("transactions", "c", T("01-07"), "deleted")],
+    { "holdings:W": [{ key: "holdingEvents:p" }, { key: "holdingEvents:x" }] },
+    { "holdingEvents:p": "holdings:W" },
+  );
+  const tmBatches = deletionBatches(twoMoments.deletions);
+  const keepX = pickDeletions(NO_DELETION_PICKS, { kind: "row", key: "holdingEvents:x", choice: "keep" });
+  eq(said(stayAnyway(twoMoments, {}, keepX, tmBatches, tmBatches[0]!)), "used holdings:W; with holdingEvents:p (1); other none", "x, kept in the other batch, keeps W");
+  // Over the random plans: what the card counts is exactly what that tap keeps in the batch, and
+  // nothing stays for an unnamed reason.
+  let wrongCount = 0;
+  let unnamed = 0;
+  let quick = 0;
+  let worked = 0;
+  seed = 4242;
+  for (let i = 0; i < 400; i++) {
+    const moments = [T("01-02"), T("01-03")].slice(0, 1 + ri(2));
+    const dels: MergeDeletion[] = [];
+    const usedBy: Record<string, { key: string; side?: ConflictChoice }[]> = {};
+    const wholes: Record<string, string> = {};
+    const mk = (collection: string, id: string, on: MergeDeletion["deletedOn"], at: string): MergeDeletion => ({ ...reasonAt(collection, id, at, any(reasons)), deletedOn: on });
+    for (let w = 0, nW = 1 + ri(3); w < nW; w++) {
+      const on = any(["here", "there"] as const);
+      const at = any(moments);
+      const W = mk("holdings", `W${w}`, on, at);
+      dels.push(W);
+      for (let k = 0, nP = ri(4); k < nP; k++) {
+        const same = rnd() < 0.7;
+        const P = mk("holdingEvents", `p${w}_${k}`, same ? on : any(["here", "there"] as const), same ? at : any(moments));
+        dels.push(P);
+        (usedBy[conflictKey(W)] ??= []).push({ key: conflictKey(P) });
+        if (P.deletedOn === on && P.at === at) wholes[conflictKey(P)] = conflictKey(W);
+      }
+      if (rnd() < 0.3) (usedBy[conflictKey(W)] ??= []).push({ key: `transactions:new${w}` });
+    }
+    const plan = handPlan(dels, usedBy, wholes) as unknown as Parameters<typeof settleDeletions>[0];
+    const bs = deletionBatches(dels);
+    let picks: DeletionPicks = NO_DELETION_PICKS;
+    if (rnd() < 0.3) picks = pickDeletions(picks, { kind: "all", choice: any(["delete", "keep"] as const) });
+    for (const d of dels) if (rnd() < 0.2) picks = pickDeletions(picks, { kind: "row", key: conflictKey(d), choice: any(["delete", "keep"] as const) });
+    for (const b of bs) {
+      const a = stayAnyway(plan, {}, picks, bs, b);
+      if (a.other.length > 0) unnamed++;
+      const keys = b.items.map((d) => conflictKey(d));
+      const inside = new Set(keys);
+      if (keys.some((k) => (usedBy[k] ?? []).some((u) => !inside.has(u.key)))) worked++;
+      else quick++;
+      const after = pickDeletions(picks, { kind: "batch", batch: b.key, keys, choice: "delete" });
+      const s = settleDeletions(plan, {}, dialogDeletionChoices(plan, {}, after.bulk, after.picked, bs, after.batchMode));
+      const kept = keys.filter((k) => s.choice[k] === "keep").sort().join(",");
+      if (kept !== [...a.used, ...a.withWhole, ...a.other].sort().join(",")) wrongCount++;
+    }
+  }
+  eq(wrongCount, 0, "400 random plans: the card counts exactly what its Delete these would keep");
+  eq(unnamed, 0, "and each for a reason it names: used, or back with its investment");
+  ok(quick > 100 && worked > 100, `both kinds of batch are in that run: ${quick} that nothing outside uses (answered without working out), ${worked} that something outside does`);
+
+  // Investments deleted one at a time, each with its trades: one card each. Working out every card
+  // in full cost as much as the whole merge, per card, on every tap (300 cards: over a second here,
+  // several seconds on a phone). A card whose records nothing outside it uses is answered at once.
+  {
+    const dels: MergeDeletion[] = [];
+    const usedBy: Record<string, { key: string }[]> = {};
+    const wholes: Record<string, string> = {};
+    for (let w = 0; w < 300; w++) {
+      const at = new Date(Date.UTC(2026, 0, 2, 0, 0, w)).toISOString();
+      const W = { ...reasonAt("holdings", `W${w}`, at, "deleted"), deletedOn: "there" as const };
+      dels.push(W);
+      for (let k = 0; k < 8; k++) {
+        const P = { ...reasonAt("holdingEvents", `p${w}_${k}`, at, "deleted"), deletedOn: "there" as const };
+        dels.push(P);
+        (usedBy[conflictKey(W)] ??= []).push({ key: conflictKey(P) });
+        wholes[conflictKey(P)] = conflictKey(W);
+      }
+    }
+    // Two of them are still used by a new buy here, so they are worked out in full.
+    for (const w of [7, 211]) usedBy[`holdings:W${w}`]!.push({ key: `holdingEvents:new${w}` });
+    const plan = handPlan(dels, usedBy, wholes) as unknown as Parameters<typeof settleDeletions>[0];
+    const bs = deletionBatches(dels);
+    eq(bs.length, 300, "(300 cards of 9 records)");
+    const started = performance.now();
+    const all = bs.map((b) => stayAnyway(plan, {}, NO_DELETION_PICKS, bs, b));
+    const took = performance.now() - started;
+    eq(all.filter((a) => a.used.length > 0).length, 2, "the two still used say so");
+    eq(all.map((a) => a.used.length + a.withWhole.length).reduce((x, y) => x + y, 0), 18, "each of them with its eight trades coming back");
+    ok(took < 250, `all 300 cards are worked out in ${took.toFixed(0)} ms (under 250 ms)`);
+  }
+
   // The line under each row (deletionNote): the first reason that applies, in this order.
   const why = (reason: MergeDeletion["reason"], usedBy = 0, whole = false, deletedOn: MergeDeletion["deletedOn"] = "there"): string =>
     deletionNote({ reason, deletedOn }, usedBy, whole).split(".")[0] ?? "";
@@ -350,6 +584,27 @@ section("[deletions] r17 HIGH-1: a record that stays never points at one that go
   eq(`${plan.conflicts[0]?.suggestion}|${order(plan)}`, "theirs|accounts/P:delete:deleted", "the phone's card, the later edit, is pre-selected, and nothing else uses P");
   eq(ids(applyChoices(plan, { "accounts:C": "mine" }, {}).accounts), "C,P", "choosing the card that still pays from P keeps P");
   eq(mergedCount(plan, {}, { "accounts:C": "mine" }), 2, "…and the count says so");
+}
+
+section("[deletions] UX C: what each tap in the merge dialog's deletions does to the choices");
+{
+  const json = (s: DeletionPicks): string => JSON.stringify(s);
+  let s = pickDeletions(NO_DELETION_PICKS, { kind: "row", key: "a", choice: "keep" });
+  s = pickDeletions(s, { kind: "row", key: "b", choice: "delete" });
+  eq(json(NO_DELETION_PICKS), '{"bulk":null,"batchMode":{},"picked":{}}', "the starting picks are never changed in place");
+  const beforeBatch = s;
+  s = pickDeletions(s, { kind: "batch", batch: "B1", keys: ["a", "c"], choice: "delete" });
+  eq(json(s), '{"bulk":null,"batchMode":{"B1":"delete"},"picked":{"b":"delete"}}', "a batch's button forgets the rows picked inside that batch, and only those");
+  eq(json(beforeBatch), '{"bulk":null,"batchMode":{},"picked":{"a":"keep","b":"delete"}}', "(the earlier picks are a new object, as React needs)");
+  s = pickDeletions(s, { kind: "row", key: "a", choice: "keep" });
+  eq(json(s), '{"bulk":null,"batchMode":{"B1":"delete"},"picked":{"b":"delete","a":"keep"}}', "a row picked after its batch's button is a pick on top of it");
+  s = pickDeletions(s, { kind: "batch", batch: "B2", keys: ["d"], choice: "keep" });
+  eq(json(s), '{"bulk":null,"batchMode":{"B1":"delete","B2":"keep"},"picked":{"b":"delete","a":"keep"}}', "another batch's button leaves the first batch and every pick outside it as they were");
+  s = pickDeletions(s, { kind: "all", choice: "keep" });
+  eq(json(s), '{"bulk":"keep","batchMode":{},"picked":{}}', "Keep all starts again from it: every batch's button and every pick is forgotten");
+  eq(json(pickDeletions(s, { kind: "batch", batch: "B1", keys: ["a"], choice: "delete" })), '{"bulk":"keep","batchMode":{"B1":"delete"},"picked":{}}', "a batch's button after Keep all leaves Keep all on for the other batches");
+  s = pickDeletions(s, { kind: "all", choice: "delete" });
+  eq(json(s), '{"bulk":"delete","batchMode":{},"picked":{}}', "and so does Delete all");
 }
 
 section("[deletions] r17 MEDIUM-1: what a restore or a confirmed load brings back stays back");
@@ -424,6 +679,133 @@ section("[deletions] r17 LOW-3: a device's first merge in a folder keeps its own
   const plan = planMerge(local, remote, { there: [del("p1", T("01-05"))], here: [del("c", T("01-05"))], joining: true, now: T("02-01") });
   eq(plan.deletions.map((d) => `${d.id}:${d.deletedOn}:${d.suggestion}:${d.reason}`).sort().join(","), "c:here:delete:deleted,p1:there:keep:joining", "what the other device deleted there is kept; what this device deleted still goes");
   eq((plan.merged.transactions.find((r) => r.id === "p1") as unknown as Transaction).updatedAt, T("02-01"), "kept, it is stamped, so the other device takes it without asking again");
+}
+
+section("[deletions] MEDIUM-2: what the cap cuts off is remembered as a time");
+{
+  // DELETION_CAP + 3 entries a minute apart: the 3 oldest are cut, the newest of them is r2.
+  const minute = (i: number): string => new Date(Date.UTC(2026, 0, 1) + i * 60_000).toISOString();
+  const many = Array.from({ length: DELETION_CAP + 3 }, (_, i) => del(`r${i}`, minute(i)));
+  const cut = combineDeletionsCut([many]);
+  eq(`${cut.list.length}|${cut.cutAt}`, `${DELETION_CAP}|${minute(2)}`, "cut to the cap, and the newest entry cut (r2) gives the time");
+  eq(combineDeletionsCut([many.slice(3)]).cutAt, undefined, "a list within the cap cuts nothing");
+  eq(combineDeletionsCut([many], (_c, id) => id === "r5" || id === "r6" || id === "r7").cutAt, undefined, "records that exist are left out first, so nothing is cut");
+  eq(laterForgotten(undefined, "junk", 5, T("01-02"), T("01-01")), T("01-02"), "the later of several times; what isn't a time is ignored");
+  eq(laterForgotten(undefined, null), undefined, "none at all");
+  eq(laterForgotten(T("01-02"), "2926-01-01T00:00:00.000Z"), T("01-02"), "a time centuries ahead of the clock is ignored, or it would win for good");
+  const soon = new Date(Date.now() + 3600_000).toISOString();
+  eq(laterForgotten(T("01-02"), soon), soon, "an hour ahead still counts");
+  // Could a record coming in be such a deletion? Forgotten up to 1 Feb, by hand.
+  const at = Date.parse(T("02-01"));
+  const could = (rec: Keyed): string => String(mayBeForgotten(rec, at));
+  eq(could(txn("a", T("01-15"))), "true", "last changed before then: it could be");
+  eq(could(txn("a", T("02-01"))), "true", "…or at that very time");
+  eq(could(txn("a", T("02-02"))), "false", "changed after: a deletion it would undo came before that change");
+  eq(could({ id: "a" } as Keyed), "true", "no edit time: it could be");
+  // A value a price refresh wrote has no edit time, on purpose, but says when it was created.
+  const mark = (createdAt: string, extra: Record<string, unknown> = {}): Keyed => ({ id: "auto-h-2026-01-10", holdingId: "h", date: "2026-01-10", type: "valuation", note: "auto: live price", createdAt, ...extra }) as Keyed;
+  eq(could(mark(T("02-05"))), "false", "no edit time, created after: a deletion it would undo came before it existed");
+  eq(could(mark(T("01-10"))), "true", "no edit time, created before: it could be");
+  eq(could(mark(T("01-10"), { editedAt: T("02-05") })), "false", "an edit time, when there is one, says more than the creation time");
+  eq(could(mark("junk")), "true", "an unreadable creation time counts as none");
+  eq(String(mayBeForgotten(txn("a", T("01-15")), undefined)), "false", "nothing forgotten: nothing could be");
+  // The time is read as untrusted: unreadable, or more than a day past this device's clock, counts as none.
+  eq(forgottenInstant("junk", T("03-01")), undefined, "an unreadable time counts as none");
+  eq(forgottenInstant(T("03-02"), T("03-01")), Date.parse(T("03-02")), "a day ahead of the clock still counts");
+  eq(forgottenInstant("2926-01-01T00:00:00.000Z", T("03-01")), undefined, "centuries ahead doesn't, or every record would be flagged until then");
+}
+
+section("[deletions] MEDIUM-2: the store keeps the time, passes it on, and drops it with the folder");
+{
+  const store = await createPortfolioStore(createMemoryStorage(SCHEMA));
+  await store.savePerson({ id: "p1", name: "Ravi" });
+  await store.saveAccount({ id: "A1", name: "HDFC", type: "bank", currency: "INR", personId: "p1" });
+  const t = (id: string): Transaction => ({ id, date: "2026-01-01", type: "expense", accountId: "A1", personId: "p1", amount: 100, currency: "INR", updatedAt: "" });
+  await store.saveTransaction(t("x"));
+  const forgotten = async (): Promise<string | undefined> => (await store.exportWithFingerprint()).forgottenBefore;
+  eq(await forgotten(), undefined, "nothing cut yet: no time");
+  // A full list, learned from another device: deletions a minute apart in January.
+  const minute = (i: number): string => new Date(Date.UTC(2026, 0, 1) + i * 60_000).toISOString();
+  const full = Array.from({ length: DELETION_CAP }, (_, i) => del(`old${i}`, minute(i)));
+  const doc = await store.exportDocument();
+  await store.applyDocument(doc, { learnDeletions: full });
+  eq(await forgotten(), undefined, "a list that fits is kept whole: no time");
+  // One more deletion here: the oldest learned one (old0) is cut.
+  await store.deleteTransaction("x");
+  eq(await forgotten(), minute(0), "deleting one more cuts the oldest, and its time is kept");
+  eq((await store.exportForPublish()).deletionsForgottenBefore, minute(0), "the snapshot to publish carries it");
+  eq("deletionsForgottenBefore" in (await store.exportDocument()), false, "a backup doesn't");
+  // Learned from another device: the later time wins, an earlier one or junk changes nothing.
+  const now = await store.exportDocument();
+  await store.applyDocument(now, { learnForgotten: minute(-5) });
+  eq(await forgotten(), minute(0), "an earlier time from another device changes nothing");
+  await store.applyDocument(now, { learnForgotten: { not: "a time" } });
+  eq(await forgotten(), minute(0), "nor does one that isn't a time");
+  await store.applyDocument(now, { learnForgotten: T("06-01") });
+  eq(await forgotten(), T("06-01"), "a later one is taken");
+  // A restore that removes more than the cap: the time of the restore is kept.
+  const many = Array.from({ length: DELETION_CAP + 10 }, (_, i) => t(`bad${i}`));
+  await store.applyDocument({ ...now, data: { ...now.data, transactions: many } }, { dirty: true });
+  const before = Date.now();
+  await store.applyDocument(now, { dirty: true, recordRemoved: true });
+  const kept = Date.parse((await forgotten()) ?? "");
+  eq(kept >= before && kept <= Date.now(), true, "a restore removing more than the cap keeps its own time");
+  // Moving to another folder drops it with the list.
+  await store.pointSyncAt({ folder: { id: "F1", name: "Family" } });
+  await store.pointSyncAt({ folder: { id: "F2", name: "Elsewhere" } });
+  eq(await forgotten(), undefined, "moving to another folder drops it");
+  eq("deletionsForgottenBefore" in (await store.exportForPublish()), false, "…and the snapshot no longer carries it");
+}
+
+section("[deletions] MEDIUM-2: the merge names records one side may have deleted and no longer lists");
+{
+  // This device forgot deletions up to 1 Feb; the other device up to 1 Mar. By hand, per record:
+  const local = { transactions: [txn("both"), txn("mine-old", T("01-10")), txn("mine-new", T("03-05"))] };
+  const remote = {
+    transactions: [txn("both"), txn("theirs-old", T("01-20")), txn("theirs-new", T("02-05")), { id: "theirs-unstamped" } as Keyed],
+  };
+  const ctx = { hereForgottenBefore: T("02-01"), thereForgottenBefore: T("03-01"), now: T("04-01") };
+  const plan = planMerge(local, remote, ctx);
+  eq(
+    plan.maybeDeleted.map((m) => `${m.id}:${m.deletedOn}`).sort().join(","),
+    "mine-old:there,theirs-old:here,theirs-unstamped:here",
+    "theirs-old (before 1 Feb) and the unstamped one may be deleted here; mine-old (before 1 Mar) may be deleted there",
+  );
+  eq(ids(plan.merged.transactions), "both,mine-new,mine-old,theirs-new,theirs-old,theirs-unstamped", "all are kept, as before");
+  eq(`${plan.forgottenBefore.here}|${plan.forgottenBefore.there}`, `${T("02-01")}|${T("03-01")}`, "the plan says up to when, for the dialog");
+  // This device's first merge in the folder: its rows were never there to be deleted.
+  eq(planMerge(local, remote, { ...ctx, joining: true }).maybeDeleted.map((m) => m.id).sort().join(","), "theirs-old,theirs-unstamped", "joining: nothing of this device's is flagged");
+  // A record whose deletion is never listed is never flagged.
+  eq(planMerge(local, remote, { ...ctx, remembers: (_c, id) => id !== "theirs-old" }).maybeDeleted.map((m) => m.id).sort().join(","), "mine-old,theirs-unstamped", "a record never listed when deleted is not flagged");
+  eq(planMerge(local, remote, { ...ctx, remembers: (_c, id) => id !== "mine-old" }).maybeDeleted.map((m) => m.id).sort().join(","), "theirs-old,theirs-unstamped", "…on either side");
+  // Records on a deletion list are asked about as deletions, not flagged again.
+  const listed = planMerge(local, remote, { ...ctx, here: [del("theirs-old", T("01-25"))] });
+  eq(`${listed.deletions.map((d) => d.id).join(",")}|${listed.maybeDeleted.some((m) => m.id === "theirs-old")}`, "theirs-old|false", "a listed deletion is asked about, not flagged");
+  // Nothing forgotten: nothing flagged, and the times are absent.
+  const none = planMerge(local, remote, { now: T("04-01") });
+  eq(`${none.maybeDeleted.length}|${JSON.stringify(none.forgottenBefore)}`, "0|{}", "no time on either side: nothing flagged");
+}
+
+section("[deletions] MEDIUM-2: the pull review flags the same records the merge would");
+{
+  // This device forgot its deletions up to 1 Feb. By hand, per record the snapshot adds:
+  const listed = [
+    { collection: "transactions", id: "listed-here", deletedOn: "here", at: T("01-25") },
+    { collection: "transactions", id: "listed-there", deletedOn: "there", at: T("01-25") },
+  ] as MergeDeletion[];
+  const flag = forgottenAddition(listed, T("02-01"));
+  if (!flag) throw new Error("a readable time gives a test");
+  const cases: [string, Keyed, boolean][] = [
+    ["transactions", { id: "listed-here" }, false], // asked about as a deletion already
+    ["transactions", { id: "listed-there" }, true], // the other device's deletion says nothing about ours
+    ["transactions", { id: "unstamped" }, true], // no edit time: it could be one
+    ["transactions", txn("old", T("01-20")), true], // last changed before the time
+    ["transactions", txn("new", T("02-05")), false], // changed after: a deletion it would undo came before that
+    ["transactions", { id: "autopay:card:2026-01-15" }, false], // a card's automatic payment: never listed
+    ["fxRates", { id: "unstamped-rate" }, false], // exchange rates: their deletions are never listed
+  ];
+  eq(cases.map(([c, r]) => flag(c, r)).join(","), cases.map(([, , want]) => want).join(","), "listed here: no; listed there: yes; unstamped or older: yes; newer, auto-pay or never listed: no");
+  eq(forgottenAddition(listed, "junk"), undefined, "an unreadable time flags nothing");
 }
 
 done();

@@ -4,8 +4,8 @@
 // transactions" — and so the component files export only components (fast refresh).
 
 import type { Keyed } from "../../../lib/sync/diff";
-import type { MergeDeletion } from "../../../lib/sync/merge";
-import { formatMoneyExact, parseStoredDate } from "../../../lib/util/format";
+import { updatedAt, type MergeDeletion } from "../../../lib/sync/merge";
+import { formatDate, formatDateTime, formatMoneyExact, parseStoredDate } from "../../../lib/util/format";
 
 /** Human names for the storage collections — "transactions", not "txn rows". */
 const COLLECTION_LABEL: Record<string, { one: string; many: string }> = {
@@ -26,6 +26,80 @@ export const label = (collection: string, n: number): string => {
  *  "HoldingEvents" in one dialog and "investment transactions" in the next. */
 export const collectionLabel = (collection: string): string => label(collection, 2);
 
+/** A section's counts in words, leaving out the empty ones: "2 new, 1 changed". */
+export function sectionCounts(d: { added: readonly unknown[]; modified: readonly unknown[]; removed: readonly unknown[] }): string {
+  const parts = [
+    d.added.length > 0 && `${d.added.length} new`,
+    d.modified.length > 0 && `${d.modified.length} changed`,
+    d.removed.length > 0 && `${d.removed.length} removed`,
+  ].filter((p): p is string => !!p);
+  return parts.length > 0 ? parts.join(", ") : "no changes";
+}
+
+/** The merge dialog's running count of the choices, shown beside its buttons, one line per list:
+ *  "Differences: 4 from the other device, 1 from this one." and "Deleted records: 2 to delete, 4 to
+ *  keep." Each names its list, as a screen reader reads it alone. */
+export function choicesSoFar(conflicts: number, takingTheirs: number, deletions: number, deleting: number): string[] {
+  const n = (k: number): string => k.toLocaleString();
+  const parts: string[] = [];
+  if (conflicts > 0) parts.push(`Differences: ${n(takingTheirs)} from the other device, ${n(conflicts - takingTheirs)} from this one.`);
+  if (deletions > 0) parts.push(`Deleted records: ${n(deleting)} to delete, ${n(deletions - deleting)} to keep.`);
+  return parts;
+}
+
+/** The day of the latest of these deletions, in the app's date style and the device's own zone
+ *  (the stored time is UTC, so its first ten characters can be the day before or after). */
+export function latestDeletionDay(list: readonly { at: string }[]): string {
+  return formatDate(list.reduce((m, d) => (d.at > m ? d.at : m), ""));
+}
+
+/** When a snapshot was saved to the shared folder, as shown under the review screen's title, or
+ *  undefined when it can't be trusted. `savedAt` is a file property anyone with the folder can edit,
+ *  and the browser's date reader turns text like "Snapshot 7" into a date in 2001, so only a time
+ *  written exactly as the app writes it counts. A time more than a day past this device's clock is
+ *  left out too: a wrong time is worse than none. */
+export function savedAtText(savedAt: unknown, now: number = Date.now()): string | undefined {
+  if (typeof savedAt !== "string") return undefined;
+  const ms = Date.parse(savedAt);
+  if (!Number.isFinite(ms) || new Date(ms).toISOString() !== savedAt) return undefined;
+  if (ms > now + AHEAD_OF_CLOCK_MS) return undefined;
+  return formatDateTime(ms);
+}
+
+/** How far past this device's clock an edit time may be before the label says so (as the merge's
+ *  own clock slack). */
+export const AHEAD_OF_CLOCK_MS = 24 * 60 * 60 * 1000;
+
+/** Is this copy's edit time more than a day past this device's clock? Then the device that saved it
+ *  had its clock set wrong, and the time says little about which copy was changed last, though the
+ *  merge still suggests it as the newer one. */
+export function aheadOfClock(rec: Keyed, now: number = Date.now()): boolean {
+  const t = updatedAt(rec);
+  return t !== undefined && t > now + AHEAD_OF_CLOCK_MS;
+}
+
+/** When one copy of a record was last edited, for one side of a merge conflict: the edit time the
+ *  merge's own suggestion goes by (`updatedAt`: never a creation time), so the person can see why a
+ *  copy is suggested. An older version of the app saves no edit time on most kinds of record. A
+ *  time far past this device's clock is said to be (`aheadOfClock`). */
+export function editedLabel(rec: Keyed, opts: { precise?: boolean; now?: number } = {}): string {
+  const t = updatedAt(rec);
+  if (t === undefined) return "No edit time recorded";
+  const note = aheadOfClock(rec, opts.now) ? " (later than this device's clock: a clock may be set wrong)" : "";
+  return `Edited ${formatDateTime(t, opts.precise)}${note}`;
+}
+
+/** Both sides' labels for one conflict. Two different edit times that read the same to the minute
+ *  (or an hour a clock goes back) are both shown to the second, with the time zone, so the copy the
+ *  suggestion calls newer can be seen to be. Two times within the same second still read the same:
+ *  that needs two devices editing one record in the same second. */
+export function editedLabels(mine: Keyed, theirs: Keyed, now?: number): { mine: string; theirs: string } {
+  const ta = updatedAt(mine);
+  const tb = updatedAt(theirs);
+  const precise = ta !== undefined && tb !== undefined && ta !== tb && formatDateTime(ta) === formatDateTime(tb);
+  return { mine: editedLabel(mine, { now, precise }), theirs: editedLabel(theirs, { now, precise }) };
+}
+
 /** The line under a record one device deleted, in the merge dialog: why it is kept, or what is
  *  suggested and why. First match wins. `usedBy`: how many records staying in the merge point at
  *  it, which keeps it whatever is chosen. `comesBackWhole`: its suggestion is to come back with the
@@ -41,6 +115,8 @@ export function deletionNote(d: Pick<MergeDeletion, "deletedOn" | "reason">, use
 }
 
 export const str = (v: unknown): string => (typeof v === "string" ? v : v == null ? "" : String(v));
+/** A record's date in the app's own style ("6 Jun 2026"); empty when it has none. */
+export const day = (v: unknown): string => (typeof v === "string" && v !== "" ? formatDate(v) : "");
 const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
 
 /** One-line human description of a record: what it IS, not which fields it has.
@@ -65,7 +141,7 @@ export function describe(collection: string, rec: Keyed, ctx: DisplayContext): s
       const amount = num(r.amount);
       const money = amount !== null ? money_(amount, rec, ctx) : "";
       const what = str(r.note) || str(r.type);
-      return [str(r.date), money, what].filter(Boolean).join(" · ");
+      return [day(r.date), money, what].filter(Boolean).join(" · ");
     }
     case "holdingEvents": {
       // The INVESTMENT it belongs to is the identifying fact — a buy/sell has no `amount`
@@ -76,7 +152,7 @@ export function describe(collection: string, rec: Keyed, ctx: DisplayContext): s
       // Formatted, and in the PARENT HOLDING's currency — an event carries none of its own, so
       // the header used to show a bare "505000.5" next to a card reading "US$505,000.50".
       const detail = amount !== null ? money_(amount, rec, ctx) : units !== null ? `${units} units` : "";
-      return [holding ?? "(unknown investment)", str(r.date), str(r.type), detail].filter(Boolean).join(" · ");
+      return [holding ?? "(unknown investment)", day(r.date), str(r.type), detail].filter(Boolean).join(" · ");
     }
     case "accounts":
       return [str(r.name), str(r.currency), ownerName()].filter(Boolean).join(" · ");
@@ -263,7 +339,7 @@ export function showValue(
   if (value === undefined || value === null || value === "") {
     // Absent means "not split" (one owner, or shared by everyone), never "split between nobody".
     if (field === "sharedWith") return "not split";
-    return BOOLEAN_FIELDS.has(field) ? "no" : "— none —";
+    return BOOLEAN_FIELDS.has(field) ? "no" : "none";
   }
   if (typeof value === "number") {
     if (field === "amount" || field === "openingBalance") {
@@ -314,7 +390,7 @@ export function showValue(
       const when = typeof e.from === "string" && e.from !== "" ? `from ${e.from}` : "from the start";
       return Array.isArray(e.bands) ? `${when}: ${e.bands.length} balance bands` : `${when}: ${String(e.ratePct)}%`;
     });
-    return parts.length > 0 ? parts.join("; ") : "— none —";
+    return parts.length > 0 ? parts.join("; ") : "none";
   }
   if (typeof value === "object") {
     // Nested settings (auto-pay, interest, deposit terms) — readable pairs, not JSON, with any
@@ -326,7 +402,33 @@ export function showValue(
     // quietly missing from one card — a difference the user cannot see.
     const keys = [...new Set([...Object.keys(self), ...Object.keys(other)])].sort();
     const entries = keys.map((k) => `${humanField(k)} ${showValue(k, self[k], rec, ctx)}`);
-    return entries.length > 0 ? entries.join(", ") : "— none —";
+    return entries.length > 0 ? entries.join(", ") : "none";
   }
   return String(value);
 }
+
+/** The ⓘ help on the sync card, the review of a snapshot or backup, and the merge dialog. Each
+ *  states what the code does; change it in the same change as the behaviour. */
+export const SYNC_HELP = {
+  card:
+    "Each device keeps its own full copy of your data. A few seconds after something changes, this device saves an encrypted copy of it, a snapshot, to your Google Drive folder by itself. Sync needs the backup password: snapshots are encrypted with it before they leave this device. Your other devices look at the folder when they open, when you come back to them after 10 minutes or more away, and after you unlock or tap Reconnect Google. Google signs the app out after about an hour: until you tap Reconnect Google, a device can't look. A snapshot that only adds new records, on a device with nothing unsent, is loaded by itself if it downloads within 8 seconds. Anything else is shown to you first, to load or to merge: when the app opens, straight away; when you come back to it, through the notice and its Review now. Sync now sends this device's changes straight away. Neither it nor the automatic save sends while your other devices have saved changes this one hasn't loaded: tap Pull latest first. Pull latest shows what the newest snapshot would change here before anything is loaded.",
+  status:
+    "Synced, with a time: when this device last checked the folder and found nothing new. Not checked yet: it hasn't managed to look at the folder since it opened. Behind: snapshots from your other devices that this device hasn't loaded or merged yet; tap Pull latest. Syncing: sending or checking now. Offline: the folder couldn't be reached; changes made here stay here and are sent later. Not connected: Google signed the app out; tap Reconnect Google. Check failed or Sync error: something went wrong reaching or reading the folder, and this device's data is kept as it is; the message says why. Locked: unlock above to sync. No password: set the backup password above. Local only: no folder is connected.",
+  clientId:
+    "The OAuth client ID of your own Google Cloud project. It lets the app ask Google for access to the folder you pick and to files the app makes itself (such as its price sheet), and nothing else in your Drive. It isn't a secret. The steps to make one are in the README on the app's GitHub page.",
+  apiKey: "An API key from the same Google Cloud project. The app uses it to open Google's folder picker.",
+  load:
+    "This is the newest snapshot your other devices saved to the folder, and the list shows what loading it would change on this device: records it would add, change or remove. Tap a section to see them. Nothing changes until you choose. Loading it makes this device's data the same as the snapshot's. Merge, when it's offered, keeps this device's changes as well and asks you about each record that differs. Not now leaves everything as it is.",
+  restore:
+    "This list shows what restoring the backup file would change on this device: records it would add, change or remove. Tap a section to see them. Nothing changes until you tap the button that restores it, and Not now leaves everything as it is. After a restore, this device sends the restored data to your other devices like any other change.",
+  effect:
+    "What merging does to your money, with the choices made so far: net worth, and each account balance that changes, now and after the merge. Hidden until you tap Show. Worked out as the dashboard does, from what the merge will write, card payments it records included. Balances are in each account's currency, net worth in your display currency. Net worth isn't shown when a figure could be wrong: a currency with no exchange rate, a balance that can't be worked out, an investment with a current value on one side only, or one with no current value that the merge moves money into or out of (a buy, sale or adjustment, an investment added, a deposit settled or renewed). Other investments with no current value are left out, as on the dashboard, and named under the figure. Nothing is written until you tap Merge.",
+  merge:
+    "This device and the snapshot each have changes the other doesn't, so neither can simply replace the other. Merging keeps everything that is on only one side, and asks you about the rest, in two lists below: records one device deleted, and records that differ. Each starts on a suggestion, so you only change what you disagree with. Nothing changes until you tap Merge, and Cancel leaves this device as it was. After a merge, Undo merge in Settings puts this device back as it was just before it, until anything here changes.",
+  undo:
+    "Puts this device's data back exactly as it was just before its last merge, on this device only: your other devices keep what they have, and nothing is recorded as deleted. Offered until anything here changes, an automatic card payment included. The copy it uses stays on this device, never in Drive or a backup.",
+  deleted:
+    "One device deleted these records and the other still has them. Delete it removes the record from both. Keep it keeps it, and the device that deleted it gets it back when it syncs. The suggestion: delete a record that wasn't changed after it was deleted. Keep one that was, one whose deletion can't be compared by time, a trade that belongs to an investment that stays, and, on this device's first sync with the folder, everything the other device deleted. Each row says which. A record still used by another record that stays in the merge is kept, whatever is chosen for it, so nothing is left pointing at a missing record. Records deleted together, such as one import undone, share one card with its own Delete these and Keep these. Delete all and Keep all set every row, shown or not; a row you tap afterwards counts over them.",
+  differ:
+    "These records are not the same on the two devices. For each, pick the copy to keep: This device or Other device. The suggestion is the copy edited later, going by the edit times the devices saved. When only one copy has an edit time, that one is suggested; when neither has, or both have the same, this device's copy is, and the row says so. An edit time more than a day ahead of this device's clock is flagged, as a clock may be set wrong; when both copies have an edit time and one is that far ahead, the times don't decide, and this device's copy is suggested. All mine and All theirs set every row, shown or not.",
+} as const;

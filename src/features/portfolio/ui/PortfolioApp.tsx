@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Boxes, LayoutDashboard, Receipt, Settings as SettingsIcon, TrendingUp } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
+import { SYNC } from "../../../config";
 import { PortfolioProvider } from "../state/PortfolioProvider";
 import { usePortfolio, useSyncStatus } from "../state/context";
 import {
@@ -55,8 +56,13 @@ function SyncPill() {
   );
 }
 
-/** Blocks the app while the folder is checked on start — a stale device must not be edited
- *  before the user knows there is something to load. */
+/** How long a look on coming back can spend fetching something new before the "Checking" overlay
+ *  shows. The screen takes no taps meanwhile either way. */
+const RETURN_OVERLAY_DELAY_MS = 500;
+
+/** Blocks the app while the folder is checked on start, and while something new is fetched on
+ *  coming back: a stale device must not be edited before the user knows there is something to
+ *  load. */
 function CheckingOverlay() {
   return (
     <div
@@ -67,7 +73,7 @@ function CheckingOverlay() {
       <div className="flex flex-col items-center gap-3 px-6 text-center">
         <div className="h-8 w-8 animate-spin rounded-full border-2 border-slate-300 border-t-blue-600" />
         <p className="text-sm text-slate-600">Checking your other devices…</p>
-        <p className="text-xs text-slate-400">Loading anything new before you start.</p>
+        <p className="text-xs text-slate-400">Loading anything new before you go on.</p>
       </div>
     </div>
   );
@@ -146,7 +152,7 @@ function Notice({
         </span>
         <button
           onClick={onAction}
-          className={`min-h-9 shrink-0 rounded-md px-3 py-2 text-xs font-medium ${
+          className={`min-h-11 shrink-0 rounded-md px-3 py-2 text-xs font-medium ${
             emphasis ? "bg-amber-600 text-white hover:bg-amber-700" : "bg-white shadow-sm"
           }`}
         >
@@ -181,8 +187,9 @@ function Shell({ onGating }: { onGating?: (gating: boolean) => void }) {
   const done = useRef<"none" | "locked" | "full">("none");
 
   // ONCE per app start, plus once more when the vault opens — a locked vault can list but not
-  // decode, so that second run is the one that can actually offer what's waiting. No
-  // focus/visibility listeners: the point is to catch the stale-on-open case, not to poll.
+  // decode, so that second run is the one that can actually offer what's waiting. And when the
+  // app comes back after a while out of sight (below), not on every focus: the point is to catch
+  // a stale device before it is edited, not to poll.
   //
   // Runs are chained, never concurrent: an unlock landing inside the first run's window would
   // otherwise interleave two checks whose late writes contradict each other.
@@ -220,9 +227,67 @@ function Shell({ onGating }: { onGating?: (gating: boolean) => void }) {
       .finally(() => setInFlight((n) => Math.max(0, n - 1)));
   }, [sync, status.phase]);
 
+  // Item I-2: when the app comes back after `SYNC.RETURN_LOOK_AFTER_MS` or more out of sight, the
+  // same look as on start, on the same chain. The screen waits for it as on start, so nothing is
+  // edited on a device about to load something, but only once the look has found something new and
+  // starts fetching it: most looks find nothing, and taking the screen away for those would drop
+  // the field being typed in (and close a phone's keyboard) for nothing. What it finds that needs a
+  // review is left to the standing notice and its Review now: unlike on start, the person may be
+  // halfway through something, and moving them to Settings would throw away a half-filled form.
+  // The overlay only shows when the fetch takes a moment, so a quick one doesn't flash it. Counts,
+  // not flags: a second look can start before the first has ended (a device suspended mid-look),
+  // and the first one ending mustn't hand the screen back while the second is still fetching.
+  const hiddenSince = useRef<number | null>(null);
+  // The looks running or waiting their turn, each told when the app goes out of sight meanwhile.
+  const looking = useRef(new Set<{ outOfSight: boolean }>());
+  const [returning, setReturning] = useState(0);
+  const [returningShown, setReturningShown] = useState(0);
+  useEffect(() => {
+    // Opened out of sight (a tab opened in the background): out of sight since now.
+    if (document.visibilityState !== "visible") hiddenSince.current ??= Date.now();
+    const changed = (): void => {
+      if (document.visibilityState !== "visible") {
+        hiddenSince.current ??= Date.now();
+        for (const look of looking.current) look.outOfSight = true;
+        return;
+      }
+      const since = hiddenSince.current;
+      hiddenSince.current = null;
+      if (since === null || Date.now() - since < SYNC.RETURN_LOOK_AFTER_MS) return;
+      let ended = false;
+      const look = { outOfSight: false };
+      looking.current.add(look);
+      let waiting = false;
+      let overlaid = false;
+      let shown: ReturnType<typeof setTimeout> | undefined;
+      const beforeDownload = (): void => {
+        if (ended || waiting) return;
+        waiting = true;
+        setReturning((n) => n + 1);
+        shown = setTimeout(() => {
+          overlaid = true;
+          setReturningShown((n) => n + 1);
+        }, RETURN_OVERLAY_DELAY_MS);
+      };
+      chain.current = chain.current
+        .then(() => sync.lookOnReturn({ beforeDownload, wentOutOfSight: () => look.outOfSight }))
+        .catch(() => {})
+        .finally(() => {
+          ended = true;
+          looking.current.delete(look);
+          clearTimeout(shown);
+          if (waiting) setReturning((n) => Math.max(0, n - 1));
+          if (overlaid) setReturningShown((n) => Math.max(0, n - 1));
+        });
+    };
+    document.addEventListener("visibilitychange", changed);
+    return () => document.removeEventListener("visibilitychange", changed);
+  }, [sync]);
+
   // Also while the folder is looked at again after a reconnect or a change of account: a device
   // that was signed out may be behind, and that has to be known before the next edit, as on start.
-  const checking = inFlight > 0 || status.rechecking === true;
+  const checking = inFlight > 0 || status.rechecking === true || returning > 0;
+  const overlay = inFlight > 0 || status.rechecking === true || returningShown > 0;
   useEffect(() => {
     onGating?.(checking);
   }, [onGating, checking]);
@@ -248,7 +313,7 @@ function Shell({ onGating }: { onGating?: (gating: boolean) => void }) {
   return (
     <NavContext.Provider value={setTab}>
     <>
-      {checking && <CheckingOverlay />}
+      {overlay && <CheckingOverlay />}
       <div className="min-h-screen bg-slate-50 pb-20 sm:pb-0" inert={checking || undefined}>
       <header className="sticky top-0 z-10 border-b border-slate-200 bg-white">
         <div className="mx-auto flex max-w-4xl items-center justify-between px-4 py-3">

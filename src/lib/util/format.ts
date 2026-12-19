@@ -107,6 +107,32 @@ export function formatDate(iso: string): string {
   return d.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
 }
 
+let dateTimeFormat: Intl.DateTimeFormat | undefined;
+let preciseDateTimeFormat: Intl.DateTimeFormat | undefined;
+
+/** A moment (milliseconds since 1970) as a local date and time, in the same date style as
+ *  `formatDate`, e.g. "12 Dec 2026, 18:45" (the order and clock follow the device's language).
+ *  `precise` adds the seconds and the time zone ("18:45:05 IST"), for two moments that read the
+ *  same to the minute, or an hour a clock goes back. The formatters are made once: a merge can
+ *  show thousands of times, and making one per call is many times slower. They keep the time zone
+ *  the device had when they were made, until the app is reloaded. */
+export function formatDateTime(ms: number, precise = false): string {
+  if (precise) {
+    preciseDateTimeFormat ??= new Intl.DateTimeFormat(undefined, {
+      year: "numeric",
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      timeZoneName: "short",
+    });
+    return preciseDateTimeFormat.format(ms);
+  }
+  dateTimeFormat ??= new Intl.DateTimeFormat(undefined, { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  return dateTimeFormat.format(ms);
+}
+
 /** Today's date as an ISO YYYY-MM-DD string (local). */
 export function todayIso(): string {
   const d = new Date();

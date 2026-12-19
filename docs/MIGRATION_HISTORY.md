@@ -493,13 +493,28 @@ while its payout stayed, and a corrected opening balance went back (BUG-05 in do
   arrived, so a stamp always means "edited on the device that wrote it, at that time".
 - Transactions keep their own `updatedAt`, unchanged.
 - The merge reads `editedAt` where a record has no `updatedAt`: with a stamp on both copies it
-  pre-selects the newer one, otherwise this device's, as before. `editedAt` joins `updatedAt` and
+  pre-selects the newer one, otherwise this device's, as before. Changed on 2026-12-18 (BUG-71, no
+  change to stored data): with a stamp on only one copy it pre-selects that copy. Changed on
+  2026-12-19 (BUG-71, no change to stored data): when both copies have different stamps and either
+  is more than a day past this device's clock, the stamps don't decide, and this device's copy is
+  pre-selected with a note asking for a check. `editedAt` joins `updatedAt` and
   `author` as bookkeeping: a copy that differs only there is the same copy, in the merge and in
   the pull review (which now ignores all three).
+- The pull review, since 2026-12-18 (no change to stored data): it counts the changed records whose
+  copy on this device is the newer one by the merge's rule (`isNewerHere` in
+  `src/lib/sync/merge.ts`), marks them "newer here" in its list, and when there are any warns that
+  loading puts the older copies back and offers Merge, also on a device with nothing unsynced. It
+  also treats `false` and a missing on/off field as the same, as the merge already did, so a record
+  differing only that way no longer shows as changed, and no longer keeps the start-up check from
+  loading a snapshot by itself. Both meanings are "off", so loading it changes nothing.
 
 ### Migration path
 
-None. Records saved before have no stamp and behave as before until a current copy saves them.
+None. Records saved before have no stamp. Until 2026-12-18 they behaved as before until a current
+copy saved them, which meant the merge pre-selected this device's copy even when only the other
+copy had a stamp: the first edit made on a current copy to such a record was undone by the other
+device's merge with the defaults (BUG-71). Since then a stamp on only one copy pre-selects that
+copy, and the merge dialog says so on the row.
 
 ### What an older copy of the app does with the new data
 
@@ -518,9 +533,29 @@ None. Records saved before have no stamp and behave as before until a current co
   device closes it. With three or more devices see Known limits.
 - Its transaction form rebuilds a holding entry from its fields, so editing one there drops the
   stamp: that entry then has no time to compare, as before.
+- An edit it makes to a record with no stamp leaves the record without one (its holding entry form
+  also drops a stamp the entry had). Since 2026-12-18 a current copy's merge pre-selects a stamped
+  copy over such an edit (BUG-71). While the older copy stays old and has its own storage, that
+  changes nothing: the current copy's own stamped copy was already pre-selected, and the older copy
+  merges by its own rule. It does change the default in these cases, where the merging device now
+  pre-selects the other device's stamped copy even if that edit is older:
+  - the device that made the unstamped edit is updated before it merges;
+  - an old tab and a current tab share one device's storage, and the current tab merges;
+  - with three devices, current device B holds the older copy's unstamped edit and current device
+    A has a stamped edit of its own from before.
+  The merge dialog says, in its summary and on the row, that a copy without a stamp may hold an
+  edit made with an older version of the app, even on a device updated since, and asks for a
+  check. Updating every device before editing closes it.
 - It doesn't count `editedAt` as bookkeeping. Two copies that differ only in it (saved without a
   change on a current copy) show there as one conflict on "edited at", and as a changed record in
   its pull review. Either choice keeps the same content.
+- Its pull review doesn't look at edit times: on a device with nothing unsynced it offers only to
+  load, as before, even when its own copy is the newer one.
+- An edit it makes without a stamp (above) reaches a current device with nothing unsynced as a
+  record whose copy there looks newer, when that device's copy has a stamp. Since 2026-12-18 the
+  current device's pull review then warns and offers Merge, which pre-selects its own copy, where
+  before it offered only to load. The warning names this case (a change made with an older version
+  of the app) and says the snapshot's copy is then the right one.
 
 ### Known limits
 
@@ -532,8 +567,19 @@ None. Records saved before have no stamp and behave as before until a current co
 - A record last edited on an older copy carries the time of its last save on a current copy.
   With three devices, a current copy's edit made between those two times can be pre-selected
   over the older copy's later edit. The dialog still shows both copies.
-- A value written by a price or wallet refresh carries no stamp, so a conflict over it starts on
-  this device's copy, as before.
+- A value written by a price or wallet refresh carries no stamp. Against another such value a
+  conflict starts on this device's copy, as before; since 2026-12-18, against a value corrected by
+  hand (stamped) the hand-corrected value is pre-selected on both devices.
+- The one-time upgrade of a folder's older encrypted files (format v1) merges each unread one
+  without a dialog, taking every default (`applyChoices(planMerge(...), {})` in the baseline step
+  of `sync-controller.ts`). Since 2026-12-18 that includes the one-stamp rule: a copy with a stamp
+  is kept over one without, where before this device's copy was kept.
+- A record brought back over a deletion (by a restore, or kept in a merge) gets a stamp of the
+  moment it came back, which is not an edit of its content (`revived` in `src/lib/sync/merge.ts`).
+  Since 2026-12-18 that stamp wins the default over another device's unstamped copy, so after
+  restoring an old backup the restored content is pre-selected over a different copy that device
+  changed before edit times were recorded. That is what the restore asked for, but the other
+  device's change is not pre-selected; the dialog shows both.
 
 ## 2026-12: Card auto-payments, once recorded, are kept (no stored-data change)
 
@@ -667,6 +713,8 @@ and those records can still come back in a merge, as before.
   several devices' unread snapshots, the later merges suggest deleting what those devices deleted
   there, the device's own rows included. The dialog shows each one.
 - More than 3,000 deletions (an import of thousands of rows undone at once) keeps only the newest.
+  Since the entry "Deletions past the 3,000 limit" below, the time up to which a device forgot is
+  kept, and the records that may be forgotten deletions are named instead of coming back silently.
 - A backup from an unrelated set of data, restored and synced, lists every record it replaced as
   deleted: another device that merges is offered to delete all of them, with Keep all one tap
   away. Loading, not merging, is the right choice there.
@@ -719,3 +767,275 @@ unticks the box on one.
 - The mark says the credit is on record somewhere; the app doesn't check that the entry exists.
   The double-count check in Correct the balance and on Home no longer sees that dividend as a
   movement, so it can't warn about it either.
+
+## 2026-12: Deletions past the 3,000 limit are remembered as a time (new optional settings and snapshot field)
+
+### Why
+
+A device keeps its newest 3,000 deletions (see "Deletions remembered" above). Undoing a large
+import, or restoring a backup that removes more rows than that, cut the oldest ones off silently.
+Those records then came back with any merge on another device, and the device that deleted them
+loaded them again at start-up without asking, as plain additions. At 20,000 transactions a year,
+one year's statements undone at once is enough.
+
+### What changed in stored data
+
+- `settings.deletionsForgottenBefore` (ISO time, device-local like the rest of settings): set when
+  the list goes past 3,000, to the time of the newest deletion it cut off. It only moves later.
+  Emptied when the device moves to another folder, with the list.
+- A snapshot this device publishes carries it next to `deletions` when it is set. Loading or
+  merging another device's snapshot takes the later of the two times. Backups don't carry it.
+- A time that is not a readable date, or is more than a day past this device's clock, is ignored,
+  both when it is kept and when it is used.
+- No schema version change, and no existing field changes meaning.
+
+### What the app does with it
+
+- A merge names records one device has and the other does not list as deleted, when the other
+  device's list was cut and the record was last changed at or before its time (or has no edit
+  time): "may be ones deleted before then, here or on another device" for what the other device
+  brings, "may have been deleted elsewhere" for what only this device has, with a list shown 50
+  at a time. A device that learned the time can't tell which device made such a deletion, so the
+  wording names neither.
+- A record with no edit time is judged by when it was created, when it says: a value a price
+  refresh writes carries no edit time on purpose, and one created after the time is not named,
+  so a daily refresh on another device doesn't stop start-up.
+- The merge keeps them, exactly as before, and says to check them and delete any that aren't
+  wanted. On a device's first merge in a folder, its own records are not named (they were never
+  there).
+- The pull review tags the same records "may have been deleted" and says loading brings them back.
+- Start-up no longer loads by itself a snapshot that adds such records: it asks.
+- Only records whose deletions are remembered at all are named: not exchange rates, and not a
+  card's automatic payments.
+
+### Migration path
+
+None. The time starts absent on every device, so a list that was already cut before this version
+leaves no trace, and those records can still come back unnamed, as before.
+
+### What an older copy of the app does with the new data
+
+- It ignores the field in a snapshot and leaves it out of the ones it writes. A current copy that
+  merges such a snapshot then names nothing on the older copy's side, as before.
+- It keeps `settings.deletionsForgottenBefore` as it is (its settings writes start from the stored
+  row), without moving it. A copy that remembers deletions but predates this field cuts its list
+  with no time, as before. Its folder move empties the list but not this field, so a device that
+  runs this version, then an older one, moves folder and is updated again, names records in the
+  new folder that it shouldn't: extra notes, nothing removed.
+- It saves people, accounts, categories and investments with no edit time and no creation time.
+  On a device that holds a time, each one it adds is named as "may have been deleted", and that
+  device's start-up stops to ask instead of loading it by itself. Its holding entries carry a
+  creation time, so those are named only when created before the time. Updating every device
+  ends this.
+
+### Known limits
+
+- It only warns. The records still come back, and deleting them again is up to the person.
+- One time covers the whole list, so a record last changed before it is named whether or not it
+  was deleted, and so is every record with neither an edit time nor a creation time (data saved
+  before edit times existed, or a person, account, category or investment an older copy adds).
+  The note says "may", and start-up stops to ask about such a snapshot.
+- Edit times and the cut time come from two devices' clocks; a clock off by less than a day can
+  name a record that wasn't deleted, or miss one that was. A clock far behind stores a time that
+  is too early, so records changed since are not named and come back as before this change. A
+  time more than a day ahead of the reading device's clock is ignored until that clock is right.
+- Once a device holds a time it keeps it (until it moves folder), so a record of the kinds above
+  with no time at all is named in every later merge or load that adds one.
+- A value a price refresh writes is judged by when it was written. If today's value was deleted
+  by hand, the deletion was then cut off the list the same day, and another device's refresh
+  writes today's value again, it is not named: it comes back as a fresh price, which this
+  device's own next refresh would write anyway.
+- The limit stays 3,000 (about 300 KiB in each snapshot once full). Raising it would shrink the
+  window but makes every upload bigger.
+
+## 2026-12: A card payment's amount is not a merge choice (no stored-data change)
+
+### Why
+
+BUG-82: two devices that each recorded the same statement payment, knowing different charges on
+the card, were asked by the merge which amount to keep. Auto-pay writes the amount again from the
+merged charges a moment later, so the answer made no difference.
+
+### What changed
+
+- Nothing stored. The payments are the same `autopay:{cardId}:{closeDate}` transfers.
+- The merge leaves the amount and the currency out of the comparison when both copies are payments
+  auto-pay manages (`recomputedFields` in `src/features/portfolio/state/store.ts`). Copies that
+  differ only there are kept as the same record, the newer one winning, and the merge dialog says
+  how many there were. The day and the paying account are still compared: they are history.
+- The pull review doesn't count such a payment as a newer edit on this device.
+
+### What an older copy of the app does
+
+It still asks about the amount, as before. Its auto-pay also brings a recorded payment's amount up
+to date from the card's charges (it did so before BUG-11's change too), so whichever amount it keeps
+is written again on its next pass.
+
+### Known limits
+
+- None left for the amount. At first, until auto-pay's pass ran (about a third of a second after
+  the merge), the payment showed the kept copy's amount, and when that differed from the worked-out
+  one the pass was a change that ended the Undo merge offer. Since BUG-81 the merge writes the
+  worked-out amount itself, in its own write (`withDuePayments`), so the pass finds nothing to change
+  and Undo merge stays on offer.
+
+## 2026-12: Card auto-pay waits while a review of another device's data is open (no stored-data change)
+
+### Why
+
+BUG-81: a device recorded a card payment that fell due from its own copy of the card's settings,
+before the review that showed another device had turned the card's auto-pay off or moved it to
+another paying account. The payment was then history and synced everywhere.
+
+### What changed
+
+- Nothing stored. The hold lives in the tab's memory.
+- While a review of another device's data is open, or the look at the folder has just asked for
+  one, auto-pay records nothing. The review lets go when its dialogs close. A look's hold that no
+  review takes over runs out after a minute. A review that fails to open (the folder couldn't be
+  read) gives the look's hold back for another minute, for the next try.
+- A Merge records a due payment in its own write, worked out from the merged card settings and
+  charges. It is the same `autopay:{cardId}:{closeDate}` transfer auto-pay writes, with the time of
+  the merge as its edit time and this device as its author. The success message counts it and
+  says so.
+- The review no longer records a due payment before it opens (BUG-80's fix did that).
+- An Undo merge holds auto-pay the same way, for the review it sends the person back to.
+
+### What an older copy of the app does
+
+It records a due payment before the review, from its own card settings, as before. The payment has
+the same fixed id on every copy, so two copies never record two payments for one statement. When
+they record it from different paying accounts, the merge asks which to keep, as before.
+
+## 2026-12: A tab catches up with another tab's writes (no stored-data change)
+
+### Why
+
+BUG-83: tabs share the database but not memory, so a tab went on showing data another tab had
+changed, such as a merge that tab had undone.
+
+### What changed
+
+- Nothing stored. The check reads the existing `localVersion`, `lastSyncedVersion` and `dataSeq`
+  of the settings row.
+- When a tab is shown again or focused, it compares the stored `dataSeq` with the one of the data
+  it holds (kept in memory only) and, if they differ, reloads everything as at start. When only
+  the two versions moved, it takes them from the row.
+- An upload is skipped when the stored marks say every stored version was already sent (by
+  another tab of this device) and the folder has data in it; the tab catches up instead. An empty
+  folder is still filled, as before.
+- Only one tab syncs at a time, through a Web Lock named `portfolio-sync-run`. Nothing stored.
+- After an upload, what counts as unsent is worked out from the stored version, not the tab's
+  memory.
+- After a reload, the tab recounts its last look at the folder against the stored sync record, so
+  it stops counting a snapshot another tab's merge took in. No request to Google. Only the number
+  changes; a notice from the last look stays, and nothing is recounted after a move to another
+  folder.
+
+### What an older copy of the app does
+
+Nothing new: its tabs don't catch up, as before, and still write safely, because every write
+works from what is stored. A newer tab next to an older tab catches up with the older tab's writes
+too, since the older copy moves the same marks. An older tab doesn't take the sync lock, so it and
+a newer tab of the same device can still upload together, as two tabs always could.
+
+## 2026-12: Undo merge, from a copy kept on the device (new local database; no stored-data change)
+
+### Why
+
+A merge was final: the merge screen told you to download a backup first if you wanted a way back.
+Settings now offers Undo merge, which puts this device back exactly as it was just before its last
+merge.
+
+### What changed in stored data
+
+- Nothing in the app's own database (`portfolio`), its schema version, the snapshots or the backup
+  files.
+- A new browser database on each device, `pf-merge-undo` (version 1, one store `undo`, key `id`). It
+  holds at most two rows per device id:
+  - `copy:<deviceId>`: what the merge replaced, as one JSON text: the synced data, and the parts of
+    the sync record a merge rewrites (`lastSyncedVersion`, `seenSnapshots`, `deletions`,
+    `deletionsForgottenBefore`), with the device id and the folder it was on.
+  - `mark:<deviceId>`: written only once the merge itself is written. A token naming its copy, when
+    the merge was made, the data counter (`dataSeq`) the merge left, and the folder.
+- Why a separate database: a new store in `portfolio` needs a version bump that an older copy of
+  the app, open in another tab, can't open past; and an extra row in its settings store would be
+  read as the settings by older copies, which read that store's first row.
+- Size: one more copy of the synced data on the device, replaced by the next merge, and removed
+  when it is used, when a merge is refused, or when the app opens and finds it can't be used any
+  more.
+
+### How it works
+
+- The copy is read in the same lock as the fingerprint the merge checks, and kept only when the
+  two match: it is exactly what the merge replaces.
+- Undo is offered while the stored data counter is still the one the merge left and the device is
+  on the same folder and stay. Sending the merged data doesn't end it (sending moves no data
+  counter); any edit, an automatic card payment, a load, another merge, a restore, or a write in
+  another tab does. The store checks both again in its write lock, and refuses, writing nothing,
+  if either changed.
+- Undo writes the copy back in one transaction, as a merge does: the synced data, the deletion
+  list exactly as it was (nothing the merge brought in is recorded as deleted, and no record is
+  stamped as edited), the seen list and the watermark. The version moves above everything this
+  device wrote or sent; `deletionsForgottenBefore` keeps the later time.
+- With the watermark and seen list back, the snapshot the merge took in is unread again: the next
+  look offers it, and the push guard refuses to send until it is merged or loaded. So this device
+  can't publish its pre-merge data over the other device's changes.
+- Keeping the copy is best effort: if it can't be written (no room, private browsing), the merge
+  still happens, and the result message says this merge can't be undone.
+- No copy is kept when the folder holds a file with this device's id above its version, or when
+  the merge can't list the folder to tell. Only another copy of the device (a copied browser
+  profile) can write such a file, and it is unread only because it is above this device's
+  version: an undo, which raises the version over everything published, would excuse it as this
+  device's own and publish over its changes. For the same reason Undo merge is refused if such a
+  file has appeared since the merge.
+- A fresh baseline (a forgotten-password reset, the upgrade to the encrypted format) ends the
+  offer and removes the copy: it declares the folder's files superseded, and an undo would make
+  the merged file unread again under a key the device may no longer hold, stopping its sync.
+- An upload is recorded (`markSynced`) only if the data counter is still the one its post-upload
+  check of the folder was made against, so an undo in another tab landing in between can't have
+  the watermark raised over the snapshot it made unread again. When it isn't recorded, the next
+  sync checks the folder again.
+
+### Migration path
+
+None. Nothing to undo exists until a device running this version merges.
+
+### What an older copy of the app does
+
+- It never opens `pf-merge-undo`, so it neither offers an undo nor keeps a copy.
+- Every copy since July 2026 moves the data counter on any data write, so a write by an older copy
+  in another tab ends the offer, as a write by this one does. A copy from before then writes the
+  settings back from its own memory and leaves the counter as it was, so an edit made in a tab
+  that old, open since before July 2026, would not end the offer, and an undo would replace it.
+- Other devices are not changed by an undo here: one that already loaded the merged data keeps it.
+  When this device merges again, records only on that device are kept, as in any merge.
+
+### Known limits
+
+- Only the last merge, and only on the device that made it. Pull latest's load, a backup restore,
+  and the automatic load at start-up keep no copy (backlog B03).
+- The offer ends with the first change after the merge, however small. There is no partial undo.
+- A merge that fails before writing, for a reason other than a change of data (the device moved
+  folder, the main database is full), has already removed the last merge's copy, so that merge
+  can no longer be undone either. Nothing else is lost.
+- A file a copied browser profile saves while the device can't list the folder is not looked for
+  at the undo; the check runs when the folder can be listed. An edit on the device would excuse
+  that file in the same way, so this adds nothing new; the copy brings its rows back the next time
+  it merges.
+- The copy is written between the review's check and the merge's write, so a background write in
+  that time (an automatic card payment) refuses the merge as "your data changed". Nothing is lost;
+  Merge again.
+- A device that already loaded the merged data keeps it. Undo is not a way to take records back
+  from other devices.
+- The copy is as large as the data, and is written before the merge is. Measured on made-up data
+  of 200,000 transactions: 45 MB of text, about 0.2 s to turn into text and 0.2 s to read back on
+  a desktop, so expect a second or more of extra wait on Merge on a phone. The browser may refuse
+  that much on a phone short of space; the merge then goes ahead without an undo. If the browser
+  doesn't answer at all within 20 seconds (seen with a database left waiting on another tab), the
+  merge also goes ahead without an undo, rather than waiting for good.
+- A copy whose mark was never written (the browser gave up halfway) stays on the device until the
+  next merge replaces or removes it. It is never offered, as the offer needs the mark.
+- Two tabs of one device, one undoing while the other merges, within a few milliseconds of each
+  other: the undo can remove the other tab's new copy, so that merge shows Undo merge but refuses
+  it when tapped. Nothing is written or lost.

@@ -516,6 +516,12 @@ export interface AppSettings {
    *  Device-local like the rest of settings; a copy travels in each snapshot this device
    *  publishes (`SnapshotDoc.deletions`). Emptied when the device moves to another folder. */
   deletions?: Deletion[];
+  /** Added 2026-12-18. The newest deletion time the cap has cut off `deletions`, here or on a device
+   *  whose list this one learned: deletions made at or before it may no longer be listed, so a record
+   *  coming in that was last changed by then (or never stamped) may be one that was deleted. Only
+   *  ever moves later. Travels in snapshots (`SnapshotDoc.deletionsForgottenBefore`); cleared with
+   *  `deletions` when the device moves to another folder. Older copies of the app don't know it. */
+  deletionsForgottenBefore?: string;
   /** Solana tokens the user added to the wallet check, on top of the built-in list.
    *  Device-local like the rest of settings; a token that already has a holding is checked on
    *  every device anyway, because the holding carries its mint. */
@@ -540,6 +546,10 @@ export interface SnapshotDoc {
    *  against `data`. Absent on older snapshots and on backups; older copies of the app ignore it.
    *  Read as untrusted: `combineDeletions` drops anything not well formed. */
   deletions?: Deletion[];
+  /** The author's `AppSettings.deletionsForgottenBefore` when it published this snapshot. Absent when
+   *  its list was never cut, on older snapshots and on backups; older copies of the app ignore it.
+   *  Read as untrusted (`laterForgotten`, `forgottenInstant`). */
+  deletionsForgottenBefore?: string;
 }
 
 export interface SnapshotProvenance {

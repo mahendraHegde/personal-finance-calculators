@@ -18,6 +18,9 @@ export const SYNC = {
   AUTOSAVE_DEBOUNCE_MS: 4000,
   /** Backoff before retrying a push that failed transiently. */
   AUTOSAVE_RETRY_MS: 30_000,
+  /** How long the app has to be out of sight (another app or tab in front, or the screen off)
+   *  before it looks at the shared folder again when it comes back, as it does on start. */
+  RETURN_LOOK_AFTER_MS: 10 * 60 * 1000,
 } as const;
 
 /** FX rates */

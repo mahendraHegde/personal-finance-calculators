@@ -118,7 +118,7 @@ export function InfoTip({
             maxHeight: anchor.maxHeight,
             visibility: top === null ? "hidden" : "visible",
           }}
-          className="fixed z-50 overflow-y-auto rounded-md bg-gray-900 px-3 py-2 text-left text-xs font-normal normal-case leading-snug tracking-normal text-white shadow-lg"
+          className="fixed z-50 overflow-y-auto whitespace-normal rounded-md bg-gray-900 px-3 py-2 text-left text-xs font-normal normal-case leading-snug tracking-normal text-white shadow-lg"
         >
           {text}
         </span>

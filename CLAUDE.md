@@ -54,8 +54,8 @@ that keeps the benefit. Never drop something useful just because it takes space.
   owner agreeing to it. Ask before adding a request to a new host.
 - Caches (localStorage or IndexedDB) have a stated size or age limit, and the app still works when
   they have been cleared.
-- Before shipping a feature, try it on a large made-up dataset (about 10 years, 20,000
-  transactions, a few hundred holdings) and say what was measured.
+- Before shipping a feature, try it on a large made-up dataset (about 10 years, 200,000
+  transactions, that is 20,000 a year, and a few hundred holdings) and say what was measured.
 
 ## Correctness of money figures
 
@@ -105,6 +105,11 @@ figure or a missing feature.
 
 - An older copy of the app can still be open on another device or tab and merge with newer data.
   New fields are optional and safe to ignore; never change what an existing field means.
+- A new on/off field must mean "off" when it is missing. Sync treats a missing on/off field and
+  `false` as the same (`sameEmptiness` in `src/lib/sync/diff.ts`), so a field that meant "on" when
+  missing would have its change to `false` go unseen by the merge, the review and the start-up
+  load, and the edit could be lost. Name it so that off is the default: `hideFromReports`, not
+  `showInReports`.
 - Read [docs/MIGRATION_HISTORY.md](docs/MIGRATION_HISTORY.md) before changing a stored data format,
   the sync file format, or the encryption and keyring code (`src/lib/crypto/`, the vault code in
   `src/features/portfolio/state/sync-controller.ts`). Add an entry there for every migration: what

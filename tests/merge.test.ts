@@ -1,9 +1,10 @@
 // Tests for two-sided sync reconciliation (lib/sync/merge): the union of both devices,
 // which records count as conflicts, and that a merge NEVER loses a record.
 
-import { applyChoices, baselineClaim, conflictKey, planMerge, snapshotKey, unincorporatedFiles, type ConflictChoice } from "../src/lib/sync/merge";
-import type { Keyed } from "../src/lib/sync/diff";
+import { applyChoices, baselineClaim, conflictKey, newerHere, planMerge, snapshotKey, unincorporatedFiles, type ConflictChoice } from "../src/lib/sync/merge";
+import { diffDatasets, type Keyed } from "../src/lib/sync/diff";
 import { done, eq, ok, section } from "./_harness";
+import { memoryUndoKeeper, timedUndoKeeper, type MergeUndoKeeper } from "../src/features/portfolio/state/merge-undo";
 
 const txn = (id: string, over: Record<string, unknown> = {}): Keyed =>
   ({ id, date: "2026-01-01", type: "expense", accountId: "A", personId: "p1", amount: 100, currency: "INR", updatedAt: "2026-01-01T00:00:00.000Z", ...over }) as unknown as Keyed;
@@ -51,7 +52,7 @@ section("[merge] a record changed on both sides is a CONFLICT, never silently re
   eq(plan.summary.conflicts, 1, "counted in the summary");
 }
 
-section("[merge] last-write-wins ONLY when both sides are timestamped");
+section("[merge] last-write-wins when both sides are timestamped");
 {
   const older = "2026-01-01T00:00:00.000Z";
   const newer = "2026-02-01T00:00:00.000Z";
@@ -73,12 +74,131 @@ section("[merge] last-write-wins ONLY when both sides are timestamped");
   plan = planMerge({ categories: [named("c", "Food")] }, { categories: [named("c", "Groceries")] });
   eq(plan.conflicts[0]!.suggestion, "mine", "untimestamped records default to this device");
   eq(plan.conflicts[0]!.suggestionFromTimestamps, false, "…and that is NOT presented as a timestamp decision");
-  // A missing timestamp on one side must not read as "older" and hand it to the remote.
+  // A blank timestamp is no timestamp. Changed on purpose (BUG-71): this used to assert "mine",
+  // which is the rule that undid every first edit of a record saved before edit times existed.
+  // Only the remote copy has a stamp, so it is the one saved since: it is suggested, and flagged
+  // as a one-stamp choice, not as a comparison of two times.
   plan = planMerge(
     { transactions: [txn("a", { amount: 1, updatedAt: "" })] },
     { transactions: [txn("a", { amount: 2, updatedAt: newer })] },
   );
-  eq(plan.conflicts[0]!.suggestion, "mine", "a blank local timestamp does not lose to a remote one");
+  eq(plan.conflicts[0]!.suggestion, "theirs", "a blank local timestamp: the stamped remote copy is suggested");
+  ok(plan.conflicts[0]!.suggestionFromOneTimestamp, "…flagged as decided by the only edit time");
+  ok(!plan.conflicts[0]!.suggestionFromTimestamps, "…and not as two edit times compared");
+}
+
+section("[merge] an edit time on only ONE copy: that copy is suggested (BUG-71)");
+{
+  // Accounts, people, categories, holdings and holding entries carry `editedAt` only since
+  // 2026-12. A record saved before then has none; the first current device to edit it stamps its
+  // copy. By hand: the stamped copy is the edited one, whichever side it is on.
+  const stamp = "2026-12-01T10:00:00.000Z";
+  const legacyBank = named("BANK", "Savings", { openingBalance: 1000 });
+  const editedBank = named("BANK", "Savings", { openingBalance: 2500, editedAt: stamp });
+  // Edited on the OTHER device, untouched here.
+  let plan = planMerge({ accounts: [legacyBank] }, { accounts: [editedBank] });
+  let c = plan.conflicts[0]!;
+  eq(c.suggestion, "theirs", "the other device's edit (the only stamped copy) is pre-selected");
+  ok(c.suggestionFromOneTimestamp, "…flagged as decided by the only edit time");
+  ok(!c.suggestionFromTimestamps && !c.timestampsEqual, "…and in no other bucket");
+  eq((plan.merged.accounts[0] as unknown as { openingBalance: number }).openingBalance, 2500, "the pre-selection is applied: 2,500");
+  eq(
+    (applyChoices(plan, {}).accounts[0] as unknown as { openingBalance: number }).openingBalance,
+    2500,
+    "applying the defaults keeps the edit: 2,500",
+  );
+  // Edited HERE, untouched on the other device: the same rule keeps this device's edit.
+  plan = planMerge({ accounts: [editedBank] }, { accounts: [legacyBank] });
+  c = plan.conflicts[0]!;
+  eq(c.suggestion, "mine", "this device's edit (the only stamped copy) is pre-selected");
+  ok(c.suggestionFromOneTimestamp, "…flagged as decided by the only edit time");
+  // Neither stamped: nothing tells them apart, so this device's copy, flagged as no decision.
+  plan = planMerge({ accounts: [legacyBank] }, { accounts: [named("BANK", "Savings", { openingBalance: 3000 })] });
+  c = plan.conflicts[0]!;
+  eq(c.suggestion, "mine", "no stamp on either copy: this device's copy");
+  ok(!c.suggestionFromOneTimestamp && !c.suggestionFromTimestamps && !c.timestampsEqual, "…in none of the decided buckets");
+  // A stamp of 0 (1970-01-01) is a stamp: compared with undefined, never by truthiness.
+  const epoch = "1970-01-01T00:00:00.000Z";
+  plan = planMerge({ accounts: [legacyBank] }, { accounts: [named("BANK", "Savings", { openingBalance: 2500, editedAt: epoch })] });
+  eq(plan.conflicts[0]!.suggestion, "theirs", "an epoch stamp on the other copy still counts as its only edit time");
+  // Two stamps, one of them 0: they are compared as two times, and the 2026 copy here is newer.
+  plan = planMerge({ accounts: [editedBank] }, { accounts: [named("BANK", "Savings", { openingBalance: 3000, editedAt: epoch })] });
+  eq(plan.conflicts[0]!.suggestion, "mine", "a 2026 stamp here beats a 1970 stamp there");
+  ok(plan.conflicts[0]!.suggestionFromTimestamps, "…as two edit times compared, not as a one-sided stamp");
+  // The same for identical content: the copy kept is the stamped one, so the stamps converge.
+  plan = planMerge({ accounts: [legacyBank] }, { accounts: [named("BANK", "Savings", { openingBalance: 1000, editedAt: epoch })] });
+  eq(plan.conflicts.length, 0, "same content, one stamp: no conflict");
+  eq((plan.merged.accounts[0] as unknown as { editedAt?: string }).editedAt, epoch, "…and the stamped copy is the one kept, even at epoch 0");
+}
+
+section("[review] records whose copy HERE is newer are counted by the merge's own rule");
+{
+  // The pull review offers Merge when loading would put an older copy back on this device, even
+  // when this device has no unsynced changes: a merge elsewhere that kept its older copy publishes
+  // it, and loading that undid the newer edit on the only device that still had it. By hand, per
+  // record (this device's copy first):
+  const early = "2026-12-01T10:00:00.000Z";
+  const late = "2026-12-02T10:00:00.000Z";
+  const local = {
+    accounts: [
+      named("NEWER", "a", { editedAt: late }), // both stamped, this one later: counted
+      named("ONLY", "a", { editedAt: early }), // only this copy stamped: counted
+      named("THEIRS", "a"), // only the other copy stamped: not
+      named("TIE", "a", { editedAt: early }), // same stamp: not (nothing says which is newer)
+      named("NONE", "a"), // no stamp on either: not
+      named("OLDER", "a", { editedAt: early }), // the other copy is later: not
+      named("SAME", "a", { editedAt: late }), // only the edit time differs: not changed at all
+    ],
+    transactions: [txn("t1", { amount: 1, updatedAt: late })], // a transaction's `updatedAt`: counted
+  };
+  const remote = {
+    accounts: [
+      named("NEWER", "b", { editedAt: early }),
+      named("ONLY", "b"),
+      named("THEIRS", "b", { editedAt: early }),
+      named("TIE", "b", { editedAt: early }),
+      named("NONE", "b"),
+      named("OLDER", "b", { editedAt: late }),
+      named("SAME", "a", { editedAt: early }),
+    ],
+    transactions: [txn("t1", { amount: 2, updatedAt: early })],
+  };
+  const diff = diffDatasets(local, remote);
+  eq(diff.summary.modified, 7, "the review lists 7 changed records (SAME differs only in its edit time)");
+  eq(newerHere(diff), 3, "3 of them are newer here: NEWER, ONLY and the transaction");
+  // The same records, the same rule: the merge pre-selects this device's copy, by an edit time,
+  // for exactly the ones counted, so the warning and the merge's defaults can't disagree.
+  const plan = planMerge(local, remote);
+  eq(plan.summary.conflicts, diff.summary.modified, "the merge asks about the same 7 records the review lists");
+  const keptByTime = plan.conflicts
+    .filter((c) => c.suggestion === "mine" && (c.suggestionFromTimestamps || c.suggestionFromOneTimestamp))
+    .map((c) => c.id)
+    .sort()
+    .join(",");
+  eq(keptByTime, "NEWER,ONLY,t1", "the merge pre-selects this device's copy, by edit time, for exactly those");
+  // Nothing changed: nothing to count.
+  eq(newerHere(diffDatasets(local, local)), 0, "loading identical data counts nothing");
+}
+
+section("[review] `false` and a missing on/off field are the same record, as in the merge");
+{
+  // Un-archiving writes `archived: false`; every other copy omits the key. The merge already
+  // treated the two as identical, while the review listed the record as changed.
+  const here = { accounts: [named("A", "Savings", { archived: false })] };
+  const there = { accounts: [named("A", "Savings")] };
+  eq(diffDatasets(here, there).summary.modified, 0, "the review: not changed");
+  eq(diffDatasets(there, here).summary.modified, 0, "…in either direction");
+  eq(planMerge(here, there).summary.identical, 1, "the merge: identical, as before");
+  // A real change beside it lists only the real field.
+  const renamed = diffDatasets(here, { accounts: [named("A", "Joint savings")] });
+  eq(renamed.collections.accounts!.modified[0]?.changes.join(","), "name", "a rename beside it lists only the name");
+  // `true` is a real difference from both.
+  const archived = diffDatasets(here, { accounts: [named("A", "Savings", { archived: true })] });
+  eq(archived.collections.accounts!.modified[0]?.changes.join(","), "archived", "archived: true is a change from false");
+  eq(diffDatasets(there, { accounts: [named("A", "Savings", { archived: true })] }).summary.modified, 1, "…and from a missing field");
+  // Other empty values are NOT folded in: a 0 or an empty text is a value.
+  eq(diffDatasets({ accounts: [named("A", "Savings", { openingBalance: 0 })] }, there).summary.modified, 1, "0 is not the same as missing");
+  eq(diffDatasets({ accounts: [named("A", "")] }, { accounts: [named("A", "Savings")] }).summary.modified, 1, "an empty name is not the same as a name");
 }
 
 section("[merge] applyChoices honours the user's per-item decisions");
@@ -149,12 +269,13 @@ section("[merge] deletions are NOT propagated (documented, safe direction)");
 
 import { createMemoryStorage } from "../src/lib/storage/memory-adapter";
 import { SCHEMA } from "../src/features/portfolio/model/schema";
-import { createPortfolioStore, pruneSeen } from "../src/features/portfolio/state/store";
-import { SyncController } from "../src/features/portfolio/state/sync-controller";
+import { createPortfolioStore, isUndoGone, pruneSeen, recomputedFields } from "../src/features/portfolio/state/store";
+import { STARTUP_LOOK_MS, SyncController } from "../src/features/portfolio/state/sync-controller";
 import type { AppSettings, SnapshotDoc, Transaction } from "../src/features/portfolio/model/types";
 import type { SnapshotMeta } from "../src/lib/sync/types";
+import { ReviewHold } from "../src/features/portfolio/ui/review-hold";
 import { accountSwitchSummary, readLastCheck, humanError, syncSituation, refundsCheckSlot, SYNC_TONE_COLOR } from "../src/features/portfolio/ui/sync-readings";
-import type { SyncStatus } from "../src/features/portfolio/state/sync-controller";
+import type { AutopayHold, SyncStatus } from "../src/features/portfolio/state/sync-controller";
 import { SignInRequiredError } from "../src/lib/google/drive-auth";
 
 const tx = (id: string, over: Partial<Transaction> = {}): Transaction => ({
@@ -281,13 +402,27 @@ section("[merge] timestamps are compared as INSTANTS, not text");
     { transactions: [txn("a", { amount: 2, updatedAt: "2026-01-02T04:00:00+05:30" })] },
   );
   eq(plan.conflicts[0]!.suggestion, "mine", "the genuinely newer local copy is suggested despite the text order");
-  // Unparseable text counts as NO timestamp, never as a winner.
+  // Unparseable text counts as NO timestamp, never as a winner. Changed on purpose (BUG-71): with
+  // junk here and a real stamp there, only the remote copy has an edit time, so it is suggested
+  // (this used to assert "mine"); what must hold is that the junk itself never wins.
   const junk = planMerge(
     { transactions: [txn("a", { amount: 1, updatedAt: "not-a-date" })] },
     { transactions: [txn("a", { amount: 2, updatedAt: "2026-02-01T00:00:00.000Z" })] },
   );
-  eq(junk.conflicts[0]!.suggestion, "mine", "a junk local timestamp does not hand the record to the remote");
-  eq(junk.conflicts[0]!.suggestionFromTimestamps, false, "…and it isn't presented as a timestamp decision");
+  eq(junk.conflicts[0]!.suggestion, "theirs", "a junk local timestamp is no timestamp: the stamped remote copy is suggested");
+  eq(junk.conflicts[0]!.suggestionFromTimestamps, false, "…and it isn't presented as two times compared");
+  ok(junk.conflicts[0]!.suggestionFromOneTimestamp, "…but as the only edit time");
+  const junkThere = planMerge(
+    { transactions: [txn("a", { amount: 1, updatedAt: "2026-02-01T00:00:00.000Z" })] },
+    { transactions: [txn("a", { amount: 2, updatedAt: "not-a-date" })] },
+  );
+  eq(junkThere.conflicts[0]!.suggestion, "mine", "junk on the other copy never wins over a real stamp here");
+  const junkOnly = planMerge(
+    { transactions: [txn("a", { amount: 1, updatedAt: "" })] },
+    { transactions: [txn("a", { amount: 2, updatedAt: "not-a-date" })] },
+  );
+  eq(junkOnly.conflicts[0]!.suggestion, "mine", "junk against no stamp: nothing to go by, so this device's copy");
+  ok(!junkOnly.conflicts[0]!.suggestionFromOneTimestamp, "…and not presented as decided by an edit time");
 }
 
 section("[merge] a difference of only who/when wrote the record is NOT a conflict");
@@ -313,6 +448,57 @@ section("[merge] a difference of only who/when wrote the record is NOT a conflic
   eq(real.conflicts[0]!.differences.length, 1, "…and only it is offered as a choice");
   eq(real.conflicts[0]!.differences[0]!.mine, 100, "with THIS device's value");
   eq(real.conflicts[0]!.differences[0]!.theirs, 200, "…and the other device's, so the two options differ visibly");
+}
+
+section("[merge] an automatic card payment that differs only in its amount is not a choice: auto-pay works the amount out again");
+{
+  const pay = (over: Record<string, unknown>): Keyed =>
+    txn("autopay:CARD:2026-05-10", { type: "transfer", accountId: "BANK", transferToAccountId: "CARD", date: "2026-06-05", note: "Statement auto-pay", ...over });
+  const older = pay({ amount: 1800, updatedAt: "2026-07-01T10:00:00.000Z" });
+  const newer = pay({ amount: 1500, updatedAt: "2026-07-01T11:00:00.000Z" });
+  const ctx = { recomputed: recomputedFields };
+  const plan = planMerge({ transactions: [older] }, { transactions: [newer] }, ctx);
+  eq(plan.conflicts.length, 0, "the amount alone is not asked about");
+  eq(plan.summary.identical, 1, "it counts with the records that are the same");
+  eq(plan.summary.recomputed, 1, "and is counted apart, so the dialog can say why");
+  eq((plan.merged.transactions?.[0] as unknown as Transaction).amount, 1500, "the newer copy is kept, as for any record that is the same");
+  eq(planMerge({ transactions: [older] }, { transactions: [pay({ amount: 1800, currency: "USD", updatedAt: "2026-07-01T11:00:00.000Z" })] }, ctx).conflicts.length, 0, "nor is the currency, which follows the card");
+  eq(planMerge({ transactions: [older] }, { transactions: [newer] }).conflicts.length, 1, "(without the app's rule, the amount is a choice as before)");
+  eq(planMerge({ transactions: [older] }, { transactions: [pay({ amount: 1800, updatedAt: "2026-07-01T11:00:00.000Z" })] }, ctx).summary.recomputed, 0, "(a copy that differs only in its edit time is not counted as worked out again)");
+
+  // History is still a choice: the day it was paid, the account it was paid from, a note.
+  const moved = planMerge({ transactions: [older] }, { transactions: [pay({ amount: 1500, date: "2026-06-06", updatedAt: "2026-07-01T11:00:00.000Z" })] }, ctx);
+  eq(moved.conflicts.length, 1, "a payment on another day is still a choice");
+  eq(moved.conflicts[0]?.changedFields.join(","), "date", "and only the day is listed, not the amount the app writes again");
+  eq(moved.summary.recomputed, 0, "(and it is not counted as worked out again)");
+  const noted = planMerge({ transactions: [older] }, { transactions: [pay({ amount: 1500, note: "Paid early", updatedAt: "2026-07-01T11:00:00.000Z" })] }, ctx);
+  eq(noted.conflicts.length, 1, "a payment with another note is still a choice");
+  eq(noted.conflicts[0]?.changedFields.join(","), "note", "and only the note is listed");
+
+  // A row with the prefix that auto-pay leaves as stored keeps every field a choice.
+  const stray = (amount: number, at: string): Keyed => pay({ amount, transferToAccountId: "OTHER", updatedAt: at });
+  eq(planMerge({ transactions: [stray(1800, "2026-07-01T10:00:00.000Z")] }, { transactions: [stray(1500, "2026-07-01T11:00:00.000Z")] }, ctx).conflicts.length, 1, "a row auto-pay doesn't manage (paying another card) is a choice");
+  const half = planMerge({ transactions: [older] }, { transactions: [stray(1500, "2026-07-01T11:00:00.000Z")] }, ctx);
+  eq(half.conflicts[0]?.changedFields.join(","), "amount,transferToAccountId", "with one copy left as stored, the amount is listed too: auto-pay may not write it");
+  eq(recomputedFields("transactions", pay({ date: "not a day" }), pay({})), undefined, "nor is a row with a day that can't be read");
+  const asExpense = (amount: number, at: string): Keyed => pay({ amount, type: "expense", updatedAt: at });
+  eq(planMerge({ transactions: [asExpense(1800, "2026-07-01T10:00:00.000Z")] }, { transactions: [asExpense(1500, "2026-07-01T11:00:00.000Z")] }, ctx).conflicts.length, 1, "nor is a row with the prefix that isn't a transfer: its amount is a choice");
+  eq(recomputedFields("accounts", pay({}), pay({})), undefined, "only transactions");
+  eq(planMerge({ transactions: [txn("t", { amount: 1 })] }, { transactions: [txn("t", { amount: 2, updatedAt: "2026-01-02T00:00:00.000Z" })] }, ctx).conflicts.length, 1, "an ordinary transaction's amount is a choice");
+
+  // The load review: a newer copy here that differs only in the amount is no edit to keep.
+  const diffOf = (mine: Keyed, theirs: Keyed) => diffDatasets({ transactions: [mine] }, { transactions: [theirs] });
+  eq(newerHere(diffOf(newer, older), recomputedFields), 0, "the review doesn't warn about a payment's amount");
+  eq(newerHere(diffOf(newer, older)), 1, "(without the rule it did)");
+  const otherDay = pay({ amount: 1800, date: "2026-06-06", updatedAt: "2026-07-01T10:00:00.000Z" });
+  eq(newerHere(diffOf(newer, otherDay), recomputedFields), 1, "but does about a newer payment on another day");
+
+  // The screens use the same rule as the tests above.
+  const diffModal = readFileSync(new URL("../src/features/portfolio/ui/DiffModal.tsx", import.meta.url), "utf8");
+  ok(/newerHere\(diff, recomputedFields\)/.test(diffModal), "the review's warning counts with the rule");
+  ok(/newerHereIn\(name, m, recomputedFields\)/.test(diffModal), "and so does its \"newer here\" mark on each row");
+  const controller = readFileSync(new URL("../src/features/portfolio/state/sync-controller.ts", import.meta.url), "utf8");
+  ok(/recomputed: recomputedFields,/.test(controller.slice(controller.indexOf("async previewMerge("))), "the merge preview passes the rule to the merge");
 }
 
 section("[merge/controller] device-local collections survive a merge");
@@ -341,7 +527,351 @@ section("[merge/controller] device-local collections survive a merge");
 // recognises. These guard the two ways that broke.
 // ---------------------------------------------------------------------------
 
-import { describe, humanField, makeNameResolver, showValue } from "../src/features/portfolio/ui/merge-labels";
+import { AHEAD_OF_CLOCK_MS, aheadOfClock, choicesSoFar, describe, editedLabel, editedLabels, humanField, latestDeletionDay, savedAtText, sectionCounts, makeNameResolver, showValue, SYNC_HELP } from "../src/features/portfolio/ui/merge-labels";
+import { readFileSync } from "node:fs";
+import { SYNC } from "../src/config";
+import { clockUnclear, isNewerHere, suggestFor } from "../src/lib/sync/merge";
+
+section("[merge] UX A: each copy in a conflict says when it was last edited, by the time the suggestion uses");
+{
+  // The text follows the device's language and time zone, so the expected parts are worked out
+  // from the moment itself with plain Date getters (never from the formatter under test): the
+  // local day, year and minutes must all be there. In UTC a label wrongly printed in UTC would
+  // look right, so this section runs in a +5:45 zone, where no UTC hour or minute matches the
+  // local one. The formatter is made on first use and keeps the zone it was made in, so this must
+  // stay the first date formatted in this file (a later one fails loudly, never passes vacuously).
+  const zoneBefore = process.env.TZ;
+  process.env.TZ = "Asia/Kathmandu";
+  const iso = (ms: number) => new Date(ms).toISOString();
+  const rec = (fields: Record<string, unknown>) => ({ id: "r", ...fields }) as unknown as Keyed;
+  const hasLocalParts = (label: string, ms: number): boolean => {
+    const d = new Date(ms);
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    const h24 = d.getHours();
+    const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+    // The hour and minutes together, in a 24 or 12 hour clock, with or without a leading zero.
+    const hours = new Set([String(h24), String(h24).padStart(2, "0"), String(h12), String(h12).padStart(2, "0")]);
+    const time = [...hours].some((h) => new RegExp(`(^|\\D)${h}[:.]${mm}(\\D|$)`).test(label));
+    return label.includes(String(d.getFullYear())) && new RegExp(`(^|\\D)${d.getDate()}(\\D|$)`).test(label) && time;
+  };
+
+  const a = Date.UTC(2026, 11, 12, 13, 15);
+  const txnLabel = editedLabel(rec({ updatedAt: iso(a) }), { now: a });
+  ok(txnLabel.startsWith("Edited "), "a transaction with an updatedAt is labelled as edited");
+  ok(new Date(a).getTimezoneOffset() === -345, "this section runs at +5:45");
+  ok(hasLocalParts(txnLabel, a), `with the local day, year, hour and minutes (${txnLabel})`);
+  const mmA = String(new Date(a).getMinutes()).padStart(2, "0");
+  ok(!new RegExp(`[:.]${mmA}[:.]\\d{2}`).test(txnLabel), "to the minute, with no seconds");
+  ok(hasLocalParts(editedLabel(rec({ editedAt: iso(a) }), { now: a }), a), "any other kind: its editedAt");
+
+  // The label must name the same time the suggestion goes by: updatedAt first, never createdAt.
+  const b = a + (5 * 60 + 30) * 60 * 1000; // 5 h 30 min later: a different hour in every zone
+  const both = editedLabel(rec({ updatedAt: iso(b), editedAt: iso(a) }), { now: b });
+  ok(hasLocalParts(both, b) && !hasLocalParts(both, a), "updatedAt wins over editedAt, as in the merge");
+  ok(editedLabel(rec({ updatedAt: iso(a) }), { now: b }) !== editedLabel(rec({ updatedAt: iso(b) }), { now: b }), "two moments hours apart read differently");
+  eq(editedLabel(rec({ createdAt: iso(a) })), "No edit time recorded", "a creation time is not an edit time");
+  eq(editedLabel(rec({ updatedAt: "junk", editedAt: iso(a) })), "No edit time recorded", "an unreadable updatedAt counts as none, as in the merge");
+  eq(editedLabel(rec({ updatedAt: "junk", editedAt: "" })), "No edit time recorded", "unreadable and empty count as none");
+  eq(editedLabel(rec({})), "No edit time recorded", "no edit time");
+  ok(hasLocalParts(editedLabel(rec({ editedAt: iso(0) }), { now: a }), 0), "the very first moment is a time, as in the merge");
+
+  // A time more than a day past this device's clock is said to be; a day or less is not.
+  const now = Date.UTC(2026, 11, 18, 9, 0);
+  ok(/clock may be set wrong/.test(editedLabel(rec({ updatedAt: "2099-01-01T00:00:00.000Z" }), { now })), "a 2099 stamp notes the clock");
+  ok(!/clock/.test(editedLabel(rec({ updatedAt: iso(now + 23 * 3600 * 1000) }), { now })), "under a day ahead: no note");
+  ok(!/clock/.test(editedLabel(rec({ updatedAt: iso(now - 3600 * 1000) }), { now })), "in the past: no note");
+  ok(/clock may be set wrong/.test(editedLabel(rec({ updatedAt: iso(now + 25 * 3600 * 1000) }), { now })), "25 hours ahead: the note");
+  ok(!/clock/.test(editedLabel(rec({ updatedAt: "2099-01-01T00:00:00.000Z" }), { now: Date.UTC(2100, 0, 1) })), "measured against the given now, not the real clock");
+  ok(aheadOfClock(rec({ editedAt: iso(now + 25 * 3600 * 1000) }), now) && !aheadOfClock(rec({}), now), "aheadOfClock: any kind's edit time, none is never ahead");
+
+  // Property: the label says "no edit time" exactly when the suggestion treats the copy as having
+  // none, over every pairing of the kinds of stamp a record can carry.
+  const kinds: Record<string, Record<string, unknown>> = {
+    none: {},
+    created: { createdAt: iso(a) },
+    junk: { updatedAt: "junk" },
+    empty: { editedAt: "" },
+    epoch: { editedAt: iso(0) },
+    early: { updatedAt: iso(a) },
+    late: { editedAt: iso(b) },
+    far: { updatedAt: "2099-01-01T00:00:00.000Z" },
+  };
+  let pairs = 0;
+  for (const [ka, fa] of Object.entries(kinds)) {
+    for (const [kb, fb] of Object.entries(kinds)) {
+      const mine = rec(fa);
+      const theirs = rec(fb);
+      const s = suggestFor(mine, theirs);
+      const l = editedLabels(mine, theirs, now);
+      const noneMine = l.mine === "No edit time recorded";
+      const noneTheirs = l.theirs === "No edit time recorded";
+      if (s.suggestionFromOneTimestamp !== (noneMine !== noneTheirs)) ok(false, `one-stamp flag and labels disagree for ${ka} / ${kb}`);
+      if (s.suggestionFromOneTimestamp && (s.suggestion === "mine") !== noneTheirs) ok(false, `the suggested copy is not the labelled one for ${ka} / ${kb}`);
+      pairs++;
+    }
+  }
+  eq(pairs, 64, "labels and the suggestion agree over 64 pairings of stamps");
+
+  // Two different times in the same minute are shown to the second, so the newer can be seen.
+  const s1 = Date.UTC(2026, 11, 12, 13, 15, 5);
+  const s2 = Date.UTC(2026, 11, 12, 13, 15, 40);
+  const close = editedLabels(rec({ updatedAt: iso(s1) }), rec({ updatedAt: iso(s2) }), now);
+  ok(close.mine !== close.theirs, "same minute, different seconds: the two labels differ");
+  ok(/[:.]05(\D|$)/.test(close.mine) && /[:.]40(\D|$)/.test(close.theirs), `with the seconds shown (${close.mine} / ${close.theirs})`);
+  ok(hasLocalParts(close.mine, s1) && hasLocalParts(close.theirs, s2), "in the local zone");
+  ok(/\+0?5[:.]45/.test(close.mine) && /\+0?5[:.]45/.test(close.theirs), `with the zone named (${close.mine})`);
+  const edge = editedLabels(rec({ updatedAt: iso(now + 24 * 3600 * 1000) }), rec({ updatedAt: iso(now + 24 * 3600 * 1000 + 20_000) }), now);
+  ok(edge.mine.replace(/ \(later.*$/, "") !== edge.theirs.replace(/ \(later.*$/, ""), "a pair either side of the clock note still shows the seconds");
+  const apart = editedLabels(rec({ updatedAt: iso(a) }), rec({ updatedAt: iso(b) }), now);
+  eq(apart.mine, editedLabel(rec({ updatedAt: iso(a) }), { now }), "different minutes: the plain label, no seconds");
+  const same = editedLabels(rec({ updatedAt: iso(s1) }), rec({ updatedAt: iso(s1) }), now);
+  eq(same.mine, same.theirs, "the same time on both: the same label");
+  eq(same.mine, editedLabel(rec({ updatedAt: iso(s1) }), { now }), "...without the seconds");
+  if (zoneBefore === undefined) delete process.env.TZ;
+  else process.env.TZ = zoneBefore;
+}
+
+section("[merge] UX G: the review screen counts in words, not symbols");
+{
+  const n = (k: number) => Array.from({ length: k }, (_, i) => i);
+  eq(sectionCounts({ added: n(2), modified: n(1), removed: n(3) }), "2 new, 1 changed, 3 removed", "all three, in that order");
+  eq(sectionCounts({ added: [], modified: n(2), removed: [] }), "2 changed", "empty kinds are left out");
+  eq(sectionCounts({ added: n(1), modified: [], removed: n(1) }), "1 new, 1 removed", "with the gap closed");
+  eq(sectionCounts({ added: [], modified: [], removed: [] }), "no changes", "nothing at all");
+  ok(!/[+~\u2212\u2013\u2014]/.test(sectionCounts({ added: n(1), modified: n(1), removed: n(1) })), "no plus, tilde, minus or dash");
+
+  // The saved time under the title: only a time written exactly as the app writes it, and not one
+  // far past this device's clock. Junk the browser would read as a date in 2001 shows nothing.
+  const now = Date.UTC(2026, 11, 18, 9, 0);
+  const good = "2026-12-12T13:15:00.000Z";
+  const shown = savedAtText(good, now);
+  ok(shown !== undefined && shown.includes("2026") && /\b12\b/.test(shown), `an ISO time from the app is shown (${shown})`);
+  for (const junk of ["Snapshot 7", "device-2 12", "42", "1", "99999", "", "2026-12-12", "2026-12-12T13:15:00", "2026-12-12T13:15:00Z"]) {
+    eq(savedAtText(junk, now), undefined, `"${junk}" shows nothing`);
+  }
+  eq(savedAtText(undefined, now), undefined, "absent shows nothing");
+  eq(savedAtText(1765545300000, now), undefined, "a number is not the app's format");
+  eq(savedAtText(new Date(now + 25 * 3600 * 1000).toISOString(), now), undefined, "more than a day ahead of this clock shows nothing");
+  ok(savedAtText(new Date(now + 23 * 3600 * 1000).toISOString(), now) !== undefined, "under a day ahead is shown");
+
+  // Dates in the app's style and the device's own day. The stored deletion time is UTC: its first
+  // ten characters are the wrong day for anyone far enough east or west of it.
+  const zoneBefore = process.env.TZ;
+  const late = [{ at: "2026-12-01T10:00:00.000Z" }, { at: "2026-12-18T23:30:00.000Z" }, { at: "2026-12-05T00:00:00.000Z" }];
+  process.env.TZ = "Asia/Kolkata";
+  ok(/\b19\b/.test(latestDeletionDay(late)) && /Dec/.test(latestDeletionDay(late)), `east of UTC it is already the 19th (${latestDeletionDay(late)})`);
+  process.env.TZ = "America/Los_Angeles";
+  ok(/\b18\b/.test(latestDeletionDay(late)), `west of UTC it is still the 18th (${latestDeletionDay(late)})`);
+  const early = [{ at: "2026-12-18T00:30:00.000Z" }];
+  ok(/\b17\b/.test(latestDeletionDay(early)), `and early on the 18th UTC it is the 17th there (${latestDeletionDay(early)})`);
+  // A record's own date is a calendar day with no zone: the same day everywhere.
+  const none = (() => undefined) as unknown as Parameters<typeof makeNameResolver>[0];
+  const named = describe("transactions", { id: "t", date: "2026-06-06", amount: 5, type: "expense" } as unknown as Keyed, {
+    record: none,
+    name: makeNameResolver(none),
+  });
+  ok(/\b6\b/.test(named) && /Jun/.test(named) && !/2026-06-06/.test(named), `a record's date in the app's style, on its own day (${named})`);
+  if (zoneBefore === undefined) delete process.env.TZ;
+  else process.env.TZ = zoneBefore;
+}
+
+section("[merge] UX D: the bar under the merge dialog counts the choices so far");
+{
+  const say = (...a: [number, number, number, number]): string => choicesSoFar(...a).join(" | ");
+  eq(
+    say(5, 4, 6, 2),
+    "Differences: 4 from the other device, 1 from this one. | Deleted records: 2 to delete, 4 to keep.",
+    "both kinds, one line each, each naming its list",
+  );
+  eq(say(3, 0, 0, 0), "Differences: 0 from the other device, 3 from this one.", "only differences");
+  eq(say(0, 0, 2, 2), "Deleted records: 2 to delete, 0 to keep.", "only deletions");
+  eq(choicesSoFar(0, 0, 0, 0).length, 0, "nothing to choose: nothing said");
+  ok(/3[,.\u00a0\u202f]?006 to delete/.test(say(0, 0, 3006, 3006)), `large counts grouped the reader's way (${say(0, 0, 3006, 3006)})`);
+}
+
+section("[merge] UX H: the ⓘ help names only buttons and labels its screens have");
+{
+  // The help is read in place of the screen it explains, so a button it names that the screen no
+  // longer has sends the reader looking for nothing. Each name is checked in the help and in the
+  // source of the screen that shows it.
+  const source = (file: string): string => readFileSync(new URL(`../src/features/portfolio/ui/${file}`, import.meta.url), "utf8");
+  const named: Array<[keyof typeof SYNC_HELP, string, string[]]> = [
+    ["card", "Settings.tsx", ["Sync now", "Pull latest", "Reconnect Google"]],
+    ["status", "sync-readings.ts", ["Synced", "Not checked yet", "Behind", "Syncing", "Offline", "Not connected", "Check failed", "Sync error", "Locked", "No password", "Local only"]],
+    ["status", "Settings.tsx", ["Reconnect Google", "Pull latest"]],
+    ["load", "DiffModal.tsx", ["Not now", "Merge"]],
+    ["restore", "DiffModal.tsx", ["Not now"]],
+    ["merge", "MergeModal.tsx", ["Merge", "Cancel"]],
+    ["deleted", "MergeModal.tsx", ["Delete it", "Keep it", "Delete these", "Keep these", "Delete all", "Keep all"]],
+    ["differ", "MergeModal.tsx", ["This device", "Other device", "All mine", "All theirs"]],
+    ["effect", "MergeModal.tsx", ["Show", "Merge"]],
+  ];
+  // On the screen means shown: as a control's text (after a >) or as the start of a string the
+  // screen shows, not in a comment or the middle of a message.
+  const code = (text: string): string => text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
+  const shownIn = (text: string, l: string): boolean =>
+    new RegExp(`(>\\s*|["'\`])${l.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`).test(text);
+  const missing: string[] = [];
+  for (const [help, file, labels] of named) {
+    const text = code(source(file));
+    for (const l of labels) {
+      if (!SYNC_HELP[help].includes(l)) missing.push(`${help} help lacks "${l}"`);
+      if (!shownIn(text, l)) missing.push(`${file} shows no "${l}"`);
+    }
+  }
+  eq(missing.join("; "), "", "every name in the help is on its screen");
+  eq(AHEAD_OF_CLOCK_MS, 24 * 60 * 60 * 1000, "the help's 'more than a day ahead' is the flag's own limit");
+  ok(/A few seconds after something changes/.test(SYNC_HELP.card) && SYNC.AUTOSAVE_DEBOUNCE_MS <= 10_000, `"a few seconds" is the saving delay (${SYNC.AUTOSAVE_DEBOUNCE_MS} ms)`);
+  ok(/a day ahead/.test(SYNC_HELP.differ), "(and the help says a day)");
+  ok(/after 10 minutes or more away/.test(SYNC_HELP.card) && SYNC.RETURN_LOOK_AFTER_MS === 10 * 60 * 1000, "the help's 10 minutes is the look on return's own wait");
+  ok(/if it downloads within 8 seconds/.test(SYNC_HELP.card) && STARTUP_LOOK_MS === 8000, "the help's 8 seconds is the look's own time limit");
+  ok(/when you come back to it, through the notice and its Review now/.test(SYNC_HELP.card), "the help says a return offers a review through the notice, not straight away");
+  const dashes = Object.entries(SYNC_HELP).filter(([, t]) => /[\u2013\u2014]/.test(t)).map(([k]) => k);
+  eq(dashes.join(","), "", "no dash used as punctuation in the help");
+  // The bubble sits inside whatever wraps the ⓘ. A heading that keeps its last word and the ⓘ on
+  // one line (whitespace-nowrap) put all of the help on one line too, cut off at the bubble's edge.
+  const tip = readFileSync(new URL("../src/components/retirement/ui.tsx", import.meta.url), "utf8").match(/role="tooltip"[\s\S]*?className="([^"]*)"/)?.[1] ?? "";
+  ok(/\bwhitespace-normal\b/.test(tip), "the help bubble wraps its own text, whatever it sits in");
+}
+
+section("[merge] I-1, BUG-81: the pull review holds card auto-pay from before its starting point until its dialogs close");
+{
+  // Auto-pay waits for the first look at the folder; when that look asks for a review, a payment
+  // written after the review's starting point makes its first Load or Merge fail as a change made
+  // while reviewing (BUG-80), and one worked out from this device's card settings may be one the
+  // other device turned off or moved (BUG-81). See the two-devices tests.
+  const settings = readFileSync(new URL("../src/features/portfolio/ui/Settings.tsx", import.meta.url), "utf8");
+  const body = settings.slice(settings.indexOf("const openPullReview"), settings.indexOf("const remote = await sync.checkRemote()"));
+  const hold = body.indexOf("const attempt = reviewHold.begin();");
+  const drain = body.indexOf("await store.reloadIfChangedElsewhere()");
+  const start = body.indexOf("store.getState()");
+  ok(hold > 0 && start > hold, "the review holds auto-pay before it reads its starting point");
+  ok(drain > hold && start > drain, "and lets a write already on its way land before it, not under it");
+  ok(!body.includes("reconcileAutopay("), "and records nothing before it: the payment comes after the review, from the settings the device then holds");
+  const whole = settings.slice(settings.indexOf("const openPullReview"), settings.indexOf("// Built once per staged snapshot"));
+  ok(/setPending\(\{[\s\S]*\}\);\s*attempt\.opened\(\);\s*\} finally \{\s*attempt\.done\(\);/.test(whole), "the attempt hands its hold to the review once its dialog is open, and lets go however else it ends");
+  ok(/onCancel=\{\(\) => \{\s*setPending\(null\);\s*reviewHold\.end\(\);/.test(settings), "Not now ends the review");
+  ok(settings.includes('void run("apply", () => p.apply().finally(() => reviewHold.end()));'), "so does Load, loaded or refused");
+  ok(/void run\("merge-preview", \(\) =>\s*p\.merge!\(\)\.catch\(\(e: unknown\) => \{\s*reviewHold\.end\(\);/.test(settings), "and a merge dialog that can't open");
+  ok(/setMergePlan\(p\);\s*\/\/ Closed: after the merge, or on Cancel\. The review is over\.\s*if \(!p\) reviewHold\.end\(\);/.test(settings), "closing the merge dialog, after Merge or on Cancel, ends it");
+  const toMerge = whole.slice(whole.indexOf("merge: async () => {"), whole.indexOf("attempt.opened();"));
+  ok(toMerge.includes("setMergePlan(plan);") && !toMerge.includes("reviewHold.end"), "going on from the list to the merge dialog is the same review: nothing lets go in between");
+  ok(/setMergePlan\(null\);\s*setPending\(\{/.test(whole), "a review that opens closes one still open, whole, so one review keeps one hold");
+  ok(/reviewHold\.shown\(\);\s*return \(\) => reviewHold\.dispose\(\);/.test(settings), "and leaving the screen does");
+  ok(!/reviewHold\.end\(\)/.test(settings.slice(settings.indexOf("const reconnect = ()"), settings.indexOf("return (", settings.indexOf("const reconnect = ()")))), "Reconnect's own step ending doesn't (it used to, while the review it asked for was still loading)");
+  const provider = readFileSync(new URL("../src/features/portfolio/state/PortfolioProvider.tsx", import.meta.url), "utf8");
+  ok(provider.includes("const held = useSyncStatus().autopayHeld === true;"), "auto-pay reads the hold");
+  ok(/const ready = state\.ready && looked && !held;/.test(provider), "and doesn't run while held");
+  ok(/if \(sync\.getStatus\(\)\.autopayHeld !== true\) void store\.reconcileAutopay\(/.test(provider), "and checks again when its short wait is over, in case a review opened during it");
+  const controller = readFileSync(new URL("../src/features/portfolio/state/sync-controller.ts", import.meta.url), "utf8");
+  ok(controller.includes("const REVIEW_HOLD_MS = 60_000;"), "a look's hold no review takes over lasts a minute, as the docs say");
+  ok(
+    /mergeResult\(preview\.plan, choices, deletionChoices, \{\s*asOf: opts\.asOf \?\? todayIso\(\),\s*fx: held\.fx,\s*stamp: \{ updatedAt: new Date\(\)\.toISOString\(\), author: held\.settings\.author \},\s*\}\)/.test(controller),
+    "a merge works due payments out as of today, with this device's exchange rates, stamped as this device's edit now (through mergeResult, which the merge screen's figures use too)",
+  );
+}
+
+section("[merge] BUG-81: a Merge that records a due card payment says so, and the tab that reloads another tab's merge recounts");
+{
+  const settings = readFileSync(new URL("../src/features/portfolio/ui/Settings.tsx", import.meta.url), "utf8");
+  ok(
+    /\{ publishable, undoable, paymentsRecorded \} = await sync\.commitMerge\(/.test(settings),
+    "the Merge reads how many card payments it recorded",
+  );
+  ok(
+    /mergedCount\(m\.plan, deletionChoices, choices\) \+ paymentsRecorded\} items now/.test(settings),
+    "they are in the total the success message gives",
+  );
+  ok(/paymentsRecorded > 0\s*\? ` It also recorded \$\{paymentsRecorded === 1 \? "1 card payment"/.test(settings), "and it says so");
+  const controllerSource = readFileSync(new URL("../src/features/portfolio/state/sync-controller.ts", import.meta.url), "utf8");
+  const recountBody = controllerSource.slice(controllerSource.indexOf("  recount(): Promise<void> {"), controllerSource.indexOf("  /** The most recent folder listing we have seen"));
+  ok(recountBody.length > 0 && !recountBody.includes("problem") && !recountBody.includes("observed("), "the recount touches no notice and is no look");
+  ok(/this\.set\(\{ lastCheck: \{ at: standing\.at, behind \} \}\)/.test(recountBody), "it publishes only the number, at the time of the look it recounts");
+  const provider = readFileSync(new URL("../src/features/portfolio/state/PortfolioProvider.tsx", import.meta.url), "utf8");
+  ok(
+    /reloaded && active \? Promise\.all\(\[sync\.loadUndo\(\), sync\.recount\(\)\]\)/.test(provider),
+    "a tab that reloads another tab's write recounts what is waiting in the folder",
+  );
+}
+
+section("[merge] BUG-81: the review's hold on auto-pay is let go exactly when the review is over (ReviewHold)");
+{
+  let out = 0;
+  const take = (): (() => void) => {
+    out++;
+    let gone = false;
+    return () => {
+      if (!gone) {
+        gone = true;
+        out--;
+      }
+    };
+  };
+  const h = new ReviewHold(take);
+  const a = h.begin();
+  eq(out, 1, "an attempt to open the review holds at once, before it reads anything");
+  a.done();
+  eq(out, 0, "an attempt that opens nothing lets go");
+  const b = h.begin();
+  b.opened();
+  b.done();
+  eq(out, 1, "one that opens the review hands its hold to it: its own end afterwards lets nothing go");
+  h.end();
+  eq(out, 0, "the review over, the hold goes");
+  h.end();
+  eq(out, 0, "ending twice does nothing");
+
+  // Reconnect asks for the review and its own step ends while the review is still loading: nothing
+  // but the attempt and the review let go.
+  const c = h.begin();
+  eq(out, 1, "(a review asked for by Reconnect, still loading)");
+  c.opened();
+  eq(out, 1, "it opens still holding");
+
+  const d = h.begin();
+  eq(out, 2, "a second attempt while a review is open holds too");
+  d.done();
+  eq(out, 1, "and when it opens nothing, the open review keeps its hold");
+  const e = h.begin();
+  e.opened();
+  eq(out, 1, "a review that replaces the open one lets go of the old one's hold");
+  h.end();
+  const first = h.begin();
+  const second = h.begin();
+  second.opened();
+  first.done();
+  eq(out, 1, "an earlier attempt that fails after a later one opened leaves the open review's hold");
+  h.dispose();
+  eq(out, 0, "leaving the screen lets go");
+  const late = h.begin();
+  late.opened();
+  eq(out, 0, "a review that opens after the screen went has nowhere to be shown, so it lets go at once");
+  h.shown();
+  const again = h.begin();
+  again.opened();
+  eq(out, 1, "shown again, the screen's review holds as before");
+  h.end();
+  eq(out, 0, "(and lets go)");
+
+  // A hold taken over from a look is handed back, not let go, by an attempt that opens nothing.
+  const log: string[] = [];
+  const lookTake = (): AutopayHold => {
+    const hold: AutopayHold = () => log.push("let go");
+    hold.handBack = () => log.push("handed back");
+    return hold;
+  };
+  const lh = new ReviewHold(lookTake);
+  lh.begin().done();
+  eq(log.join(), "handed back", "an attempt that opens nothing hands the look's hold back rather than let it go");
+  const shownOne = lh.begin();
+  shownOne.opened();
+  shownOne.done();
+  lh.end();
+  eq(log.join(), "handed back,let go", "one that opens the review lets go when the review ends");
+  lh.dispose();
+  lh.begin().opened();
+  eq(log.join(), "handed back,let go,handed back", "one that opens after the screen went hands it back too: nothing was shown");
+}
 
 section("[store] exportWithFingerprint captures data and its version stamp atomically");
 {
@@ -1076,20 +1606,117 @@ section("[merge] ties are distinguishable from untimestamped conflicts (the UI w
   ok(!untimed.suggestionFromTimestamps, "…and also not decided by recency");
   eq(tie.suggestion, "mine", "both fall back to this device's copy");
   eq(untimed.suggestion, "mine", "both fall back to this device's copy");
-  // The three buckets the summary counts must partition the conflicts exactly, and each must be
-  // separately countable — the UI gives each its own clause, because a tie has an edit time (so
-  // it can't be told it has none) and has no newer copy (so it must not carry that warning).
-  const byRecency = plan.conflicts.filter((c) => c.suggestionFromTimestamps).length;
-  const ties = plan.conflicts.filter((c) => c.timestampsEqual).length;
-  const rest = plan.conflicts.length - byRecency - ties;
-  eq(byRecency + ties + rest, plan.conflicts.length, "recency + ties + untimed accounts for every conflict");
-  eq(ties, 1, "one tie");
-  eq(rest, 1, "one untimestamped");
-  ok(byRecency === 0, "…and neither of those is counted as decided by recency");
-  // A tie is never BOTH — the buckets must not overlap, or a count would double-report.
-  for (const c of plan.conflicts) {
-    ok(!(c.suggestionFromTimestamps && c.timestampsEqual), `${c.id} is in exactly one bucket`);
-  }
+  ok(!untimed.suggestionFromOneTimestamp, "…nor by a one-sided edit time");
+  ok(!tie.suggestionFromOneTimestamp, "a tie is not a one-sided edit time either");
+}
+
+section("[merge] the four ways a default is chosen never overlap (the summary gives each its own clause)");
+{
+  // One conflict of each kind, by hand: t-new (two different stamps, the remote newer), t-tie (the
+  // same stamp twice), BANK (a stamp on the remote copy only) and c1 (no stamp anywhere). Each
+  // flag must be set on exactly its own conflict, so the merge dialog's four counts are 1, 1, 1, 1
+  // and the untimed count it works out by subtraction is the one category, not more or fewer.
+  const older = "2026-01-01T00:00:00.000Z";
+  const newer = "2026-02-01T00:00:00.000Z";
+  const plan = planMerge(
+    {
+      transactions: [txn("t-new", { amount: 1, updatedAt: older }), txn("t-tie", { amount: 1, updatedAt: older })],
+      accounts: [named("BANK", "Savings", { openingBalance: 1000 })],
+      categories: [named("c1", "Food")],
+    },
+    {
+      transactions: [txn("t-new", { amount: 2, updatedAt: newer }), txn("t-tie", { amount: 2, updatedAt: older })],
+      accounts: [named("BANK", "Savings", { openingBalance: 2500, editedAt: newer })],
+      categories: [named("c1", "Groceries")],
+    },
+  );
+  eq(plan.conflicts.length, 4, "four conflicts");
+  const by = (f: (c: (typeof plan.conflicts)[number]) => boolean): string =>
+    plan.conflicts.filter(f).map((c) => c.id).sort().join(",");
+  eq(by((c) => c.suggestionFromTimestamps), "t-new", "two different edit times: only t-new");
+  eq(by((c) => c.timestampsEqual), "t-tie", "the same edit time twice: only t-tie");
+  eq(by((c) => c.suggestionFromOneTimestamp), "BANK", "an edit time on one copy only: only BANK");
+  eq(
+    by((c) => !c.suggestionFromTimestamps && !c.timestampsEqual && !c.suggestionFromOneTimestamp),
+    "c1",
+    "no edit time at all: only c1 (what the dialog gets by subtracting the other three)",
+  );
+  eq(by((c) => c.suggestion === "theirs"), "BANK,t-new", "the newer and the only stamped copies come from the other device");
+}
+
+section("[merge] an edit time far past this device's clock doesn't decide the default (BUG-71)");
+{
+  const now = Date.parse("2026-06-01T12:00:00.000Z");
+  const at = (ms: number): string => new Date(ms).toISOString();
+  const H = 3600 * 1000;
+  const t = (amount: number, stamp?: string): Keyed => txn("t", { amount, updatedAt: stamp ?? "" });
+  // A device whose clock runs a year ahead: its copy used to win, as "edited more recently".
+  const yearAhead = suggestFor(t(1, at(now - H)), t(2, at(now + 365 * 24 * H)), now);
+  eq(yearAhead.suggestion, "mine", "a copy stamped a year ahead no longer wins: this device's copy is pre-selected");
+  eq(yearAhead.clockAhead, true, "and the conflict is flagged as a clock set wrong");
+  eq(yearAhead.suggestionFromTimestamps, false, "so nothing says it was edited more recently");
+  // The limit is a day past this device's clock, as the label's flag.
+  eq(suggestFor(t(1, at(now - H)), t(2, at(now + 23 * H)), now).suggestion, "theirs", "23 hours ahead is within a day: the newer copy still wins");
+  eq(suggestFor(t(1, at(now - H)), t(2, at(now + 24 * H)), now).clockAhead, false, "exactly a day ahead still counts");
+  eq(suggestFor(t(1, at(now - H)), t(2, at(now + 24 * H + 1)), now).clockAhead, true, "a moment past a day doesn't");
+  eq(AHEAD_OF_CLOCK_MS, 24 * H, "(the same limit as the label's flag)");
+  // This device's own copy ahead (its clock was set ahead, and has been put right since): the
+  // times don't decide either, and nothing claims this copy is newer.
+  const mineAhead = suggestFor(t(1, at(now + 30 * 24 * H)), t(2, at(now - H)), now);
+  eq(mineAhead.suggestion, "mine", "this device's copy far ahead: this device's copy, as one has to be picked");
+  eq(mineAhead.clockAhead, true, "flagged the same way");
+  eq(isNewerHere(t(1, at(now + 30 * 24 * H)), t(2, at(now - H)), now), false, "and the load review doesn't call it newer here");
+  eq(isNewerHere(t(1, at(now)), t(2, at(now - H)), now), true, "(a copy here that is newer by a trusted time still is)");
+  // Both ahead and different: the same.
+  eq(suggestFor(t(1, at(now + 40 * 24 * H)), t(2, at(now + 50 * 24 * H)), now).clockAhead, true, "both far ahead: the times don't decide");
+  // The same time twice is the tie rule, wherever it lies.
+  const tie = suggestFor(t(1, at(now + 40 * 24 * H)), t(2, at(now + 40 * 24 * H)), now);
+  ok(tie.timestampsEqual && !tie.clockAhead, "the same far time on both is a tie, as any same time");
+  // Only one copy stamped: that copy, however far ahead. It was saved after edit times existed and
+  // the other wasn't, so the time's value doesn't matter.
+  const one = suggestFor(t(1), t(2, at(now + 365 * 24 * H)), now);
+  ok(one.suggestion === "theirs" && one.suggestionFromOneTimestamp && !one.clockAhead, "one stamped copy, far ahead: still that copy");
+  // The merge goes by its own `now`, not the real clock.
+  const plan = planMerge({ transactions: [t(1, "2026-05-31T00:00:00.000Z")] }, { transactions: [t(2, "2026-09-01T00:00:00.000Z")] }, { now: at(now) });
+  ok(plan.conflicts[0]?.clockAhead === true && plan.conflicts[0]?.suggestion === "mine", "the merge flags it against its own time");
+  eq((applyChoices(plan, {}).transactions?.[0] as unknown as Transaction).amount, 1, "and the defaults keep this device's copy");
+  const later = planMerge({ transactions: [t(1, "2026-05-31T00:00:00.000Z")] }, { transactions: [t(2, "2026-09-01T00:00:00.000Z")] }, { now: "2026-09-01T00:00:00.000Z" });
+  ok(later.conflicts[0]?.suggestion === "theirs" && later.conflicts[0]?.suggestionFromTimestamps === true && !later.conflicts[0]?.clockAhead, "once that day comes, the time counts again");
+  // The merge dialog gives the flagged ones their own clause and row note, and leaves them out of
+  // the "no edit time" count it works out by subtraction.
+  const modal = readFileSync(new URL("../src/features/portfolio/ui/MergeModal.tsx", import.meta.url), "utf8");
+  ok(/const untimed = s\.conflicts - pickedByRecency - pickedByOneStamp - tied - ahead;/.test(modal), "the dialog leaves them out of the no-edit-time count");
+  ok(/if \(ahead > 0\) \{\s*startedClauses\.push\(/.test(modal), "gives them their own clause in its summary");
+  ok(/\{c\.clockAhead && \(/.test(modal), "and notes them on the row");
+  eq(modal.split("check that this device's date and time are right, then compare both copies").length - 1, 1, "the summary says what to check");
+  ok(/check that\s+this device's date and time are right, then compare both copies\./.test(modal), "and so does the row");
+  ok(SYNC_HELP.differ.includes("when both copies have an edit time and one is that far ahead, the times don't decide, and this device's copy is suggested"), "the help says so too");
+
+  // The load review: a record whose times can't be compared is marked, and Merge is offered.
+  const mineAt = (stamp: string, amount = 1): Record<string, Keyed[]> => ({ transactions: [t(amount, stamp)] });
+  const far = at(Date.now() + 40 * 24 * H);
+  const near = at(Date.now() - H);
+  eq(clockUnclear(diffDatasets(mineAt(far), mineAt(near, 2))), 1, "the review: this device's copy far ahead can't be compared");
+  eq(newerHere(diffDatasets(mineAt(far), mineAt(near, 2))), 0, "(and isn't called newer here)");
+  eq(clockUnclear(diffDatasets(mineAt(near), mineAt(far, 2))), 1, "the snapshot's copy far ahead can't be compared either");
+  eq(clockUnclear(diffDatasets(mineAt(near), mineAt(at(Date.now() - 2 * H), 2))), 0, "two times within a day can");
+  const payAt = (amount: number, stamp: string, date = "2026-06-05"): Record<string, Keyed[]> => ({
+    transactions: [txn("autopay:CARD:2026-05-10", { type: "transfer", accountId: "BANK", transferToAccountId: "CARD", date, amount, updatedAt: stamp })],
+  });
+  eq(clockUnclear(diffDatasets(payAt(1800, far), payAt(1500, near)), recomputedFields), 0, "a change only auto-pay works out again isn't counted");
+  eq(
+    clockUnclear(diffDatasets(payAt(1800, far, "2026-06-06"), payAt(1500, near)), recomputedFields),
+    1,
+    "but a payment whose date differs too is: auto-pay works out the amount, not the date",
+  );
+  const review = readFileSync(new URL("../src/features/portfolio/ui/DiffModal.tsx", import.meta.url), "utf8");
+  ok(/const wouldLoseLocal = snapshotMissesRecords \|\| wouldOverwriteOurEdits \|\| newerOnThisDevice \|\| unclear > 0;/.test(review), "the review offers Merge for them");
+  ok(review.includes("can't tell which is newer</span>"), "and marks their rows");
+  ok(review.includes("{unclear > 0 && ("), "and says why in the warning when there are any");
+  ok(review.includes("{unclear && ("), "the row's mark shows only on those rows");
+  ok(review.includes("isRestore ? 0 : clockUnclear(diff, recomputedFields)"), "a restore offers no Merge, so it counts none");
+  ok(review.includes("unclear: clockUnclearIn(name, m, recomputedFields)"), "a row whose only change auto-pay works out again isn't marked, as it isn't counted");
+  ok(/!snapshotMissesRecords && wouldOverwriteOurEdits\s*\? `\$\{unclear\} of them can't`/.test(review), "counted among records already said to be overwritten, they're called \"of them\", not more records");
 }
 
 section("[merge] a new baseline may only claim files it wrote or has already read");
@@ -1427,6 +2054,190 @@ section("[startup] a locked vault reports being behind without decoding anything
   const res = await controller.startupCheck();
   eq(res.kind, "locked-behind", "listing works while locked — metadata isn't encrypted");
   eq(seen(controller).behind, 1, "…and the count it published says how many are waiting");
+}
+
+section("[startup] a look that asks for a review holds card auto-pay until a review takes the hold over and lets go (BUG-81)");
+{
+  const tick = (ms = 20): Promise<void> => new Promise((r) => setTimeout(r, ms));
+  const held = (c: SyncController): boolean => c.getStatus().autopayHeld === true;
+  const store = await deviceWith([tx("local-1")], 3);
+  /** A controller whose look asks for a review. */
+  const asking = (reviewHoldMs?: number): SyncController => {
+    const c = new SyncController(store, { reviewHoldMs });
+    (c as unknown as { lookOnStart: () => Promise<{ kind: "review" }> }).lookOnStart = async () => ({ kind: "review" });
+    return c;
+  };
+
+  const c = asking();
+  const atEnd: boolean[] = [];
+  void c.afterFirstLook(60_000).then(() => atEnd.push(held(c)));
+  eq((await c.startupCheck()).kind, "review", "(the look asks for a review)");
+  await tick();
+  eq(atEnd.join(), "true", "auto-pay, let go by the end of the wait for the look, finds the hold in place");
+  const release = c.holdAutopay();
+  ok(held(c), "the review takes the hold over");
+  const other = c.holdAutopay();
+  other();
+  ok(held(c), "holds add up: letting go of another leaves the review's");
+  release();
+  ok(!held(c), "the review lets go, and nothing holds auto-pay any more: the look's hold was the review's");
+  release();
+  other();
+  ok(!held(c), "letting go twice does nothing");
+
+  const unclaimed = asking(40);
+  await unclaimed.startupCheck();
+  ok(held(unclaimed), "(held after the look)");
+  await tick(100);
+  ok(!held(unclaimed), "with no review to take it over, the look's hold runs out");
+
+  const claimed = asking(40);
+  await claimed.startupCheck();
+  const mine = claimed.holdAutopay();
+  await tick(100);
+  ok(held(claimed), "taken over by a review, it doesn't run out while the review is open");
+  mine();
+  ok(!held(claimed), "(until the review lets go)");
+
+  const twice = asking(80);
+  await twice.startupCheck();
+  await tick(50);
+  await twice.startupCheck();
+  await tick(50);
+  ok(held(twice), "a second look asking again starts the wait again");
+  await tick(80);
+  ok(!held(twice), "(and then it runs out as one hold)");
+  const after = twice.holdAutopay();
+  ok(held(twice), "a later review takes a hold of its own");
+  after();
+  ok(!held(twice), "(and lets it go)");
+
+  const quiet = new SyncController(await deviceWith([tx("local-1")], 3));
+  eq((await quiet.startupCheck()).kind, "no-folder", "(a look that asks for nothing)");
+  ok(!held(quiet), "takes no hold");
+
+  // A review attempt that took the look's hold over and then opened nothing (the folder couldn't
+  // be read, say) hands it back: the changes are still waiting, so auto-pay stays held for the
+  // next try, for a fresh while.
+  const failed = asking(60);
+  await failed.startupCheck();
+  await tick(40);
+  const attempt = failed.holdAutopay();
+  ok(typeof attempt.handBack === "function", "(a hold taken over from a look can be handed back)");
+  attempt.handBack?.();
+  await tick(40);
+  ok(held(failed), "handed back, it is the look's hold again, with a fresh while: still held past the first one");
+  attempt();
+  attempt.handBack?.();
+  ok(held(failed), "letting go or handing back again afterwards does nothing");
+  const retry = failed.holdAutopay();
+  ok(held(failed), "the next try takes it over");
+  retry();
+  ok(!held(failed), "(and lets go when its review ends)");
+  const lapse = asking(40);
+  await lapse.startupCheck();
+  lapse.holdAutopay().handBack?.();
+  await tick(100);
+  ok(!held(lapse), "handed back and not taken over, it runs out as the look's hold does");
+
+  const newer = asking(200);
+  await newer.startupCheck();
+  const early = newer.holdAutopay();
+  await newer.startupCheck();
+  early.handBack?.();
+  const next = newer.holdAutopay();
+  next();
+  ok(!held(newer), "when a newer look asked again meanwhile, the handed-back hold is let go: the newer look's covers it");
+
+  const own = asking(40);
+  await own.startupCheck();
+  own.holdAutopay();
+  const plain = own.holdAutopay();
+  eq(plain.handBack, undefined, "a hold not taken over from a look has nothing to hand back");
+}
+
+section("[startup] auto-pay's catch-up waits for a look that could load what is waiting");
+{
+  // The app records card payments that fell due only after this wait (I-1): recorded first, they
+  // make the device one with changes of its own, and its new records from the folder are then
+  // shown for review instead of loaded.
+  const after = (c: SyncController, capMs: number): { done: () => boolean; wait: Promise<void> } => {
+    let finished = false;
+    const wait = c.afterFirstLook(capMs).then(() => {
+      finished = true;
+    });
+    return { done: () => finished, wait };
+  };
+  const tick = (): Promise<void> => new Promise((r) => setTimeout(r, 20));
+
+  // Locked, with a file waiting: that look loads nothing, so the wait goes on until the look after
+  // the password is typed.
+  const store = await deviceWith([tx("local-1")], 3);
+  await store.markSynced(store.getState().version);
+  await store.saveSettings({ drive: { folderId: "F1", folderName: "Family" } });
+  const doc = await peerDoc(store, 9, (t) => [...t, tx("from-B")]);
+  const opts = { locked: true };
+  const { controller, inject } = withFolder(store, [meta("fileB", 9, "tablet")], { fileB: doc }, opts);
+  const w = after(controller, 60_000);
+  eq((await controller.startupCheck()).kind, "locked-behind", "(locked, and a file is waiting)");
+  await tick();
+  ok(!w.done(), "a locked look that found files waiting doesn't end the wait: it loaded nothing");
+  opts.locked = false;
+  inject();
+  eq((await controller.startupCheck()).kind, "applied", "after unlocking, the look loads the waiting record by itself");
+  await tick();
+  ok(w.done(), "and that look ends the wait");
+  ok(store.getState().transactions.some((t) => t.id === "from-B"), "(the record is here before auto-pay runs)");
+  ok(await Promise.race([controller.afterFirstLook(60_000).then(() => true), tick().then(() => false)]), "a later wait ends at once");
+
+  // Locked with nothing waiting, and no folder at all: nothing to wait for.
+  const quiet = await deviceWith([tx("local-1")], 3);
+  await quiet.saveSettings({ drive: { folderId: "F1", folderName: "Family" } });
+  const q = withFolder(quiet, [], {}, { locked: true });
+  const wq = after(q.controller, 60_000);
+  eq((await q.controller.startupCheck()).kind, "up-to-date", "(locked, nothing waiting)");
+  await tick();
+  ok(wq.done(), "a locked look with nothing waiting ends the wait");
+  const local = await deviceWith([tx("local-1")], 3);
+  const lc = new SyncController(local);
+  const wl = after(lc, 60_000);
+  eq((await lc.startupCheck()).kind, "no-folder", "(no folder)");
+  await tick();
+  ok(wl.done(), "so does a device with no folder");
+  // Offline: the folder can't be reached and nothing could change that soon, so the wait is over
+  // (only a sign-out waits for the look after Reconnect: see the two-devices test).
+  const away = await deviceWith([tx("local-1")], 3);
+  await away.saveSettings({ drive: { folderId: "F1", folderName: "Family" } });
+  const off = withFolder(away, [], {});
+  const offline = async (): Promise<never> => {
+    throw new Error("offline");
+  };
+  (off.controller as unknown as { engine: { list: () => Promise<never> } }).engine.list = offline;
+  const wo = after(off.controller, 60_000);
+  eq((await off.controller.startupCheck()).kind, "unavailable", "(offline)");
+  ok(off.controller.getStatus().needsAuth !== true, "(not a sign-out)");
+  await tick();
+  ok(wo.done(), "an offline look ends the wait");
+  // A look that fails outright (it throws instead of answering) is over too.
+  const broken = new SyncController(await deviceWith([tx("local-1")], 3));
+  (broken as unknown as { lookOnStart: () => Promise<never> }).lookOnStart = async () => {
+    throw new Error("the database could not be read");
+  };
+  const wb = after(broken, 60_000);
+  let threw = false;
+  await broken.startupCheck().catch(() => {
+    threw = true;
+  });
+  await tick();
+  ok(threw && wb.done(), "so does a look that failed with an error");
+
+  // A look that never finishes: the cap ends the wait.
+  const stuck = new SyncController(await deviceWith([tx("local-1")], 3));
+  const ws = after(stuck, 40);
+  await tick();
+  ok(!ws.done(), "(no look yet)");
+  await new Promise((r) => setTimeout(r, 60));
+  ok(ws.done(), "with no look at all, the wait ends when its time runs out");
 }
 
 section("[startup] nothing to check when no folder is configured");
@@ -2330,7 +3141,7 @@ section("[ui] one problem, one next step — never the same thing twice");
   const guardRefused = syncSituation({
     ...base,
     phase: "error",
-    message: "Remote has newer changes — Pull latest and review before syncing.",
+    message: "Your other devices have newer changes. Tap Pull latest to review them before this device sends its own.",
     lastCheck: { at: "T", behind: 2 },
   });
   eq(guardRefused.notices.length, 1, "the refusal and the count are ONE banner");
@@ -2350,7 +3161,7 @@ section("[ui] one problem, one next step — never the same thing twice");
   const stillBoth = syncSituation({
     ...base,
     phase: "error",
-    message: "Sync conflict — another device synced at the same time. Pull latest to reconcile.",
+    message: "Sync conflict: another device synced at the same time. Tap Pull latest to combine the two.",
     needsAuth: true,
   });
   eq(stillBoth.notices.length, 1, "an expired sign-in under an error banner is not a second banner");
@@ -2467,7 +3278,7 @@ section("[ui] the sentences the user actually reads");
      "…and so does the plural");
   const lockedOne = syncSituation({ phase: "locked", lastCheck: { at: "T", behind: 1 } }).notices[0]!;
   eq(lockedOne.text,
-     "1 snapshot from your other devices is waiting. Unlock to load it — editing before that means merging later.",
+     "1 snapshot from your other devices is waiting. Unlock to load it: editing before that means merging later.",
      "the locked sentence too");
   const lockedMany = syncSituation({ phase: "locked", lastCheck: { at: "T", behind: 2 } }).notices[0]!;
   ok(lockedMany.text.startsWith("2 snapshots from your other devices are waiting."), "…in both numbers");
@@ -2483,7 +3294,7 @@ section("[ui] a transport failure keeps the button its own sentence names");
   const authError = syncSituation({
     phase: "error",
     needsAuth: true,
-    message: "Google sign-in expired — click Reconnect to resume sync.",
+    message: "Google sign-in expired. Tap Reconnect to resume syncing.",
     lastCheck: { at: "T", behind: 1 },
   });
   eq(authError.notices.length, 1, "still one banner");
@@ -2494,7 +3305,7 @@ section("[ui] a transport failure keeps the button its own sentence names");
   // The offline next-step is dropped next to an error banner, and nothing is invented in its place.
   const offline = syncSituation({
     phase: "error",
-    message: "Sync conflict — another device synced at the same time. Pull latest to reconcile.",
+    message: "Sync conflict: another device synced at the same time. Tap Pull latest to combine the two.",
     lastCheck: { at: "T", unreachable: true },
   });
   eq(offline.notices.length, 1, "an unreachable folder is not a second banner");
@@ -3433,6 +4244,447 @@ section("[ui] what the account switch says when it is done");
   ok(/couldn't be looked at/.test(done(true, "unavailable")), "a folder that couldn't be checked yet is said to be unchecked");
   ok(/No note could be left/.test(done(false, "up-to-date")), "a note that couldn't be left is admitted, so the other devices aren't assumed told");
   ok(!/No note/.test(done(null, "up-to-date")), "…and not mentioned when none was called for");
+}
+
+section("[merge/undo] Undo merge puts back exactly what the merge replaced, and records nothing as deleted (item B)");
+{
+  /** A pretend folder listing `files`, put back before each look: a merge or an undo rebuilds the
+   *  controller's folder connection from the real settings, which drops a hand-made one. */
+  const listing = (controller: SyncController, files: SnapshotMeta[]): SyncController => {
+    const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown };
+    const inject = (): void => {
+      c.engine = { list: async () => files, getSessionFileId: () => null };
+      c.provider = { list: async () => files };
+      c.codec = {};
+      builtForItsFolder(controller);
+    };
+    for (const name of ["previewMerge", "undoMerge"] as const) {
+      const real = controller[name].bind(controller) as (...a: unknown[]) => Promise<unknown>;
+      (controller as unknown as Record<string, unknown>)[name] = (...a: unknown[]) => {
+        inject();
+        return real(...a);
+      };
+    }
+    inject();
+    return controller;
+  };
+  /** A device on folder F1, with a local-only row, a row both devices have, and a row it deleted
+   *  itself before the merge (so its deletion list is not empty). */
+  const onFolder = async (keeper: MergeUndoKeeper | null) => {
+    const store = await deviceWith([tx("local-1"), tx("both-1"), tx("gone-1")], 5);
+    await store.deleteTransaction("gone-1");
+    await store.saveSettings({ drive: { folderId: "F1", folderName: "Family" }, deletionsForgottenBefore: "2026-01-01T00:00:00.000Z" });
+    // The folder as the controller lists it: the other device's file, at version 7.
+    const files: SnapshotMeta[] = [meta("tablet-file", 7, "tablet-device")];
+    return { store, controller: listing(new SyncController(store, { mergeUndo: keeper }), files), files };
+  };
+  /** The other device's snapshot: a new row, its own copy of both-1, and local-1 deleted there,
+   *  a moment after this device last wrote it (so the merge suggests deleting it here too). */
+  const remoteDoc = async (store: Awaited<ReturnType<typeof deviceWith>>): Promise<SnapshotDoc> => {
+    await new Promise((r) => setTimeout(r, 5));
+    return {
+    schemaVersion: SCHEMA.version,
+    version: 7,
+    data: {
+      people: store.getState().people,
+      accounts: store.getState().accounts,
+      transactions: [tx("remote-1"), tx("both-1", { amount: 250, updatedAt: "2026-02-01T00:00:00.000Z", editedAt: "2026-02-01T00:00:00.000Z" })],
+    } as never,
+    deletions: [{ collection: "transactions", id: "local-1", at: new Date().toISOString() }],
+    deletionsForgottenBefore: "2026-02-15T00:00:00.000Z",
+    };
+  };
+  /** Everything a merge or an undo could touch, exactly: the synced data and the sync record. */
+  const exact = async (store: Awaited<ReturnType<typeof deviceWith>>) => {
+    const doc = await store.exportDocument();
+    const st = store.getState().settings;
+    return JSON.stringify({ data: doc.data, deletions: st.deletions ?? [], seen: st.seenSnapshots ?? [], lastSynced: st.lastSyncedVersion });
+  };
+  const txIds = (store: Awaited<ReturnType<typeof deviceWith>>): string => store.getState().transactions.map((t) => t.id).sort().join(",");
+
+  const keeper = memoryUndoKeeper();
+  const { store, controller } = await onFolder(keeper);
+  const before = await exact(store);
+  const deletionsBefore = JSON.stringify(store.getState().settings.deletions);
+  ok(deletionsBefore.includes("gone-1"), "(the device's own deletion is on its list before the merge)");
+  const preview = await controller.previewMerge(await remoteDoc(store), "tablet-file");
+  const first = await controller.commitMerge(preview, {});
+  ok(first.undoable, "the merge reports that it can be undone");
+  ok((store.getState().settings.seenSnapshots ?? []).includes("tablet-file@7"), "(the merge recorded the snapshot as read)");
+  eq(txIds(store), "both-1,remote-1", "(the merge took in remote-1 and, by default, deleted local-1 as the other device did)");
+  ok(JSON.stringify(store.getState().settings.deletions).includes("local-1"), "(and learned the other device's deletion)");
+  eq(store.getState().settings.deletionsForgottenBefore, "2026-02-15T00:00:00.000Z", "(and its later forgotten-before time)");
+  const mergedVersion = store.getState().version;
+  const mark = controller.getStatus().undo;
+  ok(!!mark, "a merge on a folder can be undone");
+  eq(mark?.dataSeqAfter, store.getState().settings.dataSeq, "the offer names the data counter the merge left");
+  eq(mark?.folderId, "F1", "and the folder it was made on");
+
+  await controller.undoMerge();
+  const after = store.getState();
+  eq(await exact(store), before, "after Undo merge the data, the deletion list, the seen list and the watermark are exactly as before the merge");
+  eq(txIds(store), "both-1,local-1", "local-1 is back, remote-1 is gone, and both-1 is this device's copy again");
+  eq(after.transactions.find((t) => t.id === "both-1")?.amount, 100, "(both-1 has this device's amount)");
+  ok(!JSON.stringify(after.settings.deletions).includes("remote-1"), "remote-1, taken out by the undo, is NOT recorded as deleted");
+  ok(!JSON.stringify(after.settings.deletions).includes("local-1"), "and the other device's deletion learned by the merge is no longer on this device's list");
+  eq(after.settings.lastSyncedVersion, 5, "the other device's snapshot is unread again: the watermark is back at 5");
+  ok(!(after.settings.seenSnapshots ?? []).includes("tablet-file@7"), "and it is off the list of snapshots read");
+  ok(after.version > mergedVersion && after.version > 7, "the version moves above the merge and the snapshot, never back");
+  ok(after.dirty, "this device has changes to send, so the push guard decides (and refuses while the snapshot is unread)");
+  eq(after.settings.deletionsForgottenBefore, "2026-02-15T00:00:00.000Z", "the forgotten-before time keeps the later one: it may only move forward");
+  eq(controller.getStatus().undo, undefined, "the offer is gone once used");
+  eq(controller.getStatus().message, "merge undone", "the status says what happened");
+  eq(await keeper.readMark(after.settings.deviceId), null, "and the mark is removed");
+  eq(await keeper.readPoint(after.settings.deviceId, mark!.token), null, "and the copy with it");
+  const second = await controller.undoMerge().then(() => "undone", (e: unknown) => (isUndoGone(e) ? "gone" : String(e)));
+  eq(second, "gone", "a second Undo merge is refused: there is no merge to undo");
+
+  // The same merge again, then anything written on this device ends the offer.
+  const again = await controller.previewMerge(await remoteDoc(store), "tablet-file");
+  await controller.commitMerge(again, {});
+  ok(!!controller.getStatus().undo, "(merged again: it can be undone)");
+  await store.saveTransaction(tx("typed-after", { amount: 5 }));
+  const snapshotAfterEdit = await exact(store);
+  const refused = await controller.undoMerge().then(() => "undone", (e: unknown) => (isUndoGone(e) ? "gone" : String(e)));
+  eq(refused, "gone", "after an edit here Undo merge is refused");
+  eq(await exact(store), snapshotAfterEdit, "and writes nothing: the edit and the merged rows stay");
+  eq(controller.getStatus().undo, undefined, "the offer goes");
+
+  // A new folder ends it too, though no data was written.
+  const f = await onFolder(memoryUndoKeeper());
+  const pf = await f.controller.previewMerge(await remoteDoc(f.store), "tablet-file");
+  await f.controller.commitMerge(pf, {});
+  await f.store.saveSettings({ drive: { folderId: "F2", folderName: "Other" } });
+  const moved = await f.controller.undoMerge().then(() => "undone", (e: unknown) => (isUndoGone(e) ? "gone" : String(e)));
+  eq(moved, "gone", "on another folder Undo merge is refused");
+  eq(txIds(f.store), "both-1,remote-1", "and the merged data stays");
+
+  // The offer survives the app being closed: a new controller over the same data reads it back.
+  const k2 = memoryUndoKeeper();
+  const r = await onFolder(k2);
+  const pr = await r.controller.previewMerge(await remoteDoc(r.store), "tablet-file");
+  await r.controller.commitMerge(pr, {});
+  const reopened = listing(new SyncController(r.store, { mergeUndo: k2 }), r.files);
+  await reopened.loadUndo();
+  ok(!!reopened.getStatus().undo, "opened again, the app still offers Undo merge");
+  await reopened.undoMerge();
+  eq(txIds(r.store), "both-1,local-1", "and it works");
+  // Opened again after an edit: no offer, and the copy is removed.
+  const pr2 = await reopened.previewMerge(await remoteDoc(r.store), "tablet-file");
+  await reopened.commitMerge(pr2, {});
+  await r.store.saveTransaction(tx("typed-later"));
+  const third = new SyncController(r.store, { mergeUndo: k2 });
+  builtForItsFolder(third);
+  await third.loadUndo();
+  eq(third.getStatus().undo, undefined, "opened again after an edit, Undo merge is not offered");
+  eq(await k2.readMark(r.store.getState().settings.deviceId), null, "and its copy is removed");
+
+  // No keeper, or one that fails: the merge still happens, with no undo.
+  const none = await onFolder(null);
+  const pn = await none.controller.previewMerge(await remoteDoc(none.store), "tablet-file");
+  await none.controller.commitMerge(pn, {});
+  eq(txIds(none.store), "both-1,remote-1", "with nowhere to keep a copy, the merge still happens");
+  eq(none.controller.getStatus().undo, undefined, "and no undo is offered");
+  for (const fails of ["keep", "mark"] as const) {
+    const base = memoryUndoKeeper();
+    let kept = "";
+    const broken: MergeUndoKeeper = {
+      ...base,
+      keep: async (deviceId, t, point) => {
+        kept = t;
+        await base.keep(deviceId, t, point);
+      },
+      [fails]: async () => {
+        throw new Error("quota");
+      },
+    };
+    const b = await onFolder(broken);
+    const pb = await b.controller.previewMerge(await remoteDoc(b.store), "tablet-file");
+    await b.controller.commitMerge(pb, {});
+    eq(txIds(b.store), "both-1,remote-1", `a copy that can't be kept (${fails} fails) never stops the merge`);
+    eq(b.controller.getStatus().undo, undefined, `and no undo is offered (${fails} fails)`);
+    if (fails === "mark") eq(await base.readPoint(b.store.getState().settings.deviceId, kept), null, "a copy whose mark can't be written is removed");
+  }
+
+  // Keeping fails after writing part of the copy (the browser runs out of room): what was written
+  // goes, as it can be as large as the data.
+  {
+    const base = memoryUndoKeeper();
+    let token = "";
+    const half: MergeUndoKeeper = {
+      ...base,
+      keep: async (deviceId, t, point) => {
+        token = t;
+        await base.keep(deviceId, t, point);
+        throw new Error("quota");
+      },
+    };
+    const h = await onFolder(half);
+    const ph = await h.controller.previewMerge(await remoteDoc(h.store), "tablet-file");
+    ok(!(await h.controller.commitMerge(ph, {})).undoable, "(a copy that fails part way: no undo)");
+    eq(await base.readPoint(h.store.getState().settings.deviceId, token), null, "and the part written is removed");
+  }
+
+  // A merge planned before an edit is refused, and keeps no copy: the last merge's offer stays
+  // stored, but no longer matches the data counter, so Settings doesn't show it and the store
+  // refuses it.
+  const st = await onFolder(memoryUndoKeeper());
+  const p1 = await st.controller.previewMerge(await remoteDoc(st.store), "tablet-file");
+  await st.controller.commitMerge(p1, {});
+  const firstMark = st.controller.getStatus().undo;
+  ok(!!firstMark, "(a first merge can be undone)");
+  const p2 = await st.controller.previewMerge(await remoteDoc(st.store), "tablet-file");
+  await st.store.saveTransaction(tx("typed-during-review"));
+  const staleRefused = await st.controller.commitMerge(p2, {}).then(() => false, () => true);
+  ok(staleRefused, "(a merge planned before an edit is refused)");
+  ok(firstMark!.dataSeqAfter !== st.store.getState().settings.dataSeq, "the first merge's offer no longer matches the data, so Settings hides it");
+  const gone = await st.controller.undoMerge().then(() => "undone", (e: unknown) => (isUndoGone(e) ? "gone" : String(e)));
+  eq(gone, "gone", "and Undo merge is refused, writing nothing");
+  ok(st.store.getState().transactions.some((t) => t.id === "typed-during-review"), "(the edit stays)");
+
+  // Another tab writes while the copy is being kept: the merge is refused after the copy was made,
+  // and the copy is removed with it.
+  const tokens: string[] = [];
+  let writeDuringKeep: (() => Promise<void>) | null = null;
+  const k3base = memoryUndoKeeper();
+  const k3: MergeUndoKeeper = {
+    ...k3base,
+    keep: async (deviceId, token, point) => {
+      tokens.push(token);
+      await k3base.keep(deviceId, token, point);
+      await writeDuringKeep?.();
+    },
+  };
+  const race = await onFolder(k3);
+  const pq1 = await race.controller.previewMerge(await remoteDoc(race.store), "tablet-file");
+  await race.controller.commitMerge(pq1, {});
+  ok(!!race.controller.getStatus().undo, "(a first merge can be undone)");
+  const pq2 = await race.controller.previewMerge(await remoteDoc(race.store), "tablet-file");
+  writeDuringKeep = () => race.store.saveTransaction(tx("other-tab"));
+  const raceRefused = await race.controller.commitMerge(pq2, {}).then(() => false, () => true);
+  ok(raceRefused, "(the merge is refused: the data changed under it)");
+  eq(tokens.length, 2, "(a copy was kept for each merge)");
+  eq(race.controller.getStatus().undo, undefined, "Undo merge is no longer offered");
+  const id3 = race.store.getState().settings.deviceId;
+  eq(await k3.readMark(id3), null, "no mark is left");
+  eq(await k3.readPoint(id3, tokens[1]), null, "and the refused merge's copy is removed");
+  ok(race.store.getState().transactions.some((t) => t.id === "other-tab"), "(the other tab's row stays)");
+
+  // Another copy of this device (a copied browser profile: the same device id) saved a file above
+  // this database's version. It is unread only because it is above our version, and an undo would
+  // raise the version over it and excuse it as this device's own. So such a merge keeps no copy.
+  const tw = await onFolder(memoryUndoKeeper());
+  const twId = tw.store.getState().settings.deviceId;
+  tw.files.push(meta("twin-file", 40, twId));
+  const ptw = await tw.controller.previewMerge(await remoteDoc(tw.store), "tablet-file");
+  const twResult = await tw.controller.commitMerge(ptw, {});
+  eq(txIds(tw.store), "both-1,remote-1", "with a twin's file in the folder the merge still happens");
+  ok(!twResult.undoable && tw.controller.getStatus().undo === undefined, "but keeps no copy: Undo merge is not offered");
+  const twGone = await tw.controller.undoMerge().then(() => "undone", (e: unknown) => (isUndoGone(e) ? "gone" : String(e)));
+  eq(twGone, "gone", "(and asking for it is refused)");
+
+  // The twin saves after the merge: the undo is refused, writing nothing.
+  const tk = memoryUndoKeeper();
+  const tw2 = await onFolder(tk);
+  const tw2Id = tw2.store.getState().settings.deviceId;
+  const ptw2 = await tw2.controller.previewMerge(await remoteDoc(tw2.store), "tablet-file");
+  ok((await tw2.controller.commitMerge(ptw2, {})).undoable, "(a merge with no twin can be undone)");
+  tw2.files.push(meta("twin-later", tw2.store.getState().version + 5, tw2Id));
+  const merged2 = await exact(tw2.store);
+  const late = await tw2.controller.undoMerge().then(() => "undone", (e: unknown) => (isUndoGone(e) ? "gone" : String(e)));
+  eq(late, "gone", "a twin's file saved since the merge makes Undo merge refuse");
+  eq(await exact(tw2.store), merged2, "and nothing is written");
+  eq(await tk.readMark(tw2Id), null, "the offer is removed");
+
+  // A merge that keeps no copy (a twin's file appeared) removes the last merge's copy and mark:
+  // they are of data this merge replaced.
+  {
+    const base = memoryUndoKeeper();
+    const tokens: string[] = [];
+    const rec: MergeUndoKeeper = {
+      ...base,
+      keep: async (deviceId, t, point) => {
+        tokens.push(t);
+        await base.keep(deviceId, t, point);
+      },
+    };
+    const o = await onFolder(rec);
+    const oid = o.store.getState().settings.deviceId;
+    const po = await o.controller.previewMerge(await remoteDoc(o.store), "tablet-file");
+    ok((await o.controller.commitMerge(po, {})).undoable, "(a first merge can be undone)");
+    o.files.push(meta("twin-file", o.store.getState().version + 3, oid));
+    const po2 = await o.controller.previewMerge(await remoteDoc(o.store), "tablet-file");
+    ok(!(await o.controller.commitMerge(po2, {})).undoable, "(a second merge, with a twin's file in the folder, keeps no copy)");
+    eq(await base.readMark(oid), null, "the first merge's mark is removed");
+    eq(await base.readPoint(oid, tokens[0]), null, "and its copy");
+  }
+
+  // The browser never answers (a database open left waiting): the merge goes ahead without an undo
+  // instead of waiting for good.
+  {
+    const base = memoryUndoKeeper();
+    const stuck: MergeUndoKeeper = { ...base, keep: () => new Promise<void>(() => undefined) };
+    const sk = await onFolder(timedUndoKeeper(stuck, 30));
+    const ps = await sk.controller.previewMerge(await remoteDoc(sk.store), "tablet-file");
+    const res = await Promise.race([
+      sk.controller.commitMerge(ps, {}),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000)),
+    ]);
+    ok(res !== null, "a copy that never finishes doesn't hold the merge up");
+    eq(txIds(sk.store), "both-1,remote-1", "the merge is written all the same");
+    ok(res !== null && !res.undoable, "it gives up on the copy, with no undo");
+  }
+
+  // A copy or mark that fails, then a removal that is slow to answer: the merge doesn't wait for
+  // the removal (a stuck browser database used to hold it up once per call).
+  for (const failing of ["keep", "mark"] as const) {
+    const base = memoryUndoKeeper();
+    const slowForget = (deviceId: string) => new Promise<void>((resolve) => setTimeout(resolve, 1500)).then(() => base.forget(deviceId));
+    const fails = () => Promise.reject(new Error("refused"));
+    const k: MergeUndoKeeper = { ...base, [failing]: fails, forget: slowForget };
+    const sf = await onFolder(k);
+    const pf = await sf.controller.previewMerge(await remoteDoc(sf.store), "tablet-file");
+    const res = await Promise.race([
+      sf.controller.commitMerge(pf, {}),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 1000)),
+    ]);
+    ok(res !== null && !res.undoable, `a failing ${failing} doesn't wait for the slow removal`);
+    eq(txIds(sf.store), "both-1,remote-1", `the merge is written (${failing} failing)`);
+    await new Promise((r) => setTimeout(r, 1600));
+    eq(await base.readMark((await sf.store.persistedSyncState()).deviceId), null, `the removal still happens (${failing} failing)`);
+  }
+
+  // A mark whose copy is gone (a write the browser finished late, say): the undo is refused, and the
+  // mark goes with it, so it isn't offered again at the next start.
+  {
+    const k = memoryUndoKeeper();
+    const so = await onFolder(k);
+    const po = await so.controller.previewMerge(await remoteDoc(so.store), "tablet-file");
+    ok((await so.controller.commitMerge(po, {})).undoable, "orphan mark: the merge can be undone");
+    const dev = (await so.store.persistedSyncState()).deviceId;
+    const m = await k.readMark(dev);
+    await k.mark(dev, { ...m!, token: "another-copy" });
+    const before = await exact(so.store);
+    let gone = false;
+    try {
+      await so.controller.undoMerge();
+    } catch (e) {
+      gone = isUndoGone(e);
+    }
+    ok(gone, "a mark without its copy is refused as nothing to undo");
+    eq(await exact(so.store), before, "nothing is written");
+    eq(await k.readMark(dev), null, "the mark is removed, so the next start doesn't offer it");
+  }
+
+  // A mark with a time that can't be read is not offered (it would be shown as a date).
+  {
+    const k = memoryUndoKeeper();
+    await k.mark("dev", { token: "t", at: "not a time", dataSeqAfter: 1, folderId: "F1", joinedAt: 0 });
+    eq(await k.readMark("dev"), null, "a mark with an unreadable time reads as no mark");
+  }
+
+  // A merge that can't list the folder can't tell, and keeps no copy either.
+  const nl = await onFolder(memoryUndoKeeper());
+  const bare = new SyncController(nl.store, { mergeUndo: memoryUndoKeeper() });
+  builtForItsFolder(bare);
+  const pnl = await bare.previewMerge(await remoteDoc(nl.store), "tablet-file");
+  eq(pnl.listing, null, "(no folder connection: no listing)");
+  const nlResult = await bare.commitMerge(pnl, {});
+  ok(!nlResult.undoable && bare.getStatus().undo === undefined, "a merge made without a folder listing keeps no copy");
+}
+
+section("[merge/undo] an upload is recorded only against the data the folder was checked for");
+{
+  const store = await deviceWith([tx("a")], 0);
+  const seq = (await store.versionFingerprint()).dataSeq;
+  await store.saveTransaction(tx("b"));
+  const lastSynced = store.getState().settings.lastSyncedVersion;
+  eq(await store.markSynced(store.getState().version, [], undefined, seq), false, "a write since the check: not recorded");
+  eq(store.getState().settings.lastSyncedVersion, lastSynced, "and the watermark doesn't move");
+  eq(await store.markSynced(store.getState().version, [], undefined, (await store.versionFingerprint()).dataSeq), true, "nothing since: recorded");
+  const src = readFileSync(new URL("../src/features/portfolio/state/sync-controller.ts", import.meta.url), "utf8");
+  ok(/markSynced\(meta\.version, after\.map\(snapshotKey\), on\.stay, seqAtCheck\)/.test(src), "the upload passes the counter it checked the folder against");
+  ok(src.indexOf("const seqAtCheck") < src.indexOf("const unread = this.hazards(after, record)"), "read before the post-upload check");
+}
+
+section("[merge screen] what the merge does to the money (item F): shown only when asked for, worked out only while shown, never a figure for other choices");
+{
+  const modal = readFileSync(new URL("../src/features/portfolio/ui/MergeModal.tsx", import.meta.url), "utf8");
+  const settings = readFileSync(new URL("../src/features/portfolio/ui/Settings.tsx", import.meta.url), "utf8");
+  const effect = modal.slice(modal.indexOf("function MergeEffect("), modal.indexOf("function ShowMore("));
+  ok(effect.length > 0, "(the section's code is found)");
+  ok(/\{figuresFor && <MergeEffect figuresFor=\{figuresFor\} choices=\{choices\} deletionChoices=\{deletionChoices\} \/>\}/.test(modal), "the section is there only when the screen is given a way to work the figures out, with the choices on screen");
+  ok(/useState\(false\)/.test(effect) && /aria-expanded=\{open\}/.test(effect), "it starts hidden, and says whether it is open");
+  ok(/if \(!open \|\| fresh\) return;\s*const id = setTimeout\(/.test(effect), "nothing is worked out while it is hidden, or again when opened with nothing changed, and only after a pause in the tapping");
+  ok(/const FIGURES_DELAY_MS = 300;/.test(modal), "the pause is 300 ms, as the docs say");
+  ok(/return \(\) => clearTimeout\(id\);/.test(effect), "a newer choice cancels the pending working out");
+  ok(
+    /const day = todayIso\(\);\s*const fresh = result !== null && result\.inputs === inputs && result\.figuresFor === figuresFor && result\.day === day;/.test(effect) &&
+      /setResult\(\{ inputs, figuresFor, day, figures \}\)/.test(effect) &&
+      /const current = fresh \? result : null;/.test(effect),
+    "figures worked out for older choices, older exchange rates or another day (card payments are recorded as of today) are never shown as the current ones",
+  );
+  ok(
+    /const \[woken, wake\] = useReducer\(\(n: number\) => n \+ 1, 0\);/.test(effect) &&
+      /const id = setTimeout\(wake, midnight\.getTime\(\) - now\.getTime\(\) \+ 1000\);/.test(effect) &&
+      /document\.addEventListener\("visibilitychange", wake\);/.test(effect) &&
+      /clearTimeout\(id\);\s*document\.removeEventListener\("visibilitychange", wake\);/.test(effect) &&
+      /\}, \[open, day, woken\]\);/.test(effect),
+    "left open past midnight, or come back to on another day, the figures are worked out for the new day",
+  );
+  ok(/import \{ balanceNote, netWorthNote, type BalanceChange, type MergeFigures \} from "\.\/merge-figures";/.test(modal), "(the words under the figures are the tested ones in merge-figures.ts)");
+  ok(
+    /<span className=\{b\.below \? "text-red-600" : undefined\}>\s*\{formatMoney\(b\.amount, currency\)\}\s*\{b\.word\}/.test(modal),
+    "a balance below zero is in red with its owed or overdrawn, as on the Accounts tab",
+  );
+  ok(/const b = shownBalance\(\{ type \}, amount\);/.test(modal) && /withoutResidue\(f\.netWorth\.before\)/.test(effect), "balances read as on the Accounts tab (owed, overdrawn), with no rounding residue");
+  ok(/!current \?[\s\S]*Working this out/.test(effect), "it says it is working them out instead");
+  ok(/catch \{\s*figures = null;/.test(effect) && /couldn't be worked out here\. It doesn't change what the merge does\./.test(effect), "a failure says so and doesn't stop the merge");
+  ok(/formatMoney\(Number\.NaN, f\.base\)/.test(effect), "no net worth figure when a rate is missing: the app's no-value mark");
+  ok(
+    /const reviewed = useMemo\(\(\) => \(mergePlan \? store\.getState\(\) : null\), \[mergePlan, store\]\);/.test(settings) &&
+      /figuresForMerge\(\{ \.\.\.reviewed, fx, fxRates \}, mergePlan\.plan, todayIso\)/.test(settings) &&
+      /\[mergePlan, reviewed, fx, fxRates\]/.test(settings),
+    "Settings works the figures out from the data the plan was just made from, at the device's current exchange rates",
+  );
+  ok(/figuresFor=\{figuresFor\}/.test(settings), "and gives the screen the way to");
+}
+
+section("[app shell] coming back after a while looks at the folder again (item I-2), through the same chain as the look on start, without moving the person to Settings");
+{
+  const app = readFileSync(new URL("../src/features/portfolio/ui/PortfolioApp.tsx", import.meta.url), "utf8");
+  const effect = app.slice(app.indexOf("const hiddenSince = useRef"), app.indexOf("const checking = "));
+  ok(effect.length > 0, "(the code is found)");
+  ok(/document\.addEventListener\("visibilitychange", changed\)/.test(effect) && /removeEventListener\("visibilitychange", changed\)/.test(effect), "it listens for the app coming into sight, and stops when the shell goes");
+  ok(/hiddenSince\.current \?\?= Date\.now\(\)/.test(effect), "out of sight since the first moment it went (or since it opened out of sight)");
+  ok(/Date\.now\(\) - since < SYNC\.RETURN_LOOK_AFTER_MS\) return;/.test(effect), "only after the set time away");
+  ok(/chain\.current = chain\.current\s*\.then\(\(\) => sync\.lookOnReturn\(\{ beforeDownload, wentOutOfSight: \(\) => look\.outOfSight \}\)\)/.test(effect), "on the same chain as the look on start, never alongside it");
+  ok(
+    /const look = \{ outOfSight: false \};\s*looking\.current\.add\(look\);/.test(effect) &&
+      /hiddenSince\.current \?\?= Date\.now\(\);\s*for \(const look of looking\.current\) look\.outOfSight = true;\s*return;/.test(effect),
+    "each look, running or waiting its turn, is told when the app goes out of sight, so a download cut short by the device sleeping isn't remembered as too slow",
+  );
+  ok(!/setTab|setReviewRequest/.test(effect), "a review it finds is left to the standing notice: no move to Settings, so a half-filled form isn't lost");
+  const before = effect.slice(effect.indexOf("const beforeDownload = "), effect.indexOf("chain.current = "));
+  ok(
+    /if \(ended \|\| waiting\) return;\s*waiting = true;\s*setReturning\(\(n\) => n \+ 1\);/.test(before),
+    "the screen takes no taps once the look starts fetching something new (once per look, and never after it has ended)",
+  );
+  ok(
+    /\.finally\(\(\) => \{\s*ended = true;\s*looking\.current\.delete\(look\);\s*clearTimeout\(shown\);\s*if \(waiting\) setReturning\(\(n\) => Math\.max\(0, n - 1\)\);\s*if \(overlaid\) setReturningShown\(\(n\) => Math\.max\(0, n - 1\)\);/.test(effect),
+    "the screen takes taps again however the look ends, and a look ending hands back only what it took (a second one can still be fetching)",
+  );
+  ok(/useState\(0\);[\s\S]*useState\(0\);/.test(effect.slice(0, effect.indexOf("useEffect("))), "(counts, not flags)");
+  ok(/const checking = inFlight > 0 \|\| status\.rechecking === true \|\| returning > 0;/.test(app), "while it fetches, the screen takes no taps, as on start");
+  ok(
+    /\{overlay && <CheckingOverlay \/>\}/.test(app) &&
+      /const overlay = inFlight > 0 \|\| status\.rechecking === true \|\| returningShown > 0;/.test(app) &&
+      /shown = setTimeout\(\(\) => \{\s*overlaid = true;\s*setReturningShown\(\(n\) => n \+ 1\);\s*\}, RETURN_OVERLAY_DELAY_MS\);/.test(before) &&
+      /RETURN_OVERLAY_DELAY_MS = 500;/.test(app),
+    "the overlay shows only if the fetch takes more than half a second",
+  );
+  ok(!/setReturning/.test(effect.slice(effect.indexOf("const changed = "), effect.indexOf("const beforeDownload = "))), "a look that finds nothing new leaves the screen alone");
+  ok(/inert=\{checking \|\| undefined\}/.test(app), "(taps are held off by the same inert as on start)");
 }
 
 done();

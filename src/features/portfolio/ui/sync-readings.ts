@@ -32,8 +32,8 @@ export function humanError(e: unknown): string {
   // Settings, including refreshing exchange rates and restoring a backup, and a `TypeError` from
   // `fetch` means "the request never left" whatever the subsystem.
   if (isNetworkFailure(e))
-    return "Couldn't reach the network just now — check your connection and try again.";
-  if (e instanceof SignInRequiredError) return `${SYNC_TEXT.authExpired} — reconnect Google to resume syncing.`;
+    return "Couldn't reach the network just now: check your connection and try again.";
+  if (e instanceof SignInRequiredError) return `${SYNC_TEXT.authExpired}. Reconnect Google to resume syncing.`;
   // A file the password in use can't open: a snapshot in the shared folder, or a backup being
   // restored. Browsers give that failure no message at all (Chrome) or a developer's one, and an
   // empty box is the worst answer there is. The Backup password card has a field to type in only
@@ -241,7 +241,7 @@ export function syncSituation(
     next = {
       key: "next",
       tone: "amber",
-      text: `${count(behind)} from your other devices ${agree(behind, "is", "are")} waiting. Unlock to load ${agree(behind, "it", "them")} — editing before that means merging later.`,
+      text: `${count(behind)} from your other devices ${agree(behind, "is", "are")} waiting. Unlock to load ${agree(behind, "it", "them")}: editing before that means merging later.`,
       action: { label: "Unlock", kind: "settings" },
     };
   } else if (status.phase === "no-vault" && behind > 0) {
@@ -286,7 +286,7 @@ export function syncSituation(
           // it would send the user to a screen that can't do it.
           key: "next",
           tone: "amber",
-          text: "Sync is disconnected and this device is locked. Unlock to reconnect — until then your changes are saved on this device only.",
+          text: "Sync is disconnected and this device is locked. Unlock to reconnect. Until then your changes are saved on this device only.",
           action: { label: "Unlock", kind: "settings" },
         }
       : {
@@ -334,7 +334,7 @@ export function syncSituation(
     notices.push({
       key: "applied",
       tone: "green",
-      text: `Loaded the latest changes from your other device (v${status.appliedVersion}).`,
+      text: "Loaded the latest changes from your other devices.",
       action: { label: "Dismiss", kind: "dismiss-applied" },
     });
   }
@@ -365,7 +365,7 @@ export function syncSituation(
       // A push in progress does not settle what is still unread, so it is appended to the louder
       // fact rather than replacing it.
       return {
-        label: busy ? `Syncing… · ${behind} to load` : `Behind — ${behind} to load`,
+        label: busy ? `Syncing… · ${behind} to load` : `Behind: ${behind} to load`,
         tone: "warn",
         title: problemText,
       };

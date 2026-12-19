@@ -42,14 +42,30 @@ function stable(value: unknown): string {
   });
 }
 
-/** Fields that record when or by whom a row was written, not what it says (the same set the
- *  merge ignores). A row that differs only in these is the same row: counting it as changed
- *  showed a review with nothing in it, and kept a pure addition from loading by itself. */
-const BOOKKEEPING = new Set(["updatedAt", "editedAt", "author"]);
+/** Fields that record when or by whom a row was written, not what it says. The review and the
+ *  merge share this set. A row that differs only in these is the same row: counting it as changed
+ *  showed a review with nothing in it, kept a pure addition from loading by itself, and in the
+ *  merge manufactured dozens of "conflicts" whose two options rendered identically (two devices
+ *  each writing the same autopay transfer, which has a fixed id). */
+export const BOOKKEEPING: ReadonlySet<string> = new Set(["updatedAt", "editedAt", "author"]);
+
+/** `false` and "field absent" mean the same thing for the app's optional on/off fields
+ *  (`archived`, `excludeFromBalance`, and the rest: none of them means "on" when absent). One code
+ *  path writes an explicit `archived: false` (un-archiving) while every other copy omits the key.
+ *  The review and the merge share this rule: the merge used it and the review did not, so the
+ *  review listed as changed a record the merge then called identical.
+ *  It goes by the value, for every top-level field of every record (nested values are compared as
+ *  they are). So a new top-level on/off field must also mean "off" when absent: one meaning "on"
+ *  would have its change to `false` hidden from the review, the merge and the start-up auto-load. */
+export const sameEmptiness = (a: unknown, b: unknown): boolean =>
+  (a === undefined || a === false) && (b === undefined || b === false);
 
 function content(rec: Keyed): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(rec as unknown as Record<string, unknown>)) if (!BOOKKEEPING.has(k)) out[k] = v;
+  for (const [k, v] of Object.entries(rec as unknown as Record<string, unknown>)) {
+    if (BOOKKEEPING.has(k) || sameEmptiness(v, undefined)) continue;
+    out[k] = v;
+  }
   return out;
 }
 
@@ -60,6 +76,7 @@ function changedFields(before: Keyed, after: Keyed): string[] {
     if (BOOKKEEPING.has(k)) continue;
     const a = (before as unknown as Record<string, unknown>)[k];
     const b = (after as unknown as Record<string, unknown>)[k];
+    if (sameEmptiness(a, b)) continue;
     if (stable(a) !== stable(b)) out.push(k);
   }
   return out.sort();

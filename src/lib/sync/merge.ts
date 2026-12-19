@@ -11,8 +11,10 @@
 //   1. AUTO-MERGE everything that doesn't clash. A record only one side has is kept. This
 //      is the overwhelming majority and needs no user involvement at all.
 //   2. A record BOTH sides changed differently is a CONFLICT. It is never resolved
-//      silently — it's returned for the user to choose, with a suggestion (the newer copy
-//      when both carry an edit time, `updatedAt` or else `editedAt`, else this device's).
+//      silently: it's returned for the user to choose, with a suggestion. The edit time is
+//      `updatedAt`, or else `editedAt`. With one on both copies, the newer copy is suggested;
+//      with one on only one copy, that copy (the other was not saved since edit times were
+//      recorded); with none, this device's.
 //
 //   3. A record ONE side has and the OTHER deleted is a DELETION: also never resolved silently.
 //      Each device remembers what it deleted (see ./deletions) and its snapshots carry that
@@ -24,7 +26,7 @@
 // pushed out of the capped list) still looks like "not seen yet": that record is kept, and comes
 // back. That's the recoverable direction (delete it again), unlike silent data loss.
 
-import type { Keyed } from "./diff";
+import { BOOKKEEPING, sameEmptiness, type DatasetDiff, type Keyed, type Modified } from "./diff";
 import { deletionKey, type Deletion } from "./deletions";
 
 /** Which side a conflict was resolved in favour of. */
@@ -51,13 +53,22 @@ export interface MergeConflict {
   changedFields: string[];
   /** The differing fields WITH both values — what the choice is really about. */
   differences: FieldDifference[];
-  /** Pre-selected side: the newer copy when both are timestamped, else "mine". */
+  /** Pre-selected side: the newer copy when both are timestamped, the timestamped copy when only
+   *  one is, else "mine". */
   suggestion: ConflictChoice;
-  /** True when the suggestion came from timestamps rather than the fallback. */
+  /** True when BOTH copies carry different timestamps and the suggestion is the newer one. */
   suggestionFromTimestamps: boolean;
+  /** True when only ONE copy carries a timestamp and the suggestion is that copy. The other copy
+   *  was last saved before edit times were recorded, or by an older copy of the app, which records
+   *  none; the UI says so, because an edit made on such an older copy loses this default. */
+  suggestionFromOneTimestamp: boolean;
   /** True when both timestamps exist and are EQUAL — the suggestion is then arbitrary, and
    *  the UI must not claim one side "was edited more recently". */
   timestampsEqual: boolean;
+  /** True when both copies carry different edit times and at least one is more than a day past
+   *  this device's clock: a clock was set wrong, so the times don't say which copy is newer, and
+   *  the suggestion is this device's copy only because one has to be (BUG-71). Never stored. */
+  clockAhead?: boolean;
 }
 
 /** Whether a record one device deleted goes, or stays. */
@@ -114,6 +125,32 @@ export interface MergeContext {
   joining?: boolean;
   /** The time (ISO) to judge deletion times against, and to stamp kept records with. */
   now?: string;
+  /** This device no longer lists deletions made at or before this time (ISO): its list was cut
+   *  (`AppSettings.deletionsForgottenBefore`). */
+  hereForgottenBefore?: string;
+  /** The same for the other device, from its snapshot (absent from an older copy of the app). */
+  thereForgottenBefore?: string;
+  /** Is a deletion of this record ever listed? One whose deletion never is (a record that doesn't
+   *  travel, an automatic card payment) is never "maybe deleted". Without it, every record can be. */
+  remembers?: (collection: string, id: string) => boolean;
+  /** Fields of a record the app works out again by itself from the rest of the data once the merge
+   *  is written (an automatic card payment's amount, from the card's charges), given both copies.
+   *  Two copies that differ only in these are not a choice for the person: whichever is kept, the
+   *  app then writes the same value. Without it, every field is a choice. */
+  recomputed?: Recomputed;
+}
+
+/** See `MergeContext.recomputed`. Undefined or empty: none of the record's fields. */
+export type Recomputed = (collection: string, mine: Keyed, theirs: Keyed) => ReadonlySet<string> | undefined;
+
+/** A record one device has that the other may have deleted and no longer lists (see
+ *  `mayBeForgotten`). Kept like any record only one side has; the dialog says so. */
+export interface MaybeDeleted {
+  collection: string;
+  id: string;
+  record: Keyed;
+  /** "here": the other device has it, and this device may have deleted it; "there": the reverse. */
+  deletedOn: "here" | "there";
 }
 
 /** A record that points at a record one device deleted. `side`: only that copy of a conflict
@@ -145,8 +182,11 @@ export interface MergePlan {
     /** Records ONLY the other device had, and this one didn't delete: adopted (the visible
      *  gain from merging). */
     onlyOther: number;
-    /** Records byte-identical on both sides. */
+    /** Records byte-identical on both sides, or differing only in fields the app works out again
+     *  (`MergeContext.recomputed`; those are also counted in `recomputed`). */
     identical: number;
+    /** Of `identical`, the records whose copies differ in fields the app works out again. */
+    recomputed: number;
     /** Records needing a decision (= conflicts.length). */
     conflicts: number;
     /** Records one device deleted (= deletions.length). */
@@ -154,6 +194,12 @@ export interface MergePlan {
     /** Total records after merging with every suggestion taken, across all collections. */
     totalAfter: number;
   };
+  /** Records only one side has that the other side may have deleted and no longer lists (its
+   *  deletion list was cut). Kept, as before; listed so the dialog can say which. */
+  maybeDeleted: MaybeDeleted[];
+  /** Up to when each side's deletions may be cut from its list, when they may (and the time can be
+   *  trusted, see `forgottenInstant`). For the dialog's wording. */
+  forgottenBefore: { here?: string; there?: string };
 }
 
 /** Stable stringify (sorted keys) so field ORDER never looks like a difference. */
@@ -184,32 +230,128 @@ export function updatedAt(rec: Keyed): number | undefined {
   return Number.isFinite(t) ? t : undefined;
 }
 
-/** Fields that record WHO/WHEN a row was written rather than what it says. Two devices
- *  independently materialising the same record (e.g. an autopay transfer, which has a
- *  deterministic id) differ only here — that is NOT a difference worth asking a human
- *  about, and treating it as one manufactured dozens of undecidable "conflicts" whose two
- *  options rendered identically. */
-const BOOKKEEPING = new Set(["updatedAt", "editedAt", "author"]);
 
-/** `false` and "field absent" mean the same thing for the app's optional boolean flags
- *  (`archived`, `excludeFromBalance`, …). One code path writes an explicit `archived: false`
- *  (un-archiving) while every other copy simply omits the key, which otherwise produced a
- *  "conflict" whose two options both meant "not archived" — undecidable by construction. */
-const sameEmptiness = (a: unknown, b: unknown): boolean =>
-  (a === undefined || a === false) && (b === undefined || b === false);
-
-/** Fields that genuinely differ, with both values. Excludes `id` and bookkeeping. */
-function differencesBetween(a: Keyed, b: Keyed): FieldDifference[] {
+/** Fields that genuinely differ, with both values. Excludes `id`, bookkeeping and the fields the
+ *  app works out again (`skip`). */
+function differencesBetween(a: Keyed, b: Keyed, skip?: ReadonlySet<string>): FieldDifference[] {
   const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
   const out: FieldDifference[] = [];
   for (const k of keys) {
-    if (k === "id" || BOOKKEEPING.has(k)) continue;
+    if (k === "id" || BOOKKEEPING.has(k) || skip?.has(k)) continue;
     const av = (a as unknown as Record<string, unknown>)[k];
     const bv = (b as unknown as Record<string, unknown>)[k];
     if (sameEmptiness(av, bv)) continue;
     if (stableString(av) !== stableString(bv)) out.push({ field: k, mine: av, theirs: bv });
   }
   return out.sort((x, y) => x.field.localeCompare(y.field));
+}
+
+/** The pre-selected side of a conflict between this device's copy (`mine`) and the other's, and
+ *  why. The edit time decides where it can. Both copies stamped: the newer one, unless either
+ *  stamp is more than `CLOCK_SLACK_MS` past `now` (this device's clock). A device whose clock runs
+ *  ahead would otherwise win every default until its date came round, and be called "edited more
+ *  recently" (BUG-71); then this device's copy, flagged `clockAhead`. Only one stamped:
+ *  that one, whatever its time (it was saved after edit times existed, the other wasn't). A copy without a stamp was last saved before edit times were recorded (or by an older
+ *  copy of the app, which records none), so the stamped copy is the one changed since. Starting on
+ *  this device's copy there undid every first edit of a record from before edit times existed
+ *  (BUG-71). Neither stamped: this device's copy, as nothing tells them apart.
+ *  Shared by the merge and the pull review (`newerHere`), so the two can't disagree. */
+export function suggestFor(
+  mine: Keyed,
+  theirs: Keyed,
+  now: number = Date.now(),
+): Pick<MergeConflict, "suggestion" | "suggestionFromTimestamps" | "suggestionFromOneTimestamp" | "timestampsEqual" | "clockAhead"> {
+  const aAt = updatedAt(mine);
+  const bAt = updatedAt(theirs);
+  const bothTimestamped = aAt !== undefined && bAt !== undefined;
+  const oneTimestamped = !bothTimestamped && (aAt !== undefined || bAt !== undefined);
+  const latest = now + CLOCK_SLACK_MS;
+  const clockAhead = bothTimestamped && aAt !== bAt && (aAt > latest || bAt > latest);
+  const suggestion: ConflictChoice =
+    (bothTimestamped && !clockAhead && bAt > aAt) || (oneTimestamped && bAt !== undefined) ? "theirs" : "mine";
+  return {
+    suggestion,
+    suggestionFromTimestamps: bothTimestamped && aAt !== bAt && !clockAhead,
+    suggestionFromOneTimestamp: oneTimestamped,
+    timestampsEqual: bothTimestamped && aAt === bAt,
+    clockAhead,
+  };
+}
+
+/** Is this device's copy (`mine`) the newer one by the merge's own rule (`suggestFor`: a later edit
+ *  time, or the only one)? Loading the other copy would put an older one back here, and a merge
+ *  pre-selects this device's copy. A tie, or no edit time on either copy, is not: nothing says
+ *  which is newer. */
+export function isNewerHere(mine: Keyed, theirs: Keyed, now: number = Date.now()): boolean {
+  const s = suggestFor(mine, theirs, now);
+  return s.suggestion === "mine" && (s.suggestionFromTimestamps || s.suggestionFromOneTimestamp);
+}
+
+/** Is a record the review lists as changed newer on THIS device (`isNewerHere`), in a field that
+ *  matters? A change in only the fields the app works out again (`recomputed`) is not: loading it,
+ *  the app writes the value from the loaded data, so there is no edit here to keep. */
+export function newerHereIn(collection: string, m: Modified<Keyed>, recomputed?: Recomputed): boolean {
+  if (!isNewerHere(m.before, m.after)) return false;
+  const worked = recomputed?.(collection, m.before, m.after);
+  return !worked || m.changes.some((f) => !worked.has(f));
+}
+
+/** Is a record the review lists as changed one whose two edit times can't be compared, because one
+ *  is more than a day past this device's clock (`clockAhead`), in a field that matters? A merge
+ *  pre-selects this device's copy then, and loading the snapshot may put an older copy back here
+ *  with nothing to say so (BUG-71). */
+export function clockUnclearIn(collection: string, m: Modified<Keyed>, recomputed?: Recomputed, now: number = Date.now()): boolean {
+  if (!suggestFor(m.before, m.after, now).clockAhead) return false;
+  const worked = recomputed?.(collection, m.before, m.after);
+  return !worked || m.changes.some((f) => !worked.has(f));
+}
+
+/** How many records a snapshot changes whose edit times can't be compared (`clockUnclearIn`). */
+export function clockUnclear(diff: DatasetDiff, recomputed?: Recomputed, now: number = Date.now()): number {
+  let n = 0;
+  for (const [name, d] of Object.entries(diff.collections)) for (const m of d.modified) if (clockUnclearIn(name, m, recomputed, now)) n++;
+  return n;
+}
+
+/** How many records a snapshot changes whose copy on THIS device is the newer one (`newerHereIn`).
+ *  Counted from the review's diff, where `before` is this device's copy and `after` the snapshot's. */
+export function newerHere(diff: DatasetDiff, recomputed?: Recomputed): number {
+  let n = 0;
+  for (const [name, d] of Object.entries(diff.collections)) for (const m of d.modified) if (newerHereIn(name, m, recomputed)) n++;
+  return n;
+}
+
+/** A "deletions forgotten up to" time as an instant, read as untrusted: undefined when it is not a
+ *  readable time, or more than `CLOCK_SLACK_MS` past `now` (a clock set wrong would otherwise flag
+ *  every record coming in until that date). */
+export function forgottenInstant(at: unknown, now: string | number = Date.now()): number | undefined {
+  if (typeof at !== "string") return undefined;
+  const t = Date.parse(at);
+  const n = typeof now === "number" ? now : instant(now);
+  return Number.isFinite(t) && t <= n + CLOCK_SLACK_MS ? t : undefined;
+}
+
+/** The latest time `record` is known to have been written: its edit time, or else when it was
+ *  created (`createdAt`, which a holding entry carries). A value a price or wallet refresh writes is
+ *  saved without an edit time on purpose, and an older copy of the app saves holding entries
+ *  without one; their creation time still bounds them. Undefined when neither is readable. */
+function writtenAt(record: Keyed): number | undefined {
+  const t = updatedAt(record);
+  if (t !== undefined) return t;
+  const c = (record as unknown as Record<string, unknown>).createdAt;
+  if (typeof c !== "string" || c === "") return undefined;
+  const ct = Date.parse(c);
+  return Number.isFinite(ct) ? ct : undefined;
+}
+
+/** Could `record`, which one device has and the other does not, be one the other deleted and no
+ *  longer lists? Yes when that device forgot deletions up to `forgottenBefore` (an instant) and the
+ *  record was last written at or before then (`writtenAt`), or carries no time at all. A record
+ *  written after it is not: a deletion it would undo was made before that write. */
+export function mayBeForgotten(record: Keyed, forgottenBefore: number | undefined): boolean {
+  if (forgottenBefore === undefined) return false;
+  const t = writtenAt(record);
+  return t === undefined || t <= forgottenBefore;
 }
 
 /** How far past this device's clock a deletion time still counts. A later one comes from a clock
@@ -302,7 +444,12 @@ export function planMerge(
   const conflicts: MergeConflict[] = [];
   const found = findDeletions(local, remote, { ...ctx, now });
   const deletions = [...found.values()];
-  const summary = { onlyHere: 0, onlyOther: 0, identical: 0, conflicts: 0, deletions: deletions.length, totalAfter: 0 };
+  const summary = { onlyHere: 0, onlyOther: 0, identical: 0, recomputed: 0, conflicts: 0, deletions: deletions.length, totalAfter: 0 };
+  // Forgotten deletions (lists cut at the cap). Not for the other side on this device's first
+  // merge in the folder: its rows were never there to be deleted.
+  const forgotHere = forgottenInstant(ctx.hereForgottenBefore, now);
+  const forgotThere = ctx.joining ? undefined : forgottenInstant(ctx.thereForgottenBefore, now);
+  const maybeDeleted: MaybeDeleted[] = [];
   const usedBy: Record<string, MergeUse[]> = {};
   const noted = new Map<string, Set<string>>();
   // Who points at a deleted record: every copy of every record, on both sides. A conflict's two
@@ -356,28 +503,31 @@ export function planMerge(
         } else {
           out.push(a);
           summary.onlyHere++;
+          if (mayBeForgotten(a, forgotThere) && (ctx.remembers?.(collection, a.id) ?? true)) maybeDeleted.push({ collection, id: a.id, record: a, deletedOn: "there" });
         }
         noteUses(collection, a);
         continue;
       }
       theirsById.delete(a.id);
-      const differences = differencesBetween(a, b);
-      const aAt = updatedAt(a);
-      const bAt = updatedAt(b);
+      const worked = ctx.recomputed?.(collection, a, b);
+      const differences = differencesBetween(a, b, worked);
       if (differences.length === 0) {
-        // Same content. Either byte-identical, or differing ONLY in who/when wrote it —
-        // asking the user to choose there is a question with no answer. Keep the newer copy
-        // so the timestamps converge (the stamped one when only one has a stamp), otherwise ours.
-        const kept = bAt && (!aAt || bAt > aAt) ? b : a;
+        // Differing in fields the app works out again counts as the same: the newer copy is kept,
+        // and the app then writes those fields from the merged data.
+        if (worked && worked.size > 0 && differencesBetween(a, b).length > 0) summary.recomputed++;
+        const aAt = updatedAt(a);
+        const bAt = updatedAt(b);
+        // Same content. Either byte-identical, or differing ONLY in who/when wrote it: asking
+        // the user to choose there is a question with no answer. Keep the newer copy so the
+        // timestamps converge (the stamped one when only one has a stamp), otherwise ours.
+        // Compared with `undefined`, not by truthiness: a stamp of 0 (1970) is still a stamp.
+        const kept = bAt !== undefined && (aAt === undefined || bAt > aAt) ? b : a;
         out.push(kept);
         noteUses(collection, kept);
         summary.identical++;
         continue;
       }
-      // Last-write-wins ONLY when both sides timestamp the record. A missing timestamp must
-      // not read as "older", or every untimestamped record would default to the other device.
-      const bothTimestamped = !!aAt && !!bAt;
-      const suggestion: ConflictChoice = bothTimestamped && bAt > aAt ? "theirs" : "mine";
+      const suggested = suggestFor(a, b, instant(now));
       conflicts.push({
         collection,
         id: a.id,
@@ -385,11 +535,9 @@ export function planMerge(
         theirs: b,
         changedFields: differences.map((d) => d.field),
         differences,
-        suggestion,
-        suggestionFromTimestamps: bothTimestamped && aAt !== bAt,
-        timestampsEqual: bothTimestamped && aAt === bAt,
+        ...suggested,
       });
-      out.push(suggestion === "mine" ? a : b);
+      out.push(suggested.suggestion === "mine" ? a : b);
       noteUses(collection, a, "mine");
       noteUses(collection, b, "theirs");
       summary.conflicts++;
@@ -402,6 +550,7 @@ export function planMerge(
       } else {
         out.push(b);
         summary.onlyOther++;
+        if (mayBeForgotten(b, forgotHere) && (ctx.remembers?.(collection, b.id) ?? true)) maybeDeleted.push({ collection, id: b.id, record: b, deletedOn: "here" });
       }
       noteUses(collection, b);
     }
@@ -429,7 +578,11 @@ export function planMerge(
     merged[collection] = out;
     summary.totalAfter += out.length;
   }
-  return { merged, conflicts, deletions, usedBy, wholes, summary };
+  const forgottenBefore = {
+    ...(forgotHere !== undefined ? { here: ctx.hereForgottenBefore } : {}),
+    ...(forgotThere !== undefined ? { there: ctx.thereForgottenBefore } : {}),
+  };
+  return { merged, conflicts, deletions, usedBy, wholes, summary, maybeDeleted, forgottenBefore };
 }
 
 function isDeletion(r: Keyed | MergeDeletion): r is MergeDeletion {
@@ -566,6 +719,157 @@ export function deleteAllChoices(
     }
   }
   return out;
+}
+
+/**
+ * "Delete these" on one batch of deletions in the merge dialog (records one device deleted at the
+ * same moment, as one import undone or one restore): `deleteAllChoices` for those records alone,
+ * on top of every choice already made (`fixed`: "Delete all" or "Keep all", other batches, rows
+ * picked one by one). A part whose record stays anyway gets no choice from this, as with "Delete
+ * all", so it comes back with its record as suggested. A part is always in its record's batch
+ * (`wholes` pairs only records deleted together), so this never reaches outside `only`.
+ */
+export function deleteTheseChoices(
+  plan: Pick<MergePlan, "conflicts" | "deletions" | "usedBy" | "wholes">,
+  choices: Record<string, ConflictChoice>,
+  fixed: Record<string, DeletionChoice>,
+  only: ReadonlySet<string>,
+): Record<string, DeletionChoice> {
+  const out: Record<string, DeletionChoice> = { ...fixed };
+  for (const d of plan.deletions ?? []) if (only.has(conflictKey(d))) out[conflictKey(d)] = "delete";
+  const parts = Object.entries(plan.wholes ?? {}).filter(([part]) => only.has(part));
+  for (let changed = true; changed; ) {
+    changed = false;
+    const { choice } = settleDeletions(plan, choices, out);
+    for (const [part, whole] of parts) {
+      if (out[part] !== "delete" || choice[whole] !== "keep") continue;
+      delete out[part];
+      changed = true;
+    }
+  }
+  return out;
+}
+
+/**
+ * Every deletion choice the merge dialog has made, in order of precedence: "Delete all" or "Keep
+ * all" (`bulk`), then "Delete these" or "Keep these" on a batch (`batchMode`, by batch key), then
+ * rows picked one by one (`picked`), which always win. A row picked in a batch is left as picked
+ * when the batch's mode is applied.
+ */
+export function dialogDeletionChoices(
+  plan: Pick<MergePlan, "conflicts" | "deletions" | "usedBy" | "wholes">,
+  choices: Record<string, ConflictChoice>,
+  bulk: DeletionChoice | null,
+  picked: Record<string, DeletionChoice>,
+  batches: ReadonlyArray<{ key: string; items: readonly MergeDeletion[] }> = [],
+  batchMode: Record<string, DeletionChoice> = {},
+): Record<string, DeletionChoice> {
+  let out: Record<string, DeletionChoice>;
+  if (bulk === "delete") out = deleteAllChoices(plan, choices, picked);
+  else if (bulk === "keep") out = { ...Object.fromEntries((plan.deletions ?? []).map((d) => [conflictKey(d), "keep" as const])), ...picked };
+  else out = { ...picked };
+  // Batches don't overlap. Every "Delete these" is one pass over all the batches set to delete:
+  // done batch by batch, a record one batch let back because a record in a later batch used it
+  // stayed back after that later batch deleted its user, so "Delete these" on every batch kept
+  // what "Delete all" deletes.
+  const deleting = new Set<string>();
+  for (const b of batches) {
+    const mode = batchMode[b.key];
+    if (!mode) continue;
+    for (const d of b.items) {
+      const k = conflictKey(d);
+      if (picked[k] !== undefined) continue;
+      if (mode === "keep") out[k] = "keep";
+      else deleting.add(k);
+    }
+  }
+  return deleting.size > 0 ? deleteTheseChoices(plan, choices, out, deleting) : out;
+}
+
+/** The merge dialog's deletion choices as the person made them, before they are worked out with
+ *  `dialogDeletionChoices`: "Delete all" or "Keep all", each batch's "Delete these" or "Keep
+ *  these", and rows picked one by one. */
+export interface DeletionPicks {
+  bulk: DeletionChoice | null;
+  batchMode: Record<string, DeletionChoice>;
+  picked: Record<string, DeletionChoice>;
+}
+export const NO_DELETION_PICKS: DeletionPicks = { bulk: null, batchMode: {}, picked: {} };
+/** One tap in the merge dialog's deletions: "Delete all" or "Keep all", a batch's button (with the
+ *  keys of its records), or one row. */
+export type DeletionPick =
+  | { kind: "all"; choice: DeletionChoice }
+  | { kind: "batch"; batch: string; keys: readonly string[]; choice: DeletionChoice }
+  | { kind: "row"; key: string; choice: DeletionChoice };
+/** What a tap does to the picks. "Delete all" or "Keep all" starts again from it: batches' buttons
+ *  and rows picked before are forgotten. A batch's button forgets the rows picked inside that batch
+ *  only. A row picked afterwards is kept over both. */
+export function pickDeletions(s: DeletionPicks, a: DeletionPick): DeletionPicks {
+  switch (a.kind) {
+    case "all":
+      return { bulk: a.choice, batchMode: {}, picked: {} };
+    case "batch": {
+      const picked = { ...s.picked };
+      for (const k of a.keys) delete picked[k];
+      return { ...s, batchMode: { ...s.batchMode, [a.batch]: a.choice }, picked };
+    }
+    case "row":
+      return { ...s, picked: { ...s.picked, [a.key]: a.choice } };
+  }
+}
+
+/**
+ * The records of one batch that stay even if "Delete these" is tapped on it, with every other choice
+ * as it is: worked out as that tap would leave the choices, so rows picked inside the batch (which
+ * the tap forgets) and the batch's own button don't change the answer. `used`: a record that stays
+ * still uses them. `withWhole`: parts that come back with their record, which stays (`wholes`: how
+ * many such records). `other`: any that stay for another reason (none is known; kept so that a
+ * screen never leaves one unexplained).
+ */
+export function stayAnyway(
+  plan: Pick<MergePlan, "conflicts" | "deletions" | "usedBy" | "wholes">,
+  choices: Record<string, ConflictChoice>,
+  picks: DeletionPicks,
+  batches: ReadonlyArray<{ key: string; items: readonly MergeDeletion[] }>,
+  batch: { key: string; items: readonly MergeDeletion[] },
+): { used: string[]; withWhole: string[]; wholes: number; other: string[] } {
+  const keys = batch.items.map((d) => conflictKey(d));
+  // When nothing outside the batch uses any of its records, the tap deletes them all: a record
+  // stays only for a user that stays, and a part only with its record, which `wholes` pairs within
+  // one batch. Most batches are like this, and the full working out below costs as much as the
+  // whole merge each time, for each card.
+  const inBatch = new Set(keys);
+  const usedFromOutside = keys.some((k) => (plan.usedBy?.[k] ?? []).some((u) => !inBatch.has(u.key)));
+  if (!usedFromOutside) return { used: [], withWhole: [], wholes: 0, other: [] };
+  const after = pickDeletions(picks, { kind: "batch", batch: batch.key, keys, choice: "delete" });
+  const settled = settleDeletions(plan, choices, dialogDeletionChoices(plan, choices, after.bulk, after.picked, batches, after.batchMode));
+  const used: string[] = [];
+  const withWhole: string[] = [];
+  const other: string[] = [];
+  const wholes = new Set<string>();
+  for (const k of keys) {
+    if (settled.choice[k] !== "keep") continue;
+    const whole = plan.wholes?.[k];
+    if ((settled.keptForUse[k] ?? 0) > 0) used.push(k);
+    else if (whole !== undefined && settled.choice[whole] === "keep") {
+      withWhole.push(k);
+      wholes.add(whole);
+    } else other.push(k);
+  }
+  return { used, withWhole, wholes: wholes.size, other };
+}
+
+/** The batches of a plan's deletions: records one device deleted at the same moment, in the order
+ *  the plan lists them. The key names the device and the moment. */
+export function deletionBatches(deletions: readonly MergeDeletion[]): Array<{ key: string; items: MergeDeletion[] }> {
+  const byKey = new Map<string, MergeDeletion[]>();
+  for (const d of deletions) {
+    const key = `${d.deletedOn}|${d.at}`;
+    const list = byKey.get(key);
+    if (list) list.push(d);
+    else byKey.set(key, [d]);
+  }
+  return [...byKey].map(([key, items]) => ({ key, items }));
 }
 
 /**

@@ -8,8 +8,9 @@ import type { BatchOp, Entity, StorageAdapter } from "../../../lib/storage/types
 import type { CurrencyCode, FxTable } from "../../../lib/money/currency";
 import { withOverrides } from "../../../lib/fx/fx-service";
 import { newId } from "../../../lib/util/id";
-import { combineDeletions, deletionKey, presentIn, type Deletion } from "../../../lib/sync/deletions";
+import { combineDeletions, combineDeletionsCut, deletionKey, laterForgotten, presentIn, type Deletion } from "../../../lib/sync/deletions";
 import { revived } from "../../../lib/sync/merge";
+import type { Keyed } from "../../../lib/sync/diff";
 import { todayIso } from "../../../lib/util/format";
 import { DAY_MS } from "../../../lib/util/date";
 import { Collections, SCHEMA } from "../model/schema";
@@ -33,11 +34,12 @@ import { buySource, cashLinkError, cashMovements } from "../domain/cash-link";
 import { planMarkSale, planRepairSale, planSettle, type RepairRequest, type SettleContext, type SettleRequest } from "../domain/fd-settle";
 import { autoValuationId, isAutoMark, refreshBlockedOn } from "../domain/prices";
 import type { WalletPlan } from "../domain/wallets";
-import { desiredAutopayTransfers, isAutopayTransaction, planAutopayReconcile } from "../domain/autopay";
+import { AUTOPAY_WORKED_OUT, desiredAutopayTransfers, isAutopayTransaction, isWorkedOutPayment, planAutopayReconcile } from "../domain/autopay";
 import { importEventIdPrefix, type ImportPlan } from "../domain/import/holdings";
 import { importTxnIdPrefix, type TxnImportPlan } from "../domain/import/transactions";
 import { SHARED } from "../model/types";
 import type { GoogleAccount } from "../../../lib/google/drive-identity";
+import type { MergeUndoPoint } from "./merge-undo";
 
 export interface PortfolioState {
   ready: boolean;
@@ -192,9 +194,18 @@ const REMEMBERED = new Set<string>([
 /** Is a deletion of this record worth remembering (BUG-03, BUG-04)? Only in a collection that
  *  travels, and not a card's automatic payment, which each device's reconcile adds and removes by
  *  itself from the same data. */
-function remembered(collection: string, id: string): boolean {
+export function remembered(collection: string, id: string): boolean {
   if (!REMEMBERED.has(collection)) return false;
   return !(collection === Collections.transactions && isAutopayTransaction({ id }));
+}
+
+/** The fields of a record the app works out again by itself once a merge or a load is written
+ *  (`MergeContext.recomputed`): a card's automatic payment's amount and currency, which auto-pay
+ *  brings up to date from the card's charges on its next pass, a moment after the data changes.
+ *  Only when both copies are payments it manages. */
+export function recomputedFields(collection: string, mine: Keyed, theirs: Keyed): ReadonlySet<string> | undefined {
+  if (collection !== Collections.transactions) return undefined;
+  return isWorkedOutPayment(mine as unknown as Transaction) && isWorkedOutPayment(theirs as unknown as Transaction) ? AUTOPAY_WORKED_OUT : undefined;
 }
 
 /** The deletion list after a local write: what the write deletes is added at `now`, what it puts
@@ -206,6 +217,15 @@ export function deletionsAfter(
   ops: readonly BatchOp[],
   now: string,
 ): Deletion[] | undefined {
+  return deletionsAfterCut(stored, ops, now)?.list;
+}
+
+/** `deletionsAfter`, and the newest time the cap cut off (`cutAt`), when it cut anything. */
+export function deletionsAfterCut(
+  stored: readonly Deletion[] | undefined,
+  ops: readonly BatchOp[],
+  now: string,
+): { list: Deletion[]; cutAt?: string } | undefined {
   // The LAST op on a record decides: a delete then a put of one id leaves it existing.
   const last = new Map<string, { collection: string; id: string; put: boolean }>();
   for (const op of ops) {
@@ -221,13 +241,20 @@ export function deletionsAfter(
   }
   const list = stored ?? [];
   if (added.length === 0 && !list.some((d) => put.has(deletionKey(d.collection, d.id)))) return undefined;
-  return combineDeletions([added, list], (collection, id) => put.has(deletionKey(collection, id)));
+  return combineDeletionsCut([added, list], (collection, id) => put.has(deletionKey(collection, id)));
 }
 
 /** Spread into a snapshot: the deletion list, left out when empty so a device with nothing
- *  deleted publishes the same document as before. */
-function withDeletions(list: Deletion[]): { deletions?: Deletion[] } {
-  return list.length > 0 ? { deletions: list } : {};
+ *  deleted publishes the same document as before, and the time up to which deletions may have been
+ *  cut from it, left out when none were. */
+function withDeletions(
+  list: Deletion[],
+  forgottenBefore?: string,
+): { deletions?: Deletion[]; deletionsForgottenBefore?: string } {
+  return {
+    ...(list.length > 0 ? { deletions: list } : {}),
+    ...(forgottenBefore !== undefined ? { deletionsForgottenBefore: forgottenBefore } : {}),
+  };
 }
 
 export function pruneSeen(
@@ -296,6 +323,41 @@ function retargetImportEvent(e: HoldingEvent, fromHoldingId: string, toHoldingId
   return { ...e, id, holdingId: toHoldingId, createdAt: e.createdAt ?? now };
 }
 
+/** A write that went through, after which reloading the data failed (`isWrittenButNotReloaded`). */
+function writtenButNotReloaded(cause: unknown): Error {
+  return Object.assign(
+    new Error("The change was saved, but the app couldn't reload your data. Close and reopen the app to see it."),
+    { written: true, cause },
+  );
+}
+
+/** An undo of a merge that can't be done any more: something was written since the merge, or the
+ *  device moved to another folder (`isUndoGone`). Nothing was written. */
+function undoGone(): Error {
+  return Object.assign(
+    new Error(
+      "Something on this device changed after the merge, or it now syncs with another folder, so the merge can't be undone any more. Nothing was changed. A backup is the way back now.",
+    ),
+    { undoGone: true },
+  );
+}
+
+/** Did `undoMerge` refuse because the merge can't be undone any more? */
+export function isUndoGone(e: unknown): boolean {
+  return (e as { undoGone?: unknown } | null)?.undoGone === true;
+}
+
+/** Did `applyDocument` refuse, writing nothing, because the data changed since the caller read it
+ *  (its `expect` fingerprint)? Lets a screen say what to do in its own terms. */
+export function isStaleReview(e: unknown): boolean {
+  return typeof e === "object" && e !== null && (e as { staleReview?: unknown }).staleReview === true;
+}
+
+/** Was this error thrown after the data was written (see `writtenButNotReloaded`)? */
+export function isWrittenButNotReloaded(e: unknown): boolean {
+  return typeof e === "object" && e !== null && (e as { written?: unknown }).written === true;
+}
+
 export class PortfolioStore {
   private readonly adapter: StorageAdapter;
   private readonly repo: PortfolioRepo;
@@ -345,6 +407,14 @@ export class PortfolioStore {
   // making a real edit look "already synced" (silent loss). Single-threaded JS +
   // this promise chain = no lost updates.
   private writeChain: Promise<unknown> = Promise.resolve();
+
+  /** The `dataSeq` of the data this tab holds in memory (BUG-83). Memory only. Set when the tab
+   *  loads everything (`init`), and moved by this tab's own write only when nothing else was
+   *  written since it loaded. Not read from `state.settings`: every settings write copies the
+   *  stored counters into memory without loading the data they count (the hourly rate refresh
+   *  does, in a hidden tab), so those counters say nothing about which data this tab holds. */
+  private heldDataSeq = 0;
+
   private exclusive<T>(fn: () => Promise<T>): Promise<T> {
     const guarded = (): Promise<T> => withCrossTabLock(fn);
     const run = this.writeChain.then(guarded, guarded);
@@ -378,6 +448,7 @@ export class PortfolioStore {
     // Rehydrate the working version from persistence so unsynced edits made
     // before a reload aren't silently treated as already-synced.
     const version = Math.max(settings.localVersion, settings.lastSyncedVersion);
+    this.heldDataSeq = settings.dataSeq ?? 0;
     this.emit({
       ready: true,
       people,
@@ -394,6 +465,39 @@ export class PortfolioStore {
     });
     // Sweep expired/over-cap import-undo records on open (device-local, best-effort).
     void this.pruneImportBatches();
+  }
+
+  /** Tabs of the app share the database but not memory: after another tab writes (an edit, a
+   *  merge, an Undo merge, a sync), this tab still shows what it loaded, and its Undo merge row and
+   *  sync state describe data that is no longer there (BUG-83). Reloads everything from the
+   *  database, as at start, when the stored write counter differs from the one of the data this
+   *  tab holds (`heldDataSeq`). When only the sync marks moved (another tab's upload, a version
+   *  catch-up), takes them from the stored row without loading anything. Otherwise reads the one
+   *  settings row and changes nothing. True when it changed anything. Inside the write lock, so
+   *  it never lands in the middle of this tab's own write. */
+  async reloadIfChangedElsewhere(): Promise<boolean> {
+    return this.exclusive(async () => {
+      if (!this.state.ready) return false;
+      const row = await this.settingsRow();
+      if (!row) return false;
+      if ((row.dataSeq ?? 0) !== this.heldDataSeq) {
+        await this.init();
+        return true;
+      }
+      const version = Math.max(row.localVersion, row.lastSyncedVersion);
+      const dirty = version > row.lastSyncedVersion;
+      const held = this.state.settings;
+      if (
+        version === this.state.version &&
+        dirty === this.state.dirty &&
+        row.localVersion === held.localVersion &&
+        row.lastSyncedVersion === held.lastSyncedVersion
+      ) {
+        return false;
+      }
+      this.emit({ settings: row, fx: this.computeFx(this.state.fxRates, row), version, dirty });
+      return true;
+    });
   }
 
   private computeFx(fxRates: FxRateSnapshot[], settings: AppSettings): FxTable {
@@ -441,15 +545,25 @@ export class PortfolioStore {
       const stored = await this.settingsRow();
       const version = this.versionFloorFrom(stored) + 1;
       // What this write deletes is remembered, in the same row as the write itself (BUG-03, BUG-04).
-      const deletions = deletionsAfter((stored ?? this.state.settings).deletions, ops, now);
+      const base = stored ?? this.state.settings;
+      const cut = deletionsAfterCut(base.deletions, ops, now);
+      // What the cap cut off is forgotten: remember up to when (see `deletionsForgottenBefore`).
+      const forgotten = cut?.cutAt !== undefined ? laterForgotten(base.deletionsForgottenBefore, cut.cutAt) : undefined;
       const settings = await this.nextSettings(
-        { localVersion: version, ...(deletions ? { deletions } : {}) },
+        {
+          localVersion: version,
+          ...(cut ? { deletions: cut.list } : {}),
+          ...(forgotten !== undefined ? { deletionsForgottenBefore: forgotten } : {}),
+        },
         { dataWrite: true, stored },
       );
       await this.adapter.batch([
         ...ops,
         { collection: Collections.settings, op: "put", value: settings },
       ]);
+      // This tab now holds what is stored only if it held it before this write: otherwise another
+      // tab wrote in between, and its write is still missing here (`reloadIfChangedElsewhere`).
+      if ((base.dataSeq ?? 0) === this.heldDataSeq) this.heldDataSeq = settings.dataSeq ?? 0;
       this.emit({ ...patch, settings, version, dirty: true });
     });
   }
@@ -1715,7 +1829,10 @@ export class PortfolioStore {
         },
         // What this device knows was deleted, so the other devices' merges can ask about it
         // (BUG-03, BUG-04). Cleaned against the data in the same lock: never a record it holds.
-        ...withDeletions(combineDeletions([(row ?? this.state.settings).deletions], presentIn(data))),
+        ...withDeletions(
+          combineDeletions([(row ?? this.state.settings).deletions], presentIn(data)),
+          laterForgotten((row ?? this.state.settings).deletionsForgottenBefore),
+        ),
       };
     });
   }
@@ -1771,6 +1888,13 @@ export class PortfolioStore {
        *  can't see (a) writes that land during this method's own multi-transaction export, or
        *  (b) ANY write from a second tab, which shares the database but not this tab's state. */
       expect?: VersionFingerprint;
+      /** BACKUP RESTORE: the data counter (`AppSettings.dataSeq`) read with the data its review
+       *  listed. The write is abandoned unless the PERSISTED counter is still the same, checked in
+       *  the write lock: an edit made meanwhile, in this tab or another, would otherwise be replaced
+       *  without ever having been listed (BUG-74). Only the counter, not the whole `expect`
+       *  fingerprint: a push that finishes meanwhile moves only the sync watermark, which a restore
+       *  neither reads nor needs, and must not refuse it for that. */
+      expectDataSeq?: number;
       /** PULL or MERGE: the folder `doc` was read from, and the stay in it. The write is abandoned
        *  unless the device (as stored) is still on it: see `SyncTargetChangedError`. Not passed
        *  for a backup restore, which comes from no folder and records nothing about one. */
@@ -1784,6 +1908,10 @@ export class PortfolioStore {
       /** PULL or MERGE: the incoming snapshot's deletion list (`doc.deletions`, untrusted), added
        *  to this device's so its next snapshot passes it on. */
       learnDeletions?: unknown;
+      /** PULL or MERGE: the incoming snapshot's `deletionsForgottenBefore` (untrusted). Its author
+       *  forgot deletions up to then, so this device doesn't know them either: it keeps the later
+       *  of the two times and passes it on. */
+      learnForgotten?: unknown;
     } = {},
   ): Promise<void> {
     return this.exclusive(async () => {
@@ -1799,10 +1927,18 @@ export class PortfolioStore {
           live.lastSyncedVersion !== opts.expect.lastSyncedVersion ||
           live.dataSeq !== opts.expect.dataSeq
         ) {
-          throw new Error(
-            "Your data changed while you were reviewing — nothing was written. Tap Pull latest again to redo it with the current data.",
+          throw Object.assign(
+            new Error(
+              "Your data changed while you were reviewing, so nothing was written. Tap Pull latest again to redo it with the current data.",
+            ),
+            { staleReview: true },
           );
         }
+      }
+      if (opts.expectDataSeq !== undefined && this.fingerprintFrom(storedRow).dataSeq !== opts.expectDataSeq) {
+        throw new Error(
+          "Your data changed while you were reviewing this backup, so nothing was restored. Pick the file again to see what it changes now.",
+        );
       }
       // The floor is read from STORAGE, so a stale tab can't write a version BELOW what the
       // database already holds (which would let a later write reproduce an earlier
@@ -1849,15 +1985,21 @@ export class PortfolioStore {
         }
       }
       // Another device's list is taken only for what this device would remember itself.
-      const deletions = combineDeletions(
+      const { list: deletions, cutAt } = combineDeletionsCut(
         [removed, ownList, opts.learnDeletions],
         (collection, id) => present(collection, id) || !remembered(collection, id),
+      );
+      const forgotten = laterForgotten(
+        (storedRow ?? this.state.settings).deletionsForgottenBefore,
+        cutAt,
+        opts.learnForgotten,
       );
       const settings = await this.nextSettings(
         {
           lastSyncedVersion,
           localVersion: version,
           deletions,
+          ...(forgotten !== undefined ? { deletionsForgottenBefore: forgotten } : {}),
           // Remember the exact file this snapshot came from, so several merges in a row can add
           // up to "nothing outstanding" even when no single one clears the high-water mark.
           //
@@ -1885,7 +2027,13 @@ export class PortfolioStore {
         preserve: [Collections.settings, Collections.fxRates, Collections.importBatches],
         alsoPut: [{ collection: Collections.settings, op: "put", value: settings }],
       });
-      await this.init();
+      try {
+        await this.init();
+      } catch (e) {
+        // The write above is done. Said so, or a failed reload reads as nothing written, and the
+        // person repeats a merge or a load that already happened.
+        throw writtenButNotReloaded(e);
+      }
     });
   }
 
@@ -1917,7 +2065,13 @@ export class PortfolioStore {
    *  separately (before or after) leaves a window in which a write is both absent from the
    *  plan and invisible to the compare-and-apply check, so committing the plan deletes it
    *  silently. Atomic capture makes the pair provably consistent. */
-  async exportWithFingerprint(): Promise<{ doc: SnapshotDoc; fingerprint: VersionFingerprint; deletions: Deletion[] }> {
+  async exportWithFingerprint(): Promise<{
+    doc: SnapshotDoc;
+    fingerprint: VersionFingerprint;
+    deletions: Deletion[];
+    /** `AppSettings.deletionsForgottenBefore`, read with the list. */
+    forgottenBefore?: string;
+  }> {
     return this.exclusive(async () => {
       const data = this.stripLocal(await this.adapter.exportAll());
       const row = await this.settingsRow();
@@ -1926,7 +2080,88 @@ export class PortfolioStore {
         fingerprint: this.fingerprintFrom(row),
         // This device's deletion list, read with the data it describes (a merge plans from both).
         deletions: combineDeletions([(row ?? this.state.settings).deletions], presentIn(data)),
+        forgottenBefore: laterForgotten((row ?? this.state.settings).deletionsForgottenBefore),
       };
+    });
+  }
+
+  /** What a merge is about to replace, kept so the merge can be undone (`undoMerge`): the synced
+   *  data and the parts of the sync record a merge rewrites, with the fingerprint and version, read
+   *  in ONE lock. Equal to the merge's own `expect` fingerprint, it is exactly what the merge
+   *  replaces. */
+  async mergeUndoPoint(): Promise<{ point: MergeUndoPoint; fingerprint: VersionFingerprint; version: number; schemaVersion: number }> {
+    return this.exclusive(async () => {
+      const data = this.stripLocal(await this.adapter.exportAll());
+      const row = await this.settingsRow();
+      const s = row ?? this.state.settings;
+      return {
+        point: {
+          data,
+          lastSyncedVersion: s.lastSyncedVersion,
+          seenSnapshots: [...(s.seenSnapshots ?? [])],
+          deletions: [...(s.deletions ?? [])],
+          ...(s.deletionsForgottenBefore !== undefined ? { deletionsForgottenBefore: s.deletionsForgottenBefore } : {}),
+          deviceId: s.deviceId,
+          stay: stayIn(s),
+        },
+        fingerprint: this.fingerprintFrom(row),
+        version: this.versionFloorFrom(row),
+        schemaVersion: SCHEMA.version,
+      };
+    });
+  }
+
+  /** Undo a merge: put back the data and sync record `point` holds, read just before it.
+   *
+   *  Exactly as they were, except what may only move forward: the version goes above everything
+   *  this device has written or published (the merged data may already be in the folder), the
+   *  data counter moves, and `deletionsForgottenBefore` keeps the later time. Nothing the merge
+   *  brought in is recorded as deleted, and no record is stamped as edited: the deletion list is
+   *  the one from before the merge, put back as it was, not this device's list cleaned against
+   *  the restored data (which `applyDocument` would do, reviving records on it). With the sync
+   *  record back, the snapshot the merge took in is unread again, so the next look asks about it
+   *  as before, and this device publishes nothing until it is loaded or merged.
+   *
+   *  Refused, writing nothing (`isUndoGone`), unless the stored data counter is still
+   *  `dataSeqAfter`, the one the merge left (nothing written since, in this tab or another), and
+   *  the device is the same one, on the same folder and stay. */
+  async undoMerge(point: MergeUndoPoint, dataSeqAfter: number): Promise<void> {
+    return this.exclusive(async () => {
+      const storedRow = await this.settingsRow();
+      const current = storedRow ?? this.state.settings;
+      if (
+        point.deviceId !== current.deviceId ||
+        point.stay === undefined ||
+        !sameStay(stayIn(current), point.stay) ||
+        this.fingerprintFrom(storedRow).dataSeq !== dataSeqAfter
+      ) {
+        throw undoGone();
+      }
+      const lastSyncedVersion = point.lastSyncedVersion;
+      let version = this.versionFloorFrom(storedRow) + 1;
+      if (version <= lastSyncedVersion) version = lastSyncedVersion + 1;
+      const forgotten = laterForgotten(current.deletionsForgottenBefore, point.deletionsForgottenBefore);
+      const settings = await this.nextSettings(
+        {
+          localVersion: version,
+          lastSyncedVersion,
+          seenSnapshots: [...point.seenSnapshots],
+          deletions: [...point.deletions],
+          ...(forgotten !== undefined ? { deletionsForgottenBefore: forgotten } : {}),
+        },
+        { dataWrite: true, stored: storedRow },
+      );
+      // One transaction, as a merge writes: the synced collections replaced, the device-local ones
+      // kept, and the sync record with them.
+      await this.adapter.importAll(this.stripLocal(point.data), "replace", {
+        preserve: [Collections.settings, Collections.fxRates, Collections.importBatches],
+        alsoPut: [{ collection: Collections.settings, op: "put", value: settings }],
+      });
+      try {
+        await this.init();
+      } catch (e) {
+        throw writtenButNotReloaded(e);
+      }
     });
   }
 
@@ -2153,7 +2388,15 @@ export class PortfolioStore {
       const settings = await this.nextSettings(
         // The deletion list goes too: it describes this folder's data, and carried to another it
         // would have that folder's merges suggest deleting rows that were never deleted there.
-        { drive, joinedAtVersion: reached + 1, localVersion: version, lastSyncedVersion: 0, seenSnapshots: [], deletions: [] },
+        {
+          drive,
+          joinedAtVersion: reached + 1,
+          localVersion: version,
+          lastSyncedVersion: 0,
+          seenSnapshots: [],
+          deletions: [],
+          deletionsForgottenBefore: undefined,
+        },
         { stored },
       );
       await this.adapter.collection<AppSettings>(Collections.settings).put(settings);
@@ -2162,12 +2405,17 @@ export class PortfolioStore {
   }
 
   /** Record that `pushedVersion` was uploaded. We do NOT regress the working
-   *  version, and we only clear `dirty` if no edit raced ahead during the push
-   *  — otherwise autosave reschedules and the latest edit still gets pushed. */
-  async markSynced(pushedVersion: number, presentKeys?: readonly string[], stay?: SyncStay): Promise<void> {
+   *  version, and we only clear `dirty` if no edit raced ahead during the push:
+   *  otherwise autosave reschedules and the latest edit still gets pushed.
+   *  `expectDataSeq`: record it only if the stored data counter is still this one; returns false,
+   *  writing nothing, when it moved. */
+  async markSynced(pushedVersion: number, presentKeys?: readonly string[], stay?: SyncStay, expectDataSeq?: number): Promise<boolean> {
     return this.exclusive(async () => {
       const stored = await this.settingsRow();
       this.assertSyncsWith(stored, stay); // the push went to that folder, on that stay
+      // Recorded only against the data the caller checked the folder for (see `runSync`): `false`,
+      // writing nothing, once anything was written since.
+      if (expectDataSeq !== undefined && this.fingerprintFrom(stored).dataSeq !== expectDataSeq) return false;
       const settings = await this.nextSettings({
         lastSyncedVersion: pushedVersion,
         // Everything BELOW the version we just published is subsumed by it. Entries AT it are
@@ -2180,7 +2428,12 @@ export class PortfolioStore {
         ),
       }, { stored });
       await this.adapter.collection<AppSettings>(Collections.settings).put(settings);
-      this.emit({ settings, dirty: this.state.version !== pushedVersion });
+      // From what is stored, not from this tab's memory: the push exported the stored data at the
+      // stored version, which can be above the version this tab holds when another tab wrote. Read
+      // from memory, this tab stayed "unsent" and uploaded the same data again on every autosave.
+      const version = Math.max(this.state.version, settings.localVersion, settings.lastSyncedVersion);
+      this.emit({ settings, version, dirty: version > pushedVersion });
+      return true;
     });
   }
 }

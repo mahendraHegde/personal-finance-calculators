@@ -360,8 +360,15 @@ export function ApproxRatesNote({ count, what, fetching }: { count: number; what
   );
 }
 
-export function SectionTitle({ children }: { children: ReactNode }) {
-  return <h2 className="mb-3 text-lg font-semibold text-slate-800">{children}</h2>;
+/** A card's heading. `info` adds an ⓘ after it that explains the card, opened by a tap; `label`
+ *  names the heading for that ⓘ when `children` is not plain text. */
+export function SectionTitle({ children, info, label }: { children: ReactNode; info?: ReactNode; label?: string }) {
+  return (
+    <h2 className="mb-3 flex items-center text-lg font-semibold text-slate-800">
+      {children}
+      {info !== undefined && <InfoTip text={info} label={label ?? (typeof children === "string" ? children : undefined)} large />}
+    </h2>
+  );
 }
 
 const BADGE_TONES = {
@@ -596,12 +603,19 @@ export function Modal({
   onClose,
   wide = false,
   autoFocus = true,
+  scrollPaddingBottom,
+  info,
 }: {
   title: string;
   children: ReactNode;
   onClose: () => void;
+  /** An ⓘ after the title that explains the dialog, opened by a tap. */
+  info?: ReactNode;
   /** Roomier dialog for multi-field forms (holdings, transactions). */
   wide?: boolean;
+  /** The height of a bar stuck to the dialog's bottom, in px, so a control focused by keyboard is
+   *  scrolled into view above the bar instead of under it. */
+  scrollPaddingBottom?: number;
   /** Focus the first field on open. Off for pickers, where it would pop a phone's keyboard
    *  over the list the user came to tap. */
   autoFocus?: boolean;
@@ -653,12 +667,23 @@ export function Modal({
       <div
         ref={contentRef}
         className={`max-h-[90vh] w-full overflow-y-auto rounded-t-2xl bg-white p-5 shadow-xl sm:rounded-2xl ${wide ? "max-w-2xl" : "max-w-lg"}`}
+        style={scrollPaddingBottom ? { scrollPaddingBottom } : undefined}
         onClick={(e) => e.stopPropagation()}
         onKeyDown={onKeyDown}
       >
-        <div className="mb-4 flex items-center justify-between">
-          <h3 className="text-lg font-semibold text-slate-800">{title}</h3>
-          <button onClick={onClose} className="text-2xl leading-none text-slate-400 hover:text-slate-700">
+        <div className="mb-4 flex items-center justify-between gap-3">
+          <h3 className="flex min-w-0 items-center break-words text-lg font-semibold text-slate-800">
+            <span className="min-w-0">{title}</span>
+            {info !== undefined && <InfoTip text={info} label={title} large />}
+          </h3>
+          {/* 44 px square, the size a finger can hit; pulled into the padding so the title row
+              keeps its height. */}
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close"
+            className="-my-2 -mr-3 inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-2xl leading-none text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+          >
             ×
           </button>
         </div>

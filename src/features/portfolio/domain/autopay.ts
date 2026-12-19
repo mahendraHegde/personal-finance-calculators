@@ -57,6 +57,19 @@ export function parseAutopayId(id: string): { cardId: ID; close: string } | unde
   return isValidIsoDate(close) ? { cardId: rest.slice(0, cut), close } : undefined;
 }
 
+/** A payment auto-pay manages and brings up to date on every pass (`desiredAutopayTransfers`): an
+ *  id that parses, and a transfer dated on a real day into the card its id names. Any other row
+ *  with the prefix is left exactly as stored. */
+export function isWorkedOutPayment(t: Pick<Transaction, "id" | "type" | "transferToAccountId" | "date">): boolean {
+  const named = parseAutopayId(t.id);
+  return named !== undefined && t.type === "transfer" && t.transferToAccountId === named.cardId && isValidIsoDate(t.date);
+}
+
+/** The fields of such a payment that the next pass writes again from the card's own charges (or it
+ *  deletes the payment, when its statement owes nothing). Its date and paying account are history
+ *  and are kept as they are. */
+export const AUTOPAY_WORKED_OUT: ReadonlySet<string> = new Set(["amount", "currency"]);
+
 /** Sorts before any real ISO date, so an opening balance with no explicit date is
  *  counted from the very start of the prefix-sum (not skipped). */
 const EPOCH_SENTINEL = "0000-01-01";
@@ -153,7 +166,7 @@ export function desiredAutopayTransfers(
   for (const t of transactions) {
     if (!isAutopayTransaction(t)) continue;
     const named = parseAutopayId(t.id);
-    if (!named || t.type !== "transfer" || t.transferToAccountId !== named.cardId || !isValidIsoDate(t.date)) {
+    if (!named || !isWorkedOutPayment(t)) {
       out.push(t); // not ours to judge: left exactly as stored
       taken.add(t.id);
       continue;
@@ -247,6 +260,39 @@ function autopayTransferMatches(stored: Transaction, desired: Transaction): bool
     stored.currency === desired.currency &&
     stored.type === desired.type
   );
+}
+
+/**
+ * The card payments `transactions` owe by `asOf`, put in: a payment not yet recorded once it is
+ * due, and a recorded one whose amount the charges in `transactions` change. What the store's
+ * reconcile would put, for data that isn't written yet: a merge records them in its own write,
+ * from the card settings and charges it is about to write (BUG-81). Removals are left to the
+ * reconcile, which records them as deletions. `stamp` is the edit time and author the store gives
+ * what it puts. Returns `transactions` itself when nothing is due.
+ */
+export function withDuePayments(
+  accounts: Account[],
+  transactions: Transaction[],
+  asOf: string,
+  fx: FxTable | undefined,
+  stamp: { updatedAt: string; author?: string },
+): Transaction[] {
+  const desired = desiredAutopayTransfers(accounts, transactions, asOf, fx);
+  const { toPut } = planAutopayReconcile(transactions.filter(isAutopayTransaction), desired, asOf);
+  if (toPut.length === 0) return transactions;
+  const puts = new Map<string, Transaction>(toPut.map((d) => [d.id, { ...d, updatedAt: stamp.updatedAt, author: stamp.author }]));
+  const next: Transaction[] = [];
+  for (const t of transactions) {
+    const updated = puts.get(t.id);
+    if (updated) {
+      next.push(updated);
+      puts.delete(t.id); // consumed: the leftovers are new payments
+    } else {
+      next.push(t);
+    }
+  }
+  for (const rec of puts.values()) next.push(rec);
+  return next;
 }
 
 /**

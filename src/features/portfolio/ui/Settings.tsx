@@ -1,18 +1,19 @@
 // Settings: display currency, FX refresh + overrides, vault passphrase, local
 // encrypted backup/restore, and Google Drive shared-folder sync.
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { humanError, syncSituation, SYNC_TONE_COLOR } from "./sync-readings";
 import { fetchUsdRates } from "../../../lib/fx/fx-service";
 import { preloadGoogleSignIn, SignInRequiredError } from "../../../lib/google/drive-auth";
-import { diffDatasets, type DatasetDiff } from "../../../lib/sync/diff";
+import type { DatasetDiff } from "../../../lib/sync/diff";
 import { conflictKey, mergedCount, settleDeletions, type MergeDeletion } from "../../../lib/sync/merge";
 import type { Keyed } from "../../../lib/sync/diff";
-import { makeNameResolver, type DisplayContext, type RecordResolver } from "./merge-labels";
+import { makeNameResolver, SYNC_HELP, type DisplayContext, type RecordResolver } from "./merge-labels";
+import { InfoTip } from "../../../components/retirement/ui";
 import { isEncryptedFile } from "../../../lib/crypto/codec";
-import { formatDate, todayIso } from "../../../lib/util/format";
+import { formatDate, formatDateTime, todayIso } from "../../../lib/util/format";
 import { usePortfolio, useSyncStatus } from "../state/context";
-import type { PortfolioState } from "../state/store";
+import { isStaleReview, isWrittenButNotReloaded, type PortfolioState } from "../state/store";
 import type { MergePreview } from "../state/sync-controller";
 import type { ImportBatch, SnapshotDoc } from "../model/types";
 import { Badge, Button, Card, Field, Modal, NumberInput, Select, SectionTitle, TextInput } from "./components";
@@ -28,6 +29,9 @@ import { lookupEvmToken } from "../services/evm-service";
 import { AccountSwitchModal } from "./AccountSwitchModal";
 import { DiffModal } from "./DiffModal";
 import { MergeModal } from "./MergeModal";
+import { reviewRestore } from "./restore-review";
+import { ReviewHold } from "./review-hold";
+import { figuresForMerge } from "./merge-figures";
 
 // Plain-language labels for the internal sync phases (the user shouldn't see
 // raw ids like "no-vault" / "no-folder").
@@ -35,6 +39,8 @@ import { MergeModal } from "./MergeModal";
 interface PendingLoad {
   doc: SnapshotDoc;
   version: number;
+  /** When the snapshot was saved to the folder, from the listing; absent for a backup file. */
+  savedAt?: string;
   diff: DatasetDiff;
   apply: () => Promise<void>;
   /** Keep BOTH sides instead of replacing local. Absent for a backup restore (there the
@@ -49,6 +55,8 @@ interface PendingLoad {
   hasLocalChanges?: boolean;
   /** Records one device deleted that this snapshot brings back or removes (BUG-03, BUG-04). */
   deletions?: MergeDeletion[];
+  /** This device's deletion list was cut: up to when, and how many added records may be deletions. */
+  forgotten?: { before: string; added: number };
 }
 
 /** Name/value formatter for the diff dialog: looks records up in LOCAL state first, then in
@@ -84,17 +92,59 @@ export function Settings({
   const { state, store, sync } = usePortfolio();
   const status = useSyncStatus();
   const { pill } = syncSituation(status);
+  // The last merge can be undone while the data counter is the one it left and the device is on
+  // the folder it was made on. The store checks both again before it writes anything.
+  const undoOffer =
+    status.undo &&
+    status.undo.dataSeqAfter === (state.settings.dataSeq ?? 0) &&
+    status.undo.folderId === state.settings.drive?.folderId &&
+    status.undo.joinedAt === (state.settings.joinedAtVersion ?? 0)
+      ? status.undo
+      : undefined;
   const [busy, setBusy] = useState<string | null>(null);
   // Messages carry a tone: a merge SUCCESS must not appear in the same amber banner used
   // for thrown errors (it read as a warning).
   // `untilSignedIn`: the message says Google signed the app out, so it goes once the app is signed
   // in again, however that came about (the Reconnect in the banner works from every screen).
-  const [msg, setMsg] = useState<{ text: string; tone: "info" | "error"; untilSignedIn?: boolean } | null>(null);
+  // `reveal`: the message answers a step taken far down the page (a merge, an undo), so it is
+  // scrolled into view; it is shown at the top of the page.
+  const [msg, setMsg] = useState<{ text: string; tone: "info" | "error"; untilSignedIn?: boolean; reveal?: boolean } | null>(null);
+  const msgRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (msg?.reveal) msgRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [msg]);
   const [pending, setPending] = useState<PendingLoad | null>(null);
   const [restoreBytes, setRestoreBytes] = useState<Uint8Array | null>(null);
   /** A previewed merge awaiting the user's conflict choices. Carries the version
    *  bookkeeping commitMerge revalidates, so a stale plan can never be written. */
   const [mergePlan, setMergePlan] = useState<MergePreview | null>(null);
+  // What the merge does to net worth and balances, for the merge dialog (item F): of the data as it
+  // is when the dialog opens, which the plan was just made from, at the device's current exchange
+  // rates, which the merge uses too (they can refresh by themselves while the dialog is open).
+  const reviewed = useMemo(() => (mergePlan ? store.getState() : null), [mergePlan, store]);
+  const { fx, fxRates } = state;
+  const figuresFor = useMemo(
+    () => (mergePlan && reviewed ? figuresForMerge({ ...reviewed, fx, fxRates }, mergePlan.plan, todayIso) : undefined),
+    [mergePlan, reviewed, fx, fxRates],
+  );
+  /** The Undo merge dialog is open. */
+  const [confirmUndo, setConfirmUndo] = useState(false);
+  // Why the last Merge was refused, shown inside the merge dialog (the page message is behind it).
+  const [mergeError, setMergeError] = useState<string | undefined>(undefined);
+  // The hold on card auto-pay a review of another device's data keeps while it is open (BUG-81,
+  // see `ReviewHold`). Auto-pay then records from the card settings the device holds once the
+  // review is over; a Merge records a due payment in its own write.
+  const [reviewHold] = useState(() => new ReviewHold(() => sync.holdAutopay()));
+  useEffect(() => {
+    reviewHold.shown();
+    return () => reviewHold.dispose(); // leaving this screen closes its dialogs
+  }, [reviewHold]);
+  const openMerge = (p: MergePreview | null): void => {
+    setMergeError(undefined);
+    setMergePlan(p);
+    // Closed: after the merge, or on Cancel. The review is over.
+    if (!p) reviewHold.end();
+  };
   // The startup gate (or the "Review now" notice) asks for the review by bumping a counter the
   // SHELL owns. Consuming it there — not in a ref here — is what stops the dialog re-opening
   // every time this tab is revisited, since this component unmounts on tab change.
@@ -111,55 +161,78 @@ export function Settings({
   const openPullReview = useCallback(
     () =>
       run("pull", async () => {
-        // Baseline = local state the diff was computed against. If local
-        // changes while the preview modal is open — an edit (bumps
-        // version) or an autosave push (bumps lastSyncedVersion) — the
-        // diff is stale; abort the apply rather than overwriting newer
-        // data with the previewed snapshot. (Stops a lost-update.)
-        const b = store.getState();
-        const baseV = b.version;
-        const baseSynced = b.settings.lastSyncedVersion;
-        // Both actions below are computed from data as it was WHEN THE DIFF WAS TAKEN,
-        // and the modal can sit open indefinitely. One guard, so the two paths cannot
-        // come to disagree about what "stale" means.
-        const assertFresh = (): void => {
-          const now = store.getState();
-          if (now.version !== baseV || now.settings.lastSyncedVersion !== baseSynced) {
-            throw new Error(
-              "Your data changed since this preview — tap Pull latest again to review the current diff.",
-            );
+        // Card auto-pay waits until this review is over (BUG-81), from before its starting point
+        // below: a payment written after the starting point would get the first Load or Merge
+        // refused as "your data changed" (BUG-80), and one worked out from this device's card
+        // settings may be one the other device's changes turn off or move. Taking the hold over
+        // from the look that asked for this review leaves no moment without one.
+        const attempt = reviewHold.begin();
+        try {
+          // A write already on its way when the hold was taken (an auto-pay pass that had just
+          // started, say) lands before the starting point, not under it. This also takes in what
+          // another tab of the app wrote.
+          await store.reloadIfChangedElsewhere().catch(() => false);
+          // Baseline = local state the diff was computed against. If local
+          // changes while the preview modal is open (an edit bumps version,
+          // an autosave push bumps lastSyncedVersion), the diff is stale;
+          // abort the apply rather than overwriting newer data with the
+          // previewed snapshot. (Stops a lost-update.)
+          const b = store.getState();
+          const baseV = b.version;
+          const baseSynced = b.settings.lastSyncedVersion;
+          // Both actions below are computed from data as it was WHEN THE DIFF WAS TAKEN,
+          // and the modal can sit open indefinitely. One guard, so the two paths cannot
+          // come to disagree about what "stale" means.
+          const assertFresh = (): void => {
+            const now = store.getState();
+            if (now.version !== baseV || now.settings.lastSyncedVersion !== baseSynced) {
+              throw new Error(
+                "Your data changed while this list was open, so nothing was loaded. Tap Pull latest again to see what it changes now.",
+              );
+            }
+          };
+          const remote = await sync.checkRemote();
+          if (!remote) {
+            setMsg({ text: "No snapshot in the folder yet.", tone: "info" });
+            return;
           }
-        };
-        const remote = await sync.checkRemote();
-        if (!remote) {
-          setMsg({ text: "No snapshot in the folder yet.", tone: "info" });
-          return;
+          // This review replaces one still open, whole: a merge dialog left open under it would
+          // be a second review sharing one hold, and the new one's Not now would let go of it.
+          setMergeError(undefined);
+          setMergePlan(null);
+          setPending({
+            doc: remote.doc,
+            version: remote.version,
+            savedAt: remote.listing?.files.find((f) => f.id === remote.fileId)?.savedAt,
+            diff: remote.diff,
+            outstandingOthers: remote.outstandingOthers,
+            hasLocalChanges: remote.hasLocalChanges,
+            deletions: remote.deletions,
+            forgotten: remote.forgotten,
+            apply: async () => {
+              assertFresh();
+              // `remote.base` is the real guard (persisted, revalidated in the write
+              // lock); the in-memory check above is just a fast early exit.
+              // Hand over the listing this diff was chosen from, so the post-write recount
+              // has something to count even if its own re-listing fails.
+              await sync.applyRemote(remote.doc, remote.fileId, remote.outstandingOthers, remote.base, {
+                listing: remote.listing,
+              });
+            },
+            // The merge is computed from live local data too, so the same guard applies.
+            merge: async () => {
+              assertFresh();
+              const plan = await sync.previewMerge(remote.doc, remote.fileId);
+              setMergeError(undefined);
+              setMergePlan(plan); // the merge dialog opens: still the same review
+            },
+          });
+          attempt.opened();
+        } finally {
+          attempt.done(); // nothing opened: let go (does nothing once the review is open)
         }
-        setPending({
-          doc: remote.doc,
-          version: remote.version,
-          diff: remote.diff,
-          outstandingOthers: remote.outstandingOthers,
-          hasLocalChanges: remote.hasLocalChanges,
-          deletions: remote.deletions,
-          apply: async () => {
-            assertFresh();
-            // `remote.base` is the real guard (persisted, revalidated in the write
-            // lock); the in-memory check above is just a fast early exit.
-            // Hand over the listing this diff was chosen from, so the post-write recount
-            // has something to count even if its own re-listing fails.
-            await sync.applyRemote(remote.doc, remote.fileId, remote.outstandingOthers, remote.base, {
-              listing: remote.listing,
-            });
-          },
-          // The merge is computed from live local data too, so the same guard applies.
-          merge: async () => {
-            assertFresh();
-            setMergePlan(await sync.previewMerge(remote.doc, remote.fileId));
-          },
-        });
       }),
-    [store, sync],
+    [store, sync, reviewHold],
   );
 
   // Built once per staged snapshot, not on every render (it indexes every account/category/
@@ -175,7 +248,7 @@ export function Settings({
     try {
       await fn();
     } catch (e) {
-      setMsg({ text: humanError(e), tone: "error", untilSignedIn: e instanceof SignInRequiredError });
+      setMsg({ text: humanError(e), tone: "error", untilSignedIn: e instanceof SignInRequiredError, reveal: label === "merge" || label === "undo" });
     } finally {
       setBusy(null);
     }
@@ -204,19 +277,9 @@ export function Settings({
         throw e;
       }
       const { doc, adopt } = preview;
-      const local = await store.exportDocument();
-      setPending({
-        doc,
-        version: doc.version,
-        diff: diffDatasets(local.data, doc.data),
-        isRestore: true,
-        apply: async () => {
-          // Restored state should be publishable, so keep it dirty. What it removes is remembered
-          // as deleted, so another device's merge doesn't bring it back unasked (BUG-04).
-          await store.applyDocument(doc, { dirty: true, recordRemoved: true });
-          if (adopt) await adopt(); // adopt the file's vault only now
-        },
-      });
+      // The list and the restore are read and written against the same data (BUG-74).
+      const { diff, restore } = await reviewRestore(store, doc, adopt);
+      setPending({ doc, version: doc.version, diff, isRestore: true, apply: restore });
       setRestoreBytes(null);
     });
 
@@ -254,7 +317,8 @@ export function Settings({
     <div className="space-y-6">
       {msg && !(msg.untilSignedIn && sync.signedIn()) && (
         <div
-          className={`rounded-lg p-3 text-sm ${
+          ref={msgRef}
+          className={`scroll-mt-3 rounded-lg p-3 text-sm ${
             msg.tone === "error" ? "bg-amber-50 text-amber-800" : "bg-blue-50 text-slate-700"
           }`}
         >
@@ -320,21 +384,22 @@ export function Settings({
       <ImportHistoryCard />
 
       <Card>
-        <SectionTitle>Google Drive sync</SectionTitle>
+        <SectionTitle info={SYNC_HELP.card}>Google Drive sync</SectionTitle>
         <p className="mb-3 text-sm text-slate-500">
           Optional. The app works fully offline with no account — connect Drive only if you want a
           shared, multi-device copy.
         </p>
-        <div className="mb-2">
+        <div className="mb-2 flex items-center">
           {/* The header pill, verbatim — one reading, not a second one alongside it. This row
               used to pair a PHASE badge with raw `status.message` ("synced v4", "merged"), which
               could read green "Connected" beside an amber "Behind — 2 to load" in the header. */}
           <Badge tone={SYNC_TONE_COLOR[pill.tone]} title={pill.title}>
             {pill.label}
           </Badge>
+          <InfoTip text={SYNC_HELP.status} label="Sync status" large />
         </div>
         <div className="grid gap-3 sm:grid-cols-2">
-          <Field label="OAuth client ID">
+          <Field label="OAuth client ID" info={SYNC_HELP.clientId}>
             {/* Single-field patches — saveSettings deep-merges `drive`, so
                 pasting client id then api key won't clobber each other. */}
             <TextInput
@@ -343,7 +408,7 @@ export function Settings({
               placeholder="xxx.apps.googleusercontent.com"
             />
           </Field>
-          <Field label="API key (for Picker)">
+          <Field label="API key (for Picker)" info={SYNC_HELP.apiKey}>
             <TextInput
               value={drive.apiKey ?? ""}
               onChange={(v) => void store.saveSettings({ drive: { apiKey: v } })}
@@ -354,6 +419,7 @@ export function Settings({
         <div className="mt-3 flex flex-wrap items-center gap-2">
           <Button
             variant="ghost"
+            className="min-h-11"
             disabled={busy !== null}
             onClick={() =>
               run("connect", async () => {
@@ -382,7 +448,7 @@ export function Settings({
                 )}
               </span>
               {offerReconnect && (
-                <Button disabled={busy !== null} onClick={reconnect}>
+                <Button className="min-h-11" disabled={busy !== null} onClick={reconnect}>
                   Reconnect Google
                 </Button>
               )}
@@ -415,15 +481,26 @@ export function Settings({
         {drive.folderId &&
           (status.phase === "ready" || status.phase === "syncing" || status.phase === "error") && (
           <div className="mt-3 flex flex-wrap gap-2">
-            <Button disabled={busy !== null} onClick={() => run("sync", () => sync.syncNow())}>
+            <Button className="min-h-11" disabled={busy !== null} onClick={() => run("sync", () => sync.syncNow())}>
               Sync now
             </Button>
-            <Button
-              variant="ghost"
-              disabled={busy !== null}
-              onClick={openPullReview}
-            >
+            <Button className="min-h-11" variant="ghost" disabled={busy !== null} onClick={openPullReview}>
               Pull latest
+            </Button>
+          </div>
+        )}
+        {undoOffer && (
+          <div className="mt-3 rounded-md border border-slate-200 p-3">
+            <p className="flex items-center gap-1 text-sm font-medium text-slate-700">
+              Last merge on this device: {formatDateTime(Date.parse(undoOffer.at))}
+              <InfoTip text={SYNC_HELP.undo} label="Undo merge" />
+            </p>
+            <p className="mt-1 text-xs text-slate-500">
+              Undo puts this device back as it was just before that merge. It's offered until anything here
+              changes, an automatic card payment included.
+            </p>
+            <Button className="mt-2 min-h-11" variant="ghost" disabled={busy !== null} onClick={() => setConfirmUndo(true)}>
+              Undo merge
             </Button>
           </div>
         )}
@@ -444,7 +521,7 @@ export function Settings({
       {pending && (
         <DiffModal
           diff={pending.diff}
-          remoteVersion={pending.version}
+          savedAt={pending.savedAt}
           // Whether THIS device has edits it hasn't pushed. Decides whether replacing is a
           // safe fast-forward or would discard local work.
           hasLocalChanges={pending.hasLocalChanges ?? state.dirty}
@@ -454,18 +531,29 @@ export function Settings({
           display={display}
           outstandingOthers={pending.outstandingOthers ?? 0}
           deletions={pending.deletions}
-          onCancel={() => setPending(null)}
+          forgotten={pending.forgotten}
+          onCancel={() => {
+            setPending(null);
+            reviewHold.end();
+          }}
           onConfirm={() => {
             const p = pending;
             setPending(null);
-            void run("apply", () => p.apply());
+            // Loaded or refused, the review is over.
+            void run("apply", () => p.apply().finally(() => reviewHold.end()));
           }}
           onMerge={
             pending.merge
               ? () => {
                   const p = pending;
                   setPending(null);
-                  void run("merge-preview", () => p.merge!());
+                  // On to the merge dialog, still the same review; if it can't open, the review is over.
+                  void run("merge-preview", () =>
+                    p.merge!().catch((e: unknown) => {
+                      reviewHold.end();
+                      throw e;
+                    }),
+                  );
                 }
               : undefined
           }
@@ -478,12 +566,31 @@ export function Settings({
           outstandingOthers={mergePlan.outstandingOthers}
           ackUnavailable={mergePlan.ackBlocked === "unavailable"}
           busy={busy === "merge"}
-          onCancel={() => setMergePlan(null)}
+          error={mergeError}
+          figuresFor={figuresFor}
+          onCancel={() => openMerge(null)}
           onConfirm={(choices, deletionChoices) => {
             const m = mergePlan;
+            setMergeError(undefined);
             void run("merge", async () => {
-              const { publishable } = await sync.commitMerge(m, choices, deletionChoices);
-              setMergePlan(null);
+              let publishable: boolean;
+              let undoable: boolean;
+              let paymentsRecorded: number;
+              try {
+                ({ publishable, undoable, paymentsRecorded } = await sync.commitMerge(m, choices, deletionChoices));
+              } catch (e) {
+                // Written, but not reloaded: the merge happened, so the dialog closes and the page
+                // message says what to do. Anything else wrote nothing: say why in the dialog, where
+                // Pull latest is behind the dialog, so the way there starts with Cancel.
+                if (isWrittenButNotReloaded(e)) openMerge(null);
+                else if (isStaleReview(e))
+                  setMergeError(
+                    "Your data changed while you were reviewing, so nothing was written. Tap Cancel, then Pull latest to merge again with the current data.",
+                  );
+                else setMergeError(humanError(e));
+                throw e;
+              }
+              openMerge(null);
               const s = m.plan.summary;
               const theirsChosen = m.plan.conflicts.filter(
                 (c) => (choices[conflictKey(c)] ?? c.suggestion) === "theirs",
@@ -495,19 +602,52 @@ export function Settings({
               // explicit about how each conflict went — a merge must never be a black box.
               setMsg({
                 tone: "info",
+                reveal: true,
                 text:
-                  `Merged: ${mergedCount(m.plan, deletionChoices, choices)} items now, including ${s.onlyOther} added from the other device.` +
+                  `Merged: ${mergedCount(m.plan, deletionChoices, choices) + paymentsRecorded} items now, including ${s.onlyOther} added from the other device.` +
+                  // Not in the counts the merge dialog showed: card auto-pay waited for the merge.
+                  (paymentsRecorded > 0
+                    ? ` It also recorded ${paymentsRecorded === 1 ? "1 card payment" : `${paymentsRecorded} card payments`} that had fallen due.`
+                    : "") +
                   (s.conflicts > 0
-                    ? ` ${s.conflicts} differed between the devices — you kept ${s.conflicts - theirsChosen} from this one and ${theirsChosen} from the other.`
+                    ? ` ${s.conflicts} differed between the devices: you kept ${s.conflicts - theirsChosen} from this one and ${theirsChosen} from the other.`
                     : "") +
                   (s.deletions > 0
                     ? ` Of the ${s.deletions} record${s.deletions === 1 ? "" : "s"} one device had deleted, ${removed} ${removed === 1 ? "was" : "were"} removed and ${s.deletions - removed} kept.`
                     : " Nothing was deleted.") +
                   (publishable
-                    ? " Tap Sync now to send the combined data to your other devices."
+                    ? " This device now sends the combined data to your other devices by itself, usually within a few seconds. If it can't, the sync status here says why."
                     : m.ackBlocked === "outstanding"
                       ? ` It's saved on this device, but ${m.outstandingOthers} other snapshot${m.outstandingOthers === 1 ? "" : "s"} also ${m.outstandingOthers === 1 ? "holds" : "hold"} changes this merge didn't include, so it can't be published yet. Tap Pull latest and merge again to bring ${m.outstandingOthers === 1 ? "that one" : "those"} in too.`
-                      : " It's saved on this device. We couldn't check the shared folder just now, so Sync now will publish it as soon as the folder is reachable."),
+                      : " It's saved on this device. We couldn't check the shared folder just now, so this device will try to send it by itself once the folder can be reached. If it needs something from you first, the sync status here will say so.") +
+                  // The merge dialog promised Undo merge; say so when this one has none.
+                  (undoable
+                    ? " Undo merge, in the Google Drive sync section, puts this device back as it was. It's offered until anything here changes, an automatic card payment included."
+                    : " This merge can't be undone from the app."),
+              });
+            });
+          }}
+        />
+      )}
+
+      {confirmUndo && undoOffer && (
+        <UndoMergeModal
+          at={undoOffer.at}
+          busy={busy === "undo"}
+          onClose={() => setConfirmUndo(false)}
+          onConfirm={() => {
+            void run("undo", async () => {
+              // The dialog stays up while the undo runs, and goes either way: an error is shown on
+              // the page, where Pull latest is.
+              try {
+                await sync.undoMerge();
+              } finally {
+                setConfirmUndo(false);
+              }
+              setMsg({
+                tone: "info",
+                reveal: true,
+                text: "Merge undone: this device's data is back as it was just before the merge, and nothing was recorded as deleted. The other device's changes are waiting under Pull latest, to merge or to load. Until you do one or the other, this device sends nothing to your other devices.",
               });
             });
           }}
@@ -521,22 +661,41 @@ export function Settings({
             // Throws on a wrong passphrase → shown INSIDE the modal (not the page
             // banner behind it). On success, stage the diff and unmount the modal.
             const { doc, adopt } = await sync.previewBackup(restoreBytes, p);
-            const local = await store.exportDocument();
-            setPending({
-              doc,
-              version: doc.version,
-              diff: diffDatasets(local.data, doc.data),
-              isRestore: true, // same roll-back as doRestore — the wording must match
-              apply: async () => {
-                await store.applyDocument(doc, { dirty: true, recordRemoved: true });
-                if (adopt) await adopt();
-              },
-            });
+            // The same review as doRestore, so the wording and the check match.
+            const { diff, restore } = await reviewRestore(store, doc, adopt);
+            setPending({ doc, version: doc.version, diff, isRestore: true, apply: restore });
             setRestoreBytes(null);
           }}
         />
       )}
     </div>
+  );
+}
+
+/** Asks before undoing the last merge (item B). */
+function UndoMergeModal({ at, busy, onClose, onConfirm }: { at: string; busy: boolean; onClose: () => void; onConfirm: () => void }) {
+  return (
+    <Modal title="Undo the merge?" onClose={onClose}>
+      <div className="space-y-3 text-sm text-slate-600">
+        <p>
+          This device's data goes back to exactly how it was just before the merge on{" "}
+          {formatDateTime(Date.parse(at))}. What the merge brought in is taken out on this device only, and
+          nothing is recorded as deleted, so your other devices keep their records.
+        </p>
+        <p>
+          The other device's changes then wait under <b>Pull latest</b>, to merge again or to load. Until you
+          do one or the other, this device sends nothing to your other devices.
+        </p>
+        <div className="flex flex-wrap justify-end gap-2">
+          <Button className="min-h-11" variant="ghost" disabled={busy} onClick={onClose}>
+            Not now
+          </Button>
+          <Button className="min-h-11" disabled={busy} onClick={onConfirm}>
+            {busy ? "Undoing…" : "Undo merge"}
+          </Button>
+        </div>
+      </div>
+    </Modal>
   );
 }
 

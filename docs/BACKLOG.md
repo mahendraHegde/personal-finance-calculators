@@ -137,6 +137,12 @@ What the app costs today, as the baseline for both ratings:
 
 ## B03. A way back after Replace, Merge or Restore
 
+**Status (2026-12).** Merge is done: Settings offers Undo merge for the device's last merge, from a copy kept in a separate browser database (`pf-merge-undo`, see `docs/MIGRATION_HISTORY.md`). Replace, Restore and the automatic load at start-up still keep no copy. The merge keeps going if the copy can't be written, and says it can't be undone, instead of stopping as suggested below.
+
+The merge screen also shows, when you tap Show, what the merge does to your money: net worth and each account balance it changes, now and after, with the choices made so far (`P/ui/merge-figures.ts`). It works them out the way the dashboard does, from what the merge will write, card payments it records included. When a currency has no exchange rate, a balance can't be worked out, an investment has a current value on one side of the merge only, or the merge moves money into or out of an investment that has no current value (a buy, opening, adjustment or sale of it, linked to an account or not, such as a fund switch or a deposit settled into an entry or renewed into new deposits; one added or deleted with such trades; a link changed; or the entry a sale is tied to: that money would read as a gain or a loss), it shows no net worth rather than a wrong one. Other investments with no current value are named as left out, with their owner, as the dashboard leaves them out. The figures are worked out again when the day changes, also with the screen left open past midnight. Card auto-pay is worked out until it settles, as the app runs it after the merge.
+- Performance: about 0.13 to 0.22 s each time it works them out for 200,000 transactions and 300 holdings on a computer (the higher figure with all 300 linked to an account, without a current value, and about 40,000 trades), more on a phone. Only while the section is open, and 0.3 s after the last change of a choice. The "now" figures are worked out once per review.
+- Storage: none. It writes nothing.
+
 **What you get.** Before the app replaces or merges the data on a device, it keeps a copy of what was there. Settings offers "Undo last load", showing the date and exactly what would come back. The last few copies are kept.
 
 **Why it is worth doing.**

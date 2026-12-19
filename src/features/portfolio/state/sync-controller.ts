@@ -7,11 +7,13 @@
 
 import { latestSnapshot, type Codec, type SnapshotMeta } from "../../../lib/sync/types";
 import { SyncEngine } from "../../../lib/sync/engine";
-import { diffDatasets, type DatasetDiff } from "../../../lib/sync/diff";
+import { diffDatasets, type DatasetDiff, type Keyed } from "../../../lib/sync/diff";
 import {
   applyChoices,
   baselineClaim,
   findDeletions,
+  forgottenInstant,
+  mayBeForgotten,
   planMerge,
   snapshotKey,
   unincorporatedFiles,
@@ -21,7 +23,7 @@ import {
   type MergeDeletion,
   type MergePlan,
 } from "../../../lib/sync/merge";
-import { combineDeletions } from "../../../lib/sync/deletions";
+import { combineDeletions, deletionKey } from "../../../lib/sync/deletions";
 import { recordRefs, recordWhole } from "../domain/references";
 
 /** Has this device never pulled or merged in its folder (a new device, or one just moved there)?
@@ -86,7 +88,14 @@ import { isNetworkFailure } from "../../../lib/util/http";
 import { newId } from "../../../lib/util/id";
 import { SCHEMA } from "../model/schema";
 import type { AppSettings, SnapshotDoc, SnapshotProvenance } from "../model/types";
-import { sameStay, stayIn, SyncTargetChangedError, type PortfolioStore, type SyncStay, type SyncTargetIds, type VersionFingerprint } from "./store";
+import { todayIso } from "../../../lib/util/format";
+import { mergeResult } from "./merge-result";
+import { isUndoGone, isWrittenButNotReloaded, recomputedFields, remembered, sameStay, stayIn, SyncTargetChangedError, type PortfolioStore, type SyncStay, type SyncTargetIds, type VersionFingerprint } from "./store";
+import { indexedDbUndoKeeper, timedUndoKeeper, type MergeUndoKeeper, type MergeUndoMark } from "./merge-undo";
+
+/** How long a call to the undo copy may take before it counts as failed (`timedUndoKeeper`).
+ *  Long enough for a copy of 200,000 transactions on a slow phone. */
+const UNDO_TIMEOUT_MS = 20_000;
 import { SYNC } from "../../../config";
 
 /** Known plaintext encrypted under the vault key so a passphrase can be proven
@@ -124,11 +133,75 @@ function writeSessionResume(s: SessionResume): void {
   sessionStorage.setItem(SESSION_RESUME_KEY, JSON.stringify(s));
 }
 
+/** Lets go of a hold on card auto-pay (`SyncController.holdAutopay`). `handBack`, when there, is
+ *  for a review attempt that opened nothing: see `holdAutopay`. */
+export type AutopayHold = (() => void) & { handBack?: () => void };
+
 export type SyncPhase = "no-vault" | "locked" | "no-folder" | "ready" | "syncing" | "error";
 
 /** How far ahead of this device's clock a "sync moved" note may be dated and still be believed:
  *  clocks differ by minutes, not by days. */
 const MOVE_NOTE_CLOCK_SLACK_MS = 24 * 3600_000;
+
+/** Web Locks name held while a tab runs a sync (see `runSyncAlone`). Not the store's write lock:
+ *  a sync waits on Google, and the other tabs' edits must not wait with it. */
+const SYNC_RUN_LOCK = "portfolio-sync-run";
+
+/** The part of the Web Locks API used here: `ifAvailable` hands the callback null when the lock
+ *  is held elsewhere, instead of waiting. */
+interface WebLocks {
+  request?: (name: string, options: { ifAvailable: boolean }, cb: (lock: object | null) => Promise<void>) => Promise<void>;
+  /** The locks held at this moment, by any tab of the app. */
+  query?: () => Promise<{ held?: Array<{ name?: string }> }>;
+}
+
+/** What the look on coming back adds to the look on start (item I-2). */
+export type ReturnLook = {
+  /** Called once, just before the look downloads a snapshot to decide what to do with it: the
+   *  shell makes the screen wait from then on. A look that finds nothing new, or that already
+   *  knows a review is needed, downloads nothing and never calls it. */
+  beforeDownload?: () => void;
+  /** Whether the app went out of sight while the look ran. A download given up on then may have
+   *  run out of time because the device put the page to sleep, not because it is slow, so it isn't
+   *  remembered as too slow: the next return downloads it again. Without it, one given up on is
+   *  remembered. */
+  wentOutOfSight?: () => boolean;
+};
+
+/** `ReturnLook` as the controller runs it: also whether a review has opened since the look began
+ *  (the screen takes taps while the look lists, so Review now can be tapped meanwhile). The look
+ *  then leaves the snapshot to that review rather than loading it underneath. */
+type ReturnLookRun = ReturnLook & {
+  reviewOpened: () => boolean;
+  /** Set by the look when it left the snapshot to a review that opened meanwhile: that review holds
+   *  auto-pay itself, so the look takes no hold of its own for it. If that review then opens
+   *  nothing (the folder couldn't be read), auto-pay goes free when it ends: a card payment due
+   *  meanwhile is recorded, and the next try is a merge rather than a load. */
+  leftToReview?: boolean;
+};
+
+/** A look that downloaded the newest unread snapshot, on a device with nothing unsent, and either
+ *  found that it needs a review (something in it was removed or changed, or it is from a newer
+ *  version of the app), or got it only after the screen had stopped waiting for it (a download
+ *  slower than the look's time limit). Kept in memory only, so that a later look on coming back
+ *  says "review" without downloading the same snapshot again: the standing notice offers it, and
+ *  Review now has no time limit. The answer can only change when that snapshot, or this device's
+ *  data or sync record, does. */
+type ReviewVerdict = { fileId: string; version: number; base: VersionFingerprint; stay: SyncStay | undefined };
+
+/** Why `lookOnReturn` didn't look. */
+export type ReturnLookSkipped =
+  /** No folder, locked, no password, or already syncing or in error: the look can't load anything,
+   *  or a run that can is already under way. */
+  | "not-ready"
+  /** Google signed the app out: the look can't list the folder until Reconnect. */
+  | "signed-out"
+  /** A review of another device's data is open, or a look has just asked for one. */
+  | "review-open"
+  | "offline"
+  /** Another tab of the app is sending: its new file, not yet recorded as this device's, would be
+   *  counted as another device's. */
+  | "other-tab";
 
 /** The CLAUSE for each recurring failure, in one place. The surfaces compose it differently (a
  *  banner explains what happens next, a tooltip is a fragment), but a user who hits the same
@@ -152,7 +225,8 @@ export interface SyncStatus {
    *  projections of a single observation, written from five call sites — and two of them published
    *  one projection from an observation that didn't support the others (a fresh timestamp on a
    *  stale count; a count measured against state the write then destroyed). Every bug in this area
-   *  had that shape. Written only by `observed()`, which recomputes the count itself. */
+   *  had that shape. Written by `observed()`, which recomputes the count itself, and recounted by
+   *  `recount()` against the same listing when another tab's write was reloaded. */
   lastCheck?: { at: string; behind: number } | { at: string; unreachable: true };
   /** Version of a snapshot applied WITHOUT the user asking (the startup gate's automatic lane),
    *  so the UI can acknowledge it. Live status rather than the gate's one-shot result, because the
@@ -181,6 +255,16 @@ export interface SyncStatus {
   rechecking?: boolean;
   /** A note another device left in this folder: it syncs somewhere else now. */
   moved?: MoveNotice;
+  /** The last merge on this device, while it can be undone (item B). Offered only while the
+   *  stored data counter is still `dataSeqAfter` and the device is on the same folder; `undoMerge`
+   *  checks both again in the write lock. */
+  undo?: MergeUndoMark;
+  /** True while card auto-pay must not record anything: a review of another device's data is open,
+   *  or the look at the folder has just asked for one (BUG-81). A payment recorded first would be
+   *  worked out from this device's card settings, which the review may be about to change, and
+   *  would be a change under the review's starting point (BUG-80). Lives in this tab's memory only;
+   *  `holdAutopay` takes it. */
+  autopayHeld?: boolean;
 }
 
 /** The pieces of Google the controller builds or calls itself. They default to the real thing;
@@ -190,6 +274,38 @@ export interface SyncDeps {
   provider?: (auth: GoogleAuth, folderId: string) => DriveSyncProvider;
   pickFolder?: typeof pickFolder;
   fetchImpl?: typeof fetch;
+  /** Where the copy for undoing a merge is kept (`merge-undo.ts`). Defaults to the browser's
+   *  IndexedDB when there is one; null keeps none, and merges can't be undone. */
+  mergeUndo?: MergeUndoKeeper | null;
+  /** How long the hold on auto-pay that a look asking for a review takes lasts when no review
+   *  claims it (`holdAutopay`). Defaults to a minute; tests pass a shorter one. */
+  reviewHoldMs?: number;
+  /** How long a look on coming back may take before the shell is let go without its answer
+   *  (`lookOnReturn`). Defaults to the look on start's 8 seconds; tests pass a shorter one. */
+  returnLookMs?: number;
+}
+
+/** How long the look's hold on auto-pay waits for the review it asked for (see `holdAutopay`). */
+const REVIEW_HOLD_MS = 60_000;
+
+/** How long the shell waits for a look at the folder (on start, or on coming back) before it lets
+ *  the person carry on without its answer. */
+export const STARTUP_LOOK_MS = 8000;
+
+/** Does the folder hold a file with this device's id above `version`, the highest this database
+ *  has reached? Only another copy of the device can have written it (a copied browser profile,
+ *  see `OwnFiles`), and only being above our version keeps it unread: an Undo merge, which raises
+ *  the version over everything published, would excuse it as this device's own. So a merge that
+ *  sees one keeps no copy to undo, and an undo that sees one is refused. No listing: it can't be
+ *  told, so the answer is yes. */
+function twinAbove(files: readonly SnapshotMeta[] | null, deviceId: string, version: number): boolean {
+  if (!files) return true;
+  return files.some((f) => f.deviceId === deviceId && f.version > version);
+}
+
+/** The same stored version bookkeeping. */
+function sameFingerprint(a: VersionFingerprint, b: VersionFingerprint): boolean {
+  return a.localVersion === b.localVersion && a.lastSyncedVersion === b.lastSyncedVersion && a.dataSeq === b.dataSeq;
 }
 
 /** What a device syncs with: the Google account and the folder, when it has one of each. */
@@ -312,6 +428,30 @@ function ownBound(sync: SyncFacts): OwnFiles {
   return { deviceId: sync.deviceId, since: sync.joinedAtVersion, version: Math.max(sync.localVersion, sync.lastSyncedVersion) };
 }
 
+/** Could a record a snapshot adds be one this device deleted and no longer lists, its list having
+ *  been cut up to `before` (`mayBeForgotten`)? Not one on the list (`listed`): that is asked about as
+ *  a deletion already. Only a record whose deletion this device would list. Undefined when `before`
+ *  can't be trusted (`forgottenInstant`). Shared by the start-up check and the review's list. */
+export function forgottenAddition(
+  listed: readonly MergeDeletion[],
+  before: string,
+): ((collection: string, record: Keyed) => boolean) | undefined {
+  const at = forgottenInstant(before);
+  if (at === undefined) return undefined;
+  const known = new Set(listed.filter((d) => d.deletedOn === "here").map((d) => deletionKey(d.collection, d.id)));
+  return (collection, record) =>
+    !known.has(deletionKey(collection, record.id)) && remembered(collection, record.id) && mayBeForgotten(record, at);
+}
+
+/** How many records a snapshot adds that `forgottenAddition` flags. */
+function forgottenAdded(diff: DatasetDiff, listed: readonly MergeDeletion[], before: string): number {
+  const flagged = forgottenAddition(listed, before);
+  if (!flagged) return 0;
+  let n = 0;
+  for (const [collection, d] of Object.entries(diff.collections)) for (const r of d.added) if (flagged(collection, r)) n++;
+  return n;
+}
+
 /** A decoded snapshot's provenance, or undefined when it has none (older builds) or it is not
  *  shaped as one. It came off the network, and a malformed log must not throw mid-pull. */
 function provenanceOf(doc: SnapshotDoc): SnapshotProvenance | undefined {
@@ -427,6 +567,10 @@ export interface RemoteCheck {
   /** Records one side has and the other deleted (BUG-03, BUG-04): "here" ones this snapshot would
    *  bring back if loaded, "there" ones it removes because the other device deleted them. */
   deletions: MergeDeletion[];
+  /** This device's list of deletions was cut at the cap (`AppSettings.deletionsForgottenBefore`):
+   *  up to when, and how many records this snapshot adds that may be ones deleted here and no
+   *  longer listed (`mayBeForgotten`). Absent when the list was never cut. */
+  forgotten?: { before: string; added: number };
 }
 
 export class SyncController {
@@ -1199,6 +1343,11 @@ export class SyncController {
       max = metas.reduce((m, x) => Math.max(m, x.version), 0);
       keys = metas.map(snapshotKey);
     }
+    // A baseline declares the folder's files superseded, and an Undo merge would make the merged
+    // one unread again, under a key this device may no longer hold (a forgotten-password reset):
+    // sync would then stop on a file it can't open. So a baseline ends the offer, first, so that
+    // a failure in between can only lose the offer.
+    await this.endUndo();
     // The keys matter as much as the floor: since a file AT the watermark counts as a hazard,
     // a baseline that recorded only the number could never be published.
     await this.store.bumpVersionAbove(max, keys ?? [], stay);
@@ -1642,6 +1791,11 @@ export class SyncController {
     }
     try {
       await this.syncNow(); // lists the folder, and publishes what this device has waiting
+      // Another tab was syncing, so this one neither looked at the folder nor sent anything: the
+      // answer would be about the folder as it last saw it.
+      if (this.lastRunSkipped) {
+        return { ok: false, why: "Another tab of this app is saving to the current folder right now. Try again in a moment." };
+      }
     } catch (e) {
       // The sync found this device's key is not the folder's, and let go of it: the folder was
       // reached, and the device is now one with no key for it.
@@ -2074,6 +2228,113 @@ export class SyncController {
    *  interleaved — a pull's applyDocument must not land mid-push, and vice
    *  versa. (syncNow additionally coalesces concurrent push requests.) */
   private opChain: Promise<void> = Promise.resolve();
+  private defaultUndoKeeper: MergeUndoKeeper | undefined;
+  private undoKeeper(): MergeUndoKeeper | null {
+    if (this.deps.mergeUndo !== undefined) return this.deps.mergeUndo && timedUndoKeeper(this.deps.mergeUndo, UNDO_TIMEOUT_MS);
+    if (typeof indexedDB === "undefined") return null;
+    return (this.defaultUndoKeeper ??= timedUndoKeeper(indexedDbUndoKeeper(), UNDO_TIMEOUT_MS));
+  }
+
+  /** End the offer to undo this device's last merge, removing its copy. Best effort. */
+  private async endUndo(): Promise<void> {
+    this.set({ undo: undefined });
+    const keeper = this.undoKeeper();
+    if (!keeper) return;
+    try {
+      await keeper.forget((await this.store.persistedSyncState()).deviceId);
+    } catch {
+      // A copy that can't be removed is still never offered: the merge it belongs to is over.
+    }
+  }
+
+  /** Read whether this device's last merge can still be undone, for the status (on start). A
+   *  mark that can't be used any more is removed with its copy, which can be large. */
+  async loadUndo(): Promise<void> {
+    const keeper = this.undoKeeper();
+    if (!keeper) return;
+    try {
+      const sync = await this.store.persistedSyncState();
+      const mark = await keeper.readMark(sync.deviceId);
+      if (!mark) return;
+      const fingerprint = await this.store.versionFingerprint();
+      const usable =
+        fingerprint.dataSeq === mark.dataSeqAfter && sameStay(sync.stay, { folderId: mark.folderId, joinedAt: mark.joinedAt });
+      if (usable) this.set({ undo: mark });
+      else await keeper.forget(sync.deviceId);
+    } catch {
+      // Not knowing about an undo only means it isn't offered.
+    }
+  }
+
+  /** Undo this device's last merge (item B): its data and sync record go back to what they were
+   *  just before it (`PortfolioStore.undoMerge`), so nothing is recorded as deleted and the
+   *  snapshot the merge took in is unread again. Refused (`isUndoGone`) once anything was written
+   *  after the merge or the device moved to another folder. */
+  undoMerge(): Promise<void> {
+    return this.serialize(async () => {
+      const keeper = this.undoKeeper();
+      const sync = await this.store.persistedSyncState();
+      const mark = keeper ? await keeper.readMark(sync.deviceId) : null;
+      const point = keeper && mark ? await keeper.readPoint(sync.deviceId, mark.token) : null;
+      if (!keeper || !mark || !point) {
+        this.set({ undo: undefined });
+        // A mark without its copy can never be undone, so it must not be offered at the next start.
+        if (keeper && mark) await keeper.forget(sync.deviceId).catch(() => undefined);
+        throw Object.assign(new Error("There's no merge to undo on this device."), { undoGone: true });
+      }
+      // A file with this device's id above its version, saved since the merge by another copy of
+      // this device (see `twinAbove`): the undo would raise the version over it and excuse it as
+      // this device's own. Looked for only when the folder can be listed.
+      if (this.engine) {
+        let files: SnapshotMeta[] | null = null;
+        try {
+          files = await this.engine.list();
+        } catch {
+          files = null;
+        }
+        if (files && twinAbove(files, sync.deviceId, Math.max(sync.localVersion, sync.lastSyncedVersion))) {
+          this.set({ undo: undefined });
+          await keeper.forget(sync.deviceId).catch(() => undefined);
+          throw Object.assign(
+            new Error(
+              "The shared folder holds changes saved under this device's name by another copy of the app (a copied browser profile, say). Undoing the merge here could hide them, so nothing was changed. Use Pull latest to merge them instead.",
+            ),
+            { undoGone: true },
+          );
+        }
+      }
+      try {
+        await this.store.undoMerge(point, mark.dataSeqAfter);
+      } catch (e) {
+        // Gone for good, or done (written, then the reload failed): either way it can't be offered
+        // again.
+        if (isUndoGone(e) || isWrittenButNotReloaded(e)) {
+          this.set({ undo: undefined });
+          await keeper.forget(sync.deviceId).catch(() => undefined);
+        }
+        throw e;
+      }
+      this.set({ undo: undefined, message: "merge undone" });
+      // The other device's changes are waiting again, and the person is sent to Pull latest for
+      // them: card auto-pay waits for that review as it does after a look that asks for one
+      // (BUG-81), rather than record a due payment straight away from the card settings the undo
+      // put back. If no review opens within the minute, it records as before.
+      this.holdForReview();
+      await keeper.forget(sync.deviceId).catch(() => undefined);
+      this.refreshPhase();
+      // What the folder now holds for this device to load: the snapshot the merge took in is
+      // counted again. Best effort: the next look counts it anyway.
+      if (this.engine) {
+        try {
+          const metas = await this.engine.list();
+          this.observed(this.newListing(metas), await this.store.persistedSyncState(), [this.engine.getSessionFileId()]);
+        } catch {
+          // As above.
+        }
+      }
+    });
+  }
+
   private serialize<T>(fn: () => Promise<T>): Promise<T> {
     const run = this.opChain.then(fn, fn);
     this.opChain = run.then(
@@ -2083,15 +2344,50 @@ export class SyncController {
     return run;
   }
 
+  /** The last run of `runSyncAlone` found another tab of this app syncing, and sent nothing and
+   *  looked at nothing: a caller that needs to know the folder was looked at reads it. */
+  private lastRunSkipped = false;
+
   /** Coalesce overlapping syncs (autosave + manual button + retry) into one
    *  in-flight push, so they can't race to engine.push. Any edit that lands
    *  during the push is picked up by the post-sync scheduleAutosave. */
   syncNow(): Promise<void> {
     if (this.inFlightSync) return this.inFlightSync;
-    this.inFlightSync = this.serialize(() => this.runSync()).finally(() => {
+    this.inFlightSync = this.serialize(() => this.runSyncAlone()).finally(() => {
       this.inFlightSync = null;
     });
     return this.inFlightSync;
+  }
+
+  /** `runSync`, while no other tab of this app is in its own (BUG-83). Two tabs of one device
+   *  that both hold the same unsent change (one reloaded the other's edit) would otherwise both
+   *  upload it at the same version, and the second to finish reads the first's file as another
+   *  device's: a false "Sync conflict", and that tab stops sending until the person acts. With
+   *  one at a time, the second finds the first's upload recorded and sends nothing. A tab that
+   *  finds another sending doesn't wait in line for it: it tries again after the autosave delay.
+   *  So none of them syncs until the one sending lets go, which the time limit on each request to
+   *  Google bounds. Where the browser has no Web Locks (and in Node), runs as before. */
+  private async runSyncAlone(): Promise<void> {
+    this.lastRunSkipped = false;
+    const locks = (globalThis as { navigator?: { locks?: WebLocks } }).navigator?.locks;
+    if (!locks?.request) return this.runSync();
+    let ran = false;
+    await locks.request(SYNC_RUN_LOCK, { ifAvailable: true }, async (lock) => {
+      if (!lock) return;
+      ran = true;
+      await this.runSync();
+    });
+    if (ran) return;
+    this.lastRunSkipped = true;
+    // The phase is left as it is: an error or a needed sign-in stays on show until a run of this
+    // tab's own settles it.
+    if (this.status.phase === "ready") this.set({ message: "Another tab of this app is syncing. This one tries again in a moment." });
+    if (this.autosaveTimer) clearTimeout(this.autosaveTimer);
+    this.autosaveTimer = setTimeout(() => {
+      void this.syncNow().catch(() => {
+        /* surfaced via status */
+      });
+    }, this.autosaveDebounceMs);
   }
 
   private async runSync(): Promise<void> {
@@ -2270,11 +2566,20 @@ export class SyncController {
       // scheduling a retry (autosave is gated on `phase === "ready"`) this tab silently stops
       // syncing until a reload. The same staleness once made our OWN file look like a clone.
       const sync = await this.storedRecord(on);
+      // Another tab of this device may have sent the same data already: this tab's memory still
+      // says "unsent" (it reloaded that tab's write before the upload), while the stored marks say
+      // every stored version has gone. Sending again would upload the same data a second time, so
+      // this tab catches up instead. Only with data in the folder, as above.
+      if (others.length > 0 && sync.localVersion <= sync.lastSyncedVersion) {
+        await this.store.reloadIfChangedElsewhere();
+        this.set({ phase: "ready", message: "nothing to sync" });
+        return;
+      }
       const unmerged = this.hazards(others, sync);
       if (unmerged.length > 0) {
         this.set({
           phase: "error",
-          message: "Remote has newer changes — Pull latest and review before syncing.",
+          message: "Your other devices have newer changes. Tap Pull latest to review them before this device sends its own.",
         });
         return;
       }
@@ -2288,25 +2593,38 @@ export class SyncController {
       const doc = await this.store.exportForPublish(on.stay);
       const meta = await engine.push(doc, this.sessionStartIso, new Date().toISOString());
 
-      // TOCTOU guard: the pre-push list() and the push() aren't atomic on Drive,
-      // so ANOTHER WRITER (another device, or another tab on this profile) could
-      // have written within that window (both minting the same version). Re-list
-      // and, if any OTHER file is now at our version or higher, treat it as a
-      // conflict — DON'T mark synced (stay dirty so the user reconciles via Pull
-      // latest). Neither side's snapshot is lost (files are immutable); this just
-      // stops us from believing we won. Exclude THIS session's prior file AND the
-      // file we just wrote (persistSession hasn't recorded meta.id as our session
-      // yet) so they never self-trigger.
+      // TOCTOU guard: the pre-push list() and the push() aren't atomic on Drive, so ANOTHER
+      // WRITER (another device, or another tab on this profile) could have written within that
+      // window. Re-list, and on a conflict DON'T mark synced (stay dirty so the user reconciles via
+      // Pull latest). Neither side's snapshot is lost (files are immutable); this just stops us from
+      // believing we won. Exclude THIS session's prior file AND the file we just wrote
+      // (persistSession hasn't recorded meta.id as our session yet) so they never self-trigger.
       const after = (await engine.list()).filter(
         (m) => m.id !== sessionFileId && m.id !== meta.id,
       );
-      if (after.some((m) => m.version >= meta.version)) {
+      // A conflict is any file at or above our version (it also catches a second tab on this
+      // profile, whose files count as our own below), AND any file of another device this one
+      // hasn't read, whatever its number. Another device that listed before our upload numbers its
+      // file from what it saw, so it can land BELOW ours: the `markSynced` below raised the
+      // watermark over it, and a file under the watermark counts as read, so its rows were never
+      // merged here and no device was told (the sync review of 2026-12-18). The same rule as the
+      // guard before the upload, which saw no such file, so this finds only files written since.
+      // A file the re-list doesn't show yet (Drive's listing can lag) is still missed here; the
+      // device that wrote it then finds ours unread at its own check.
+      // The data counter this check is made against: `markSynced` below records the upload only if
+      // it is still the stored one. A write landing in between (an Undo merge in another tab, which
+      // puts the watermark back so a snapshot is unread again) would otherwise have the watermark
+      // raised over that snapshot.
+      const seqAtCheck = (await this.store.versionFingerprint()).dataSeq;
+      const record = await this.storedRecord(on);
+      const unread = this.hazards(after, record);
+      if (after.some((m) => m.version >= meta.version) || unread.length > 0) {
         // `after` proves another device just published — record it, or the notice stays silent
         // about a file we now know is unread.
-        this.observed(this.newListing(after), await this.storedRecord(on), [sessionFileId, meta.id]);
+        this.observed(this.newListing(after), record, [sessionFileId, meta.id]);
         this.set({
           phase: "error",
-          message: "Sync conflict — another device synced at the same time. Pull latest to reconcile.",
+          message: "Sync conflict: another device synced at the same time. Tap Pull latest to combine the two.",
         });
         return;
       }
@@ -2314,7 +2632,12 @@ export class SyncController {
       // Prune the acknowledgement log to files the folder still holds — otherwise it is bounded
       // only by a cap, and past the cap the oldest acknowledgement is dropped and the guard can
       // never clear. `after` is the post-push listing (our own files are exempt by deviceId).
-      await this.store.markSynced(meta.version, after.map(snapshotKey), on.stay);
+      if (!(await this.store.markSynced(meta.version, after.map(snapshotKey), on.stay, seqAtCheck))) {
+        // Not recorded: the next sync checks the folder again, against what is stored now.
+        this.set({ phase: "ready" });
+        this.scheduleAutosave();
+        return;
+      }
       // Measure the post-push listing rather than asserting "we are level" — same rule, one place.
       this.observed(this.newListing(after), await this.storedRecord(on), [sessionFileId, meta.id]);
       // Record this session's file id (only now, on confirmed success) so a
@@ -2342,8 +2665,8 @@ export class SyncController {
       this.set({
         phase: "error",
         message: authNeeded
-          ? `${SYNC_TEXT.authExpired} — click Reconnect to resume sync.`
-          : "Couldn't sync just now — your changes are saved on this device, and syncing will retry.",
+          ? `${SYNC_TEXT.authExpired}. Tap Reconnect to resume syncing.`
+          : "Couldn't sync just now. Your changes are saved on this device, and syncing will try again.",
         detail: String(e),
         needsAuth: authNeeded,
       });
@@ -2381,17 +2704,162 @@ export class SyncController {
    *  existing, reviewed pieces (`hazards`, `checkRemote`, `applyRemote`); it adds no sync rules.
    *
    *  Never pushes: publishing local work stays with the guarded autosave path. */
-  startupCheck(timeoutMs = 8000): Promise<StartupCheck> {
+  startupCheck(timeoutMs = STARTUP_LOOK_MS, returning?: ReturnLookRun): Promise<StartupCheck> {
     // One at a time. The shell already chains its own runs (start, then unlock); a reconnect or a
     // change of account asks for another look from here, and two looks that interleave publish
     // late writes that contradict each other.
-    const run = this.checks.then(() => this.lookOnStart(timeoutMs));
+    const run = this.checks.then(() => this.lookOnStart(timeoutMs, returning));
     this.checks = run.catch(() => undefined);
+    const settled = (): void => {
+      this.firstLookSettled = true;
+      for (const done of this.firstLookWaiters.splice(0)) done();
+    };
+    // A look that could load nothing although the folder may hold something new doesn't count:
+    // locked with files waiting (the look after the password is typed loads them), or stopped
+    // because Google signed the app out (the look after Reconnect does). Wait for that one, or
+    // the cap.
+    void run.then((check) => {
+      // Before the wait for the look ends: auto-pay, released by it, must find the hold in place.
+      if (check.kind === "review" && !returning?.leftToReview) this.holdForReview();
+      const signedOut = check.kind === "unavailable" && this.status.needsAuth === true;
+      if (check.kind !== "locked-behind" && !signedOut) settled();
+    }, settled);
     return run;
   }
-  private checks: Promise<unknown> = Promise.resolve();
 
-  private async lookOnStart(timeoutMs: number): Promise<StartupCheck> {
+  /** Look at the shared folder again when the app comes back after a while out of sight (item I-2):
+   *  the same look as on start (`startupCheck`), so it loads by itself only what that would (a pure
+   *  addition onto a device with nothing unsent), and otherwise reports a review and holds card
+   *  auto-pay as that does. When nothing is new: two small listings of the folder (its snapshots,
+   *  and any note that a device moved to another folder), as on start. A snapshot is downloaded
+   *  only when something new hasn't been looked at yet: not when this device has unsent changes
+   *  (a review is certain), nor when the look before already found that the same snapshot needs
+   *  one and nothing here has changed since.
+   *
+   *  Card auto-pay waits while it looks: a payment recorded meanwhile would make this device
+   *  changed, and turn a load into a merge.
+   *
+   *  It doesn't look when it can't help or could get in the way: see `ReturnLookSkipped`. Nothing
+   *  is written when it doesn't. */
+  async lookOnReturn(returning: ReturnLook = {}): Promise<StartupCheck | { kind: "skipped"; why: ReturnLookSkipped }> {
+    const skipped = (why: ReturnLookSkipped) => ({ kind: "skipped" as const, why });
+    if (!this.engine || this.status.phase !== "ready" || this.inFlightSync) return skipped("not-ready");
+    if (this.status.needsAuth) return skipped("signed-out");
+    if (this.autopayHolds.size > 0) return skipped("review-open");
+    const nav = (globalThis as { navigator?: { onLine?: boolean; locks?: WebLocks } }).navigator;
+    if (nav?.onLine === false) return skipped("offline");
+    try {
+      const held = (await nav?.locks?.query?.())?.held ?? [];
+      if (held.some((l) => l.name === SYNC_RUN_LOCK)) return skipped("other-tab");
+    } catch {
+      // Can't tell: look anyway, as the look on start does.
+    }
+    const release = this.addAutopayHold();
+    try {
+      // Any hold besides this look's own is a review that opened meanwhile (a review takes one).
+      const run: ReturnLookRun = { ...returning, reviewOpened: () => this.autopayHolds.size > 1 };
+      return await this.startupCheck(this.deps.returnLookMs ?? STARTUP_LOOK_MS, run);
+    } finally {
+      // After the look's own hold for a review, if it asked for one (taken as it ends): auto-pay
+      // never goes free in between.
+      release();
+    }
+  }
+
+  /** Hold card auto-pay until the returned function is called (BUG-81). The review of another
+   *  device's data takes this before it reads its starting point and lets go when its dialogs
+   *  close: a due payment is then recorded from the card settings the device holds after the Load
+   *  or the Merge (a Merge records it itself, in its own write), not from the ones it had before.
+   *  The first call after a look that asked for a review takes over the hold that look took, so
+   *  there is no moment between the two without one. Holds add up: auto-pay waits until every one
+   *  is let go. Letting go twice is harmless.
+   *
+   *  A review attempt that opens nothing (no snapshot found, or the folder couldn't be read) calls
+   *  `handBack` instead of letting go. When the attempt took over a look's hold, that gives it back
+   *  as a look's hold again, with a fresh minute, so the other device's changes still waiting keep
+   *  auto-pay held for the next try; otherwise it just lets go. */
+  holdAutopay(): AutopayHold {
+    const pending = this.lookHold;
+    if (pending) {
+      this.lookHold = null;
+      clearTimeout(pending.timer);
+      const release = pending.release;
+      // One or the other, once: after handing back, the hold is the look's again, not this one's.
+      let done = false;
+      const hold: AutopayHold = () => {
+        if (done) return;
+        done = true;
+        release();
+      };
+      hold.handBack = () => {
+        if (done) return;
+        done = true;
+        // A newer look already holds auto-pay: that hold covers the waiting changes.
+        if (this.lookHold) release();
+        else this.armLookHold(release);
+      };
+      return hold;
+    }
+    return this.addAutopayHold();
+  }
+  private autopayHolds = new Set<symbol>();
+  /** The hold a look that asked for a review took, until a review takes it over or it runs out. */
+  private lookHold: { release: () => void; timer: ReturnType<typeof setTimeout> } | null = null;
+
+  private addAutopayHold(): () => void {
+    const key = Symbol("autopay-hold");
+    this.autopayHolds.add(key);
+    if (this.autopayHolds.size === 1) this.set({ autopayHeld: true });
+    return () => {
+      if (!this.autopayHolds.delete(key)) return;
+      if (this.autopayHolds.size === 0) this.set({ autopayHeld: undefined });
+    };
+  }
+
+  /** The look asked for a review (or an Undo merge left one waiting): hold auto-pay until the
+   *  review opens and takes the hold over. It runs out after `reviewHoldMs` if no review does (the
+   *  person was sent elsewhere, or the screen that opens it never came up), so it can't hold
+   *  auto-pay back for the whole session. */
+  private holdForReview(): void {
+    if (this.lookHold) clearTimeout(this.lookHold.timer);
+    this.armLookHold(this.lookHold?.release ?? this.addAutopayHold());
+  }
+
+  /** Keep `release`'s hold as the look's hold until a review takes it over or the time runs out. */
+  private armLookHold(release: () => void): void {
+    const timer = setTimeout(() => {
+      if (this.lookHold?.timer !== timer) return;
+      this.lookHold = null;
+      release();
+    }, this.deps.reviewHoldMs ?? REVIEW_HOLD_MS);
+    this.lookHold = { release, timer };
+  }
+  private checks: Promise<unknown> = Promise.resolve();
+  /** See `ReviewVerdict`. */
+  private reviewVerdict: ReviewVerdict | null = null;
+  private firstLookSettled = false;
+  private firstLookWaiters: Array<() => void> = [];
+
+  /** Settles once the first look at the folder since the app started has finished, however it
+   *  ended (except a locked look that found files waiting, or one Google's sign-out stopped: then
+   *  the look after unlocking or reconnecting), or after `capMs` if no such look has finished by
+   *  then. Work that marks this device as
+   *  changed waits for it: card auto-pay catching up used to run first, and a device that only
+   *  had its other devices' new records to load was then asked to merge instead (the look loads
+   *  by itself only onto a device with nothing unsent). The cap is so that a look that never
+   *  finishes can't hold that work back for the whole session. */
+  afterFirstLook(capMs: number): Promise<void> {
+    if (this.firstLookSettled) return Promise.resolve();
+    return new Promise<void>((done) => {
+      const timer = setTimeout(done, capMs);
+      this.firstLookWaiters.push(() => {
+        clearTimeout(timer);
+        done();
+      });
+    });
+  }
+
+  private async lookOnStart(timeoutMs: number, returning?: ReturnLookRun): Promise<StartupCheck> {
     const settings = this.store.getState().settings;
     if (!settings.drive?.folderId || !this.provider) return { kind: "no-folder" }; // local-only
     /** Record a listing and report what it showed.
@@ -2423,6 +2891,16 @@ export class SyncController {
      *  check their connection over a problem that has nothing to do with it. With nothing to say,
      *  we say nothing. */
     let looked = false;
+    /** We couldn't see the folder. Coming back, a count of files waiting that an earlier look made
+     *  stays: they are still waiting, and the warning that says so (and that editing now means a
+     *  merge later) must not give way to "couldn't reach the folder". Google's sign-in lasts about
+     *  an hour, so a look on coming back is often the one that finds it has run out: `needsAuth`
+     *  then says so beside the count. */
+    const unreachable = (): void => {
+      const standing = this.status.lastCheck;
+      if (returning && standing && "behind" in standing && standing.behind > 0) return;
+      this.observedUnreachable();
+    };
 
     const run = async (): Promise<StartupCheck> => {
       await this.caughtUp();
@@ -2444,6 +2922,33 @@ export class SyncController {
       }
 
       if (abandoned) return { kind: "review" }; // stop working; the caller has moved on
+      if (returning) {
+        // Coming back, a review that is certain is said without downloading the snapshot (about
+        // 53 MB at 200,000 transactions) to work it out again. The sync record as it stands now,
+        // after the listing: an edit made meanwhile counts.
+        const now = await this.store.versionFingerprint();
+        if (abandoned) return { kind: "review" };
+        if (returning.reviewOpened()) {
+          returning.leftToReview = true;
+          return { kind: "review" };
+        }
+        // With changes of its own unsent, this device is only ever offered a review.
+        if (now.localVersion > now.lastSyncedVersion) return { kind: "review" };
+        const verdict = this.reviewVerdict;
+        if (verdict && sameStay(verdict.stay, this.recordsFor())) {
+          const target = latestSnapshot(this.hazards(metas, sync, [this.engine?.getSessionFileId()]));
+          if (
+            target?.id === verdict.fileId &&
+            target.version === verdict.version &&
+            now.localVersion === verdict.base.localVersion &&
+            now.lastSyncedVersion === verdict.base.lastSyncedVersion &&
+            now.dataSeq === verdict.base.dataSeq
+          ) {
+            return { kind: "review" };
+          }
+        }
+        returning.beforeDownload?.();
+      }
       let remote;
       try {
         // Guarded recorder: this download can outlive the deadline, and its listing must not be
@@ -2462,8 +2967,8 @@ export class SyncController {
           this.set({
             problem: {
               text: dropped
-                ? "Couldn't finish downloading your other device's latest changes — check your connection and try again."
-                : "Couldn't read the newest snapshot from your other device — it may still be uploading, or was written by a different version of the app.",
+                ? "Couldn't finish downloading your other device's latest changes: check your connection and try again."
+                : "Couldn't read the newest snapshot from your other device. It may still be uploading, or was written by a different version of the app.",
               detail: String(e),
             },
           });
@@ -2476,10 +2981,12 @@ export class SyncController {
       // An addition that is a record this device deleted is not news to catch up on: it is the
       // deletion being undone by a merge somewhere (BUG-03, BUG-04), and it goes to the user. One
       // edited after it was deleted is a change made since, and loads like any addition.
+      // Nor is one that may be a deletion this device no longer lists (its list was cut at the cap).
       const pureAddition =
         remote.diff.summary.removed === 0 &&
         remote.diff.summary.modified === 0 &&
-        !remote.deletions.some((d) => d.deletedOn === "here" && d.suggestion === "delete");
+        !remote.deletions.some((d) => d.deletedOn === "here" && d.suggestion === "delete") &&
+        (remote.forgotten?.added ?? 0) === 0;
       // A snapshot can carry collections this build has no store for (a peer on a newer build).
       // `importAll` SKIPS those, so applying it would drop their rows while recording the file as
       // incorporated, and our next push would publish without them. The merge path drops them too
@@ -2489,6 +2996,22 @@ export class SyncController {
       const knownSchema =
         remote.doc.schemaVersion <= SCHEMA.version &&
         Object.keys(remote.doc.data).every((name) => known.has(name));
+      // Remember it for a look on coming back when what the snapshot holds decides that it needs a
+      // review, or when it came too late to be loaded by itself (the screen had stopped waiting):
+      // the same download would be just as slow next time, and hold the screen just as long. A
+      // device with changes of its own needs no memory (it is always a review).
+      // The look on start isn't told when the app goes out of sight meanwhile, so one given up on
+      // there is remembered as too slow: later returns offer it through the notice, and the next
+      // start of the app tries it again.
+      const tooSlow = abandoned && !returning?.wentOutOfSight?.();
+      if (!remote.hasLocalChanges && (!(pureAddition && knownSchema) || tooSlow)) {
+        this.reviewVerdict = { fileId: remote.fileId, version: remote.version, base: remote.base, stay: this.readFrom.get(remote.doc) };
+      }
+      // A review opened while the look was downloading: the snapshot is the review's to load.
+      if (returning?.reviewOpened()) {
+        returning.leftToReview = true;
+        return { kind: "review" };
+      }
       if (!remote.hasLocalChanges && pureAddition && knownSchema && !abandoned) {
         try {
           await this.applyRemote(remote.doc, remote.fileId, remote.outstandingOthers, remote.base, {
@@ -2519,7 +3042,7 @@ export class SyncController {
           // about reachability — the listing already proved otherwise, and overwriting its count
           // with "unreachable" both states a falsehood and hides the "you're behind" warning this
           // whole check exists to give, right as the overlay drops and editing becomes possible.
-          if (looked && !listed) this.observedUnreachable();
+          if (looked && !listed) unreachable();
           resolve({ kind: "unavailable" });
         }, timeoutMs);
       });
@@ -2532,7 +3055,7 @@ export class SyncController {
       this.set({ needsAuth });
       // Same rule as the timeout: a token that expires mid-DOWNLOAD leaves the listing standing.
       // `needsAuth` still tells the user what to fix; the count tells them what is at stake.
-      if (looked && !listed) this.observedUnreachable();
+      if (looked && !listed) unreachable();
       return { kind: "unavailable" };
     } finally {
       // MUST be finally: on the reject path the old placement left the timer armed.
@@ -2587,6 +3110,33 @@ export class SyncController {
     return behind;
   }
 
+  /** This tab just reloaded data another tab wrote (BUG-83), such as a merge: recount the newest
+   *  listing this tab has seen against the stored sync record, so the sync status stops counting a
+   *  snapshot the other tab already took in (and Review now stops offering an empty review). No
+   *  network: the next look counts against a fresh listing anyway.
+   *
+   *  A recount, not a look, so it changes only the number. It doesn't go through `observed`, which
+   *  is for a look: that clears `problem` (a folder under another password says so there, and
+   *  clearing it brought back the wrong advice to set a password) and would turn "couldn't reach
+   *  the folder" into a count no look made. And it counts nothing when another tab has moved the
+   *  device to another folder or joined it again: the listing is then about where this tab was. */
+  recount(): Promise<void> {
+    return this.serialize(async () => {
+      const standing = this.status.lastCheck;
+      const listing = this.lastListing;
+      if (!listing || !standing || !("behind" in standing)) return;
+      try {
+        const sync = await this.store.persistedSyncState();
+        if (!sync.stay || !sameStay(sync.stay, this.recordsFor())) return;
+        const behind = this.hazards(listing.files, sync, [this.engine?.getSessionFileId()]).length;
+        // Only if nothing published a new reading meanwhile (the read above waits on the database).
+        if (this.status.lastCheck === standing && behind !== standing.behind) this.set({ lastCheck: { at: standing.at, behind } });
+      } catch {
+        // Display only, as above.
+      }
+    });
+  }
+
   /** The most recent folder listing we have seen, kept OUT of `SyncStatus` because it is evidence,
    *  not something the UI renders. Cleared whenever it stops describing the folder we sync with. */
   private lastListing: Listing | null = null;
@@ -2610,6 +3160,7 @@ export class SyncController {
    *  on reporting a count, and a "checked at", for a folder we no longer sync with. */
   private forgetFolderObservations(): void {
     this.lastListing = null;
+    this.reviewVerdict = null;
     this.set({ lastCheck: undefined, problem: undefined, moved: undefined });
   }
 
@@ -2714,7 +3265,7 @@ export class SyncController {
         const latest = latestSnapshot(await this.provider.list().catch(() => []));
         if (latest && encryptedFormat(await this.provider.download(latest.id).catch(() => new Uint8Array())) === "pfdb-v1") {
           throw new Error(
-            "Another device is still finishing the encryption upgrade — its change will sync once that device reloads. Try again shortly.",
+            "Another device is still finishing the encryption upgrade. Its change will sync once that device reloads. Try again shortly.",
           );
         }
       }
@@ -2723,18 +3274,21 @@ export class SyncController {
     if (!loaded) return null;
     // Data AND fingerprint in one lock, so the diff the user approves and the check that gates
     // the write describe the same reality.
-    const { doc: local, fingerprint, deletions } = await this.store.exportWithFingerprint();
+    const { doc: local, fingerprint, deletions, forgottenBefore } = await this.store.exportWithFingerprint();
+    const diff = diffDatasets(local.data, loaded.doc.data);
+    const found = [
+      ...findDeletions(local.data, loaded.doc.data, {
+        here: deletions,
+        there: combineDeletions([loaded.doc.deletions]),
+        joining,
+      }).values(),
+    ];
     return {
       doc: loaded.doc,
       version: loaded.meta.version,
-      diff: diffDatasets(local.data, loaded.doc.data),
-      deletions: [
-        ...findDeletions(local.data, loaded.doc.data, {
-          here: deletions,
-          there: combineDeletions([loaded.doc.deletions]),
-          joining,
-        }).values(),
-      ],
+      diff,
+      deletions: found,
+      ...(forgottenBefore !== undefined ? { forgotten: { before: forgottenBefore, added: forgottenAdded(diff, found, forgottenBefore) } } : {}),
       fileId: loaded.meta.id,
       outstandingOthers,
       base: fingerprint,
@@ -2766,13 +3320,17 @@ export class SyncController {
     // Data AND its fingerprint together, in one lock. Captured separately, a write landing
     // between them would be both absent from the plan and invisible to the commit-time check,
     // so committing the plan would delete it silently.
-    const { doc: local, fingerprint: base, deletions } = await this.store.exportWithFingerprint();
+    const { doc: local, fingerprint: base, deletions, forgottenBefore } = await this.store.exportWithFingerprint();
     const plan = planMerge(local.data, doc.data, {
       here: deletions,
       there: combineDeletions([doc.deletions]),
       refs: recordRefs,
       partOf: recordWhole,
       joining: joiningFolder(await this.store.persistedSyncState()),
+      hereForgottenBefore: forgottenBefore,
+      thereForgottenBefore: typeof doc.deletionsForgottenBefore === "string" ? doc.deletionsForgottenBefore : undefined,
+      remembers: remembered,
+      recomputed: recomputedFields,
     });
     const watermark = base.lastSyncedVersion;
     const seenKey = docFileId ? snapshotKey({ id: docFileId, version: doc.version }) : null;
@@ -2871,33 +3429,94 @@ export class SyncController {
     preview: MergePreview,
     choices: Record<string, ConflictChoice> = {},
     deletionChoices: Record<string, DeletionChoice> = {},
-  ): Promise<{ publishable: boolean }> {
+    opts: { asOf?: string } = {},
+  ): Promise<{ publishable: boolean; undoable: boolean; paymentsRecorded: number }> {
     return this.serialize(async () => {
-      const data = applyChoices(preview.plan, choices, deletionChoices);
-      const local = await this.store.exportDocument();
-      await this.store.applyDocument(
-        {
-          // Our OWN schema version: `data` is a mix of local and remote records written by
-          // this build, so labelling it with the remote's would be a lie.
-          schemaVersion: local.schemaVersion,
-          version: Math.max(preview.doc.version, local.version),
-          data,
-        },
-        {
-          dirty: true,
-          seenRemoteVersion: preview.seenRemoteVersion ?? undefined,
-          seenSnapshotKey: preview.seenKey ?? undefined,
-          inherit: preview.inherit,
-          // Their deletion list joins ours, so what either device deleted is passed on.
-          learnDeletions: preview.doc.deletions,
-          stay: this.stayOf(preview.doc),
-          // Compare-and-apply against PERSISTED state, inside the same lock as the write.
-          // Checking here rather than out in this method is what makes it airtight: the write
-          // is a full replace, and a check performed before `exportDocument` can't see a write
-          // that lands during it, nor anything a SECOND TAB wrote (shared DB, separate state).
-          expect: preview.base,
-        },
-      );
+      // A card payment that fell due is recorded in the merge's own write (BUG-81, see
+      // `mergeResult`, which the dialog's figures use too). `asOf` is today; tests pass a day.
+      const held = this.store.getState();
+      const { data, paymentsRecorded } = mergeResult(preview.plan, choices, deletionChoices, {
+        asOf: opts.asOf ?? todayIso(),
+        fx: held.fx,
+        stamp: { updatedAt: new Date().toISOString(), author: held.settings.author },
+      });
+      // What the merge replaces, read in one lock, and kept so the merge can be undone (item B).
+      // Kept only when it is exactly what the merge's compare-and-apply checks against: otherwise
+      // the merge is refused anyway. Best effort: a copy that can't be kept means no undo, never
+      // no merge.
+      const local = await this.store.mergeUndoPoint();
+      const keeper = this.undoKeeper();
+      const stay = local.point.stay;
+      let token: string | null = null;
+      // The copy failed (or the browser didn't answer in time) and its removal is already on its way.
+      let dropped = false;
+      if (keeper && stay && sameFingerprint(local.fingerprint, preview.base) && !twinAbove(preview.listing?.files ?? null, local.point.deviceId, local.version)) {
+        token = newId();
+        // Keeping a new copy ends the offer for the last merge (`keep` removes its mark first).
+        this.set({ undo: undefined });
+        try {
+          await keeper.keep(local.point.deviceId, token, local.point);
+        } catch {
+          token = null;
+          dropped = true;
+          // The old mark is gone, and a half-written copy can be as large as the data. Not waited
+          // for: a browser database that stopped answering would hold the merge up a second time.
+          void keeper.forget(local.point.deviceId).catch(() => undefined);
+        }
+      }
+      let undoable = false;
+      const markUndo = async (): Promise<void> => {
+        let mark: MergeUndoMark | undefined;
+        // No copy for this merge: the last merge's copy and mark are of data this merge replaced.
+        if (keeper && !token && !dropped) await keeper.forget(local.point.deviceId).catch(() => undefined);
+        if (keeper && token && stay) {
+          // The merge's write moves the counter by one from the fingerprint it checked.
+          const next: MergeUndoMark = { token, at: new Date().toISOString(), dataSeqAfter: preview.base.dataSeq + 1, folderId: stay.folderId, joinedAt: stay.joinedAt };
+          try {
+            await keeper.mark(local.point.deviceId, next);
+            mark = next;
+            undoable = true;
+          } catch {
+            // No undo for this merge, and its copy can be as large as the data. Not waited for,
+            // as above: the merge is already written.
+            void keeper.forget(local.point.deviceId).catch(() => undefined);
+          }
+        }
+        this.set({ undo: mark });
+      };
+      try {
+        await this.store.applyDocument(
+          {
+            // Our OWN schema version: `data` is a mix of local and remote records written by
+            // this build, so labelling it with the remote's would be a lie.
+            schemaVersion: local.schemaVersion,
+            version: Math.max(preview.doc.version, local.version),
+            data,
+          },
+          {
+            dirty: true,
+            seenRemoteVersion: preview.seenRemoteVersion ?? undefined,
+            seenSnapshotKey: preview.seenKey ?? undefined,
+            inherit: preview.inherit,
+            // Their deletion list joins ours, so what either device deleted is passed on.
+            learnDeletions: preview.doc.deletions,
+            learnForgotten: preview.doc.deletionsForgottenBefore,
+            stay: this.stayOf(preview.doc),
+            // Compare-and-apply against PERSISTED state, inside the same lock as the write.
+            // Checking here rather than out in this method is what makes it airtight: the write
+            // is a full replace, and a check performed before `mergeUndoPoint` can't see a write
+            // that lands during it, nor anything a SECOND TAB wrote (shared DB, separate state).
+            expect: preview.base,
+          },
+        );
+      } catch (e) {
+        // Written, then the reload failed: the merge happened, so it can be undone. Refused or
+        // failed before writing: the copy is of nothing, so it goes (it can be large).
+        if (isWrittenButNotReloaded(e)) await markUndo();
+        else if (keeper && token) await keeper.forget(local.point.deviceId).catch(() => undefined);
+        throw e;
+      }
+      await markUndo();
       this.refreshPhase(); // clear the conflict phase so autosave resumes
       // The merge just incorporated one file; what's left is what the preview counted.
       this.set({
@@ -2907,14 +3526,21 @@ export class SyncController {
       // was actually taken. Publishing `preview.outstandingOthers` under `new Date()` claimed a
       // freshness no check had — the modal window between them is unbounded.
       if (preview.listing) {
-        this.observed(preview.listing, await this.store.persistedSyncState(), [
-          this.engine?.getSessionFileId(),
-        ]);
+        try {
+          this.observed(preview.listing, await this.store.persistedSyncState(), [
+            this.engine?.getSessionFileId(),
+          ]);
+        } catch {
+          // The merge is written. This recount only updates what the sync status shows, and the
+          // next check does it again; failing here must not read as a merge that didn't happen.
+        }
       }
       // Honest about what happens next: with another unincorporated file still out there the
       // push guard WILL refuse, so the UI must not promise "tap Sync now". A failed listing is
       // reported separately — the merge is saved and the guard re-checks on the next attempt.
-      return { publishable: preview.ackBlocked === null };
+      // The success message counts the card payments the merge recorded, and says so: they aren't
+      // in the counts the merge dialog showed.
+      return { publishable: preview.ackBlocked === null, undoable, paymentsRecorded };
     });
   }
 
@@ -2959,6 +3585,7 @@ export class SyncController {
         holdWatermark,
         inherit,
         learnDeletions: doc.deletions,
+        learnForgotten: doc.deletionsForgottenBefore,
         // Compare-and-apply: this is a full replace and the review window is unbounded.
         expect,
         stay: this.stayOf(doc),
@@ -3155,7 +3782,7 @@ export class SyncController {
   }
 
   /** One snapshot per session: debounce-push whenever the store goes dirty. */
-  startAutosave(debounceMs = 4000): () => void {
+  startAutosave(debounceMs: number = SYNC.AUTOSAVE_DEBOUNCE_MS): () => void {
     this.autosaveDebounceMs = debounceMs;
     return this.store.subscribe(() => this.scheduleAutosave());
   }
