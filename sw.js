@@ -5,6 +5,11 @@
 
 const CACHE = "pf-shell-v1";
 
+// The build this worker belongs to (version and build time). The build writes it in
+// (vite.config.ts), so each release's worker is a different file: that is how the browser notices
+// a release and installs it. A page of another version offers a reload (src/lib/app-update.ts).
+const BUILD = "1.0.0+2026-12-19T17:23:50.415Z";
+
 // Precache the app shell on install: fetch index.html and the hashed JS/CSS it
 // references, so the app can start offline even if the user goes offline (or
 // installs the PWA) before a second reload. We parse the shell HTML because the
@@ -33,8 +38,17 @@ self.addEventListener("activate", (event) => {
       const keys = await caches.keys();
       await Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)));
       await self.clients.claim();
+      // Tell every open page which release now serves it. A page of another release offers a
+      // reload; it never reloads by itself, since a form may be open.
+      for (const client of await self.clients.matchAll({ type: "window" })) client.postMessage({ type: "app-build", build: BUILD });
     })(),
   );
+});
+
+// A page asks which build serves it when it starts, so a page loaded from an older copy of the app
+// (the browser's cache, or the offline copy) still hears of the release that has taken over.
+self.addEventListener("message", (event) => {
+  if (event.data && event.data.type === "which-build" && event.source) event.source.postMessage({ type: "app-build", build: BUILD });
 });
 
 self.addEventListener("fetch", (event) => {
