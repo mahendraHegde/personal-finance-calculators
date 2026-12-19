@@ -17,6 +17,8 @@ export interface SyncEngineOptions<TDoc> {
   author: string;
   deviceId: string;
   schemaVersion: number;
+  /** Recorded on each file this engine writes (`SnapshotMeta.appVersion`). */
+  appVersion?: string;
 }
 
 export interface LoadedSnapshot<TDoc> {
@@ -72,6 +74,7 @@ export class SyncEngine<TDoc> {
       deviceId: this.opts.deviceId,
       savedAt: savedAtIso,
       schemaVersion: this.opts.schemaVersion,
+      ...(this.opts.appVersion === undefined ? {} : { appVersion: this.opts.appVersion }),
     };
 
     if (this.sessionFileId === null) {

@@ -16,6 +16,9 @@ export interface SnapshotMeta {
   /** ISO timestamp, for display only. */
   savedAt: string;
   schemaVersion: number;
+  /** The app version that wrote the file ("1.2.0", or "dev"). Absent on files from versions
+   *  before 1.0.0, which didn't record it, and ignored by them. */
+  appVersion?: string;
 }
 
 /** Transport: where snapshots live (Google Drive, a local file, Dropbox, …). */

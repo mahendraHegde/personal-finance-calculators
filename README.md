@@ -12,7 +12,7 @@ A collection of interactive personal-finance tools built with React, TypeScript,
 - **Retirement Calculator** — estimate your retirement savings and plan for the future.
 - **Modern Tech Stack** — React, TypeScript, Vite, and Tailwind CSS.
 - **Responsive + installable** — works on desktop and mobile; installable as a PWA.
-- **Easy Deployment** — auto-deployed to GitHub Pages on every push to `main`.
+- **Tagged releases**: a version tag on `main` is tested, built and published to GitHub Pages; the app shows its version.
 
 ## Portfolio & Expenses Tracker
 
@@ -74,7 +74,7 @@ only projects you trust under the same account (or use a custom domain).
 
 ### Prerequisites
 
-- [Node.js](https://nodejs.org/) (v18 or newer recommended)
+- [Node.js](https://nodejs.org/) v22 or newer (what the deploy uses)
 - [npm](https://www.npmjs.com/) (comes with Node.js)
 
 ### Installation
@@ -109,13 +109,27 @@ The output will be in the `dist` directory.
 
 ### Deployment
 
-This project is automatically deployed to GitHub Pages using a GitHub Actions workflow (`.github/workflows/deploy.yml`). The site is published from the `dist` directory to the `gh-pages` branch.
+Only a release is deployed. A push to `main` deploys nothing. A tag `vX.Y.Z` on a commit of `main`, whose `package.json` says the same version, runs the GitHub Actions workflow (`.github/workflows/deploy.yml`). It checks the tag, type-checks, lints, runs the tests, builds, and publishes the `dist` directory to the `gh-pages` branch. If any step fails, nothing is published.
 
-To deploy manually:
+To release version 1.2.0:
 
 ```bash
-npm run deploy
+npm version 1.2.0 --no-git-tag-version
 ```
+
+Commit the two changed files as "Release v1.2.0" on `main` and push. Then tag that commit and push the tag (for the first release, v1.0.0, skip the version step: `package.json` already says 1.0.0, so tag the commit on `main` that brought it):
+
+```bash
+git tag v1.2.0
+```
+
+```bash
+git push origin v1.2.0
+```
+
+The app shows its version at the top right, and in Settings under App version with the time it was built. A copy left open when a release goes out shows "Version 1.2.0 of the app is ready" with Reload and Later; it never reloads by itself.
+
+To roll back, open Actions, pick "Deploy to GitHub Pages", choose Run workflow and pick an older tag under "Use workflow from". Check the "Never roll back past" list in `CLAUDE.md` first.
 
 ## Project Structure
 

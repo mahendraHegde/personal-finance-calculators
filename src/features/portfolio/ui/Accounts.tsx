@@ -30,6 +30,7 @@ import {
   scanBalances,
   shownBalance,
 } from "./helpers";
+import { useKeptState } from "./screen-memory";
 
 type EntityKind = "person" | "account" | "category";
 type Entity = Person | Account | Category;
@@ -120,8 +121,9 @@ export function Accounts() {
   );
   // Each account's balance, and for one with investments filed under it its cash, holdings and
   // total: hidden until the eye is tapped (like net worth on Home), and worked out only then, with
-  // the same balance scan as net worth.
-  const [showBalances, setShowBalances] = useState(false);
+  // the same balance scan as net worth. Once shown they stay shown on later visits to this tab
+  // until the page reloads (screen-memory), as the Home figures do.
+  const [showBalances, setShowBalances] = useKeptState("accounts.showBalances", false);
   const summaries = useMemo(() => {
     if (!showBalances) return null;
     const today = todayIso();

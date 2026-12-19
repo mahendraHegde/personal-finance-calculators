@@ -97,6 +97,7 @@ import { indexedDbUndoKeeper, timedUndoKeeper, type MergeUndoKeeper, type MergeU
  *  Long enough for a copy of 200,000 transactions on a slow phone. */
 const UNDO_TIMEOUT_MS = 20_000;
 import { SYNC } from "../../../config";
+import { APP_VERSION } from "../../../version";
 
 /** Known plaintext encrypted under the vault key so a passphrase can be proven
  *  correct (a wrong passphrase must never become "ready" and poison the folder
@@ -2097,6 +2098,7 @@ export class SyncController {
       author: settings.author,
       deviceId: settings.deviceId,
       schemaVersion: SCHEMA.version,
+      appVersion: APP_VERSION,
     });
     if (prevSession) this.engine.setSessionFileId(prevSession);
   }

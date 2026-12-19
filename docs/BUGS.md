@@ -4,7 +4,7 @@
 
 An audit of the Portfolio (investment) app at commit 3b065d6, the version that is deployed. The aim was to find and document problems, not to fix them. No source or test file was changed.
 
-There are 83 entries: 2 Critical, 19 High, 32 Medium and 30 Low. BUG-80 and BUG-81 were added on 2026-12-18 by a later review of sync, and BUG-82 and BUG-83 on 2026-12-19. The entries marked "Yes, soon" in the last column of the summary are the ones to start with. Several entries are small and share one cause, so the number of separate fixes is lower than 83.
+There are 84 entries: 2 Critical, 20 High, 32 Medium and 30 Low. BUG-80 and BUG-81 were added on 2026-12-18 by a later review of sync, BUG-82 and BUG-83 on 2026-12-19, and BUG-84 on 2026-12-19 while measuring B22 on the large test data. The entries marked "Yes, soon" in the last column of the summary are the ones to start with. Several entries are small and share one cause, so the number of separate fixes is lower than 84.
 
 **In scope.** Everything under `src/features/portfolio/` and the libraries it uses (`src/lib/money`, `fx`, `prices`, `sync`, `storage`, `crypto`, `google`, `solana`, `evm`, `util`), and how `src/App.tsx` mounts it. The retirement calculator was out of scope.
 
@@ -109,6 +109,7 @@ There are 83 entries: 2 Critical, 19 High, 32 Medium and 30 Low. BUG-80 and BUG-
 | BUG-81 | A card payment is recorded with this device's old card settings when another device changed them before the due date | Sync, card auto-pay | Medium | Confirmed by probe | M | Medium (when auto-pay runs is shared by every review path) | Fixed |
 | BUG-82 | A merge asks which amount to keep for a card payment that auto-pay works out again anyway | Sync, merge, card auto-pay | Low | Confirmed by probe | S | Low | Fixed |
 | BUG-83 | A tab keeps showing data another tab has since changed, such as a merge that tab undid | Sync, two tabs | Low | Confirmed by probe | S | Low | Fixed |
+| BUG-84 | With a large history, opening Net worth, Holdings, a return or a breakdown on the Dashboard blanks the whole app | Returns, Dashboard | High | Confirmed in the browser | S | Low | Yes, soon |
 
 ## The bugs in detail
 
@@ -1696,6 +1697,22 @@ Five things around it, found by the reviews of this fix:
 Tests: "[store] another tab's write is picked up when this tab is looked at again" in `tests/store.test.ts`, and "[two devices] a second tab undoes the merge", "...a change another tab has already sent isn't sent a second time", "...two tabs that both hold the same unsent change send it once", "...a tab whose memory is behind sends what is stored once" and "...while another tab of the app is syncing, a tab doesn't say it is ready to leave", "...a second tab merges what the first tab counted as waiting" and the two "...a recount..." sections in `tests/two-devices.test.ts`. Nothing stored changes. An older copy of the app has no reload: its tab shows stale data, as before, and its writes are still safe, since every write works from what is stored.
 
 **Limits.** A tab that is in view and focused the whole time (two windows side by side) only catches up when it gets focus again. The reload reads every collection, as at start: about a third of a second for 200,000 transactions in the tests' in-memory storage, longer in a real browser, and the tab's own writes wait for it. A tab of an older copy of the app doesn't take the sync lock, so a new tab and an old tab of one device can still upload together and show the false conflict; Pull latest then offers a review of the device's own data, which loses nothing. A browser without Web Locks runs as before. A password change or reset made in one tab while another tab is syncing is sent by that tab's retry, after the autosave delay, not at once; it is stored as unsent until then, so nothing is lost if the tab closes first.
+
+### BUG-84. With a large history, opening Net worth, Holdings, a return or a breakdown on the Dashboard blanks the whole app
+
+Area: Returns, Dashboard. Severity: High. Confidence: Confirmed in the browser (Chrome); the Safari threshold is from WebKit's limit, not tried. Effort: S. Fix risk: Low. Worth fixing: Yes, soon.
+
+**What happens.** The money-weighted return (`xirr` in `src/lib/money/xirr.ts:55` and `:60`) finds the first and last date with `Math.min(...times)` and `Math.max(...times)`, which pass every cash flow to the function as a separate argument. A browser allows only so many: in Chrome the call fails from about 125,000, and WebKit (Safari, every browser on an iPhone) caps a call at 65,536 arguments. Total return gives `xirr` one flow for nearly every transaction (about 92% of them on the test data), and the Dashboard works Total return out whenever any of Net worth, Portfolio return, Total return, Allocation, By account / broker or Holdings is open (`needHeavy` and `computeHeavy` in `P/ui/Dashboard.tsx`). Monthly income vs expense and Spending & income by category don't use it and open normally. The error is not caught, so React removes the whole app and the page goes blank until it is reloaded. A reload starts with every section closed, so the app is usable again, but those sections can't be opened. Nothing stored is touched.
+
+`flows.push(...accFlows)` in `totalReturn` (`P/domain/networth.ts:556`) spreads one account's flows the same way, so a single account past the limit would fail there too.
+
+The retirement calculator's Portfolio import gathers an account's flows the same way and passes them to `xirr` (`src/utils/portfolioImport.ts:362` and `:440`). Not tried.
+
+**Steps.** Made-up data over 10 years: 15 accounts (8 earning interest), 300 holdings with 3,000 trades, and 200,000 transactions. Open the Dashboard and tap the eye on Net worth. Expected: the figures. Actual: a blank page and `RangeError: Maximum call stack size exceeded` at `xirr` (`xirr.ts:55`), from `totalReturn`, from `computeHeavy`. The same at the commit before B22. With 100,000 transactions it opens in about 0.4 s.
+
+**Where it starts.** In Chrome, from about 135,000 transactions in the flows Total return can convert; on Safari, likely from about 70,000. A household that enters 10,000 a year reaches the Safari figure in about 7 years.
+
+**Suggested fix.** Find the first and last date with one loop instead of spreading the list, in `xirr`, and append with a loop in `totalReturn`. A test with 200,000 flows, which fails today in Node too (its limit is lower than 200,000), pins it. No stored data changes.
 
 ## Already in the backlog, not repeated as bugs
 

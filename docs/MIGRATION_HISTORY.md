@@ -1039,3 +1039,50 @@ None. Nothing to undo exists until a device running this version merges.
 - Two tabs of one device, one undoing while the other merges, within a few milliseconds of each
   other: the undo can remove the other tab's new copy, so that merge shows Undo merge but refuses
   it when tapped. Nothing is written or lost.
+
+## 2026-12: Sync files record the app version that wrote them (new optional file property)
+
+### Why
+
+Releases are now tagged and numbered, starting at 1.0.0 (backlog B23). A device can then tell
+which version of the app wrote a snapshot, for instance to say that another device still runs an
+older version before a later data change depends on it. Nothing reads it for that yet.
+
+### What changed in stored data
+
+- Each snapshot file this app writes to Drive gets one more file property, `appVersion`: the
+  version of the copy that wrote it ("1.0.0"), or "dev" for a development copy. Like `author`,
+  `deviceId` and `savedAt`, it is a Drive file property, outside the encrypted data.
+- A save into the session's own file sets it again, so it names the version that saved the file
+  last. A session never outlives its page, and a page runs one version, so in practice that is
+  the version that created the file.
+- Read back only in the form this app writes: "dev", or three numbers of up to four digits each.
+  Anything else (the property can be edited by anyone with the folder) reads as unknown.
+- No change inside the encrypted snapshot, the keyring, the database or backups. No schema
+  version change.
+
+### Migration path
+
+None. Files written before 1.0.0 have no `appVersion` and read as unknown, which they are.
+
+### What an older copy of the app does with the new data
+
+- It reads file properties by name and never asks for this one, so it lists, loads and merges
+  these files exactly as before.
+- It writes no `appVersion`. It only ever saves into a session file it created itself, so it never
+  leaves a newer version's value on a file it changed.
+
+### Also in this release, for open copies (no data change)
+
+- From 1.0.0 an open copy is told when another release has taken over, and so is a copy the
+  browser loads from its cache or offline, and offers Reload and Later at the top of the app
+  (backlog B14). It never reloads by itself. This answers the
+  "Web-app caveat" in the first entry, for copies from 1.0.0 on: copies from before 1.0.0 still
+  get no prompt, so reload every device once after deploying 1.0.0.
+
+### Known limits
+
+- The value says which version wrote the file, not that the data follows that version's rules:
+  anyone with the folder can edit file properties. Nothing may rely on it for data safety without
+  checking the data itself.
+- The version is readable by anyone with access to the folder, as the other file properties are.

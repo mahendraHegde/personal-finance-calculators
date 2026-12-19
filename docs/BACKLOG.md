@@ -4,7 +4,7 @@ Date: 2026-12-06
 
 This is a list of things the app could do next, most useful first. It was written by reading the code in the working tree as it stands today, including the uncommitted Google sync work. The app was not run and the tests were not run, so every statement about current behaviour comes from the code and is pointed at with a file and line.
 
-**Every item below is PROPOSED. Nothing here is approved, and nothing gets built until you say so.**
+**Every item below is PROPOSED unless its status says otherwise. Nothing gets built until you say so.**
 
 How to approve: reply with the ids, for example "approve B01, B02, B07". You can also approve part of an item ("B11 without the automatic refresh") or decline one. Most items change Portfolio code. None of that starts before its item is Approved.
 
@@ -64,7 +64,7 @@ What the app costs today, as the baseline for both ratings:
 | B11 | Holdings: how old each value is, plus figures the app already computes | Whoever reads the Investments screen: stale prices and failed refreshes become visible | M | low | Neutral. Automatic refresh option: Noticeable cost | None. Automatic refresh option: Large | Proposed |
 | B12 | Plain-language explanations across the Portfolio screens | Phone users: every figure can be explained by a tap, not a mouse hover | M | none | Neutral | None | Proposed |
 | B13 | Phone navigation, dialogs and charts | Phone and keyboard users: Back works, long forms are not lost, charts answer to a tap | M | none | Neutral | Negligible | Proposed |
-| B14 | Safer releases: tests before deploy, and a "new version" prompt | Every device: a broken release is stopped, and old open tabs are told to reload | S | none | Neutral | None | Proposed |
+| B14 | Safer releases: tests before deploy, and a "new version" prompt | Every device: a broken release is stopped, and old open tabs are told to reload | S | none | Neutral | None | Done |
 | B15 | "Re-pick folder" with the same safeguards as changing account | Synced households: a device cannot quietly split off into another folder | S | medium | Neutral | Negligible | Proposed |
 | B16 | Restore from an earlier Drive snapshot | You, after a bad import or delete noticed days later | M | medium | Small cost | None | Proposed |
 | B17 | Retirement plan that survives a lost device | Whoever uses the retirement calculator: plan and scenarios are no longer tied to one browser | M | medium | Route A: Neutral. Route B: Small cost | Route A: None. Route B: Small (Drive) | Proposed |
@@ -72,6 +72,8 @@ What the app costs today, as the baseline for both ratings:
 | B19 | Export as a spreadsheet file | You or an accountant: transactions and holdings in a file any spreadsheet opens | S | none | Neutral | None | Proposed |
 | B20 | Gains, dividends and interest per financial year | You at tax time | L | none | Small cost | Negligible | Proposed |
 | B21 | Repeating and upcoming items | Whoever tracks rent, SIPs, salary and subscriptions | L | medium | Step 1: Small cost. Step 2: Small cost | Step 1: None. Step 2: Small, in every snapshot | Proposed |
+| B22 | Filters and screen settings kept until the page reloads | Anyone who moves between tabs: a filter, period or shown balance is still set on coming back | S | none | Small cost | None | Done |
+| B23 | Tagged releases, and the version shown in the app | You: only a numbered release reaches the devices, each device shows which one it runs, and a bad release can be rolled back | S | low | Neutral | Negligible (a few bytes on each snapshot file's properties) | Done |
 
 ## B01. Undo for deletes, and a confirmation before deleting a holding
 
@@ -489,7 +491,9 @@ An optional part needs your decision: refresh prices by itself when the app open
 
 ## B14. Safer releases: tests before deploy, and a "new version" prompt
 
-**What you get.** A change that fails the tests does not reach anyone's device. A tab left open across a release shows "A new version is ready" with a Reload button.
+**Status.** Done (2026-12-19), approved by the owner together with B23.
+
+**What you get.** A release that fails the type-check, the lint or the tests does not reach anyone's device. A copy left open across a release shows "Version 1.1.0 of the app is ready" at the top, with Reload and Later. Later hides it until another version comes out, and Settings, App version keeps the Reload. The app never reloads by itself. The installed app and the browser tab show the app's own icon.
 
 **Why it is worth doing.**
 - The deploy job installs, builds and publishes (`.github/workflows/deploy.yml:25-28`). It never runs the 14 test files behind `npm test` (`package.json:10`).
@@ -498,20 +502,28 @@ An optional part needs your decision: refresh prices by itself when the app open
 - The service worker takes over at once and never tells the page (`public/sw.js:25`, `35`).
 - The home-screen icon is still the build tool's sample icon (`public/manifest.webmanifest:12`).
 
-**What it would take.** One test step in the deploy job. A message from the service worker to the page when a new version is active, shown through the existing notice area. A real icon. Files: `.github/workflows/deploy.yml`, `public/sw.js`, `src/main.tsx`, `P/ui/PortfolioApp.tsx`, `public/manifest.webmanifest`. No outside host. Size S.
+**What it took.**
+- `.github/workflows/deploy.yml` runs the gate (type-check, lint, tests) before the build, on release tags only (B23).
+- The build writes its version and build time into `public/sw.js` (`vite.config.ts`, `src/lib/release.ts`), so each release's worker is a different file and the browser installs it when it next checks. Once it has taken over, the new worker tells every open page which build now serves it, and a page that starts under a worker asks it the same, so a page the browser loaded from its cache or the offline copy hears too. A page offers only a build of another version made after its own (`src/lib/release.ts`, `otherRelease`): a new page that opens while the old worker is still in charge hears of an older build and offers nothing. Each deploy builds afresh, so a rollback to an older version is still the later build and is offered. A build of the page's own version made after the offer takes it back (a rollback to this version), and nothing older than the offer can undo it (`src/lib/app-update.ts`, `src/components/UpdateNotice.tsx`).
+- The notice sits above both tabs (`src/App.tsx`), not in the Portfolio notice area, so a copy left on the retirement calculator gets it too.
+- An open page asks the browser to check for a release when it comes back into view, at most once every ten minutes. Without that, a phone that keeps the app open for days would hear of a release only on a reload.
+- An icon drawn for the app: a white rising line on a blue rounded square (`public/icon.svg`), and PNGs rendered from it for phones (192 and 512, a 512 with room for round masks, and 180 for an iPhone home screen). The build tool's sample icon is gone.
+- The local `npm run deploy` script and its `gh-pages` package are removed: it published whatever was on the computer, untested and untagged.
 
-**Risks and what must not break.** No stored data is touched. The page must never reload by itself: a form may be open or a save may be in flight. A passing test run is a floor, not proof, since tests here have agreed with wrong code before.
+**Risks and what must not break.** No stored data is touched (the version on sync files is B23). The page never reloads by itself: the notice's Reload is the only caller (`tests/release.test.ts` checks the worker's message, the page's wiring and the ten-minute rule). Copies from before 1.0.0 have no listener, so they get no prompt, as before, and pick up the new release on their next load. The cache name is the same in every release, so a page still open on an older one keeps finding its own files. A passing test run is a floor, not proof, since tests here have agreed with wrong code before.
 
 **Performance and storage.**
-- Performance: Neutral for the app. A release takes longer by the time the tests need. The prompt uses the service worker's own update signal, so nothing polls.
-- Storage: None for your data. A proper icon adds some tens of KB to the browser's cached copy of the app.
+- Performance: Neutral for the app. One small request to the app's own site when the app comes back into view, at most every ten minutes, and none while it stays out of view. It is the same check the browser makes on every load. A release takes about two minutes longer for the gate (measured on the development container).
+- Storage: None for your data. The icons add about 36 KB to the browser's cached copy of the app.
 
 **Done when.**
-- A failing test stops the deploy.
-- A tab open across a release shows the prompt and reloads only on tap.
+- A failing step stops the deploy: the gate runs before the build and the publish step.
+- A copy open across a release shows the prompt and reloads only on tap (checked in a browser: version 1.0.0 open, 1.0.1 built into the same site, the tab brought back into view).
 - The installed app shows its own icon.
 
-**Not included.** Preview builds. Automatic rollback.
+**Known limit.** Offline, a page can start from the older copy the browser kept, when the new release's worker could not store the new page as it installed. The notice then offers Reload, and a reload while still offline brings the same older page back. Online, Reload loads the new release.
+
+**Not included.** Preview builds. Automatic rollback (a rollback by hand is in B23).
 
 **Depends on.** Nothing.
 
@@ -726,6 +738,69 @@ Files for B: `src/utils/storage.ts`, `src/lib/sync/`, `P/state/sync-controller.t
 
 **Open questions for the owner.** Would step 1 alone be enough?
 
+## B22. Filters and screen settings kept until the page reloads
+
+**Status.** Done (2026-12-19), asked for by the owner.
+
+**What you get.** What a screen was set to show is still set when you come back to its tab: on Transactions the year, month or date range, types, search, the other filters and whether the Filters panel is open, and the sort order; on Investments the search, filters, Active or Closed and the sort; on Manage "Show balances"; on the Dashboard the sections opened, the owner and kind under By account / broker, and the year of the category breakdown. A reload, or opening the app again, starts every screen afresh, with the Dashboard sections closed and balances hidden.
+
+**Why it was worth doing.**
+- A tab's screen is removed when you leave it (`P/ui/PortfolioApp.tsx`, one screen drawn at a time), so every filter went back to its default on each visit.
+
+**What it took.** `P/ui/screen-memory.ts`: a `useState` whose value is also kept in memory under a fixed name, and read back when the screen is drawn again. The four screens use it for the settings above. Forms, dialogs, the item open or being edited, the holding detail's own toggles and "Load more" paging are not kept: they belong to one visit. The Dashboard's link to fixed deposits that are due ("Open Investments to settle or renew") clears the Investments search, filters and Active or Closed first, so a kept setting can't hide the deposits it points at; the sort stays.
+
+**Risks and what must not break.** Nothing is stored or synced. A kept filter can name a person, account or category deleted since; every filter already keeps only the picks that still exist (`P/domain/choice.ts`, `effectiveChoice`), so such a pick drops out instead of hiding everything (`tests/screen-memory.test.ts`).
+
+**Performance and storage.**
+- Performance: Small cost. The settings are a map of 17 small entries, written when one changes. The cost is in what stays open: a Dashboard section or Manage's balances kept open are worked out again each time you come back to the tab, where before each visit started closed and paid nothing until a tap. That is the same work as a tap on the eye, so only sections you opened pay it.
+- Measured in headless Chrome on the development container (not a phone), with made-up data over 10 years and 300 holdings, median of 7 returns to the tab. Manage with balances shown: 148 ms at 200,000 transactions, against 44 ms with them hidden. Dashboard with Net worth open: 371 ms at 100,000 transactions, against 42 ms with every section closed. The Dashboard could not be measured at 200,000: opening any of its figure sections there blanks the app, with or without this change (BUG-84).
+- Storage: None. Nothing is written to the database, local storage or Drive.
+
+**Done when.**
+- A filter, period, sort, open section or shown balance set on one tab is still set after visiting other tabs (checked in a browser at 390 px and on desktop, against the build before the change, where each went back to its default).
+- A reload brings back every default.
+- The tests mount a screen's setting for real and fail when a change is not kept (`tests/screen-memory.test.ts`; a mutation check that stops the hook from keeping values fails 6 checks).
+
+**Known limit.** The settings outlive a change of Google account or folder in the same open page, as they outlive a merge or a restore. Picks that no longer exist drop out; shown balances stay shown until the page reloads.
+
+**Not included.** Keeping settings across a reload or between devices.
+
+## B23. Tagged releases, and the version shown in the app
+
+**Status.** Done (2026-12-19), asked for by the owner together with B14. The first release is v1.0.0.
+
+**What you get.**
+- A push to `main` no longer reaches anyone. Only a version tag such as v1.0.0, on a commit of `main` whose `package.json` says the same version, is checked, built and published.
+- The app shows its version at the top right ("v1.0.0"), and Settings, App version shows it with the time it was built. A development copy says "dev".
+- A bad release can be rolled back by running the deploy by hand on an older tag. `CLAUDE.md` lists the releases never to roll back past (none yet).
+- After each push to `main`, Claude asks whether to release it and suggests the version (`CLAUDE.md`, Releases).
+- Each sync file records the app version that wrote it, for later changes that need to know which version another device runs.
+
+**Why it was worth doing.**
+- Every push to `main` went live on every device at its next open (`.github/workflows/deploy.yml` before this change). Work pushed half done reached the household.
+- Nothing on screen said which build a device ran, so "is the phone updated yet?" had no answer.
+- A planned data change (a type of its own for balance corrections) needs to know whether every device runs a version that understands it.
+
+**What it took.**
+- `package.json` version 1.0.0. The build puts the version and build time into the page (`vite.config.ts`, `src/version.ts`).
+- `.github/workflows/deploy.yml` runs on `v*` tags and by hand. It refuses a branch, a tag that isn't `v` and three numbers, a tag that doesn't match `package.json`, and a commit that isn't on `main`, and runs one deploy at a time.
+- The label (`src/components/UpdateNotice.tsx`, `src/App.tsx`) and the App version card (`P/ui/Settings.tsx`).
+- `appVersion` on each snapshot file (`src/lib/sync/engine.ts`, `src/lib/google/drive-provider.ts`, `P/state/sync-controller.ts`), recorded in `docs/MIGRATION_HISTORY.md`.
+- `CLAUDE.md` Releases and `README.md` Deployment.
+
+**Risks and what must not break.** Sync: the new file property is optional, read back only in the form the app writes, and never asked for by older copies (`tests/release.test.ts` lists files with it, without it and with junk in it). A tag that doesn't match `package.json` is refused, so the label can't disagree with the release. Rolling back past a data change is the one dangerous move; the list in `CLAUDE.md` is the guard, and it is a rule, not a check.
+
+**Performance and storage.**
+- Performance: Neutral. Nothing new runs while the app is used; the label is a constant.
+- Storage: Negligible. About 20 bytes in each snapshot file's properties in Drive, outside the snapshot's contents.
+
+**Done when.**
+- A tag deploys and a push to `main` doesn't (the workflow's trigger).
+- The tag check refuses a branch run, a tag of another form (v1.0.0-rc1, v1.0), a wrong version and a commit off `main` (checked by running the workflow's check step on this repo's history: a tag on `main` passed; the others were refused).
+- The label shows the release at 390 px and on desktop without crowding the tab buttons. Measured at 320 px: 9 px clear of the Retirement button even for a version as long as v1.10.12.
+
+**Not included.** A changelog in the app. Showing other devices' versions in the app (the data is there for it now).
+
 ## Considered and not recommended
 
 - **Deletions that carry through a merge.** Done in 2026-12 for BUG-03 and BUG-04: each device remembers what it deleted, its snapshots carry the list, and a merge asks (`src/lib/sync/deletions.ts`, `docs/MIGRATION_HISTORY.md`). Deletions made by an older version still come back.
@@ -740,5 +815,5 @@ Files for B: `src/utils/storage.ts`, `src/lib/sync/`, `P/state/sync-controller.t
 - **Encrypting the "sync moved" note.** The note is a plain file holding the new account's email address (`src/lib/google/drive-provider.ts:217-231`). It sits in your own Drive folder, visible only to accounts that already have the folder, and a locked device must be able to read it. Little gain. If the address bothers you, the note could drop it and keep only the date.
 - **Two tabs refreshing wallets at once.** The save step already re-reads storage inside the write lock (`P/state/store.ts:700-766`). What remains is request spacing across tabs and a view that lags until reload. Rare with one person per device. A browser lock around the refresh would close it in a few lines if it ever bites.
 - **Receipt token that keeps its value.** If a position answers in full without listing its receipt token, and the token's own balance could not be read, the token keeps its last value (`P/domain/wallets.ts:434`). The same money can count twice until the next good read. It heals by itself. Worth a test and a small fix the next time that file is open, not a backlog item.
-- **Remembering which Dashboard sections were open.** They start closed on purpose, so figures are not on show when the phone is unlocked near others.
+- **Remembering which Dashboard sections were open after a reload.** They start closed each time the app opens, on purpose, so figures are not on show when it is opened near others. Within one open page they now stay as you left them (B22).
 - **Merging without review.** The review step is the guard against data loss.

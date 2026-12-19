@@ -1,15 +1,14 @@
 {
   "name": "personal-finance",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "eslint .",
-    "test": "tsx tests/retirement.test.ts && tsx tests/retirement-extras.test.ts && tsx tests/lib.test.ts && tsx tests/portfolio.test.ts && tsx tests/fd-settle.test.ts && tsx tests/cash-link.test.ts && tsx tests/account-view.test.ts && tsx tests/exposure.test.ts && tsx tests/interest-terms.test.ts && tsx tests/import.test.ts && tsx tests/import-transactions.test.ts && tsx tests/services.test.ts && tsx tests/store.test.ts && tsx tests/prices.test.ts && tsx tests/solana.test.ts && tsx tests/evm.test.ts && tsx tests/backup.test.ts && tsx tests/merge.test.ts && tsx tests/deletions.test.ts && tsx tests/google.test.ts && tsx tests/two-devices.test.ts",
-    "preview": "vite preview",
-    "deploy": "vite build && gh-pages -d dist"
+    "test": "tsx tests/retirement.test.ts && tsx tests/retirement-extras.test.ts && tsx tests/lib.test.ts && tsx tests/screen-memory.test.ts && tsx tests/release.test.ts && tsx tests/portfolio.test.ts && tsx tests/fd-settle.test.ts && tsx tests/cash-link.test.ts && tsx tests/account-view.test.ts && tsx tests/exposure.test.ts && tsx tests/interest-terms.test.ts && tsx tests/import.test.ts && tsx tests/import-transactions.test.ts && tsx tests/services.test.ts && tsx tests/store.test.ts && tsx tests/prices.test.ts && tsx tests/solana.test.ts && tsx tests/evm.test.ts && tsx tests/backup.test.ts && tsx tests/merge.test.ts && tsx tests/deletions.test.ts && tsx tests/google.test.ts && tsx tests/two-devices.test.ts",
+    "preview": "vite preview"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.1.7",
@@ -26,7 +25,6 @@
     "eslint": "^9.27.0",
     "eslint-plugin-react-hooks": "^5.2.0",
     "eslint-plugin-react-refresh": "^0.4.20",
-    "gh-pages": "^6.3.0",
     "globals": "^16.1.0",
     "tailwindcss": "^4.1.7",
     "tsx": "^4.21.0",

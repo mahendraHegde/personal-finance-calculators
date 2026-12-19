@@ -1,5 +1,6 @@
 import { useState } from "react";
 import RetirementCalculator from "./components/retirement_calculator";
+import { UpdateBanner, VersionLabel } from "./components/UpdateNotice";
 import { PortfolioApp } from "./features/portfolio/ui/PortfolioApp";
 
 type AppId = "portfolio" | "retirement";
@@ -14,7 +15,7 @@ function App() {
   return (
     <div className="min-h-screen bg-slate-50">
       <div
-        className="flex justify-center gap-1 border-b border-slate-200 bg-white px-4 py-2"
+        className="relative flex justify-center gap-1 border-b border-slate-200 bg-white px-4 py-2"
         // …but only while its overlay is actually ON SCREEN. The portfolio subtree is
         // `display:none` when the other app is showing, so the overlay renders into nothing —
         // and the switcher would go dead for up to 8 seconds with no visible explanation.
@@ -26,7 +27,10 @@ function App() {
         <Switch active={app === "retirement"} onClick={() => setApp("retirement")}>
           Retirement
         </Switch>
+        {/* Which release this is, on every screen; Settings says when it was built. */}
+        <VersionLabel className="absolute right-3 top-1/2 -translate-y-1/2" />
       </div>
+      <UpdateBanner />
 
       {/* Both stay mounted — switching apps must not tear down the portfolio's
           store/sync session (which would break "one Drive file per session"). */}

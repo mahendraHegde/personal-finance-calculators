@@ -55,7 +55,14 @@ function metaToProps(meta: Omit<SnapshotMeta, "id" | "name"> | Partial<SnapshotM
   if (meta.deviceId !== undefined) p.deviceId = meta.deviceId;
   if (meta.savedAt !== undefined) p.savedAt = meta.savedAt;
   if (meta.schemaVersion !== undefined) p.schemaVersion = String(meta.schemaVersion);
+  if (meta.appVersion !== undefined) p.appVersion = meta.appVersion;
   return p;
+}
+
+/** An app version as this app writes one ("1.2.0", "dev"). The property is untrusted (anyone with
+ *  the folder can edit it), so anything else reads as unknown. */
+function appVersionOf(v: string | undefined): string | undefined {
+  return v !== undefined && /^(dev|\d{1,4}\.\d{1,4}\.\d{1,4})$/.test(v) ? v : undefined;
 }
 
 /** Coerce an untrusted numeric appProperty to a finite number (default 0). A
@@ -82,6 +89,7 @@ function fileToMeta(f: DriveFile): SnapshotMeta {
     deviceId: p.deviceId || `__untagged:${f.id}`,
     savedAt: p.savedAt ?? "",
     schemaVersion: finiteNum(p.schemaVersion),
+    ...(appVersionOf(p.appVersion) === undefined ? {} : { appVersion: appVersionOf(p.appVersion) }),
   };
 }
 

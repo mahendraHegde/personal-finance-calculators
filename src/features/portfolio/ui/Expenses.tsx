@@ -57,6 +57,7 @@ import {
   subcategoryOptions,
   txnOwnerLabel,
 } from "./helpers";
+import { useKeptState } from "./screen-memory";
 
 const PAGE = 25;
 /** Owner-select value for "split between some people" (never a person id). */
@@ -83,16 +84,16 @@ const MONTH_OPTIONS: { value: string; label: string }[] = [
 
 export function Expenses() {
   const { state, store } = usePortfolio();
-  const [filter, setFilter] = useState<TxnFilter>({});
+  const [filter, setFilter] = useKeptState<TxnFilter>("expenses.filter", {});
   // Default to the current year; "" = all years; CUSTOM = the From/To range below.
-  const [year, setYear] = useState<string>(todayIso().slice(0, 4));
+  const [year, setYear] = useKeptState<string>("expenses.year", () => todayIso().slice(0, 4));
   // Month-of-year "01".."12"; "" = all months (the default). Ignored for a custom range.
-  const [month, setMonth] = useState<string>("");
+  const [month, setMonth] = useKeptState<string>("expenses.month", "");
   // Inclusive ISO bounds for a custom range; "" = open on that side.
-  const [rangeFrom, setRangeFrom] = useState("");
-  const [rangeTo, setRangeTo] = useState("");
-  const [showFilters, setShowFilters] = useState(false);
-  const [sortOrder, setSortOrder] = useState<TxnSort>("newest");
+  const [rangeFrom, setRangeFrom] = useKeptState("expenses.rangeFrom", "");
+  const [rangeTo, setRangeTo] = useKeptState("expenses.rangeTo", "");
+  const [showFilters, setShowFilters] = useKeptState("expenses.showFilters", false);
+  const [sortOrder, setSortOrder] = useKeptState<TxnSort>("expenses.sortOrder", "newest");
   const [limit, setLimit] = useState(PAGE);
   const [editing, setEditing] = useState<Transaction | null>(null);
   const [showForm, setShowForm] = useState(false);

@@ -32,6 +32,8 @@ import { MergeModal } from "./MergeModal";
 import { reviewRestore } from "./restore-review";
 import { ReviewHold } from "./review-hold";
 import { figuresForMerge } from "./merge-figures";
+import { reloadForNewVersion, useReadyVersion } from "../../../lib/app-update";
+import { APP_BUILT_AT, APP_VERSION_LABEL } from "../../../version";
 
 // Plain-language labels for the internal sync phases (the user shouldn't see
 // raw ids like "no-vault" / "no-folder").
@@ -516,6 +518,8 @@ export function Settings({
         )}
       </Card>
 
+      <AppVersionCard />
+
       {switching && <AccountSwitchModal onClose={() => setSwitching(false)} onReview={openPullReview} />}
 
       {pending && (
@@ -671,6 +675,29 @@ export function Settings({
     </div>
   );
 }
+
+/** Which release of the app this device runs, when it was built, and a way to load a newer one
+ *  that has come out while the app was open (the notice at the top offers the same). */
+function AppVersionCard() {
+  const ready = useReadyVersion();
+  return (
+    <Card>
+      <SectionTitle info={VERSION_HELP}>App version</SectionTitle>
+      <p className="text-sm text-slate-600">
+        {APP_BUILT_AT === null ? "Development copy, not a release." : `${APP_VERSION_LABEL}, built ${formatDateTime(Date.parse(APP_BUILT_AT))}.`}
+      </p>
+      {ready !== null && (
+        <div className="mt-3 flex flex-wrap items-center gap-3 text-sm text-slate-700">
+          <span>Version {ready} is ready.</span>
+          <Button onClick={reloadForNewVersion}>Reload</Button>
+        </div>
+      )}
+    </Card>
+  );
+}
+
+const VERSION_HELP =
+  "The version of the app on this device, and when it was built. A new version usually reaches this device the next time the app is opened. An app left open looks for one when you come back to it (at most every ten minutes). When another version has taken over but this screen still runs the one before it (it was open, or the browser had kept a copy), a notice at the top offers Reload and Later, and the Reload stays here too. The app never reloads by itself, so an open form is never cleared without your tap. Each sync file records the version that wrote it.";
 
 /** Asks before undoing the last merge (item B). */
 function UndoMergeModal({ at, busy, onClose, onConfirm }: { at: string; busy: boolean; onClose: () => void; onConfirm: () => void }) {

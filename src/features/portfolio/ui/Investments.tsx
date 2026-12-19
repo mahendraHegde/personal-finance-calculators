@@ -114,6 +114,7 @@ import {
 import { ImportHoldings } from "./ImportHoldings";
 import { returnsFx, useRateHistory } from "./useRateHistory";
 import { holdingRatePoints } from "../domain/fx-history";
+import { HOLDINGS_LIST_KEYS, useKeptState } from "./screen-memory";
 
 /** Maturity text for an FD card: the Dashboard's relative wording plus the date
  *  ("Matures in 14 days (10 Oct 2026)", "Matured 3 days ago (…)") once it's due,
@@ -313,12 +314,12 @@ export function Investments() {
   }, [rows]);
 
   // --- sort / filter / search ---
-  const [search, setSearch] = useState("");
+  const [search, setSearch] = useKeptState(HOLDINGS_LIST_KEYS.search, "");
   // Multi-select picks for types, accounts, owners, account holders and currencies.
-  const [hFilter, setHFilter] = useState<HoldingFilter>({});
-  const [showFilters, setShowFilters] = useState(false);
-  const [statusFilter, setStatusFilter] = useState<"active" | "closed" | "all">("active"); // default: hide fully-exited positions
-  const [sortBy, setSortBy] = useState<HoldingSort>("value-desc");
+  const [hFilter, setHFilter] = useKeptState<HoldingFilter>(HOLDINGS_LIST_KEYS.filter, {});
+  const [showFilters, setShowFilters] = useKeptState("investments.showFilters", false);
+  const [statusFilter, setStatusFilter] = useKeptState<"active" | "closed" | "all">(HOLDINGS_LIST_KEYS.status, "active"); // default: hide fully-exited positions
+  const [sortBy, setSortBy] = useKeptState<HoldingSort>("investments.sort", "value-desc");
 
   // Distinct currencies across holdings — drives the currency filter (only shown when
   // there's more than one, like the account/owner filters).

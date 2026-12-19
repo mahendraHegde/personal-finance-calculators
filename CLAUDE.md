@@ -120,8 +120,32 @@ figure or a missing feature.
 
 - Gate before calling a change done:
   - `npx tsc -p tsconfig.app.json --noEmit` (the root `tsconfig.json` checks nothing)
-  - `npm test` (each suite prints "ALL CHECKS PASSED"; CI runs no tests, so this is the only run)
+  - `npm test` (each suite prints "ALL CHECKS PASSED"; nothing runs it on a push to `main`, only the
+    deploy of a release tag runs it again)
   - `npm run lint` and `npm run build`
 - Work on the Portfolio tab (`src/features/portfolio/`) and on items in `docs/BACKLOG.md` or
   `docs/BUGS.md` starts only after the owner approves it, by item id.
 - New UI text, comments and docs use no em or en dashes as punctuation.
+
+## Releases
+
+- Only a release deploys. A push to `main` deploys nothing. A tag `vX.Y.Z` on a commit of `main`
+  whose `package.json` says `X.Y.Z` runs `.github/workflows/deploy.yml`, which checks the tag,
+  runs the gate (type-check, lint, tests), builds and publishes. A failing step publishes nothing.
+- After each push to `main`, ask the owner whether to release it now, and suggest the version: a
+  patch bump (1.0.0 to 1.0.1) for fixes only, a minor bump (1.0.0 to 1.1.0) when there is a new
+  feature or any change to stored or synced data. A major bump only when the owner asks.
+- To release: on `main`, run `npm version X.Y.Z --no-git-tag-version` (it sets `package.json` and
+  `package-lock.json`), commit only that as "Release vX.Y.Z", push, then tag that commit and push
+  the tag: `git tag vX.Y.Z` and `git push origin vX.Y.Z`. Then check that the Actions run passed
+  and that the app shows vX.Y.Z at the top right (an open copy offers Reload first). The first
+  release, v1.0.0, needs no version commit: `package.json` already says 1.0.0, so tag the commit
+  on `main` that brought it.
+- A tag is never moved or deleted once pushed. A release that went wrong is fixed by a new release.
+- To roll back, run the deploy workflow by hand on an older tag (Actions, "Deploy to GitHub
+  Pages", Run workflow, pick the tag under "Use workflow from"). The run builds that tag afresh,
+  and a build newer than their own is how open copies know to offer that version's Reload.
+  Never roll back to a version older than one listed below: each changed stored or synced data
+  in a way older copies don't read correctly (see `docs/MIGRATION_HISTORY.md`). Add a release
+  to the list when it makes such a change.
+- Never roll back past: none yet.

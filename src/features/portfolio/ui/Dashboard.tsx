@@ -5,7 +5,7 @@
 // scan only when opened. Net-worth figures hide behind an eye (privacy); charts
 // expand with a chevron. Charts show values on hover, or on a tap on a phone.
 
-import { useMemo, useState } from "react";
+import { useMemo } from "react";
 import { formatCompactMoney, formatDate, formatMoney, formatPercent, monthKey, todayIso, withoutResidue } from "../../../lib/util/format";
 import { useNavigate } from "./navigation";
 import { tryConvert } from "../../../lib/money/currency";
@@ -37,6 +37,7 @@ import {
   holdingValuesToday,
   scanBalances,
 } from "./helpers";
+import { forgetKept, HOLDINGS_LIST_KEYS, useKeptState } from "./screen-memory";
 
 type Scan = ReturnType<typeof scanBalances>;
 
@@ -161,7 +162,9 @@ export function Dashboard() {
   );
   const navigate = useNavigate();
 
-  const [open, setOpen] = useState<Set<string>>(() => new Set());
+  // Every section starts closed when the app opens. One opened stays open on later visits to this
+  // tab until the page reloads (screen-memory).
+  const [open, setOpen] = useKeptState<Set<string>>("dashboard.open", () => new Set());
   const isOpen = (k: string): boolean => open.has(k);
   const toggle = (k: string): void =>
     setOpen((prev) => {
@@ -221,8 +224,8 @@ export function Dashboard() {
 
   // By account / broker, filtered by owner and by kind (cash, holdings or both). An owner who
   // no longer has anything there falls back to everyone.
-  const [exposureOwner, setExposureOwner] = useState<string>("all");
-  const [exposureKind, setExposureKind] = useState<ExposureKind>("all");
+  const [exposureOwner, setExposureOwner] = useKeptState<string>("dashboard.exposureOwner", "all");
+  const [exposureKind, setExposureKind] = useKeptState<ExposureKind>("dashboard.exposureKind", "all");
   const exposureView = useMemo(() => {
     if (!heavy) return null;
     const owners = exposureOwners(heavy.exposure);
@@ -319,7 +322,14 @@ export function Dashboard() {
               {fdWatch.missingMaturity.map((h) => h.name).join(", ")}. Add one with Edit details.
             </p>
           )}
-          <button className="mt-2 text-xs font-medium text-amber-900 underline" onClick={() => navigate("investments")}>
+          <button
+            className="mt-2 text-xs font-medium text-amber-900 underline"
+            onClick={() => {
+              // A search, filter or Closed view kept from an earlier visit could hide the deposits.
+              forgetKept(Object.values(HOLDINGS_LIST_KEYS));
+              navigate("investments");
+            }}
+          >
             {fdWatch.due.length > 0 ? "Open Investments to settle or renew" : "Open Investments"}
           </button>
         </div>
@@ -702,7 +712,7 @@ const INTEREST_ROW = "__interest-estimate";
 
 function CategoryBreakdown({ credits }: { credits: ReadonlyMap<string, readonly InterestCredit[]> | null }) {
   const { state } = usePortfolio();
-  const [year, setYear] = useState<string>(todayIso().slice(0, 4));
+  const [year, setYear] = useKeptState<string>("dashboard.categoryYear", () => todayIso().slice(0, 4));
 
   // The interest the app estimates as credited, at today's rate like the rows from entries.
   const interest = useMemo(() => {
