@@ -7,12 +7,13 @@ import { newId } from "../../../lib/util/id";
 import { formatMoneyExact, todayIso, withoutResidue } from "../../../lib/util/format";
 import { balanceChecks } from "../domain/balance-checks";
 import { cashMovements } from "../domain/cash-link";
+import { correctionsConverted } from "../domain/corrections";
 import { balanceOn, correctionAmount, correctionEntry, CORRECTION_NOTE, laterOn } from "../domain/balance-correction";
 import { isValidIsoDate } from "../domain/holdings";
 import type { Account } from "../model/types";
 import { usePortfolio } from "../state/context";
 import { Button, Field, Modal, NumberInput, TextInput } from "./components";
-import { displayFx, eventsByHolding, makeFxAt } from "./helpers";
+import { displayFx, eventsByHoldingOn, makeFxAt } from "./helpers";
 import { heldByAccount } from "../domain/account-view";
 
 export function CorrectBalanceModal({ account, onClose }: { account: Account; onClose: () => void }) {
@@ -25,7 +26,7 @@ export function CorrectBalanceModal({ account, onClose }: { account: Account; on
   const [overdrawn, setOverdrawn] = useState(false);
   const [busy, setBusy] = useState(false);
   // Investments still held that are filed under this account (a broker's holdings): not in its balance.
-  const filed = useMemo(() => heldByAccount(state.holdings, eventsByHolding(state)).get(account.id)?.length ?? 0, [state, account.id]);
+  const filed = useMemo(() => heldByAccount(state.holdings, eventsByHoldingOn(state, today)).get(account.id)?.length ?? 0, [state, account.id, today]);
   const [err, setErr] = useState<string | null>(null);
 
   const opened = account.openingBalanceDate && isValidIsoDate(account.openingBalanceDate) ? account.openingBalanceDate : undefined;
@@ -43,23 +44,25 @@ export function CorrectBalanceModal({ account, onClose }: { account: Account; on
   const appBalance = useMemo(() => (dateError ? null : balanceOn(account, state, fxAt, date)), [account, state, fxAt, date, dateError]);
   const typed = actualText.trim() === "" ? NaN : Number(actualText.replace(/,/g, ""));
   const actual = overdrawn ? -Math.abs(typed) : typed;
-  const later = useMemo(() => (dateError ? null : laterOn(account, state, fxAt, date)), [account, state, fxAt, date, dateError]);
+  const later = useMemo(() => (dateError ? null : laterOn(account, state, fxAt, date, today)), [account, state, fxAt, date, today, dateError]);
   const actualError = actualText.trim() !== "" && !Number.isFinite(actual) ? "Enter a number, like 125000.50" : undefined;
   const difference = appBalance === null || !Number.isFinite(actual) ? null : correctionAmount(appBalance, actual);
   const checks = useMemo(
     // Every account goes in, so a transfer to another account can be checked against a trade;
     // only this account's checks are shown.
     () =>
-      balanceChecks(state.accounts, state.transactions, state.categories, cashMovements(state.holdings, state.holdingEvents, state.accounts)).filter(
+      balanceChecks(state.accounts, state.transactions, state.categories, cashMovements(state.holdings, state.holdingEvents, state.accounts, today)).filter(
         (c) => c.accountId === account.id,
       ),
-    [account.id, state.transactions, state.categories, state.holdings, state.holdingEvents, state.accounts],
+    [account.id, state.transactions, state.categories, state.holdings, state.holdingEvents, state.accounts, today],
   );
   const ccy = account.currency;
 
   const save = async (): Promise<void> => {
     if (difference === null || difference === 0 || dateError) return;
-    const entry = correctionEntry(account, difference, date, note, newId());
+    // In the new form once the data has been converted (B28); before that, in the form older
+    // copies read.
+    const entry = correctionEntry(account, difference, date, note, newId(), correctionsConverted(state.transactions));
     if (!entry) return;
     setBusy(true);
     setErr(null);

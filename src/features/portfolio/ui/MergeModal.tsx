@@ -31,6 +31,7 @@ import { shownBalance } from "./helpers";
 import { Badge, Button, Modal } from "./components";
 import { InfoTip } from "../../../components/retirement/ui";
 import {
+  changesToShow,
   deletionNote,
   describe,
   describeChanges,
@@ -1073,11 +1074,21 @@ const ConflictRow = memo(function ConflictRow({
   const checkAhead = suggestedAhead
     ? " But its edit time is later than this device's clock, so a clock may be set wrong: check both copies."
     : "";
+  // The way a correction moves the balance, shown only when it reads differently on the two copies,
+  // even with no change to the field itself (a correction that raises against an expense, B28).
+  const fields = changesToShow({ before: c.mine, after: c.theirs, changes: c.changedFields }, display);
+  const direction = (rec: typeof c.mine) => (rec as unknown as { lowersBalance?: unknown }).lowersBalance;
+  const differences = [
+    ...c.differences.filter((d) => d.field !== "lowersBalance" || fields.includes(d.field)),
+    ...(fields.includes("lowersBalance") && !c.differences.some((d) => d.field === "lowersBalance")
+      ? [{ field: "lowersBalance", mine: direction(c.mine), theirs: direction(c.theirs) }]
+      : []),
+  ];
   return (
     <li className="rounded-lg border border-slate-200 p-3">
       <div className="flex flex-wrap items-center gap-2">
         <Badge tone="amber">{label(c.collection, 1)}</Badge>
-        <span className="text-xs text-slate-500">differs in {describeChanges(c.changedFields)}</span>
+        <span className="text-xs text-slate-500">differs in {describeChanges(fields)}</span>
       </div>
       {/* Which record this is — shown ONCE, since both sides are the same record. */}
       <div className="mt-0.5 break-words text-sm text-slate-700">{describe(c.collection, c.mine, display)}</div>
@@ -1107,7 +1118,7 @@ const ConflictRow = memo(function ConflictRow({
                   made both options render identically for most real conflicts, and raw ids
                   made them unreadable; values are resolved to names. */}
               <dl className="mt-1 space-y-0.5">
-                {c.differences.map((d) => {
+                {differences.map((d) => {
                   // Pass the OTHER side's value so nested objects compare the union of their keys.
                   const shown = showValue(
                     d.field,

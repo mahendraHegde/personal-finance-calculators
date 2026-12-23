@@ -154,6 +154,31 @@ section("[S3] Plan summary for side-by-side comparison");
   near(sum.successRate, success(base), 0.08, "success rate in line with a 300-run simulation");
 }
 
+section("[P1] Portfolio import: a holding with 200,000 trades (BUG-84)");
+{
+  // A bond fund bought 1 unit at 1, 200,000 times over 10 years from 2016-11-24, worth 1 a unit
+  // today: it earned nothing, so the debt group's actual return is 0% a year, and with 10 years
+  // of history, about 5 years invested on average and all of its value of known cost, it is used.
+  const today = "2026-11-24";
+  const events: PortfolioSnapshot["holdingEvents"] = [];
+  for (let i = 0; i < 200_000; i++) {
+    const date = new Date(Date.UTC(2016, 10, 24 + (i % 3650))).toISOString().slice(0, 10);
+    events.push({ id: `b${i}`, holdingId: "bf", date, type: "buy", units: 1, price: 1 });
+  }
+  events.push({ id: "v", holdingId: "bf", date: today, type: "valuation", amount: 200_000 });
+  const snapshot: PortfolioSnapshot = {
+    people: [{ id: "p1", name: "Asha" }],
+    fxRates: [],
+    settings: undefined,
+    holdings: [{ id: "bf", name: "Bond fund", personId: "p1", assetClass: "debt", currency: "INR", incomeMode: "accumulating" }],
+    holdingEvents: events,
+  };
+  const debt = buildImportPreview(snapshot, "all", today).groups.find((g) => g.key === "debt");
+  near(debt?.amount ?? NaN, 200_000, 1e-6, "the group holds the 200,000");
+  near(debt?.actual?.ratePct ?? NaN, 0, 1e-9, "it earned 0% a year");
+  eq(debt?.actual?.used, true, "and that figure is used");
+}
+
 section("[P1] Portfolio import: values, FX, FD rate, archived, missing values, owners");
 {
   const today = "2026-11-24";
@@ -1073,6 +1098,44 @@ section("[P6] Import: each market group's actual return");
   const wild = group(base([h("X", "crypto")], [ev("x1", "X", "2019-01-01", "opening", 100), ev("x2", "X", "2024-12-31", "valuation", 100_000_000)]), "crypto")!;
   eq(`${wild.actual?.used}|${wild.suggestedReturn}`, "false|12", "a 900% a year figure: the long-run figure stays");
   ok(wild.actual?.whyNot?.includes("too far from what a long plan can count on") === true, "and says why");
+}
+
+section("[P1] Portfolio import: a holding paid into its account at maturity counts once");
+{
+  // The bank started with 100,000 on 1 Jan 2026; a bond bought from it for 48,000 on 2 Jan
+  // matured on 1 Jun 2026, paying 50,000 back. Its last value typed was 49,000 on 1 May.
+  const snap = (autoPayout: { amount?: number } | undefined): PortfolioSnapshot => ({
+    people: [{ id: "p1", name: "Asha" }],
+    fxRates: [{ id: "r", date: "2026-01-01", base: "INR", rates: { INR: 1 } }],
+    settings: undefined,
+    accounts: [{ id: "B", name: "Bank", type: "bank", currency: "INR", personId: "p1", openingBalance: 100_000, openingBalanceDate: "2026-01-01" }],
+    transactions: [],
+    holdings: [
+      {
+        id: "bond",
+        name: "Bond",
+        personId: "p1",
+        assetClass: "debt",
+        currency: "INR",
+        incomeMode: "accumulating",
+        maturityDate: "2026-06-01",
+        cashAccountId: "B",
+        cashLinkFrom: "2026-01-01",
+        ...(autoPayout ? { autoPayout } : {}),
+      },
+    ],
+    holdingEvents: [
+      { id: "b1", holdingId: "bond", date: "2026-01-02", type: "buy", amount: 48_000 },
+      { id: "v1", holdingId: "bond", date: "2026-05-01", type: "valuation", amount: 49_000 },
+    ],
+  });
+  const total = (s: PortfolioSnapshot): number => buildImportPreview(s, "all", "2026-11-24").groups.reduce((t, g) => t + g.amount, 0);
+  eq(total(snap(undefined)), 52_000 + 49_000, "off: 52,000 in the bank and the bond's 49,000");
+  eq(total(snap({ amount: 50_000 })), 102_000, "on: 102,000 in the bank and nothing in the bond");
+  ok(
+    !buildImportPreview(snap({ amount: 50_000 }), "all", "2026-11-24").groups.some((g) => g.items.some((i) => i.startsWith("Bond"))),
+    "the paid-out bond isn't imported",
+  );
 }
 
 done();

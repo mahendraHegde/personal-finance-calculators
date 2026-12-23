@@ -28,7 +28,10 @@ export { detectDayFirst, guessColumn, IGNORE_VALUE, NEW_ENTITY, parseImportDate,
 import type { CurrencyCode } from "../../../../lib/money/currency";
 import type { AssetClass, Holding, HoldingEvent, Owner, PriceSource } from "../../model/types";
 import { newId } from "../../../../lib/util/id";
-import { currentHoldingValue, holdingPnl, netUnits, withFdAccrual } from "../holdings";
+import { currentHoldingValue, holdingPnl, netUnits, overtakenBy, withFdAccrual } from "../holdings";
+
+/** A record time after any real one: what the preview gives the records an import adds. */
+const RECORDED_LAST = "9999-12-31T23:59:59.999Z";
 
 // --- Canonical row --------------------------------------------------------
 
@@ -537,9 +540,14 @@ export function planImport(rows: CanonicalRow[], ctx: ImportContext): ImportPlan
       warnings.push("This holding already has transactions plus an opening estimate — the imported buys add on top, which may double-count the estimate. Remove the opening if it's now covered.");
     }
 
-    const afterEvents = existingEvents.filter((e) => !replacedOpenings.includes(e)).concat(newEvents);
+    // Applying the import stamps its records with the time it is applied, after every record here,
+    // so the preview reads them as recorded last too: a value they overtake (BUG-22) shows none.
+    const afterEvents = existingEvents.filter((e) => !replacedOpenings.includes(e)).concat(newEvents.map((e) => (e.createdAt ? e : { ...e, createdAt: RECORDED_LAST })));
     const before = existing ? summarise(existing, existingEvents, ctx.asOf) : { units: null, invested: 0, value: null };
     const after = summarise(holding, afterEvents, ctx.asOf);
+    if (before.value !== null && after.value === null && overtakenBy(withFdAccrual(holding, afterEvents, ctx.asOf))) {
+      warnings.push("The value already entered won't count once these are added, as they are recorded after it: add a new value after importing.");
+    }
 
     // A sell that drives net units negative usually means missing prior buys.
     if (after.units !== null && after.units < -1e-9) {

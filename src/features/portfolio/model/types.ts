@@ -124,6 +124,18 @@ export interface Account {
    *  phrase). Each token or lending position found becomes a holding in this account. An "evm"
    *  address (stored in lower case) is read on every supported EVM chain (Base, OP Mainnet). */
   wallet?: { chain: "solana" | "evm"; address: string };
+  /** Money lent (backlog B27): on a cash account, the name of who the money in it was lent to.
+   *  The account's balance is then what they still owe you. It still counts in net worth, but not
+   *  as cash on hand (the allocation shows it as owed to you) or as retirement money. Lending and
+   *  repayments are ordinary transfers or entries, so nothing else changes how it is stored.
+   *  Read only on a cash account, as a name: missing or blank, it is a plain cash account. An
+   *  older copy of the app ignores the field and keeps it when it edits the account. */
+  lentTo?: string;
+  /** Money lent kept as a record only (backlog B29): the balance is still what they owe you, but
+   *  it is left out of net worth, the allocation, the accounts' share of it and the total return.
+   *  Read only on a money-lent account (`isRecordOnly`) and stored only when ticked: missing, the
+   *  account counts, as before. An older copy ignores it, so counts the account there. */
+  lentRecordOnly?: boolean;
   archived?: boolean;
   /** ISO time this record was last saved on a device running the current app, set by every
    *  save (BUG-05), so a merge can pre-select the newer copy. A different name from a
@@ -151,7 +163,12 @@ export interface Category {
   editedAt?: string;
 }
 
-export type TxnType = "expense" | "income" | "transfer";
+/** "correction": a balance correction (backlog B28), the difference Correct balance records
+ *  between the app's balance and the bank's. It moves its account's balance up, or down with
+ *  `lowersBalance`, and is never income or spending. Older copies of the app don't know the type
+ *  (they count it as money leaving), so it is written only once the data has been converted
+ *  (Settings, Balance corrections), and a snapshot holding one says so (`docSchemaVersion`). */
+export type TxnType = "expense" | "income" | "transfer" | "correction";
 
 export interface Transaction {
   id: ID;
@@ -194,6 +211,14 @@ export interface Transaction {
    *  the cash lands in the balance (net worth unchanged, it just moved) but must not
    *  masquerade as income (the interest already accrued inside the FD's return). */
   excludeFromReports?: boolean;
+  /** Money lent or repaid in cash the app doesn't track (backlog B27): the income or expense the
+   *  Record dialog puts on a money-lent account, out of reports. That shape is also a balance
+   *  correction's from before corrections had their own type (B28), so this says it isn't one, even
+   *  once its account is no longer marked as money lent. Missing on every other entry. */
+  lentCash?: boolean;
+  /** A correction (`type` "correction") that lowers the balance by `amount`. Missing means it
+   *  raises it. Read for corrections only. */
+  lowersBalance?: boolean;
   /** ISO timestamp of last edit (for audit / future merge). */
   updatedAt: string;
   author?: string;
@@ -285,6 +310,21 @@ export interface Holding {
   priceSource?: PriceSource;
   /** Fixed-deposit terms — when present, the value auto-accrues (see FdTerms). */
   fd?: FdTerms;
+  /** ISO date a holding that isn't a fixed deposit matures on (a bond or treasury bill), typed in
+   *  or looked up from its US Treasury CUSIP. It shows when the holding is due; nothing is
+   *  calculated from it unless `autoPayout` is on, which pays the holding out on that day. A
+   *  fixed deposit keeps its date in `fd.maturityDate` and ignores this
+   *  one. Missing on holdings saved before, and on any holding without a date. */
+  maturityDate?: string;
+  /** "Pay it into this account at maturity": once its maturity date has passed, the holding
+   *  counts as sold on that day into the account its cash is linked to, until the real payout is
+   *  recorded (settling a deposit, or a sale dated on or after that day). Worked out when the data
+   *  is read (domain/cash-link.ts `autoPayoutOf`); nothing is stored for the payout. Switched on
+   *  when present, off when missing. `amount`: what a holding that isn't a fixed deposit pays at
+   *  maturity (its face value), in its currency; a fixed deposit pays its value on that day,
+   *  worked out from its terms, and ignores it. An older copy of the app ignores the field and
+   *  keeps it when it edits the holding. */
+  autoPayout?: { amount?: number };
   /** Set on holdings the wallet refresh created: its value comes from this link. */
   onchain?: OnchainLink;
   archived?: boolean;

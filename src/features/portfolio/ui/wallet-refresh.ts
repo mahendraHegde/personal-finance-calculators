@@ -20,8 +20,9 @@ type Planned = Awaited<ReturnType<typeof planWallets>>;
 export interface WalletRefreshResult {
   /** What the read planned, or why it failed; null when there was nothing to read. */
   wallets: Planned | { failed: string };
-  /** What the store saved. */
-  done: { created: string[]; updated: number };
+  /** What the store saved: the holdings created (names), how many others got a value, and every
+   *  holding that got one (ids). */
+  done: { created: string[]; updated: number; written: string[] };
 }
 
 /** Refresh the wallets (everything, or with `ids` those holdings and the ones linked to them):
@@ -47,7 +48,7 @@ export function refreshWallets(
       },
       opts.net,
     ).catch((e: unknown) => ({ failed: String(e) }));
-    const done = wallets && "plan" in wallets ? await store.applyWalletRefresh(wallets.plan) : { created: [], updated: 0 };
+    const done = wallets && "plan" in wallets ? await store.applyWalletRefresh(wallets.plan) : { created: [], updated: 0, written: [] };
     return { wallets, done };
   });
 }

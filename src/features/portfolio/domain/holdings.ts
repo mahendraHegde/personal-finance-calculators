@@ -10,7 +10,11 @@ import { tryConvert } from "../../../lib/money/currency";
 import type { CurrencyCode, FxTable } from "../../../lib/money/currency";
 import { compoundValue } from "../../../lib/money/interest";
 import { daysBetweenIso } from "../../../lib/util/date";
-import type { DataQuality, FdTerms, Holding, HoldingEvent, ID } from "../model/types";
+import type { AssetClass, DataQuality, FdTerms, Holding, HoldingEvent, ID } from "../model/types";
+import { isAutoMark, isPricedMark } from "./marks";
+
+/** The id prefix of a deposit's worked-out value (`fdAccrualValuation`), made on every read. */
+export const FD_ACCRUAL_PREFIX = "fd-accrual:";
 
 function byDate(a: HoldingEvent, b: HoldingEvent): number {
   return a.date < b.date ? -1 : a.date > b.date ? 1 : 0;
@@ -45,7 +49,8 @@ export function eventsInOrder(events: readonly HoldingEvent[], newestFirst: bool
   return [...events].sort((a, b) => (newestFirst ? later(b, a) : later(a, b)));
 }
 
-function latestValuation(events: HoldingEvent[]): HoldingEvent | undefined {
+/** The value that governs a holding: the latest by date, then by when it was recorded. */
+export function latestValuation(events: readonly HoldingEvent[]): HoldingEvent | undefined {
   let latest: HoldingEvent | undefined;
   for (const e of events) {
     if (e.type !== "valuation") continue;
@@ -60,6 +65,14 @@ function latestValuation(events: HoldingEvent[]): HoldingEvent | undefined {
  * valuation (including LATER THE SAME DAY, via createdAt), that valuation no
  * longer reflects the position (you sold out, or a payout dropped the value),
  * so we return null rather than a misleading figure.
+ *
+ * A trade dated before the value but recorded after it (BUG-22) changes the units the value was
+ * worked out from. A live-price value carries its price per unit, so it is the units held now
+ * times that price, when every unit is recorded and some are held. Otherwise (and for a value
+ * entered by hand on a holding tracked in units, which can't be worked out again) a buy or sale
+ * recorded after it, with or without units, leaves the holding needing a value: the saved amount
+ * no longer matches it (`overtakenBy` names that record for the screens). An opening recorded
+ * after a value entered by hand leaves it: see `lateTrade`.
  */
 export function currentHoldingValue(events: HoldingEvent[]): number | null {
   // A fully-closed position (units netted to 0 after a sell) holds NOTHING, so its
@@ -71,7 +84,65 @@ export function currentHoldingValue(events: HoldingEvent[]): number | null {
   const v = latestValuation(events);
   if (!v || v.amount === undefined) return null;
   if (events.some((e) => e.type !== "valuation" && invalidatesValuation(e, v))) return null;
+  if (isPricedMark(v) && unitsPriceIt(events)) return netUnits(events)! * v.price;
+  if (lateTrade(events, v)) return null;
   return v.amount;
+}
+
+/** Every unit recorded, and some held: a refresh's price times them is the value. */
+const unitsPriceIt = (events: readonly HoldingEvent[]): boolean => {
+  const units = netUnits(events);
+  return units !== null && units > 0 && !unitsIncomplete(events);
+};
+
+/** The trade recorded after value `v` that the value can't account for (BUG-22): a buy, sale or
+ *  opening for a refresh's price when the units can't price it, and a buy or sale for a value
+ *  entered by hand on a holding tracked in units. Not an opening for a value entered by hand:
+ *  that isn't a trade but what was held all along, and correcting its cost, date or quantity
+ *  saves it anew, while the value typed was already the whole holding's. A refresh's wallet value
+ *  and a deposit's worked-out value (rebuilt from its deposits on every read) are never overtaken
+ *  this way. */
+function lateTrade(events: readonly HoldingEvent[], v: HoldingEvent): HoldingEvent | undefined {
+  const priced = isPricedMark(v);
+  if (priced) {
+    if (unitsPriceIt(events)) return undefined;
+  } else if (isAutoMark(v) || v.id.startsWith(FD_ACCRUAL_PREFIX) || netUnits(events) === null) return undefined;
+  let found: HoldingEvent | undefined;
+  for (const e of events) {
+    if (!priced && e.type === "opening") continue;
+    if (tradeRecordedAfter(e, v) && (!found || e.createdAt! > found.createdAt!)) found = e;
+  }
+  return found;
+}
+
+/** Why the holding shows no value though its latest value is dated on or after every record:
+ *  the value and the record added after it, the latest one. That is a buy, sale, dividend,
+ *  adjustment or opening dated the same day and recorded after it, or a trade dated before it
+ *  that it can't account for (`lateTrade`, BUG-22). Undefined when the value shows, or is missing
+ *  for another reason (sold out, no value, a deposit's worked-out value, a record dated after it,
+ *  or one the same day whose order isn't known). The card and the detail say it, so the dash comes with its reason. */
+export function overtakenBy(events: HoldingEvent[]): { value: HoldingEvent; trade: HoldingEvent } | undefined {
+  if (isClosed(events)) return undefined;
+  const v = latestValuation(events);
+  // A deposit's worked-out value comes back by itself the next day: "add a new value" would be wrong.
+  if (!v || v.amount === undefined || v.id.startsWith(FD_ACCRUAL_PREFIX)) return undefined;
+  let sameDay: HoldingEvent | undefined;
+  for (const e of events) {
+    if (e.type === "valuation" || !invalidatesValuation(e, v)) continue;
+    if (e.date !== v.date || e.createdAt === undefined || v.createdAt === undefined) return undefined;
+    if (!sameDay || e.createdAt > sameDay.createdAt!) sameDay = e;
+  }
+  const late = isPricedMark(v) && unitsPriceIt(events) ? undefined : lateTrade(events, v);
+  const trade = sameDay && (!late || sameDay.createdAt! > late.createdAt!) ? sameDay : late;
+  return trade ? { value: v, trade } : undefined;
+}
+
+/** A buy, sale or opening recorded after value `v` was last saved, whatever its date. Records
+ *  without the times (older or imported data) keep the date rule alone. */
+function tradeRecordedAfter(e: HoldingEvent, v: HoldingEvent): boolean {
+  if (e.type !== "buy" && e.type !== "sell" && e.type !== "opening") return false;
+  const saved = v.editedAt !== undefined && v.editedAt > (v.createdAt ?? "") ? v.editedAt : v.createdAt;
+  return e.createdAt !== undefined && saved !== undefined && e.createdAt > saved;
 }
 
 /**
@@ -255,11 +326,63 @@ export function firstDepositDate(events: readonly HoldingEvent[]): string {
   return first;
 }
 
-/** Maturity info for a fixed-deposit holding, or null if it isn't an FD with a
- *  maturity date. Pure + `asOf`-driven so it's testable and the card + the Dashboard
- *  "maturing soon" banner share identical logic. */
+/** The classes whose holdings can have a maturity date of their own (bonds, treasury bills,
+ *  gold bonds, anything filed as other). The holding form offers the date only for these. */
+export function takesMaturityDate(assetClass: AssetClass): boolean {
+  return assetClass === "debt" || assetClass === "gold" || assetClass === "other";
+}
+
+/** The date a holding matures on: a fixed deposit's from its terms, any other holding's (a bond
+ *  or treasury bill) from its own `maturityDate`. A fixed deposit never reads the second one, and
+ *  neither does a class that doesn't take one (a date an older copy of the app kept through a
+ *  change of class, say). */
+export function holdingMaturityDate(h: Holding): string | undefined {
+  if (h.fd) return h.fd.maturityDate;
+  return takesMaturityDate(h.assetClass) ? h.maturityDate : undefined;
+}
+
+/** Whether the holding form offers a maturity date of the holding's own: a class that matures,
+ *  but not a deposit (its date is in its terms) and not a wallet holding. */
+export function offersMaturityDate(assetClass: AssetClass, isFd: boolean, onchain: boolean): boolean {
+  return !onchain && !isFd && takesMaturityDate(assetClass);
+}
+
+/** The maturity date the holding form saves: the one typed, where the form offers one. Where it
+ *  doesn't (the holding became a deposit, or a class that doesn't mature), none, so the old one
+ *  goes. */
+export function maturityDateToSave(assetClass: AssetClass, isFd: boolean, onchain: boolean, typed: string): string | undefined {
+  return offersMaturityDate(assetClass, isFd, onchain) && typed !== "" ? typed : undefined;
+}
+
+/** The "Pay it into this account at maturity" setting the holding form saves
+ *  (`Holding.autoPayout`). Only where the form offers it (`shown`: a cash link and a valid
+ *  maturity date, on a holding that isn't settled) and it is ticked; a deposit pays its value on
+ *  that day, so it keeps no amount; anything else keeps the amount typed, when it is above 0.
+ *  Undefined otherwise, so the setting goes. */
+export function autoPayoutToSave(shown: boolean, on: boolean, isFd: boolean, amount: number | null): Holding["autoPayout"] {
+  if (!shown || !on) return undefined;
+  if (isFd) return {};
+  return amount !== null && Number.isFinite(amount) && amount > 0 ? { amount } : undefined;
+}
+
+/** Whether a holding's maturity is still to be dealt with: not settled, not sold out, and for a
+ *  bond or bill (not a deposit, which is settled) no sale on record on or after its maturity
+ *  date, which is how its payout is recorded. Only a sale counts: a coupon recorded as a
+ *  dividend, or a valuation, on or after that day doesn't. One tracked by amount (entered
+ *  without a quantity) never sells out, so for it that sale is the only way off the Dashboard's
+ *  list and its card, short of clearing the date. */
+export function maturityOpen(h: Holding, events: readonly HoldingEvent[]): boolean {
+  if (h.archived || isClosed(events)) return false;
+  if (h.fd) return true;
+  const date = holdingMaturityDate(h);
+  return !date || !events.some((e) => e.type === "sell" && e.date >= date);
+}
+
+/** Maturity info for a holding with a maturity date (a fixed deposit, or a bond or bill given
+ *  one), or null when it has none. Pure + `asOf`-driven so it's testable and the card + the
+ *  Dashboard "maturing soon" banner share identical logic. */
 export function fdMaturityInfo(h: Holding, asOf: string): FdMaturity | null {
-  const date = h.fd?.maturityDate;
+  const date = holdingMaturityDate(h);
   // Reject anything that isn't a real yyyy-mm-dd date — a malformed value (from a
   // hand-edited/synced snapshot) would otherwise roll over via Date.UTC ("2027-13-45")
   // or go NaN, quietly misleading the banner/card.
@@ -268,11 +391,13 @@ export function fdMaturityInfo(h: Holding, asOf: string): FdMaturity | null {
   return { date, daysUntil, matured: daysUntil <= 0 };
 }
 
-/** Active FDs that need attention, for the Dashboard: `due` = matured or maturing
- *  within `soonDays` (most overdue first, then soonest), and `missingMaturity` =
- *  FDs with no usable maturity date, which can never show up in `due` and so need
- *  one added. "Active" = not settled (archived) and not fully sold out. `eventsFor`
- *  is only called for FDs, so a caller can pass a cheap per-holding filter. */
+/** Active holdings that need attention, for the Dashboard: `due` = matured or maturing
+ *  within `soonDays` (most overdue first, then soonest), FDs and any other holding with a
+ *  maturity date, and `missingMaturity` = FDs with no usable maturity date, which can never
+ *  show up in `due` and so need one added (for other holdings a date is optional). "Active" =
+ *  `maturityOpen`: not settled, not sold out, and a bond's payout not yet recorded as a sale.
+ *  `eventsFor` is only called for holdings that
+ *  are due or are FDs without a date, so a caller can pass a cheap per-holding filter. */
 export function fdMaturityWatch(
   holdings: Holding[],
   eventsFor: (holdingId: string) => HoldingEvent[],
@@ -282,10 +407,11 @@ export function fdMaturityWatch(
   const due: Array<{ holding: Holding; info: FdMaturity }> = [];
   const missingMaturity: Holding[] = [];
   for (const h of holdings) {
-    if (!h.fd || h.archived) continue;
+    if (h.archived) continue;
     const info = fdMaturityInfo(h, asOf);
+    if (!h.fd && !info) continue; // a date is optional outside FDs: nothing to watch
     if (info && !isFdDueSoon(info, soonDays)) continue; // not due: skip the event scan
-    if (isClosed(eventsFor(h.id))) continue;
+    if (!maturityOpen(h, eventsFor(h.id))) continue;
     if (!info) missingMaturity.push(h);
     else due.push({ holding: h, info });
   }
@@ -414,7 +540,7 @@ export function fdAccrualValuation(
   }
   if (!Number.isFinite(amount)) return null; // absurd principal(s) summed to Infinity → fall back
   return {
-    id: `fd-accrual:${holding.id}`,
+    id: `${FD_ACCRUAL_PREFIX}${holding.id}`,
     holdingId: holding.id,
     date: asOf,
     type: "valuation",
@@ -713,7 +839,7 @@ export function holdingReturnFlows(
     if (!convertible) continue;
 
     included++;
-    flows.push(...holdingFlows);
+    for (const f of holdingFlows) flows.push(f); // not push(...): too many arguments for a long history (BUG-84)
     // Display aggregates over the SAME set, each amount converted at ITS OWN date like the
     // flows: invested is what the buys cost in the home currency when they were made, and the
     // gain therefore includes the currency's move. (Converting the native totals at today's

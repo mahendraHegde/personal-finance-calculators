@@ -14,14 +14,14 @@ import {
   holdingCashflows,
   holdingPnl,
   usedFallbackRate,
-  withFdAccrual,
 } from "../features/portfolio/domain/holdings";
 import { rateIsExact, snapshotDates, withRateHistory, type RateHistory } from "../features/portfolio/domain/fx-history";
 import { loadRateCache } from "../features/portfolio/services/fx-history-service";
 import { daysBetweenIso } from "../lib/util/date";
 import { xirr, type Cashflow } from "../lib/money/xirr";
 import { accountBalances } from "../features/portfolio/domain/networth";
-import { cashMovements } from "../features/portfolio/domain/cash-link";
+import { cashMovements, withPayoutOrAccrual } from "../features/portfolio/domain/cash-link";
+import { isLentAccount } from "../features/portfolio/domain/lent";
 import { Collections, DB_NAME } from "../features/portfolio/model/schema";
 import {
   SHARED,
@@ -308,7 +308,9 @@ export function buildImportPreview(
   };
   for (const h of snapshot.holdings) {
     if (h.archived) continue;
-    const events = withFdAccrual(h, eventsByHolding.get(h.id) ?? [], asOf);
+    // Grown to `asOf`, or read as sold once paid into its account at maturity (the account's
+    // balance below has that money).
+    const events = withPayoutOrAccrual(h, eventsByHolding.get(h.id) ?? [], snapshot.accounts ?? [], asOf);
     const native = currentHoldingValue(events);
     if (native === null) {
       const q = dataQuality(events);
@@ -359,7 +361,7 @@ export function buildImportPreview(
       }
       if (flows.length >= 2) {
         const a = actualFlows.get(key) ?? { flows: [], covered: 0, first: asOf, approximate: false, putIn: 0, putInYears: 0 };
-        a.flows.push(...flows);
+        for (const f of flows) a.flows.push(f); // not push(...flows): too many arguments for a long history (BUG-84)
         a.covered += inr;
         for (const f of flows) {
           if (String(f.date) < a.first) a.first = String(f.date);
@@ -386,12 +388,27 @@ export function buildImportPreview(
   if (accounts.length > 0) {
     const fxAt = makeFxAt(snapshot.fxRates, fx.base, fx);
     // Linked holdings' buys, sales and payouts move their accounts' cash, as in the Portfolio.
-    const moved = cashMovements(snapshot.holdings, snapshot.holdingEvents, accounts);
+    const moved = cashMovements(snapshot.holdings, snapshot.holdingEvents, accounts, asOf);
     const balances = accountBalances(accounts, snapshot.transactions ?? [], fxAt, asOf, moved);
     for (const a of accounts) {
       const key: ImportGroupKey | null | undefined = accountGroup(a);
       if (key === null) continue; // credit card or loan
       const native = balances.get(a.id) ?? 0;
+      if (isLentAccount(a)) {
+        // Money lent to someone, counted in net worth or kept as a record only: either way it
+        // isn't there to retire on.
+        if (Number.isFinite(native) && Math.abs(native) >= 0.005 && mine(a.personId)) {
+          const who = a.lentTo?.trim();
+          skipped.push({
+            name: label(a.name, a.personId),
+            reason:
+              native > 0
+                ? `it is money lent to ${who}, owed to you rather than money to retire on`
+                : `it is money lent to ${who}, paid back ${a.currency} ${(-native).toFixed(2)} more than lent, and not money to retire on`,
+          });
+        }
+        continue;
+      }
       if (Number.isFinite(native) && native <= -0.005 && key !== undefined && mine(a.personId)) {
         // Below zero, often a linked holding's buy with no money recorded coming in: say so rather
         // than drop it quietly (only money held counts here).

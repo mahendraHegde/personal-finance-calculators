@@ -35,6 +35,7 @@ import { createPortfolioStore } from "../src/features/portfolio/state/store";
 import { deleteHolding, hasWalletNews, NO_WALLET_NEWS, refreshWallets, toggleTracking, walletReport, walletsUnread } from "../src/features/portfolio/ui/wallet-refresh";
 import { currentHoldingValue } from "../src/features/portfolio/domain/holdings";
 import type { Account, Holding, HoldingEvent, SolanaToken } from "../src/features/portfolio/model/types";
+import { formatDate } from "../src/lib/util/format";
 import { done, eq, near, ok, section } from "./_harness";
 
 const USDC = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
@@ -880,7 +881,8 @@ section("[solana] which positions can hold a token back, and refreshing one toke
   const back = planWalletRefresh([read({ positions: [{ link: share, name: "jlX", valueUsd: 100, detail: "" }, { link: { kind: "jupiter-earn", mint: RCPT }, name: "Jupiter Earn X", valueUsd: 100, detail: "", receipts: [`token:${RCPT}`] }], answered: new Set([`token:${RCPT}`, "jupiter-earn"]) })],
     [acct()], [earnH, shareH], new Map([valued("hE", 100), valued("hR", 100)]), DATE, NOW, new Set(["hE"]));
   const backV = new Map(back.valuations.map((e) => [e.holdingId, e.amount]));
-  ok(backV.get("hE") === 100 && backV.get("hR") === 0, "refreshing only the Earn holding also sets its share token's holding to 0: $100 counted once, not twice");
+  ok(!backV.has("hE") && back.unchanged.includes("hE") && backV.get("hR") === 0,
+    "refreshing only the Earn holding also sets its share token's holding to 0: $100 counted once, not twice (the Earn holding already shows $100, so nothing is written for it)");
   // And through a chain of links: refreshing token A brings in Kamino, which brings in token B.
   const B = base58Encode(new Uint8Array(32).fill(13));
   const shareB = tok("kB", B);
@@ -893,7 +895,7 @@ section("[solana] which positions can hold a token back, and refreshing one toke
     answered: new Set([`token:${RCPT}`, `token:${B}`, "kamino:liquidity"]),
   })], [acct()], [shareH, hold("hB", shareB), hold("hKL", { kind: "kamino", section: "liquidity", key: "S1" })], new Map([valued("hR", 5), valued("hB", 40), valued("hKL", 0)]), DATE, NOW, new Set(["hR"]));
   const chainV = new Map(chain.valuations.map((e) => [e.holdingId, e.amount]));
-  ok(chainV.get("hR") === 5 && chainV.get("hKL") === 40 && chainV.get("hB") === 0,
+  ok(!chainV.has("hR") && chain.unchanged.includes("hR") && chainV.get("hKL") === 40 && chainV.get("hB") === 0 && chain.valuations.length === 2,
     "refreshing token A also settles Kamino (which could count A) and token B (which Kamino does count): $40 counted once");
   // A receipt whose day the user valued by hand isn't set to 0, and isn't said to be.
   const handDay: [string, HoldingEvent[]] = ["hR", [{ id: "hand", holdingId: "hR", date: DATE, type: "valuation", amount: 99 }]];
@@ -1218,6 +1220,51 @@ section("[wallets] what a refresh has to tell the user");
   ok(hasWalletNews(planned({ notes: [line] })), "…so is something worth a look");
   ok(hasWalletNews(planned({ skipped: [line] })), "…and a holding whose value wasn't written");
   eq(JSON.stringify(planned({ problems: ["p"], notes: [line], skipped: [line] })), JSON.stringify({ problems: ["p"], notes: [line], skipped: [line] }), "the report carries each of the three through unchanged");
+}
+
+section("[solana] BUG-20: a value dated after the refresh's day (another device's date, or a typo)");
+{
+  // Refresh on 5 Dec. SOL has a wallet value of 1,000 dated 6 Dec (written by a device whose date
+  // was already 6 Dec); the wallet now holds 500 of it. USDC has 5,000 typed by hand for 6 Dec, and
+  // the wallet holds none.
+  const sol = tok("SOL", SOL_MINT);
+  const usdc = tok("USDC", USDC);
+  const answered = new Set([`token:${SOL_MINT}`, `token:${USDC}`]);
+  const later: [string, HoldingEvent[]][] = [
+    ["hS", [{ id: "auto-hS-2026-12-06", holdingId: "hS", date: "2026-12-06", type: "valuation", amount: 1000, note: WALLET_VALUATION_NOTE }]],
+    ["hU", [{ id: "typed", holdingId: "hU", date: "2026-12-06", type: "valuation", amount: 5000 }]],
+  ];
+  const plan = planWalletRefresh([read({ positions: [{ link: sol, name: "SOL", valueUsd: 500, detail: "5 SOL" }], answered })], [acct()], [hold("hS", sol), hold("hU", usdc)], new Map(later), DATE, NOW);
+  eq(plan.valuations.map((v) => `${v.id}|${v.date}|${v.amount}`).join(), "auto-hS-2026-12-06|2026-12-06|500", "SOL: the 6 Dec record gets 500 (before: a 5 Dec record nobody saw, and 1,000 stayed)");
+  ok(plan.skipped.some((x) => x.name === "hU" && x.reason.includes(formatDate("2026-12-06")) && x.reason.includes("entered by hand")), "USDC: the typed 6 Dec value is kept, and the banner names its date (before: \"Updated\" and 5,000 stayed)");
+  // The store decides again inside its lock, from storage.
+  const store = await createPortfolioStore(createMemoryStorage(SCHEMA));
+  await store.savePerson({ id: "p1", name: "A" });
+  await store.saveAccount(acct());
+  await store.saveHolding(hold("hS", sol));
+  await store.addValuations([{ id: "auto-hS-2026-12-01", holdingId: "hS", date: "2026-12-01", type: "valuation", amount: 1000, note: WALLET_VALUATION_NOTE }]);
+  const planned = planWalletRefresh([read({ positions: [{ link: sol, name: "SOL", valueUsd: 500, detail: "5 SOL" }], answered })], [acct()], store.getState().holdings, new Map([["hS", store.getState().holdingEvents]]), DATE, NOW);
+  eq(planned.valuations.map((v) => v.id).join(), "auto-hS-2026-12-05", "planned for 5 Dec");
+  // While the wallet was read, a 6 Dec value synced in.
+  await store.addValuations([{ id: "auto-hS-2026-12-06", holdingId: "hS", date: "2026-12-06", type: "valuation", amount: 900, note: WALLET_VALUATION_NOTE }]);
+  eq((await store.applyWalletRefresh(planned)).updated, 1, "one value written");
+  const evs = () => store.getState().holdingEvents.filter((e) => e.holdingId === "hS");
+  eq(evs().map((e) => `${e.id}|${e.amount}`).sort().join(), "auto-hS-2026-12-01|1000,auto-hS-2026-12-06|500", "into the 6 Dec record (500), no 5 Dec record");
+  // Planned again; meanwhile a value typed by hand for 7 Dec: nothing written over it.
+  const again = planWalletRefresh([read({ positions: [{ link: sol, name: "SOL", valueUsd: 400, detail: "4 SOL" }], answered })], [acct()], store.getState().holdings, new Map([["hS", evs()]]), DATE, NOW);
+  await store.saveHoldingEvent({ id: "typed7", holdingId: "hS", date: "2026-12-07", type: "valuation", amount: 650 });
+  eq((await store.applyWalletRefresh(again)).updated, 0, "a value typed for 7 Dec during the read: nothing written");
+  eq(currentHoldingValue(evs()), 650, "and 650 shows");
+  // The same amount as shown: nothing planned, reported unchanged.
+  const same = planWalletRefresh([read({ positions: [{ link: sol, name: "SOL", valueUsd: 1000, detail: "10 SOL" }], answered })], [acct()], [hold("hS", sol)], new Map([["hS", [{ id: "auto-hS-2026-12-01", holdingId: "hS", date: "2026-12-01", type: "valuation", amount: 1000, note: WALLET_VALUATION_NOTE }]]]), DATE, NOW);
+  ok(same.valuations.length === 0 && same.unchanged.join() === "hS" && same.skipped.length === 0, "the wallet holds what shows (1,000): nothing written, reported unchanged");
+  // Review r1, finding 4: a holding already at 0, read as 0 again (or not held at all): nothing
+  // written, and reported unchanged so it isn't marked old.
+  const zero: [string, HoldingEvent[]][] = [["hS", [{ id: "auto-hS-2026-12-01", holdingId: "hS", date: "2026-12-01", type: "valuation", amount: 0, note: WALLET_VALUATION_NOTE }]]];
+  const readZero = planWalletRefresh([read({ positions: [{ link: sol, name: "SOL", valueUsd: 0, detail: "0 SOL" }], answered })], [acct()], [hold("hS", sol)], new Map(zero), DATE, NOW);
+  ok(readZero.valuations.length === 0 && readZero.unchanged.join() === "hS", "read as 0 with 0 showing: unchanged");
+  const gone = planWalletRefresh([read({ positions: [], answered })], [acct()], [hold("hS", sol)], new Map(zero), DATE, NOW);
+  ok(gone.valuations.length === 0 && gone.unchanged.join() === "hS", "none left, with 0 showing: unchanged");
 }
 
 done();

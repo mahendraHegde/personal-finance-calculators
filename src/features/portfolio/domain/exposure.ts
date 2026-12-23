@@ -6,6 +6,7 @@
 import { tryConvert, type FxTable } from "../../../lib/money/currency";
 import type { Account, Holding, HoldingEvent, ID, Owner } from "../model/types";
 import { cashEffect, cashLinkError, linkedAccountOn } from "./cash-link";
+import { isRecordOnly } from "./lent";
 
 /** Where a holding with no (or a deleted) account is filed. */
 export const UNASSIGNED = "__none";
@@ -52,7 +53,8 @@ const bump = (m: Map<string, Map<Owner, number>>, id: string, who: Owner, v: num
 
 /** Split cash and holdings by account and owner, the same figures net worth adds up: cash from
  *  `balancesByPerson` (each person's share of each account), holdings at their current value
- *  for their owner, each converted at `fx`. A figure that can't be converted is left out. */
+ *  for their owner, each converted at `fx`. A figure that can't be converted is left out, and so
+ *  is the balance of money lent that is kept as a record only, as in net worth. */
 export function exposureParts(input: {
   accounts: readonly Account[];
   balancesByPerson: ReadonlyMap<ID, ReadonlyMap<Owner, number>>;
@@ -73,7 +75,7 @@ export function exposureParts(input: {
   const interest = new Map<string, number>();
   for (const a of input.accounts) {
     const own = new Map<Owner, number>();
-    for (const [who, sub] of input.balancesByPerson.get(a.id) ?? []) {
+    for (const [who, sub] of (isRecordOnly(a) ? undefined : input.balancesByPerson.get(a.id)) ?? []) {
       const v = tryConvert({ amount: sub, currency: a.currency }, fx.base, fx);
       if (v === null || !Number.isFinite(v)) continue;
       bump(cash, a.id, who, v);

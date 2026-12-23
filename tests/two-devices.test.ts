@@ -11,6 +11,7 @@
 
 import { cashMovements } from "../src/features/portfolio/domain/cash-link";
 import { correctionEntry } from "../src/features/portfolio/domain/balance-correction";
+import { correctionsConverted } from "../src/features/portfolio/domain/corrections";
 import { closingSale } from "../src/features/portfolio/domain/holdings";
 import { AUTO_VALUATION_NOTE, autoValuationId } from "../src/features/portfolio/domain/prices";
 import { nextInterestHistory, storedSchedule } from "../src/features/portfolio/domain/interest-terms";
@@ -130,7 +131,7 @@ function differences(a: Device, b: Device): string[] {
  *  without interest, or with the interest estimated up to `asOf`. */
 function bank(d: Device, asOf?: string): number {
   const s = d.store.getState();
-  const moved = cashMovements(s.holdings, s.holdingEvents, s.accounts);
+  const moved = cashMovements(s.holdings, s.holdingEvents, s.accounts, "2026-12-31");
   return accountBalances(s.accounts, s.transactions, INR, asOf, moved).get("BANK") ?? Number.NaN;
 }
 
@@ -228,7 +229,7 @@ section("[two devices] the tablet records a new rate from a date and corrects th
   const next = nextInterestHistory(storedSchedule(before), { ratePct: 3 }, { kind: "new", from: "2026-07-01" });
   await tablet.store.saveAccount({ ...before, interest: { ratePct: next.ratePct, frequency: "annually" }, interestHistory: next.history });
   // The bank showed 250 less on 30 November (its charges): one entry for the difference.
-  const fix = correctionEntry(account(tablet), -250, "2026-11-30", "", "c1");
+  const fix = correctionEntry(account(tablet), -250, "2026-11-30", "", "c1", false);
   if (!fix) throw new Error("no correction entry");
   await tablet.store.saveTransaction(fix);
 }
@@ -255,6 +256,40 @@ eq(bank(tablet), 154750, "…and on the tablet");
   near(bank(tablet, "2026-12-01"), 154750 + interest, 1e-9, "…and on the tablet");
 }
 
+section("[two devices] the tablet converts its corrections (B28): the phone gets the new type and the same balance, and records its own in the new form");
+{
+  // The phone's sync files say "dev" here (the tests run no release), so the check names it.
+  const behind = await tablet.sync.devicesNotReadingCorrections();
+  eq(behind?.map((d) => `${d.author}:${d.appVersion}`).join(","), "me:dev", "the check before converting names the phone (it syncs as \"me\"), a development copy");
+  const payouts = (d: Device): string =>
+    d.store.getState().transactions.filter((t) => t.type === "income").map((t) => t.id).sort().join(",");
+  const before = payouts(tablet);
+  eq(await tablet.store.convertCorrections(), 1, "the tablet converts the one correction (c1); the deposit payouts are left alone");
+  eq(payouts(tablet), before, "…which are still income");
+  eq((await tablet.store.exportForPublish()).schemaVersion, 4, "the snapshot it publishes says 4");
+  eq((await syncs(tablet)).pulled, "up-to-date", "(the tablet publishes)");
+  eq((await syncs(phone)).pulled, "replaced", "the phone, with nothing of its own, loads it after the review an edit from elsewhere gets");
+  const c1 = txn(phone, "c1");
+  eq(`${c1?.type}|${c1?.lowersBalance}|${c1?.amount}|${c1?.excludeFromReports}`, "correction|true|250|true", "the phone has c1 as a correction that lowers by 250");
+  eq(differences(phone, tablet).join(","), "", "both devices hold the same records");
+  eq(bank(phone), 154750, "the bank is still 154,750 on the phone");
+  eq(bank(tablet), 154750, "…and on the tablet");
+  // The bank showed 100 more on 1 December: the phone records it in the new form.
+  const fix = correctionEntry(account(phone), 100, "2026-12-01", "", "c2", correctionsConverted(phone.store.getState().transactions));
+  if (!fix) throw new Error("no correction entry");
+  await phone.store.saveTransaction(fix);
+  eq((await syncs(phone)).pulled, "up-to-date", "(the phone publishes)");
+  eq((await syncs(tablet)).pulled, "applied", "the tablet loads it by itself on start: an addition, in a snapshot saying 4, which this version reads");
+  eq(`${txn(tablet, "c2")?.type}|${txn(tablet, "c2")?.lowersBalance ?? "-"}`, "correction|-", "a correction that raises, on the tablet");
+  eq(bank(tablet), 154850, "the bank: 154,750 + 100 = 154,850 on the tablet");
+  eq(bank(phone), 154850, "…and on the phone");
+  // Back to where the rest of these steps expect it.
+  await phone.store.deleteTransaction("c2");
+  await syncs(phone);
+  await syncs(tablet);
+  eq(bank(tablet), 154750, "(c2 deleted again: 154,750 on both)");
+}
+
 section("[two devices] a holding linked to the bank: a buy taken out of it gives the same balance on both");
 // The buy form's "Take it out of" Savings, on a holding with no link yet: the link starts on the
 // buy's day, so the February buy stays out. A later buy is marked as paid from somewhere else.
@@ -270,7 +305,7 @@ eq(`${holding(tablet, "EQ")?.cashAccountId}|${holding(tablet, "EQ")?.cashLinkFro
 eq(events(tablet, "EQ").find((e) => e.id === "b2")?.cashElsewhere, true, "…and the buy marked as paid from elsewhere");
 for (const d of [phone, tablet]) {
   const s = d.store.getState();
-  const moved = cashMovements(s.holdings, s.holdingEvents, s.accounts);
+  const moved = cashMovements(s.holdings, s.holdingEvents, s.accounts, "2026-12-31");
   // 20 x 150 + 10 fee = 3,010 out on 1 August; the February buy is before the link, the August
   // 15 buy is marked.
   eq(moved.map((m) => `${m.eventId}:${m.date}:${m.amount}`).join(","), "b1:2026-08-01:-3010", `${d === phone ? "phone" : "tablet"}: one movement, the linked buy`);
@@ -783,7 +818,7 @@ section("[two devices] the tablet turns a card's auto-pay off, or moves it to an
   const paid = (d: Device): Transaction[] => d.store.getState().transactions.filter((t) => t.id.startsWith("autopay:"));
   const balance = (d: Device, id: string): number => {
     const s = d.store.getState();
-    return accountBalances(s.accounts, s.transactions, INR, undefined, cashMovements(s.holdings, s.holdingEvents, s.accounts)).get(id) ?? Number.NaN;
+    return accountBalances(s.accounts, s.transactions, INR, undefined, cashMovements(s.holdings, s.holdingEvents, s.accounts, "2026-12-31")).get(id) ?? Number.NaN;
   };
   /** The phone, with an unsent expense of 70, opens on `day` (1 July) and merges what the look found. */
   const phoneMerges = async (phone: Device, day = "2026-07-01"): Promise<Device> => {

@@ -168,7 +168,7 @@ section("[home screen] records that count money twice");
     { id: "b1", holdingId: "F", date: "2025-06-01", type: "buy", units: 10, price: 1000, fee: 20 },
     { id: "b2", holdingId: "F", date: "2026-02-01", type: "buy", units: 1, price: 1000 },
   ];
-  const moves = cashMovements([fund], buys, [brk]);
+  const moves = cashMovements([fund], buys, [brk], "2026-12-31");
   eq(
     balanceChecks([brk], [], cats, moves).map((c) => `${c.kind}:${c.count}:${c.trades}:${c.amount}`).join(" "),
     "before-opening:0:1:-10020",
@@ -189,7 +189,7 @@ section("[home screen] records that count money twice");
       bt("x3", "2026-02-15", "income", 10000),
       bt("x4", "2026-02-16", "expense", 450),
     ];
-    const mv = cashMovements([eqH], evs, [bank]);
+    const mv = cashMovements([eqH], evs, [bank], "2026-12-31");
     const usd: Account = { id: "U1", name: "US Bank", type: "bank", currency: "USD", personId: "p1" };
     const accs = [bank, { ...bank, id: "B2", name: "Other bank" }, usd];
     eq(
@@ -213,7 +213,7 @@ section("[home screen] records that count money twice");
       "before-opening:1 trade-entries:1",
       "a transfer out for the buy's money is flagged when every account is passed",
     );
-    const inSale = cashMovements([eqH], [...evs, { id: "es9", holdingId: "EQ", date: "2026-03-02", type: "sell", units: 5, price: 2200, fee: 15 }], [bank]);
+    const inSale = cashMovements([eqH], [...evs, { id: "es9", holdingId: "EQ", date: "2026-03-02", type: "sell", units: 5, price: 2200, fee: 15 }], [bank], "2026-12-31");
     const fromUsd = (over: Partial<Transaction>) => [bt("y", "2026-03-03", "transfer", 10985, { accountId: "U1", transferToAccountId: "A1", currency: "USD", ...over })];
     eq(tradeTwins("A1", fromUsd({}), inSale, accs).length, 0, "dollars in with no arriving amount aren't compared with rupees");
     eq(tradeTwins("A1", fromUsd({ amount: 131, transferToAmount: 10985 }), inSale, accs).length, 1, "with the arriving amount they are");
@@ -223,9 +223,9 @@ section("[home screen] records that count money twice");
       "two lines, one trade: only the nearer is flagged",
     );
     const two: HoldingEvent[] = [...evs, { id: "eb2", holdingId: "EQ", date: "2026-02-12", type: "buy", units: 10, price: 2000 }];
-    eq(tradeTwins("A1", [bt("y", "2026-02-11", "expense", 20000)], cashMovements([eqH], two, [bank]), accs).length, 1, "two trades, one line: flagged once");
+    eq(tradeTwins("A1", [bt("y", "2026-02-11", "expense", 20000)], cashMovements([eqH], two, [bank], "2026-12-31"), accs).length, 1, "two trades, one line: flagged once");
     const sold: HoldingEvent[] = [...evs, { id: "es1", holdingId: "EQ", date: "2026-03-02", type: "sell", units: 5, price: 2200, fee: 15 }];
-    eq(tradeTwins("A1", [bt("y", "2026-03-04", "income", 10985)], cashMovements([eqH], sold, [bank]), accs).length, 1, "a sale's proceeds less the fee match the credit");
+    eq(tradeTwins("A1", [bt("y", "2026-03-04", "income", 10985)], cashMovements([eqH], sold, [bank], "2026-12-31"), accs).length, 1, "a sale's proceeds less the fee match the credit");
     eq(tradeTwins("A1", [bt("y", "2026-02-10", "expense", 20000, { accountId: "B2" })], mv, accs).length, 0, "a line on another account isn't this one's");
   }
   eq(balanceChecks([{ ...sav, openingBalance: 0 }], txns, cats).map((c) => c.kind).join(), "interest-entries", "no opening balance: nothing to count twice before it");
@@ -257,15 +257,15 @@ section("[balance correction] set an account to the bank's figure");
   eq(balanceOn(plain, state, inr, "2025-12-31"), 88000, "and at year end, both");
   eq(correctionAmount(88000, 87650.254), -349.75, "the difference, rounded to the cent (87,650.254 less 88,000 is -349.746)");
   eq(correctionAmount(88000, 88000.001), 0, "a difference under half a cent is no difference");
-  const e = correctionEntry(plain, -349.75, "2025-12-31", "  ", "fix1")!;
+  const e = correctionEntry(plain, -349.75, "2025-12-31", "  ", "fix1", false)!;
   eq(`${e.type}|${e.amount}|${e.excludeFromReports}|${e.excludeFromBalance}|${e.note}|${e.personId}|${e.currency}`, "expense|349.75|true|undefined|Balance correction|p1|INR", "too much in the app: an expense out of reports, in the balance, owned by the account's owner");
-  eq(correctionEntry(plain, 120, "2025-12-31", "Bank fee refund", "fix2")?.type, "income", "too little: income");
-  eq(correctionEntry(plain, 0, "2025-12-31", "", "fix3"), undefined, "no difference: no entry");
+  eq(correctionEntry(plain, 120, "2025-12-31", "Bank fee refund", "fix2", false)?.type, "income", "too little: income");
+  eq(correctionEntry(plain, 0, "2025-12-31", "", "fix3", false), undefined, "no difference: no entry");
   // Round trip with interest on: after the entry, the app shows the bank's figure on that day.
   const before = balanceOn(sav, state, inr, "2025-12-31");
   ok(before > 100000, "the savings balance includes its interest estimate");
   const bank = 103210.5;
-  const fix = correctionEntry(sav, correctionAmount(before, bank), "2025-12-31", "", "fix4")!;
+  const fix = correctionEntry(sav, correctionAmount(before, bank), "2025-12-31", "", "fix4", false)!;
   const after = { ...state, transactions: [...state.transactions, fix] };
   near(balanceOn(sav, after, inr, "2025-12-31"), bank, 0.005, "after the correction the app shows the bank's 1,03,210.50 on that day");
   near(balanceOn(sav, after, inr, "2025-06-30"), balanceOn(sav, state, inr, "2025-06-30"), 1e-9, "and earlier days are unchanged");
@@ -289,11 +289,11 @@ section("[balance correction] entries dated after the day");
     holdings: [],
     holdingEvents: [],
   };
-  const l = laterOn(cur, state, inr, "2025-12-15");
+  const l = laterOn(cur, state, inr, "2025-12-15", "2026-12-31");
   // -200 + 50 = -150, from two entries.
   eq(`${l.count}|${l.net}`, "2|-150", "two entries after the 15th, -150 together");
   eq(balanceOn(cur, state, inr, "2025-12-15") + l.net, balanceOn(cur, state, inr, "2099-01-01"), "the day's balance plus them is the balance with everything");
-  eq(laterOn(cur, state, inr, "2025-12-31").count, 0, "none after the 31st");
+  eq(laterOn(cur, state, inr, "2025-12-31", "2026-12-31").count, 0, "none after the 31st");
 }
 
 section("[balance correction] in the total return it is money in or out, not a gain or loss");
@@ -305,14 +305,14 @@ section("[balance correction] in the total return it is money in or out, not a g
   near(before.xirr ?? NaN, 0, 1e-9, "before: 0% a year");
   // The bank shows 95,000 on 2025-07-01: 5,000 of spending was never entered. The correction takes
   // it out as money that left, so the account still earned 0%: -1,00,000, +5,000 out, +95,000 now.
-  const fix = correctionEntry(cur, correctionAmount(100000, 95000), "2025-07-01", "", "fix")!;
+  const fix = correctionEntry(cur, correctionAmount(100000, 95000), "2025-07-01", "", "fix", false)!;
   const after = totalReturn([], new Map(), [cur], [fix], "INR", inr, "2026-01-01");
   near(after.xirr ?? NaN, 0, 1e-9, "after a correction of -5,000: still 0% a year");
   near(after.value, 95000, 1e-9, "and the account is worth 95,000");
   // With interest: 4% a year, credited quarterly, on the corrected balance after the correction.
   const sav: Account = { ...cur, id: "SAV", interest: { ratePct: 4, frequency: "quarterly" } };
   const r0 = totalReturn([], new Map(), [sav], [], "INR", inr, "2026-01-01").xirr ?? NaN;
-  const fix2 = correctionEntry(sav, -5000, "2025-07-01", "", "fix2")!;
+  const fix2 = correctionEntry(sav, -5000, "2025-07-01", "", "fix2", false)!;
   const r1 = totalReturn([], new Map(), [sav], [fix2], "INR", inr, "2026-01-01").xirr ?? NaN;
   // The estimate's own rate, 4% compounded quarterly, is about 4.06%: the correction leaves it there.
   ok(Math.abs(r0 - r1) < 0.0005 && r1 > 0.039 && r1 < 0.042, `the interest estimate's return stays about the same: ${(r0 * 100).toFixed(3)}% then ${(r1 * 100).toFixed(3)}%`);

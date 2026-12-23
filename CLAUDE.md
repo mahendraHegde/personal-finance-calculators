@@ -27,6 +27,22 @@ dialog must work well on both.
 - Dialogs fit the screen, scroll inside when long, and keep their main button reachable.
 - Long lists load in pages ("Load more") rather than all at once.
 
+## Every feature explains itself
+
+People who use the app don't know all of its features, or what each one is for. There is no manual,
+so the app has to tell them, at the place where they need it.
+
+- A new or changed feature ships with its explanation in the same change: what it does, when it is
+  useful, and what it changes (balances, net worth, reports, other devices). Use an ⓘ (`InfoTip`)
+  or a short line of text, in plain words.
+- People must be able to find it. A feature that sits behind a menu, a tick box or a setting, or
+  shows only in some cases, is mentioned where someone would need it: in the form, in a message, or
+  on the empty screen, which says what can be done there and how to start.
+- A choice says what happens either way, and options that sound alike say how they differ (for
+  example "For reporting only" and "Leave out of net worth").
+- Before calling a change done, read the screen as someone who has never seen the feature: it should
+  be clear what it is for and when to use it.
+
 ## Performance, memory and storage: weigh cost against benefit
 
 Storage and compute are not free in a browser, but saving them is not the goal either. Every
@@ -125,6 +141,14 @@ figure or a missing feature.
   - `npm run lint` and `npm run build`
 - Work on the Portfolio tab (`src/features/portfolio/`) and on items in `docs/BACKLOG.md` or
   `docs/BUGS.md` starts only after the owner approves it, by item id.
+- Mark an item in the same change that finishes it, in both places: the Status line in its section
+  (Fixed, Partly fixed, Done or Partly done, with the date, what was done, what is left and the
+  tests) and the last column of the summary table. A change that also fixes or builds part of
+  another open item marks that one too. Before a release, check that every item in it is marked.
+- A handoff note (`.handoff/`) is for passing unfinished work between sessions. Delete it before
+  pushing to `main`, and move anything worth keeping into `docs/` first. This repository is public
+  and so is its history, so leave it out of the commits that reach `main` altogether: one that
+  adds it and a later one that deletes it still leave it readable.
 - New UI text, comments and docs use no em or en dashes as punctuation.
 
 ## Releases
@@ -148,4 +172,5 @@ figure or a missing feature.
   Never roll back to a version older than one listed below: each changed stored or synced data
   in a way older copies don't read correctly (see `docs/MIGRATION_HISTORY.md`). Add a release
   to the list when it makes such a change.
-- Never roll back past: none yet.
+- Never roll back past: v1.1.0 (balance corrections as their own type: an older copy counts each
+  one as money leaving and can flip a lowering one when it is edited there).

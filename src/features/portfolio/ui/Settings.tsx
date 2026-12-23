@@ -8,13 +8,13 @@ import { preloadGoogleSignIn, SignInRequiredError } from "../../../lib/google/dr
 import type { DatasetDiff } from "../../../lib/sync/diff";
 import { conflictKey, mergedCount, settleDeletions, type MergeDeletion } from "../../../lib/sync/merge";
 import type { Keyed } from "../../../lib/sync/diff";
-import { makeNameResolver, SYNC_HELP, type DisplayContext, type RecordResolver } from "./merge-labels";
+import { makeNameResolver, savedAtText, SYNC_HELP, type DisplayContext, type RecordResolver } from "./merge-labels";
 import { InfoTip } from "../../../components/retirement/ui";
 import { isEncryptedFile } from "../../../lib/crypto/codec";
 import { formatDate, formatDateTime, todayIso } from "../../../lib/util/format";
 import { usePortfolio, useSyncStatus } from "../state/context";
 import { isStaleReview, isWrittenButNotReloaded, type PortfolioState } from "../state/store";
-import type { MergePreview } from "../state/sync-controller";
+import type { MergePreview, StartupCheck } from "../state/sync-controller";
 import type { ImportBatch, SnapshotDoc } from "../model/types";
 import { Badge, Button, Card, Field, Modal, NumberInput, Select, SectionTitle, TextInput } from "./components";
 import { CURRENCY_CHOICES } from "./helpers";
@@ -34,6 +34,7 @@ import { ReviewHold } from "./review-hold";
 import { figuresForMerge } from "./merge-figures";
 import { reloadForNewVersion, useReadyVersion } from "../../../lib/app-update";
 import { APP_BUILT_AT, APP_VERSION_LABEL } from "../../../version";
+import { correctionContext, correctionsConverted, CORRECTIONS_FROM, oldCorrections, type DeviceBehind } from "../domain/corrections";
 
 // Plain-language labels for the internal sync phases (the user shouldn't see
 // raw ids like "no-vault" / "no-folder").
@@ -90,7 +91,13 @@ function makeDisplay(state: PortfolioState, doc: SnapshotDoc): DisplayContext {
 export function Settings({
   reviewRequest = 0,
   onReviewHandled,
-}: { reviewRequest?: number; onReviewHandled?: () => void } = {}) {
+  onReconnect,
+}: {
+  reviewRequest?: number;
+  onReviewHandled?: () => void;
+  /** Reconnects, and starts what waits for this device to be caught up (the app's shell). */
+  onReconnect: () => Promise<StartupCheck>;
+}) {
   const { state, store, sync } = usePortfolio();
   const status = useSyncStatus();
   const { pill } = syncSituation(status);
@@ -312,7 +319,7 @@ export function Settings({
   // found behind goes straight to the review.
   const reconnect = (): void =>
     void run("reconnect", async () => {
-      if ((await sync.reconnect()).kind === "review") openPullReview();
+      if ((await onReconnect()).kind === "review") openPullReview();
     });
 
   return (
@@ -384,6 +391,7 @@ export function Settings({
       </Card>
 
       <ImportHistoryCard />
+      <CorrectionsCard />
 
       <Card>
         <SectionTitle info={SYNC_HELP.card}>Google Drive sync</SectionTitle>
@@ -580,8 +588,13 @@ export function Settings({
               let publishable: boolean;
               let undoable: boolean;
               let paymentsRecorded: number;
+              let converted: number;
               try {
-                ({ publishable, undoable, paymentsRecorded } = await sync.commitMerge(m, choices, deletionChoices));
+                ({ publishable, undoable, paymentsRecorded, correctionsConverted: converted } = await sync.commitMerge(
+                  m,
+                  choices,
+                  deletionChoices,
+                ));
               } catch (e) {
                 // Written, but not reloaded: the merge happened, so the dialog closes and the page
                 // message says what to do. Anything else wrote nothing: say why in the dialog, where
@@ -612,6 +625,10 @@ export function Settings({
                   // Not in the counts the merge dialog showed: card auto-pay waited for the merge.
                   (paymentsRecorded > 0
                     ? ` It also recorded ${paymentsRecorded === 1 ? "1 card payment" : `${paymentsRecorded} card payments`} that had fallen due.`
+                    : "") +
+                  // Nor were these: the combined data is converted, so the old ones in it are too (B28).
+                  (converted > 0
+                    ? ` It gave ${converted === 1 ? "1 balance correction" : `${converted} balance corrections`} still in the old form ${converted === 1 ? "its" : "their"} own type, like the others.`
                     : "") +
                   (s.conflicts > 0
                     ? ` ${s.conflicts} differed between the devices: you kept ${s.conflicts - theirsChosen} from this one and ${theirsChosen} from the other.`
@@ -1242,6 +1259,145 @@ function downloadBytes(bytes: Uint8Array, filename: string): void {
   a.click();
   URL.revokeObjectURL(url);
 }
+
+/** What Convert has done, or is doing (`CorrectionsCard`). */
+type ConvertStep =
+  | { kind: "idle" }
+  | { kind: "checking" }
+  | { kind: "behind"; devices: DeviceBehind[] }
+  | { kind: "unchecked"; why: string }
+  | { kind: "converting" }
+  | { kind: "done"; count: number }
+  | { kind: "failed"; why: string };
+
+/** Which version a device's latest sync file came from, in words. */
+const versionWords = (v: string | undefined): string =>
+  v === undefined ? "a version before 1.0.0" : v === "dev" ? "a development copy" : `v${v}`;
+
+/** Converting balance corrections to their own type (B28). Shown while some are still in the
+ *  old form and the data isn't converted; after that `CorrectionConverter` converts any that
+ *  arrive. Converting first checks that every device syncing with the folder runs a version that
+ *  reads the new type, and names any that doesn't. */
+function CorrectionsCard() {
+  const { state, store, sync } = usePortfolio();
+  const old = useMemo(
+    () => oldCorrections(state.transactions, correctionContext(state.accounts, state.holdingEvents)).length,
+    [state.transactions, state.accounts, state.holdingEvents],
+  );
+  const converted = useMemo(() => correctionsConverted(state.transactions), [state.transactions]);
+  const [step, setStep] = useState<ConvertStep>({ kind: "idle" });
+  const hasFolder = Boolean(state.settings.drive?.folderId);
+  // "Converted" stands only while the data is: restoring a backup from before brings the old form
+  // back, and the offer with it.
+  const done = step.kind === "done" && converted ? step : null;
+  if (!done && (converted || old === 0)) return null;
+
+  const convert = async (): Promise<void> => {
+    setStep({ kind: "converting" });
+    try {
+      setStep({ kind: "done", count: await store.convertCorrections() });
+    } catch (e) {
+      setStep({ kind: "failed", why: humanError(e) });
+    }
+  };
+  const check = async (): Promise<void> => {
+    setStep({ kind: "checking" });
+    let devices: DeviceBehind[] | null;
+    try {
+      devices = await sync.devicesNotReadingCorrections();
+    } catch (e) {
+      setStep({ kind: "unchecked", why: humanError(e) });
+      return;
+    }
+    if (devices && devices.length > 0) setStep({ kind: "behind", devices });
+    else await convert();
+  };
+  const anyway = (): void => {
+    if (
+      window.confirm(
+        `Convert anyway? Until it updates, a device on a version before v${CORRECTIONS_FROM} shows each correction as money leaving its account, and saving a correction from its edit form there turns one that lowers a balance into one that raises it.`,
+      )
+    )
+      void convert();
+  };
+  const busy = step.kind === "checking" || step.kind === "converting";
+  const plural = old === 1 ? "correction is" : "corrections are";
+
+  return (
+    <Card>
+      <SectionTitle info={CORRECTIONS_HELP}>Balance corrections</SectionTitle>
+      {done ? (
+        <p className="text-sm text-slate-600">
+          Converted {done.count} {done.count === 1 ? "correction" : "corrections"}. Correct balance now records them as their own type.
+        </p>
+      ) : (
+        <div className="space-y-3 text-sm text-slate-600">
+          <p>
+            {old} balance {plural} stored as income or expenses kept out of reports, the way money lent in cash is. Convert{" "}
+            {old === 1 ? "it" : "them"} to give corrections their own type, which the Type filter on Transactions can show or hide.
+            Every balance and report stays the same.
+          </p>
+          {hasFolder && (
+            <p>
+              Copies of the app before v{CORRECTIONS_FROM} count a converted correction as money leaving, so the app first checks
+              that every device syncing with your folder runs v{CORRECTIONS_FROM} or later.
+            </p>
+          )}
+          {step.kind === "behind" && (
+            <div className="rounded-md bg-amber-50 px-3 py-2 text-amber-800">
+              <p>
+                {step.devices.length === 1 ? "This device last synced" : "These devices last synced"} from a version before v
+                {CORRECTIONS_FROM}:
+              </p>
+              <ul className="mt-1 list-disc pl-5">
+                {step.devices.map((d, i) => {
+                  // The time is a file property anyone with the folder can edit: shown only when it reads as one.
+                  const when = savedAtText(d.savedAt);
+                  return (
+                    <li key={i}>
+                      {d.author || "A device"}, {when ? `on ${when}` : "at a time that can't be read"}, {versionWords(d.appVersion)}
+                    </li>
+                  );
+                })}
+              </ul>
+              <p className="mt-1">
+                Open the app on each and tap Reload when it offers the new version. A device writes to your folder only when
+                something changed on it, so then change anything there (a note on an entry, say) and let it sync. Then check again.
+                A device you no longer use stays listed: convert anyway once the others are updated.
+              </p>
+            </div>
+          )}
+          {step.kind === "unchecked" && (
+            <div className="rounded-md bg-amber-50 px-3 py-2 text-amber-800">
+              <p>Couldn't check your other devices: {step.why}</p>
+              <p className="mt-1">Check again, or convert anyway if each of them runs v{CORRECTIONS_FROM} or later.</p>
+            </div>
+          )}
+          {step.kind === "failed" && <p className="rounded-md bg-red-50 px-3 py-2 text-red-700">Nothing was converted: {step.why}</p>}
+          <div className="flex flex-wrap gap-3">
+            {step.kind === "behind" || step.kind === "unchecked" ? (
+              <>
+                <Button className="min-h-11" disabled={busy} onClick={() => void check()}>
+                  Check again
+                </Button>
+                <Button variant="ghost" className="min-h-11" disabled={busy} onClick={anyway}>
+                  Convert anyway
+                </Button>
+              </>
+            ) : (
+              <Button className="min-h-11" disabled={busy} onClick={() => void (hasFolder ? check() : convert())}>
+                {step.kind === "checking" ? "Checking your devices…" : step.kind === "converting" ? "Converting…" : `Convert ${old}`}
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
+    </Card>
+  );
+}
+
+const CORRECTIONS_HELP =
+  "Correct balance records the difference between the app's balance and the bank's as one entry. Until the data is converted, that entry is income or an expense kept out of reports, the same shape as money lent or repaid in cash and a deposit's payout. Converting changes only each correction's type, which also records whether it raises or lowers the balance: its account, date, amount and note stay, so every balance, net worth, return and report is the same. Money lent or repaid in cash, deposit and sale payouts, and entries marked reporting only are not converted, except a payout whose deposit was deleted and whose note isn't the app's (typed in its place, or an entry already there that was linked as the payout): nothing tells it from a correction. After converting, Correct balance records corrections as their own type, and old ones that another device adds later (one that hadn't updated, or hadn't yet received the converted data) are converted by themselves. Restoring a backup from before converting brings the old form back, and this card offers to convert again. On a money-lent account only an entry with Correct balance's own note counts as a correction.";
 
 /** Recent CSV imports, each undoable. The list is device-local (never synced/backed up)
  *  and read on demand — it isn't part of the reactive portfolio state. */

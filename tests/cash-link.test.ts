@@ -2,7 +2,24 @@
 // its account. Expected figures are worked out by hand in the comments, never taken from the
 // code's output. Run with tsx (see package.json).
 
-import { alsoLinkedFrom, buyPayers, buySource, cashEffect, cashLinkError, cashMovements, dividendMarked, linkedAccountOn, movementCounts } from "../src/features/portfolio/domain/cash-link";
+import {
+  alsoLinkedFrom,
+  autoPayoutOf,
+  autoPayoutSale,
+  autoPayoutState,
+  buyPayers,
+  buySource,
+  cashEffect,
+  cashLinkError,
+  cashMovements,
+  dividendMarked,
+  isAutoPayout,
+  linkedAccountOn,
+  movementCounts,
+  withAutoPayout,
+  withAutoPayouts,
+  withPayoutOrAccrual,
+} from "../src/features/portfolio/domain/cash-link";
 import {
   markSaleLinkedAccount,
   planMarkSale,
@@ -13,8 +30,8 @@ import {
   settleErrors,
   type SettleContext,
 } from "../src/features/portfolio/domain/fd-settle";
-import { keptSaleFields } from "../src/features/portfolio/domain/holdings";
-import { balanceBeforeBuy } from "../src/features/portfolio/domain/balance-correction";
+import { autoPayoutToSave, currentHoldingValue, fdValueOn, holdingPnl, isClosed, isHeld, keptSaleFields, maturityOpen } from "../src/features/portfolio/domain/holdings";
+import { balanceBeforeBuy, balanceOn, laterOn } from "../src/features/portfolio/domain/balance-correction";
 import { accountBalances, accountBalancesByPerson, totalReturn } from "../src/features/portfolio/domain/networth";
 import type { Account, Holding, HoldingEvent, Transaction } from "../src/features/portfolio/model/types";
 import type { FxTable } from "../src/lib/money/currency";
@@ -73,19 +90,19 @@ section("[cash-link] what each event moves");
 
 section("[cash-link] movements");
 {
-  const m = cashMovements([stock()], events, [broker]);
+  const m = cashMovements([stock()], events, [broker], "2026-12-31");
   eq(m.map((x) => `${x.date}:${x.amount}`).join(" "), "2025-02-01:-10020 2025-06-01:5990 2025-07-01:300", "three movements, oldest first; the buy before the link and the valuation are left out");
   eq(movementCounts(m).get("BRK"), 3, "counted for the account row");
-  eq(cashMovements([stock({ archived: true })], events, [broker]).length, 3, "a sold (archived) holding's money still arrived");
-  eq(cashMovements([stock({ cashAccountId: undefined })], events, [broker]).length, 0, "not linked: nothing");
-  eq(cashMovements([stock({ cashLinkFrom: "bad" })], events, [broker]).length, 0, "a broken start date: nothing");
-  eq(cashMovements([stock({ cashAccountId: "USDB" })], events, [broker, usdBroker]).length, 0, "an account in another currency is ignored, not converted");
-  eq(cashMovements([stock({ cashAccountId: "CARD" })], events, [broker, card]).length, 0, "a card is ignored");
-  eq(cashMovements([stock({ cashAccountId: "GONE" })], events, [broker]).length, 0, "a deleted account is ignored");
-  eq(cashMovements([stock({ onchain: { chain: "solana", address: "x" } as Holding["onchain"] })], events, [broker]).length, 0, "a wallet holding is ignored");
-  eq(cashMovements([stock({ cashLinkFrom: "2025-06-01" })], events, [broker]).length, 2, "events from the start day on count, that day included");
+  eq(cashMovements([stock({ archived: true })], events, [broker], "2026-12-31").length, 3, "a sold (archived) holding's money still arrived");
+  eq(cashMovements([stock({ cashAccountId: undefined })], events, [broker], "2026-12-31").length, 0, "not linked: nothing");
+  eq(cashMovements([stock({ cashLinkFrom: "bad" })], events, [broker], "2026-12-31").length, 0, "a broken start date: nothing");
+  eq(cashMovements([stock({ cashAccountId: "USDB" })], events, [broker, usdBroker], "2026-12-31").length, 0, "an account in another currency is ignored, not converted");
+  eq(cashMovements([stock({ cashAccountId: "CARD" })], events, [broker, card], "2026-12-31").length, 0, "a card is ignored");
+  eq(cashMovements([stock({ cashAccountId: "GONE" })], events, [broker], "2026-12-31").length, 0, "a deleted account is ignored");
+  eq(cashMovements([stock({ onchain: { chain: "solana", address: "x" } as Holding["onchain"] })], events, [broker], "2026-12-31").length, 0, "a wallet holding is ignored");
+  eq(cashMovements([stock({ cashLinkFrom: "2025-06-01" })], events, [broker], "2026-12-31").length, 2, "events from the start day on count, that day included");
   const nan = ev({ id: "n", date: "2025-03-01", type: "buy", units: Number.NaN, price: 1 });
-  eq(cashMovements([stock()], [...events, nan], [broker]).length, 3, "a broken amount moves nothing");
+  eq(cashMovements([stock()], [...events, nan], [broker], "2026-12-31").length, 3, "a broken amount moves nothing");
 }
 
 section("[cash-link] the link check");
@@ -101,12 +118,12 @@ section("[cash-link] the link check");
 
 section("[cash-link] balances");
 {
-  const m = cashMovements([stock()], events, [broker]);
+  const m = cashMovements([stock()], events, [broker], "2026-12-31");
   // 100,000 - 10,020 + 5,990 + 300 = 96,270.
   eq(accountBalances([broker], [], undefined, undefined, m).get("BRK"), 96270, "the account: 100,000 - 10,020 + 5,990 + 300");
   eq(accountBalances([broker], [], undefined, undefined).get("BRK"), 100000, "without the movements, as before");
   // The holding is p2's: the money moved is p2's, the opening balance stays p1's.
-  const m2 = cashMovements([stock({ personId: "p2" })], events, [broker]);
+  const m2 = cashMovements([stock({ personId: "p2" })], events, [broker], "2026-12-31");
   const byPerson = accountBalancesByPerson([broker], [], undefined, undefined, m2).get("BRK")!;
   eq(`${byPerson.get("p1")}|${byPerson.get("p2")}`, "100000|-3730", "by person: p1 100,000, p2 -10,020 + 5,990 + 300");
 
@@ -128,7 +145,7 @@ section("[cash-link] a dividend whose credit is already an entry (unticked Put i
   const marked = { ...div, cashElsewhere: true };
   eq(cashEffect({}, marked), 0, "marked: it moves nothing in the account");
   eq(cashEffect({}, { ...div, cashElsewhere: false }), 300, "a false mark is no mark");
-  const m = cashMovements([stock()], [before, buy, sell, marked, value], [broker]);
+  const m = cashMovements([stock()], [before, buy, sell, marked, value], [broker], "2026-12-31");
   eq(m.map((x) => x.eventId).join(","), "b1,s1", "the movements leave it out");
   // 100,000 - 10,020 + 5,990 = 95,980: the 300 is the entry the bank statement brought in.
   const credit: Transaction = { id: "t1", date: "2025-07-02", type: "income", accountId: "BRK", personId: "p1", amount: 300, currency: "INR", updatedAt: "" };
@@ -136,7 +153,7 @@ section("[cash-link] a dividend whose credit is already an entry (unticked Put i
   // A deposit's interest payout is a dividend too: the same rule.
   const fd = stock({ id: "FD", fd: { ratePct: 7, compounding: "annually", maturityDate: "2027-01-01" } });
   const payout = ev({ id: "d2", holdingId: "FD", date: "2025-08-01", type: "dividend", amount: 1750, cashElsewhere: true });
-  eq(cashMovements([fd], [payout], [broker]).length, 0, "a deposit's interest payout marked the same way moves nothing");
+  eq(cashMovements([fd], [payout], [broker], "2026-12-31").length, 0, "a deposit's interest payout marked the same way moves nothing");
 }
 
 section("[cash-link] what a dividend saved from the form is marked");
@@ -164,7 +181,7 @@ section("[cash-link] total return: money moved between a holding and its account
   // shares, so on 2026-01-01 (365 days) the whole is 96,270 cash + 7,000 shares = 103,270.
   // XIRR = 103,270 / 100,000 - 1 = 3.27%. The buy before the link is left out of this case.
   const evs = [buy, sell, div, value];
-  const m = cashMovements([stock()], evs, [broker]);
+  const m = cashMovements([stock()], evs, [broker], "2026-12-31");
   const r = totalReturn([stock()], new Map([["EQ", evs]]), [broker], [], "INR", inrAt, "2026-01-01", undefined, undefined, undefined, undefined, m);
   near(r.xirr!, 0.0327, 1e-6, "3.27%: what the account started with against what the two hold now");
   near(r.value, 103270, 1e-9, "value: 96,270 cash + 7,000 shares");
@@ -193,7 +210,7 @@ section("[cash-link] settling a linked deposit");
   let n = 0;
   const tools = { newId: () => `n${++n}`, now: "2026-12-13T10:00:00.000Z", author: "Tester" };
 
-  eq(accountBalances([bank], [], undefined, undefined, cashMovements([fd], [opening], [bank])).get("BANK"), 100000, "the opening came out of the bank: 200,000 - 100,000");
+  eq(accountBalances([bank], [], undefined, undefined, cashMovements([fd], [opening], [bank], "2026-12-31")).get("BANK"), 100000, "the opening came out of the bank: 200,000 - 100,000");
 
   const withdraw = { mode: "withdraw" as const, date: "2026-01-01", accountId: "BANK", amount: 116665, rate: 1 };
   eq(Object.keys(settleErrors(withdraw, ctx)).length, 0, "withdraw into the linked account: fine");
@@ -201,7 +218,7 @@ section("[cash-link] settling a linked deposit");
   ok(settleErrors({ ...withdraw, linkTxnId: "t1" }, ctx).link !== undefined, "tying an entry is refused: the sale is the credit");
   const w = planSettle(withdraw, ctx, tools);
   eq(`${w.txn}|${w.sale.amount}|${w.sale.closes}`, "undefined|116665|true", "no entry written; the sale carries the payout");
-  const after = cashMovements([w.holding], [opening, w.sale], [bank]);
+  const after = cashMovements([w.holding], [opening, w.sale], [bank], "2026-12-31");
   eq(accountBalances([bank], [], undefined, undefined, after).get("BANK"), 216665, "the bank: 200,000 - 100,000 + 116,665, counted once");
 
   const renew = {
@@ -215,7 +232,7 @@ section("[cash-link] settling a linked deposit");
   const nh = r.newHoldings[0];
   eq(`${r.txn}|${nh.cashAccountId}|${nh.cashLinkFrom}`, "undefined|BANK|2026-01-01", "no entry; the new deposit stays linked from the renewal day");
   const all = [opening, r.sale, ...r.newEvents];
-  const moved = cashMovements([r.holding, ...r.newHoldings], all, [bank]);
+  const moved = cashMovements([r.holding, ...r.newHoldings], all, [bank], "2026-12-31");
   // 200,000 - 100,000 + 116,665 - 100,000 = 116,665: the 16,665 rest is in the bank.
   eq(accountBalances([bank], [], undefined, undefined, moved).get("BANK"), 116665, "the bank: the payout in, the new deposit out, the rest stays");
 
@@ -226,7 +243,7 @@ section("[cash-link] settling a linked deposit");
   // repair ties the entry to the new sale, and the bank counts the 116,665 once, from the entry.
   const entry: Transaction = { id: "old", date: "2026-01-01", type: "income", accountId: "BANK", personId: "p1", amount: 116665, currency: "INR", note: "FD settled: Bank FD", updatedAt: "" };
   const tiedSale: HoldingEvent = { id: "rs", holdingId: "FD", date: "2026-01-01", type: "sell", amount: 116665, closes: true, txnId: "old" };
-  const repaired = cashMovements([{ ...fd, archived: true }], [opening, tiedSale], [bank]);
+  const repaired = cashMovements([{ ...fd, archived: true }], [opening, tiedSale], [bank], "2026-12-31");
   eq(accountBalances([bank], [entry], undefined, undefined, repaired).get("BANK"), 216665, "repaired with its entry: 200,000 - 100,000 + 116,665, counted once");
   const early = { ...ctx, holding: { ...fd, cashLinkFrom: "2026-06-01" } };
   ok(planSettle(withdraw, early, tools).txn !== undefined, "a link that starts after the settle date doesn't hold for it");
@@ -252,7 +269,7 @@ section("[cash-link] repairing a linked deposit an older copy settled");
   let n = 0;
   const tools = { newId: () => `n${++n}`, now: "2026-12-13T10:00:00.000Z", author: "Tester" };
   const bal = (txns: Transaction[], events: HoldingEvent[], holdings: Holding[] = [fd]): number | undefined =>
-    accountBalances([bank], txns, undefined, undefined, cashMovements(holdings, events, [bank])).get("BANK");
+    accountBalances([bank], txns, undefined, undefined, cashMovements(holdings, events, [bank], "2026-12-31")).get("BANK");
 
   eq(cashEffect(fd, { id: "s", holdingId: "FD", date: "2026-01-01", type: "sell", amount: 116640, cashElsewhere: true }), 0, "a sale whose money is on record elsewhere moves nothing");
 
@@ -324,7 +341,7 @@ section("[cash-link] where a buy's money comes from");
   const archivedLinked = buySource({ ...linked, archived: true }, accounts, "2026-03-01");
   eq(`${archivedLinked.kind}|${archivedLinked.kind === "linked" ? archivedLinked.account.id : ""}`, "linked|BRK", "an archived holding that is linked: the broker pays");
   eq(
-    cashMovements([{ ...linked, archived: true }], [{ id: "ab", holdingId: "F", date: "2026-03-01", type: "buy", units: 1, price: 100 }], accounts)
+    cashMovements([{ ...linked, archived: true }], [{ id: "ab", holdingId: "F", date: "2026-03-01", type: "buy", units: 1, price: 100 }], accounts, "2026-12-31")
       .map((m) => m.amount)
       .join(","),
     "-100",
@@ -345,7 +362,7 @@ section("[cash-link] where a buy's money comes from");
   eq(cashEffect(fund, unticked), 0, "an unticked buy moves nothing");
   eq(cashEffect(fund, { ...unticked, cashElsewhere: undefined }), -205, "ticked, it takes its cost and fee");
   eq(
-    cashMovements([linked], [...events, unticked], accounts)
+    cashMovements([linked], [...events, unticked], accounts, "2026-12-31")
       .map((m) => `${m.eventId}:${m.amount}`)
       .join(","),
     "b1:-100,b2:-120",
@@ -376,6 +393,209 @@ section("[cash-link] the balance a new buy is checked against counts what the ne
   const linked = { ...state, holdings: [{ ...fund, cashAccountId: "BRK", cashLinkFrom: "2026-01-01" }] };
   eq(balanceBeforeBuy(broker, linked, inrFx, "2026-03-01", "F"), 1000, "an existing link already counts it");
   eq(balanceBeforeBuy(broker, linked, inrFx, "2026-03-01", "F", { exceptEventId: "b0" }), 5000, "and an edited buy is left out there too");
+}
+
+section("[cash-link] automatic payout at maturity: a bill tracked in units");
+{
+  // A treasury bill bought on 1 Mar 2025: 10 units at 960, so 9,600 out of the broker. It matures
+  // on 1 Dec 2025 and pays 10,000 (its face value), typed in.
+  const bill: Holding = {
+    id: "TB",
+    name: "Treasury bill",
+    personId: "p1",
+    accountId: "BRK",
+    assetClass: "debt",
+    currency: "INR",
+    incomeMode: "accumulating",
+    cashAccountId: "BRK",
+    cashLinkFrom: "2025-01-01",
+    maturityDate: "2025-12-01",
+    autoPayout: { amount: 10000 },
+  };
+  const tb = (over: Partial<HoldingEvent> & Pick<HoldingEvent, "id" | "date" | "type">): HoldingEvent => ({ holdingId: "TB", ...over });
+  const bought = tb({ id: "t1", date: "2025-03-01", type: "buy", units: 10, price: 960 });
+  const own = [bought];
+
+  eq(autoPayoutState(bill, own, [broker], "2025-11-30"), "not-yet", "the day before maturity: nothing yet");
+  eq(autoPayoutOf(bill, own, [broker], "2025-11-30"), null, "so no payout");
+  eq(cashMovements([bill], own, [broker], "2025-11-30").map((m) => m.amount).join(","), "-9600", "only the buy moves the broker");
+
+  const p = autoPayoutOf(bill, own, [broker], "2025-12-01");
+  eq(`${p?.date}|${p?.amount}|${p?.account.id}`, "2025-12-01|10000|BRK", "on the day: 10,000 into the broker on 1 Dec");
+  const sale = autoPayoutSale(bill, own, [broker], "2025-12-05")!;
+  eq(
+    `${sale.id}|${sale.type}|${sale.date}|${sale.units}|${sale.price}|${sale.amount}|${sale.closes}`,
+    "auto-payout:TB|sell|2025-12-01|10|1000|10000|true",
+    "it reads as a sale of all 10 units at 1,000 on the maturity date, ending the position",
+  );
+  ok(isAutoPayout(sale) && !isAutoPayout(bought), "the payout's sale is told apart from a stored one");
+
+  const m = cashMovements([bill], own, [broker], "2025-12-05");
+  eq(m.map((x) => `${x.date}:${x.eventId}:${x.amount}`).join(","), "2025-03-01:t1:-9600,2025-12-01:auto-payout:TB:10000", "the broker gets the 10,000 on 1 Dec");
+  // 100,000 opening - 9,600 + 10,000 = 100,400.
+  eq(accountBalances([broker], [], undefined, undefined, m).get("BRK"), 100400, "the broker's balance: 100,000 - 9,600 + 10,000");
+
+  const figures = withPayoutOrAccrual(bill, own, [broker], "2025-12-05");
+  ok(isClosed(figures) && !isHeld(bill, figures), "the bill reads as sold: it is no longer held");
+  eq(currentHoldingValue(figures), null, "and it is worth nothing now: its money is in the broker");
+  const pnl = holdingPnl(figures);
+  eq(`${pnl.invested}|${pnl.income}|${pnl.absoluteGain}`, "9600|10000|400", "its gain is the payout less what it cost: 400");
+  ok(!maturityOpen(bill, figures), "its maturity is dealt with");
+
+  // Recording what really arrived ends the automatic payout: a sale on or after the day.
+  const real = tb({ id: "t2", date: "2025-12-03", type: "sell", units: 10, price: 1000 });
+  eq(autoPayoutState(bill, [bought, real], [broker], "2025-12-05"), "done", "a sale dated after maturity is the real payout");
+  eq(cashMovements([bill], [bought, real], [broker], "2025-12-05").map((x) => x.eventId).join(","), "t1,t2", "and only it moves the broker");
+  const onDay = tb({ id: "t3", date: "2025-12-01", type: "sell", units: 10, price: 1000 });
+  eq(autoPayoutState(bill, [bought, onDay], [broker], "2025-12-05"), "done", "a sale on the maturity date too");
+  // Sold out before maturity: nothing left to pay.
+  const allSold = tb({ id: "t4", date: "2025-06-01", type: "sell", units: 10, price: 970 });
+  eq(autoPayoutState(bill, [bought, allSold], [broker], "2025-12-05"), "done", "sold out before maturity: nothing is paid");
+  // Part sold before maturity: what is left pays the amount typed, which the user keeps up to date.
+  const part = tb({ id: "t5", date: "2025-06-01", type: "sell", units: 4, price: 970 });
+  const partSale = autoPayoutSale(bill, [bought, part], [broker], "2025-12-05")!;
+  eq(`${partSale.units}|${partSale.amount}`, "6|10000", "part sold: the 6 units left pay the 10,000 typed");
+  // More units sold than bought (a typing slip): nothing says what is left, so nothing is paid.
+  const over = tb({ id: "t6", date: "2025-06-01", type: "sell", units: 12, price: 970 });
+  eq(autoPayoutState(bill, [bought, over], [broker], "2025-12-05"), "sold", "more sold than bought before maturity: nothing");
+
+  // Entered without a quantity: a 9,600 opening (a plain holding's opening moves no money).
+  const opened = tb({ id: "o1", date: "2025-03-01", type: "opening", amount: 9600 });
+  const amountOnly = autoPayoutSale(bill, [opened], [broker], "2025-12-05")!;
+  eq(`${amountOnly.units}|${amountOnly.amount}`, "undefined|10000", "without a quantity, unsold: it pays the 10,000 typed");
+  // Sold on 20 Nov for 9,900 (the sale form asks for units: 1 x 9,900). The app can't tell
+  // whether that was all of it, so it pays nothing more: the broker has 100,000 + 9,900.
+  const soldEarly = tb({ id: "s1", date: "2025-11-20", type: "sell", units: 1, price: 9900 });
+  eq(autoPayoutState(bill, [opened, soldEarly], [broker], "2025-12-05"), "sold", "without a quantity, sold before maturity: nothing");
+  eq(
+    cashMovements([bill], [opened, soldEarly], [broker], "2025-12-05").map((x) => `${x.eventId}:${x.amount}`).join(","),
+    "s1:9900",
+    "the broker gets the sale only",
+  );
+  eq(autoPayoutState(bill, [opened, { ...soldEarly, date: "2025-12-01" }], [broker], "2025-12-05"), "done", "sold on the day: that is the payout");
+  // Tracked in units, but a sale by amount (a statement import without a quantity) before
+  // maturity: the units left can't be trusted, so nothing is paid.
+  const importedSale = tb({ id: "s3", date: "2025-11-30", type: "sell", amount: 10000 });
+  eq(autoPayoutState(bill, [bought, importedSale], [broker], "2025-12-05"), "sold", "in units, sold by an amount before maturity: nothing");
+  const soldByAmount = tb({ id: "s2", date: "2025-11-20", type: "sell", amount: 9900 });
+  eq(autoPayoutState(bill, [opened, soldByAmount], [broker], "2025-12-05"), "sold", "a sale of an amount, no units, before maturity: nothing");
+
+  eq(autoPayoutState({ ...bill, autoPayout: undefined }, own, [broker], "2025-12-05"), "off", "switched off: nothing");
+  eq(autoPayoutState({ ...bill, archived: true }, own, [broker], "2025-12-05"), "off", "settled: nothing");
+  eq(autoPayoutState({ ...bill, onchain: { chain: "solana" } as Holding["onchain"] }, own, [broker], "2025-12-05"), "off", "a wallet holding: nothing");
+  eq(autoPayoutState({ ...bill, maturityDate: undefined }, own, [broker], "2025-12-05"), "not-yet", "no maturity date: nothing");
+  eq(autoPayoutState({ ...bill, maturityDate: "2025-13-01" }, own, [broker], "2026-12-05"), "not-yet", "a date that isn't real: nothing");
+  eq(autoPayoutState({ ...bill, cashLinkFrom: "2025-12-02" }, own, [broker], "2025-12-05"), "link", "a link that starts after maturity: nothing");
+  eq(autoPayoutOf({ ...bill, cashLinkFrom: "2025-12-01" }, own, [broker], "2025-12-05")?.amount, 10000, "one that starts that day counts");
+  eq(autoPayoutState({ ...bill, cashAccountId: undefined }, own, [broker], "2025-12-05"), "link", "not linked: nothing");
+  eq(autoPayoutState({ ...bill, cashAccountId: "CARD" }, own, [broker, card], "2025-12-05"), "link", "linked to a card: nothing");
+  eq(autoPayoutState({ ...bill, autoPayout: {} }, own, [broker], "2025-12-05"), "amount", "no amount typed: nothing");
+  eq(autoPayoutState({ ...bill, autoPayout: { amount: 0 } }, own, [broker], "2025-12-05"), "amount", "an amount of 0: nothing");
+  eq(autoPayoutState({ ...bill, autoPayout: { amount: Number.NaN } }, own, [broker], "2025-12-05"), "amount", "a broken amount: nothing");
+  eq(autoPayoutState({ ...bill, autoPayout: { amount: Number.POSITIVE_INFINITY } }, own, [broker], "2025-12-05"), "amount", "an endless amount: nothing");
+  const sameDay = tb({ id: "t6", date: "2025-12-01", type: "buy", units: 1, price: 990 });
+  eq(autoPayoutState(bill, [bought, sameDay], [broker], "2025-12-05"), "added", "money put in on the maturity date: nothing");
+  const after = tb({ id: "t7", date: "2025-12-04", type: "buy", units: 1, price: 990 });
+  eq(autoPayoutState(bill, [bought, after], [broker], "2025-12-05"), "added", "money put in after it: nothing");
+  // Before the link counts, a buy moves nothing, but the payout still goes in.
+  eq(cashMovements([{ ...bill, cashLinkFrom: "2025-06-01" }], own, [broker], "2025-12-05").map((x) => x.amount).join(","), "10000", "a link from June: only the payout moves the broker");
+
+  // Reading twice adds it once; with nothing switched on, the same array comes back.
+  const once = withAutoPayouts([bill], own, [broker], "2025-12-05");
+  eq(autoPayoutOf(bill, once, [broker], "2025-12-05")?.amount, 10000, "asked with its own sale among the events, it still applies");
+  eq(withAutoPayouts([bill], once, [broker], "2025-12-05").length, 2, "a payout already read isn't added again");
+  ok(withAutoPayouts([{ ...bill, autoPayout: undefined }], own, [broker], "2025-12-05") === own, "nothing on: the events as they are");
+  ok(withAutoPayout(bill, own, [broker], "2025-11-01") === own, "not due: the events as they are");
+  eq(withAutoPayout(bill, once, [broker], "2025-12-05").length, 2, "one holding's: not added twice either");
+  // Only the holding switched on gets one.
+  const other: Holding = { ...bill, id: "TB2", autoPayout: undefined };
+  const both = withAutoPayouts([bill, other], [...own, { ...bought, id: "u1", holdingId: "TB2" }], [broker], "2025-12-05");
+  eq(both.filter(isAutoPayout).map((e) => e.holdingId).join(","), "TB", "one payout, for the bill switched on");
+
+  // The balance on a day counts a payout due by then; the rows after a day count one due by today.
+  const state = { accounts: [broker], transactions: [], holdings: [bill], holdingEvents: own };
+  eq(balanceOn(broker, state, inrAt, "2025-11-30"), 90400, "on 30 Nov the broker has 100,000 - 9,600");
+  eq(balanceOn(broker, state, inrAt, "2025-12-01"), 100400, "on 1 Dec the payout is in");
+  const later = laterOn(broker, state, inrAt, "2025-11-30", "2025-12-05");
+  eq(`${later.count}|${later.net}`, "1|10000", "after 30 Nov: the payout, counted in the balance shown today");
+  eq(laterOn(broker, state, inrAt, "2025-11-30", "2025-11-30").count, 0, "not counted before its day has come");
+
+  // A buy of the bill on 10 Dec stops its payout, so the buy form can't count the payout as money
+  // to pay with: 100,000 - 9,600. A buy of another holding that day can.
+  eq(balanceBeforeBuy(broker, state, inrAt, "2025-12-10", "TB"), 90400, "buying more of it after maturity: its payout isn't there to pay with");
+  eq(balanceBeforeBuy(broker, state, inrAt, "2025-12-10", "TB2"), 100400, "buying something else: the payout counts");
+  eq(balanceBeforeBuy(broker, state, inrAt, "2025-11-30", "TB"), 90400, "before maturity: as before");
+}
+
+section("[cash-link] automatic payout at maturity: a fixed deposit");
+{
+  // 100,000 deposited on 1 Jan 2025 at 10% a year compounded yearly, maturing on 1 Jan 2026
+  // (365 days, one year): 100,000 x 1.1 = 110,000. The bank account started with 200,000.
+  const bank: Account = { id: "BANK", name: "Savings", type: "bank", currency: "INR", personId: "p1", openingBalance: 200000, openingBalanceDate: "2024-12-01" };
+  const fd: Holding = {
+    id: "FD1",
+    name: "Deposit",
+    personId: "p1",
+    assetClass: "debt",
+    currency: "INR",
+    incomeMode: "accumulating",
+    fd: { ratePct: 10, compounding: "annually", maturityDate: "2026-01-01" },
+    cashAccountId: "BANK",
+    cashLinkFrom: "2025-01-01",
+    autoPayout: {},
+  };
+  const opening: HoldingEvent = { id: "o1", holdingId: "FD1", date: "2025-01-01", type: "opening", amount: 100000 };
+  const p = autoPayoutOf(fd, [opening], [bank], "2026-03-01")!;
+  eq(p.date, "2026-01-01", "paid on its maturity date");
+  near(p.amount, 110000, 1e-6, "its value that day: 100,000 x 1.1");
+  // A typed amount is ignored for a deposit: its terms decide.
+  near(autoPayoutOf({ ...fd, autoPayout: { amount: 5 } }, [opening], [bank], "2026-03-01")!.amount, 110000, 1e-6, "an amount typed for a deposit is ignored");
+
+  // Net worth is the same with the switch on or off: the money is in the bank or in the deposit.
+  const netWorthOn = (h: Holding, asOf: string): number => {
+    const bal = accountBalances([bank], [], undefined, undefined, cashMovements([h], [opening], [bank], asOf)).get("BANK")!;
+    return bal + (currentHoldingValue(withPayoutOrAccrual(h, [opening], [bank], asOf)) ?? 0);
+  };
+  near(netWorthOn({ ...fd, autoPayout: undefined }, "2026-03-01"), 210000, 1e-6, "off: 100,000 in the bank and 110,000 in the deposit");
+  near(netWorthOn(fd, "2026-03-01"), 210000, 1e-6, "on: 210,000 in the bank and nothing in the deposit");
+  near(netWorthOn(fd, "2025-12-31"), netWorthOn({ ...fd, autoPayout: undefined }, "2025-12-31"), 1e-9, "before maturity the switch changes nothing");
+  const onFigures = withPayoutOrAccrual(fd, [opening], [bank], "2026-03-01");
+  ok(isClosed(onFigures), "the deposit reads as ended");
+  eq(autoPayoutSale(fd, [opening], [bank], "2026-03-01")!.units, undefined, "a deposit tracked by amount sells no units");
+  // A value typed after maturity doesn't change what it paid on the day.
+  const lateValue: HoldingEvent = { id: "v2", holdingId: "FD1", date: "2026-02-01", type: "valuation", amount: 111000, createdAt: "2026-02-01T10:00:00.000Z" };
+  near(autoPayoutOf(fd, [opening, lateValue], [bank], "2026-03-01")!.amount, 110000, 1e-6, "a value typed after maturity: it still pays its value on the day");
+  ok(!onFigures.some((e) => e.id === "fd-accrual:FD1"), "and isn't grown to today on top of its payout");
+  near(fdValueOn(fd, [opening], "2026-01-01")!, 110000, 1e-6, "its value on the day itself is unchanged by the switch");
+
+  // Settling it records the real payout: the switch then does nothing.
+  eq(autoPayoutState({ ...fd, archived: true }, [opening], [bank], "2026-03-01"), "off", "settled: nothing");
+  const closing: HoldingEvent = { id: "c1", holdingId: "FD1", date: "2026-01-02", type: "sell", amount: 110000, closes: true };
+  eq(autoPayoutState(fd, [opening, closing], [bank], "2026-03-01"), "done", "a closing sale on record: nothing");
+  // A deposit that pays its interest out has no value worked out from its terms.
+  eq(autoPayoutState({ ...fd, incomeMode: "payout" }, [opening], [bank], "2026-03-01"), "amount", "a payout deposit with no value: nothing");
+  // 20,000 taken out on 1 Jul 2025: its terms can't say what is left, so it isn't paid (and a
+  // deposit isn't held back by the rule for bonds sold before maturity).
+  const taken: HoldingEvent = { id: "w1", holdingId: "FD1", date: "2025-07-01", type: "sell", amount: 20000 };
+  eq(autoPayoutState(fd, [opening, taken], [bank], "2026-03-01"), "amount", "money taken out before maturity: its value isn't known, nothing");
+  const valued: HoldingEvent = { id: "v1", holdingId: "FD1", date: "2025-01-01", type: "valuation", amount: 100000, createdAt: "2025-01-01T10:00:00.000Z" };
+  // Recorded after the opening the same day, so it stands for it.
+  const opened: HoldingEvent = { ...opening, createdAt: "2025-01-01T09:00:00.000Z" };
+  eq(autoPayoutOf({ ...fd, incomeMode: "payout" }, [opened, valued], [bank], "2026-03-01")?.amount, 100000, "with a value typed in: it pays that");
+  // A renewal typed in by hand: money put in on the maturity date.
+  const topUp: HoldingEvent = { id: "o2", holdingId: "FD1", date: "2026-01-01", type: "opening", amount: 5000 };
+  eq(autoPayoutState(fd, [opening, topUp], [bank], "2026-03-01"), "added", "money put in on the day: nothing");
+}
+
+section("[cash-link] what the holding form saves for the at-maturity switch");
+{
+  eq(autoPayoutToSave(false, true, false, 10000), undefined, "not offered: nothing saved, so an old setting goes");
+  eq(autoPayoutToSave(true, false, false, 10000), undefined, "unticked: nothing");
+  eq(JSON.stringify(autoPayoutToSave(true, true, true, 10000)), "{}", "a deposit: on, with no amount");
+  eq(JSON.stringify(autoPayoutToSave(true, true, false, 10000)), '{"amount":10000}', "a bond: on, with its amount");
+  eq(autoPayoutToSave(true, true, false, 0), undefined, "an amount of 0: nothing");
+  eq(autoPayoutToSave(true, true, false, null), undefined, "no amount: nothing");
+  eq(autoPayoutToSave(true, true, false, Number.POSITIVE_INFINITY), undefined, "a broken amount: nothing");
 }
 
 done();

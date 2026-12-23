@@ -20,6 +20,11 @@ import {
   usedFallbackRate,
   validateFdInput,
   withFdAccrual,
+  holdingMaturityDate,
+  maturityOpen,
+  takesMaturityDate,
+  offersMaturityDate,
+  maturityDateToSave,
 } from "../src/features/portfolio/domain/holdings";
 import { accountBalances, accountBalancesByPerson, accountReturnFlows, netWorth, sumAccountBalances, totalReturn } from "../src/features/portfolio/domain/networth";
 import {
@@ -840,6 +845,38 @@ section("[fx-history] review gaps: past live dates untouched, holdings in the to
   );
   const years = (Date.parse(asOf) - Date.parse("2020-01-15")) / (365 * 86_400_000);
   near(tr.xirr ?? NaN, Math.pow((15000 * 83.5) / (10000 * 71.4), 1 / years) - 1, 1e-4, "the total return's holdings convert at the 2020 rate too");
+}
+
+section("[totalReturn / portfolioReturn] 200,000 entries in one account or one holding (BUG-84)");
+{
+  // One account, 200,000 incomes of 10 spread over 10 years from 2016-01-01, nothing spent and no
+  // interest: 2,000,000 put in and 2,000,000 there today, so it grew by nothing: 0% a year.
+  const asOf = "2026-01-01";
+  const flat = (): FxTable => ({ base: "INR", rates: { INR: 1 } });
+  const acc: Account = { id: "big", name: "Big", type: "bank", currency: "INR", personId: "p" };
+  const txs: Transaction[] = [];
+  for (let i = 0; i < 200_000; i++) {
+    const date = new Date(Date.UTC(2016, 0, 1 + (i % 3650))).toISOString().slice(0, 10);
+    txs.push({ id: `t${i}`, date, type: "income", accountId: "big", personId: "p", amount: 10, currency: "INR", updatedAt: "" });
+  }
+  const tr = totalReturn([], new Map(), [acc], txs, "INR", flat, asOf);
+  eq(tr.included, 1, "the account counts");
+  near(tr.value, 2_000_000, 1e-6, "its value is the 2,000,000 put in");
+  near(tr.xirr ?? NaN, 0, 1e-9, "0% a year: nothing grew");
+
+  // One holding with 200,000 buys of 1 unit at 1 over the same 10 years, worth 1 a unit today:
+  // 200,000 in, 200,000 now, 0% a year.
+  const h: Holding = { id: "hb", name: "Big fund", personId: "p", assetClass: "equity", currency: "INR", incomeMode: "accumulating" };
+  const evs: HoldingEvent[] = [];
+  for (let i = 0; i < 200_000; i++) {
+    const date = new Date(Date.UTC(2016, 0, 1 + (i % 3650))).toISOString().slice(0, 10);
+    evs.push({ id: `b${i}`, holdingId: "hb", date, type: "buy", units: 1, price: 1 });
+  }
+  evs.push({ id: "v", holdingId: "hb", date: asOf, type: "valuation", amount: 200_000 });
+  const pr = portfolioReturn([h], new Map([["hb", evs]]), "INR", flat, asOf);
+  eq(pr.included, 1, "the holding counts");
+  near(pr.value, 200_000, 1e-6, "worth the 200,000 put in");
+  near(pr.xirr ?? NaN, 0, 1e-9, "0% a year: the price never moved");
 }
 
 section("[totalReturn] past rates convert flows, while transfer credits and balances stay as they were");
@@ -2407,7 +2444,12 @@ section("[ledger] ledgerFilter: what the toolbar applies to rows AND totals");
   eq(f({ filter: { currencies: only() } }, { currencies: ["INR"] }).currencies, undefined, "…and behind a hidden currency filter");
   eq(f({ filter: { currencies: only() } }).currencies?.values.length, 0, "while a visible None stays (the empty view is explained by its 'None' summary)");
   eq(f({ filter: { text: "uber" } }).text, "uber", "the notes search passes through");
-  eq(f({ filter: { types: only("expense", "income", "transfer") } }).types, undefined, "all three types is no type filter");
+  eq(f({ filter: { types: only("expense", "income", "transfer", "correction") } }).types, undefined, "all four types is no type filter");
+  eq(
+    f({ filter: { types: only("expense", "income", "transfer") } }).types?.values.join(","),
+    "expense,income,transfer",
+    "the three other than balance corrections (B28) leave corrections out",
+  );
   eq(f({ filter: { types: only("expense") } }).types?.values.join(","), "expense", "one type is kept");
 
   // Currency.
@@ -2618,6 +2660,89 @@ section("[fdMaturityWatch] Dashboard list of matured / maturing FDs");
   // A closed FD with no maturity isn't nagged about either.
   const w3 = fdMaturityWatch([mk("n", "No mat")], () => soldEvents, today, 30);
   eq(w3.missingMaturity.length, 0, "closed FD without maturity not flagged");
+}
+
+section("[fdMaturityWatch] a bond or bill with a maturity date of its own");
+{
+  const bond = (id: string, name: string, maturityDate?: string, extra: Partial<Holding> = {}): Holding => ({
+    id, name, personId: "shared", assetClass: "debt", currency: "USD", incomeMode: "accumulating", maturityDate, ...extra,
+  });
+  const today = "2026-12-21";
+  const holdings: Holding[] = [
+    bond("tbill", "T-bill Jan", "2027-01-19"), // 29 days → due
+    bond("edge", "Note edge", "2027-01-20"), // exactly 30 days → due
+    bond("far", "Bond 2033", "2033-08-14"), // not yet
+    bond("past", "Bill matured", "2026-12-01"), // 20 days ago → due, first
+    bond("nodate", "Bond, no date"), // a date is optional outside deposits: not nagged
+    bond("gold", "Gold bond", "2027-01-05", { assetClass: "gold" }), // 15 days → due
+    bond("eq", "Stock with a stray date", "2027-01-05", { assetClass: "equity" }), // class takes no date
+    bond("arch", "Archived bill", "2027-01-05", { archived: true }),
+    // A deposit reads its own terms, never the top-level date.
+    bond("fd", "Deposit", "2027-01-05", { fd: { ratePct: 7, compounding: "quarterly", maturityDate: "2027-06-01" } }),
+  ];
+  const sold: HoldingEvent[] = [
+    { id: "b", holdingId: "sold", date: "2026-07-01", type: "buy", units: 10, price: 98 },
+    { id: "s", holdingId: "sold", date: "2026-12-20", type: "sell", units: 10, price: 100 },
+  ];
+  holdings.push(bond("sold", "Bill paid out", "2026-12-20"));
+  const scanned: string[] = [];
+  const w = fdMaturityWatch(holdings, (id) => (scanned.push(id), id === "sold" ? sold : []), today, 30);
+  eq(w.due.map((d) => d.holding.id).join(","), "past,gold,tbill,edge", "matured first, then soonest; far, no date, equity, archived, FD and paid out left out");
+  eq(w.due[0].info.daysUntil, -20, "matured 20 days ago");
+  eq(w.due.find((d) => d.holding.id === "tbill")?.info.daysUntil, 29, "the bill is 29 days off");
+  eq(w.missingMaturity.length, 0, "a bond without a date isn't flagged as missing one");
+  eq(scanned.sort().join(","), "edge,gold,past,sold,tbill", "events read only for the holdings that are due");
+  // Selling part of it before its maturity date leaves it listed.
+  const half: HoldingEvent[] = [sold[0], { ...sold[1], units: 4, date: "2026-12-10" }];
+  const w2 = fdMaturityWatch([bond("sold", "Bill paid out", "2026-12-20")], () => half, today, 30);
+  eq(w2.due.length, 1, "part sold before maturity: still listed");
+  // A bond tracked by amount only never sells out: the sale on its maturity date is the payout.
+  const amountOnly: HoldingEvent[] = [
+    { id: "o", holdingId: "a", date: "2026-01-01", type: "opening", amount: 1000 },
+    { id: "s", holdingId: "a", date: "2026-12-20", type: "sell", amount: 1000 },
+  ];
+  eq(fdMaturityWatch([bond("a", "Amount bond", "2026-12-20")], () => amountOnly, today, 30).due.length, 0, "an amount-only bond with its payout recorded on the maturity date: gone");
+  // A part sold before the maturity date isn't the payout: it stays listed.
+  const early: HoldingEvent[] = [amountOnly[0], { ...amountOnly[1], date: "2026-12-19", amount: 400 }];
+  eq(fdMaturityWatch([bond("a", "Amount bond", "2026-12-20")], () => early, today, 30).due.length, 1, "a sale the day before maturity: still listed");
+  // All of a unit bond sold before its maturity date: sold out, gone.
+  const soldEarly: HoldingEvent[] = [sold[0], { ...sold[1], date: "2026-11-01" }];
+  eq(fdMaturityWatch([bond("sold", "Bill paid out", "2026-12-20")], () => soldEarly, today, 30).due.length, 0, "all of it sold before maturity: gone");
+  eq(maturityOpen(bond("a", "Amount bond", "2026-12-20"), amountOnly), false, "the card's line goes with the payout too");
+  eq(maturityOpen(bond("a", "Amount bond", "2026-12-20"), early), true, "and stays before it");
+  // Only a sale is a payout: a last coupon recorded as a dividend on the maturity date, or a
+  // valuation after it, leaves the reminder up.
+  const coupon: HoldingEvent[] = [
+    amountOnly[0],
+    { id: "d", holdingId: "a", date: "2026-12-20", type: "dividend", amount: 35 },
+    { id: "v", holdingId: "a", date: "2026-12-21", type: "valuation", amount: 1000 },
+  ];
+  eq(fdMaturityWatch([bond("a", "Amount bond", "2026-12-20")], () => coupon, today, 30).due.length, 1, "a coupon on the maturity date and a valuation after it: still listed");
+  eq(maturityOpen(bond("a", "Amount bond", "2026-12-20"), coupon), true, "and its card still shows the date");
+  // Archived (a settled deposit) shows no maturity line, sale or no sale.
+  eq(maturityOpen(bond("f", "Settled", undefined, { archived: true, fd: { ratePct: 7, compounding: "quarterly", maturityDate: "2026-12-20" } }), []), false, "an archived deposit with no sale: no line");
+  eq(maturityOpen(bond("t", "Archived bill", "2027-01-19", { archived: true }), []), false, "an archived bill: no line");
+  // A deposit is settled, not paid out by a sale: a plain sale after its date doesn't count.
+  const fdBond = bond("f", "Deposit", undefined, { fd: { ratePct: 7, compounding: "quarterly", maturityDate: "2026-12-20" } });
+  eq(maturityOpen(fdBond, amountOnly), true, "a deposit with an unmarked sale: still open (settling marks it)");
+
+  eq(holdingMaturityDate(bond("x", "x", "2027-01-19")), "2027-01-19", "a bond's own date");
+  eq(holdingMaturityDate(bond("x", "x", "2027-01-19", { assetClass: "other" })), "2027-01-19", "other takes one too");
+  eq(holdingMaturityDate(bond("x", "x", "2027-01-19", { assetClass: "cash" })), undefined, "cash doesn't");
+  eq(holdingMaturityDate(bond("x", "x", "2027-01-19", { fd: { ratePct: 7, compounding: "quarterly" } })), undefined, "a deposit without its own date ignores the stray one");
+  eq(fdMaturityInfo(bond("x", "x", "2027-01-19"), today)?.daysUntil, 29, "the card shows the bond's date");
+  eq(["equity", "debt", "cash", "crypto", "gold", "realestate", "other"].filter((c) => takesMaturityDate(c as Holding["assetClass"])).join(","), "debt,gold,other", "the classes that take a date");
+
+  // What the holding form offers and saves (offersMaturityDate decides whether the field shows).
+  eq(offersMaturityDate("debt", false, false), true, "a bond: offered");
+  eq(offersMaturityDate("debt", true, false), false, "a deposit: not offered (its date is in its terms)");
+  eq(offersMaturityDate("gold", false, true), false, "a wallet holding: not offered");
+  eq(offersMaturityDate("equity", false, false), false, "a stock: not offered");
+  eq(maturityDateToSave("debt", false, false, "2027-01-19"), "2027-01-19", "a bond keeps the date typed");
+  eq(maturityDateToSave("other", false, false, ""), undefined, "an empty field saves none");
+  eq(maturityDateToSave("debt", true, false, "2027-01-19"), undefined, "ticked as a deposit: the bond date goes");
+  eq(maturityDateToSave("equity", false, false, "2027-01-19"), undefined, "moved to a class that doesn't mature: it goes");
+  eq(maturityDateToSave("gold", false, true, "2027-01-19"), undefined, "a wallet holding never stores one");
 }
 
 section("[isFdDueSoon / firstDepositDate] shared FD rules");
@@ -2986,6 +3111,32 @@ section("[merge figures] what a merge does to net worth and balances, as the das
   eq(total(accountsFigures), "10140>10280", "net worth: 10,000, 100 and 40 dollars now; 10,000, 200 and 40 euros after, which is 80 dollars (the table holds 0.5 euros to the dollar)");
   const newRow = accountsFigures.changed.find((c) => c.id === "NEW")!;
   eq(`${newRow.name}|${newRow.currency}|${newRow.before}`, "Bank NEW · Shared|USD|undefined", "named as the app names accounts, with its owner");
+
+  // Money lent (B29), 500 of it, and the other device ticked "Leave out of net worth": net worth
+  // falls by the 500, and no balance changes. A balance that can't be worked out on an account
+  // left out on both sides doesn't hide net worth.
+  const lentAcct = (over: Partial<Account> = {}): Account => ({ ...bank("LENT", 500), type: "cash", lentTo: "Ravi", ...over });
+  const lentMine = stateOf([bank("BANK", 10000), lentAcct()], []);
+  const lentTheirs = stateOf([bank("BANK", 10000), lentAcct({ lentRecordOnly: true, editedAt: T2 })], []);
+  const lentFigures = mergeFigures(lentMine, planOf(lentMine, lentTheirs), {}, {}, today);
+  eq(`${total(lentFigures)}|${row(lentFigures)}`, "10500>10000|", "the tick alone: net worth 500 less, no balance changed");
+  // The other device also recorded 100 repaid in cash: 400 owed after, marked as not in net worth.
+  const repaidThere = (over: Partial<Account>): PortfolioState => stateOf([bank("BANK", 10000), lentAcct(over)], [spend("e7", "LENT", "2025-06-02", 100)]);
+  const noteOf = (over: Partial<Account>): string => {
+    const here = stateOf([bank("BANK", 10000), lentAcct(over)], []);
+    const f = mergeFigures(here, planOf(here, repaidThere(over)), {}, {}, today);
+    return `${total(f)}|${f.changed.map((c) => `${c.id}: ${balanceNote(c)}`).join()}`;
+  };
+  eq(noteOf({ lentRecordOnly: true }), "10000>10000|LENT: Down $100.00, not in net worth", "100 less owed on an account net worth leaves out: said on its line");
+  eq(noteOf({}), "10500>10400|LENT: Down $100.00", "counted: net worth falls by it, and the line is as before");
+  const broken = (over: Partial<Account>): PortfolioState => stateOf([bank("BANK", 10000), lentAcct(over)], [spend("e9", "LENT", "2025-06-02", Number.NaN)]);
+  const arrives = (over: Partial<Account>): PortfolioState => {
+    const st = broken(over);
+    return { ...st, transactions: [...st.transactions, spend("e8", "BANK", "2025-06-03", 30)] };
+  };
+  const onlyBroken = mergeFigures(broken({ lentRecordOnly: true }), planOf(broken({ lentRecordOnly: true }), arrives({ lentRecordOnly: true })), {}, {}, today);
+  eq(total(onlyBroken), "10000>9970", "an unknown balance on an account net worth leaves out: net worth is still given");
+  eq(total(mergeFigures(broken({}), planOf(broken({}), arrives({})), {}, {}, today)), "unknown Bank LENT · Shared", "on one it counts: not given");
 
   // No exchange rate for a currency: net worth isn't worked out, the balances still are.
   const noEuro = stateOf([bank("BANK", 10000), bank("EU", 50, "EUR")], [], { base: "USD", rates: { USD: 1 } });

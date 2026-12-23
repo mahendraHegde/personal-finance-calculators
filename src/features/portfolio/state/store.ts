@@ -13,7 +13,7 @@ import { revived } from "../../../lib/sync/merge";
 import type { Keyed } from "../../../lib/sync/diff";
 import { todayIso } from "../../../lib/util/format";
 import { DAY_MS } from "../../../lib/util/date";
-import { Collections, SCHEMA } from "../model/schema";
+import { Collections, docSchemaVersion } from "../model/schema";
 import type {
   Account,
   AppSettings,
@@ -30,9 +30,10 @@ import type {
 } from "../model/types";
 import { createPortfolioRepo, type PortfolioRepo } from "../repo/portfolio-repo";
 import { eventsInOrder, isValidIsoDate, netUnits, unitsIncomplete } from "../domain/holdings";
-import { buySource, cashLinkError, cashMovements } from "../domain/cash-link";
+import { buySource, cashLinkError, cashMovements, isAutoPayout } from "../domain/cash-link";
+import { asCorrection, correctionContext, oldCorrections } from "../domain/corrections";
 import { planMarkSale, planRepairSale, planSettle, type RepairRequest, type SettleContext, type SettleRequest } from "../domain/fd-settle";
-import { autoValuationId, isAutoMark, refreshBlockedOn } from "../domain/prices";
+import { isAutoMark, refreshTarget } from "../domain/prices";
 import type { WalletPlan } from "../domain/wallets";
 import { AUTOPAY_WORKED_OUT, desiredAutopayTransfers, isAutopayTransaction, isWorkedOutPayment, planAutopayReconcile } from "../domain/autopay";
 import { importEventIdPrefix, type ImportPlan } from "../domain/import/holdings";
@@ -532,6 +533,11 @@ export class PortfolioStore {
       // are unaffected; the import's validation needs it, because checking against this tab's
       // memory let a sibling tab's delete or re-denomination slip past.
       const built = await build();
+      // An automatic payout's sale is worked out when the data is read and never stored: saved,
+      // it would count the payout twice and stay after the switch is turned off.
+      if (built.ops.some((o) => o.op === "put" && o.collection === Collections.holdingEvents && isAutoPayout(o.value as HoldingEvent))) {
+        throw new Error("A payout the app counts at maturity can't be saved as a transaction. Record what really arrived as a sale.");
+      }
       const now = new Date().toISOString();
       // Every record this write puts carries the time of the edit, in storage and in memory alike
       // (BUG-05). Only here: a merge, pull or restore writes records exactly as they arrived.
@@ -744,6 +750,27 @@ export class PortfolioStore {
       };
     });
   }
+  /** Convert the balance corrections still in the old form (B28) to their own type, as found in
+   *  this tab's data when the write runs (`oldCorrections`). Only their type changes: every
+   *  balance and report figure stays the same. Returns how many were converted; nothing is
+   *  written when there are none. The Settings button, after its device check, and
+   *  `CorrectionConverter`, for old ones arriving once the data is converted, call it. */
+  async convertCorrections(): Promise<number> {
+    let count = 0;
+    await this.commit(() => {
+      const old = oldCorrections(this.state.transactions, correctionContext(this.state.accounts, this.state.holdingEvents));
+      count = old.length;
+      if (old.length === 0) return { ops: [], patch: {} };
+      const now = new Date().toISOString();
+      const author = this.state.settings.author;
+      const next = new Map(old.map((t) => [t.id, { ...asCorrection(t), updatedAt: now, author }]));
+      return {
+        ops: [...next.values()].map((value): BatchOp => ({ collection: Collections.transactions, op: "put", value })),
+        patch: { transactions: this.state.transactions.map((t) => next.get(t.id) ?? t) },
+      };
+    });
+    return count;
+  }
   async deleteTransaction(id: string): Promise<void> {
     await this.commit(() => ({
       ops: [{ collection: Collections.transactions, op: "delete", id }],
@@ -815,7 +842,7 @@ export class PortfolioStore {
     await this.commit(() => {
       const events = this.state.holdingEvents.filter((e) => e.holdingId === id);
       const holding = this.state.holdings.find((h) => h.id === id);
-      if (holding && !opts.cashChange && cashMovements([holding], events, this.state.accounts).length > 0) {
+      if (holding && !opts.cashChange && cashMovements([holding], events, this.state.accounts, todayIso()).length > 0) {
         throw new Error(
           "This holding's trades move the balance of the account its cash is linked to, so deleting it changes that balance. Confirm the delete to go ahead.",
         );
@@ -956,7 +983,7 @@ export class PortfolioStore {
    *  a partial crash can't leave some priced and the version half-bumped. The
    *  recs (and the in-memory merge) are built inside the thunk so a refresh that
    *  finishes WHILE the user is editing doesn't clobber their concurrent edit. */
-  async addValuations(events: HoldingEvent[]): Promise<number> {
+  async addValuations(events: HoldingEvent[], day?: string, written?: string[]): Promise<number> {
     if (events.length === 0) return 0;
     let persisted = 0;
     await this.commit(() => {
@@ -968,13 +995,30 @@ export class PortfolioStore {
       //      carry a price, so a refresh that captured stale units (a concurrent
       //      edit / overlapping refresh) can't persist a wrong value — whatever
       //      commits last reflects the true current position.
+      //  (3) With the refresh's `day`, a refresh's value goes where refreshTarget
+      //      says as things are now: a value entered for that day meanwhile, or
+      //      synced in dated after it, is never written over (BUG-20).
       const holdingIds = new Set(this.state.holdings.map((h) => h.id));
+      // Each priced holding's events, gathered in one pass.
+      const wanted = new Set(events.map((e) => e.holdingId));
+      const byHolding = new Map<string, HoldingEvent[]>();
+      for (const ev of this.state.holdingEvents) {
+        if (!wanted.has(ev.holdingId)) continue;
+        const list = byHolding.get(ev.holdingId);
+        if (list) list.push(ev);
+        else byHolding.set(ev.holdingId, [ev]);
+      }
       const recs: HoldingEvent[] = [];
       for (const e of events) {
         if (!holdingIds.has(e.holdingId)) continue; // holding gone → skip (no orphan)
         let rec: HoldingEvent = { ...e, createdAt: e.createdAt ?? new Date().toISOString() };
+        const own = byHolding.get(e.holdingId) ?? [];
+        if (day !== undefined && isAutoMark(rec)) {
+          const slot = refreshTarget(own, e.holdingId, day);
+          if ("reason" in slot) continue;
+          rec = { ...rec, id: slot.id, date: slot.date };
+        }
         if (rec.type === "valuation" && rec.price !== undefined) {
-          const own = this.state.holdingEvents.filter((ev) => ev.holdingId === e.holdingId);
           const units = netUnits(own);
           if (units === null || units <= 0) continue; // no longer held / untracked → don't write a stale value
           if (unitsIncomplete(own)) continue; // part of it has no quantity: units x price would drop the rest
@@ -983,6 +1027,7 @@ export class PortfolioStore {
         recs.push(rec);
       }
       persisted = recs.length;
+      if (written) written.splice(0, written.length, ...recs.map((e) => e.holdingId));
       return {
         ops: recs.map((e): BatchOp => ({ collection: Collections.holdingEvents, op: "put", value: e })),
         patch: { holdingEvents: recs.reduce((list, e) => this.replace(list, e), this.state.holdingEvents) },
@@ -997,9 +1042,10 @@ export class PortfolioStore {
    *  one, removed the account, or entered or edited today's value. A holding that already exists
    *  is reused, never rewritten; a value for a holding that is archived or gone, or whose account
    *  is, is dropped; a day the user entered or edited a value for by hand is left alone. Returns
-   *  the names of the holdings actually created and how many existing ones got a value. */
-  async applyWalletRefresh(plan: Pick<WalletPlan, "create" | "valuations">): Promise<{ created: string[]; updated: number }> {
-    let result: { created: string[]; updated: number } = { created: [], updated: 0 };
+   *  the names of the holdings actually created, how many existing ones got a value, and the ids
+   *  of every holding that got one. */
+  async applyWalletRefresh(plan: Pick<WalletPlan, "date" | "create" | "valuations">): Promise<{ created: string[]; updated: number; written: string[] }> {
+    let result: { created: string[]; updated: number; written: string[] } = { created: [], updated: 0, written: [] };
     if (plan.create.length === 0 && plan.valuations.length === 0) return result;
     await this.commit(async () => {
       const [storedHoldings, storedAccounts, storedEvents] = await Promise.all([
@@ -1041,12 +1087,14 @@ export class PortfolioStore {
         const target = remap.has(v.holdingId) ? remap.get(v.holdingId) : v.holdingId;
         const h = target ? usable(target) : undefined;
         if (!h) continue;
-        if (refreshBlockedOn(storedByHolding.get(h.id) ?? [], h.id, v.date)) continue; // entered or edited by hand that day
-        recs.push({ ...v, id: autoValuationId(h.id, v.date), holdingId: h.id });
+        // Entered or edited by hand that day, or hidden by a value or trade dated after it.
+        const slot = refreshTarget(storedByHolding.get(h.id) ?? [], h.id, plan.date);
+        if ("reason" in slot) continue;
+        recs.push({ ...v, id: slot.id, date: slot.date, holdingId: h.id });
         touched.set(h.id, h);
       }
       const createdIds = new Set(create.map((h) => h.id));
-      result = { created: create.map((h) => h.name), updated: recs.filter((e) => !createdIds.has(e.holdingId)).length };
+      result = { created: create.map((h) => h.name), updated: recs.filter((e) => !createdIds.has(e.holdingId)).length, written: recs.map((e) => e.holdingId) };
       // This tab's view: the new holdings, plus any holding another tab created that now gets a
       // value here (so the value is never shown against a holding this tab doesn't know).
       const known = new Set(this.state.holdings.map((h) => h.id));
@@ -1798,7 +1846,7 @@ export class PortfolioStore {
       const data = this.stripLocal(await this.adapter.exportAll());
       // Version from STORAGE, not just memory: a second tab may have written since, and a
       // snapshot labelled below the database's version could collide on the next push.
-      return { schemaVersion: SCHEMA.version, version: await this.versionFloor(), data };
+      return { schemaVersion: docSchemaVersion(data), version: await this.versionFloor(), data };
     });
   }
 
@@ -1820,7 +1868,7 @@ export class PortfolioStore {
       this.assertSyncsWith(row, stay);
       const data = this.stripLocal(await this.adapter.exportAll());
       return {
-        schemaVersion: SCHEMA.version,
+        schemaVersion: docSchemaVersion(data),
         version: this.versionFloorFrom(row),
         data,
         incorporated: {
@@ -2076,7 +2124,7 @@ export class PortfolioStore {
       const data = this.stripLocal(await this.adapter.exportAll());
       const row = await this.settingsRow();
       return {
-        doc: { schemaVersion: SCHEMA.version, version: this.versionFloorFrom(row), data },
+        doc: { schemaVersion: docSchemaVersion(data), version: this.versionFloorFrom(row), data },
         fingerprint: this.fingerprintFrom(row),
         // This device's deletion list, read with the data it describes (a merge plans from both).
         deletions: combineDeletions([(row ?? this.state.settings).deletions], presentIn(data)),
@@ -2089,7 +2137,7 @@ export class PortfolioStore {
    *  data and the parts of the sync record a merge rewrites, with the fingerprint and version, read
    *  in ONE lock. Equal to the merge's own `expect` fingerprint, it is exactly what the merge
    *  replaces. */
-  async mergeUndoPoint(): Promise<{ point: MergeUndoPoint; fingerprint: VersionFingerprint; version: number; schemaVersion: number }> {
+  async mergeUndoPoint(): Promise<{ point: MergeUndoPoint; fingerprint: VersionFingerprint; version: number }> {
     return this.exclusive(async () => {
       const data = this.stripLocal(await this.adapter.exportAll());
       const row = await this.settingsRow();
@@ -2106,7 +2154,6 @@ export class PortfolioStore {
         },
         fingerprint: this.fingerprintFrom(row),
         version: this.versionFloorFrom(row),
-        schemaVersion: SCHEMA.version,
       };
     });
   }

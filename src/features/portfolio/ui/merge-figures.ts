@@ -10,6 +10,7 @@ import type { ConflictChoice, DeletionChoice, MergePlan } from "../../../lib/syn
 import { desiredAutopayTransfers, isAutopayTransaction, planAutopayReconcile } from "../domain/autopay";
 import type { CashMovement } from "../domain/cash-link";
 import { isClosed } from "../domain/holdings";
+import { isRecordOnly } from "../domain/lent";
 import { netWorth } from "../domain/networth";
 import { Collections } from "../model/schema";
 import type { Account, Category, Holding, HoldingEvent, Person, Transaction } from "../model/types";
@@ -33,6 +34,8 @@ export interface BalanceChange {
   currencyBefore?: string;
   before?: number;
   after?: number;
+  /** Money lent kept as a record only, after the merge: its balance isn't in net worth. */
+  recordOnly?: boolean;
 }
 
 export interface MergeFigures {
@@ -224,10 +227,11 @@ export function mergeFigures(
   unconvertible(state, missing);
   unconvertible(after, missing);
 
-  // Accounts whose balance can't be worked out (an entry with no amount, say), now or after.
+  // Accounts whose balance can't be worked out (an entry with no amount, say), now or after. Not
+  // money lent kept as a record only: net worth leaves it out whatever its balance.
   const unknown = new Set<string>();
   const unknownIn = (s: PortfolioState, f: Figures): void => {
-    for (const a of s.accounts) if (!Number.isFinite(f.balances.get(a.id) ?? 0)) unknown.add(accountLabel(s, a));
+    for (const a of s.accounts) if (!isRecordOnly(a) && !Number.isFinite(f.balances.get(a.id) ?? 0)) unknown.add(accountLabel(s, a));
   };
   unknownIn(state, now);
   unknownIn(after, then);
@@ -250,6 +254,7 @@ export function mergeFigures(
       ...(sameCurrency ? {} : { currencyBefore: old!.currency }),
       before,
       after: afterBalance,
+      ...(isRecordOnly(a) ? { recordOnly: true } : {}),
     });
   };
   for (const a of after.accounts) add(a, after);
@@ -361,5 +366,6 @@ export function balanceNote(c: BalanceChange): string {
   if (c.currencyBefore !== undefined) return `The merge changes its currency from ${c.currencyBefore} to ${c.currency}.`;
   if (!Number.isFinite(c.after)) return "Can't be worked out after the merge.";
   if (!Number.isFinite(c.before)) return "Can't be worked out now; after the merge it can.";
-  return changeText(c.before, c.after, c.currency, shownBalance({ type: c.type }, Math.min(c.before, c.after)).word);
+  const change = changeText(c.before, c.after, c.currency, shownBalance({ type: c.type }, Math.min(c.before, c.after)).word);
+  return c.recordOnly ? `${change}, not in net worth` : change;
 }

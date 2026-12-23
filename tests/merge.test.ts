@@ -268,7 +268,7 @@ section("[merge] deletions are NOT propagated (documented, safe direction)");
 // ---------------------------------------------------------------------------
 
 import { createMemoryStorage } from "../src/lib/storage/memory-adapter";
-import { SCHEMA } from "../src/features/portfolio/model/schema";
+import { KNOWN_DOC_VERSION, SCHEMA } from "../src/features/portfolio/model/schema";
 import { createPortfolioStore, isUndoGone, pruneSeen, recomputedFields } from "../src/features/portfolio/state/store";
 import { STARTUP_LOOK_MS, SyncController } from "../src/features/portfolio/state/sync-controller";
 import type { AppSettings, SnapshotDoc, Transaction } from "../src/features/portfolio/model/types";
@@ -775,7 +775,7 @@ section("[merge] BUG-81: a Merge that records a due card payment says so, and th
 {
   const settings = readFileSync(new URL("../src/features/portfolio/ui/Settings.tsx", import.meta.url), "utf8");
   ok(
-    /\{ publishable, undoable, paymentsRecorded \} = await sync\.commitMerge\(/.test(settings),
+    /\{ publishable, undoable, paymentsRecorded, correctionsConverted: converted \} = await sync\.commitMerge\(/.test(settings),
     "the Merge reads how many card payments it recorded",
   );
   ok(
@@ -966,6 +966,12 @@ section("[merge/labels] the SHARED owner sentinel is named, not reported missing
   // the user to adopt the other side, silently re-owning a shared item.
   eq(name("people", "shared"), "Shared", "the shared sentinel resolves to 'Shared'");
   eq(showValue("personId", "shared", {} as Keyed, ctx), "Shared", "…and renders as 'Shared' in a conflict card");
+  // "Pay it into this account at maturity": off when missing, and on for a deposit with no amount.
+  eq(showValue("autoPayout", undefined, {} as Keyed, ctx), "off", "the at-maturity switch off reads 'off'");
+  eq(showValue("autoPayout", {}, {} as Keyed, ctx), "on", "on for a deposit reads 'on', not 'none'");
+  const pays = showValue("autoPayout", { amount: 10000 }, { id: "h", currency: "USD" } as unknown as Keyed, ctx);
+  ok(pays.startsWith("on, pays ") && pays.includes("10,000"), `on for a bond names what it pays (${pays})`);
+  eq(humanField("autoPayout"), "pay out at maturity", "and the field has a plain name");
   eq(showValue("personId", "p1", {} as Keyed, ctx), "Ravi", "a real person still resolves to their name");
   eq(showValue("personId", "gone", {} as Keyed, ctx), "(no longer exists)", "a genuinely missing person still says so");
 }
@@ -2365,7 +2371,7 @@ section("[startup] a snapshot from a NEWER build is never applied automatically"
   await store.markSynced(store.getState().version);
   await store.saveSettings({ drive: { folderId: "F1", folderName: "Family" } });
   const doc = await peerDoc(store, 9, (t) => [...t, tx("from-B")]);
-  const future = { ...doc, schemaVersion: SCHEMA.version + 1 };
+  const future = { ...doc, schemaVersion: KNOWN_DOC_VERSION + 1 };
   const { controller } = withFolder(store, [meta("fileB", 9, "tablet")], { fileB: future });
   eq((await controller.startupCheck()).kind, "review", "a future schema goes to review");
   ok(!store.getState().transactions.some((t) => t.id === "from-B"), "nothing was applied");

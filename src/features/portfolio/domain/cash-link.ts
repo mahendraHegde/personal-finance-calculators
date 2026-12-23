@@ -1,10 +1,23 @@
 // Money a holding moves in and out of the account it is linked to (`Holding.cashAccountId`).
 // Derived when balances are worked out, from the holding's own events dated on or after
 // `cashLinkFrom`; nothing is stored per trade. Events before that day are left out, so a balance
-// the user already corrected by hand for them isn't reduced twice.
+// the user already corrected by hand for them isn't reduced twice. A holding with "Pay it into
+// this account at maturity" (`Holding.autoPayout`) also counts as sold into that account on its
+// maturity date, until the real payout is recorded (`autoPayoutOf`); nothing is stored for that
+// either.
 
 import type { Account, Holding, HoldingEvent, ID, Owner } from "../model/types";
-import { grossAmount, isValidIsoDate } from "./holdings";
+import {
+  fdValueOn,
+  grossAmount,
+  holdingMaturityDate,
+  isValidIsoDate,
+  lastDepositDate,
+  maturityOpen,
+  netUnits,
+  unitsIncomplete,
+  withFdAccrual,
+} from "./holdings";
 
 /** One movement on a linked account, in the account's currency (the holding's: only links in the
  *  same currency count). */
@@ -108,12 +121,145 @@ export function dividendMarked(input: { boxShown: boolean; payIn: boolean; touch
   return input.boxShown || input.touched ? !input.payIn : input.wasMarked;
 }
 
-/** Every movement linked holdings make on their accounts, oldest first. Archived holdings count
- *  too: a sold or settled holding's money still arrived. */
+/** The id of the sale an automatic payout stands for. It is never stored: `autoPayoutSale` makes
+ *  it when the data is read, and the store refuses to save an event with this id. */
+const AUTO_PAYOUT_ID = "auto-payout:";
+
+/** Whether `e` is the read-time sale of an automatic payout (`autoPayoutSale`), not a stored event. */
+export function isAutoPayout(e: Pick<HoldingEvent, "id">): boolean {
+  return e.id.startsWith(AUTO_PAYOUT_ID);
+}
+
+/** An automatic payout: on `date` (the maturity date), `amount` in the holding's currency went
+ *  into `account`. */
+export interface AutoPayout {
+  date: string;
+  amount: number;
+  account: Account;
+}
+
+/** Why a holding with "Pay it into this account at maturity" switched on isn't paid out on
+ *  `asOf`, or what it pays. "off": the switch is off, or the holding is archived or a wallet
+ *  holding. "not-yet": no valid maturity date, or it is after `asOf`. "done": its maturity is
+ *  no longer open (settled, sold out, or for a bond or bill a sale on or after that day: the
+ *  real payout is on record). "sold": not a deposit, a sale dated before that day is recorded, and
+ *  what is left can't be told: part of it was entered or sold as an amount, without a quantity,
+ *  or more units were sold than put in (a sale of all of it would otherwise be paid out again). "added": money was put in on
+ *  or after that day (a renewal by hand). "link": its cash link doesn't count on that day.
+ *  "amount": the amount isn't known (a deposit whose value on that day can't be worked out from
+ *  its terms, or no typed amount). `events` are the holding's stored events; a read-time payout
+ *  among them is ignored. */
+export function autoPayoutState(
+  holding: Holding,
+  events: readonly HoldingEvent[],
+  accounts: readonly Account[],
+  asOf: string,
+): AutoPayout | "off" | "not-yet" | "done" | "sold" | "added" | "link" | "amount" {
+  if (!holding.autoPayout || holding.archived || holding.onchain) return "off";
+  const date = holdingMaturityDate(holding);
+  if (!date || !isValidIsoDate(date) || date > asOf) return "not-yet";
+  const own = events.filter((e) => !isAutoPayout(e));
+  if (!maturityOpen(holding, own)) return "done";
+  // A sale of part of it before that day leaves units to pay out. With part of it entered or sold
+  // as an amount, or more sold than put in, nothing says what is left, so nothing is paid: a sale
+  // of all of it would otherwise count twice.
+  if (!holding.fd && own.some((e) => e.type === "sell" && e.date < date) && (!((netUnits(own) ?? 0) > 0) || unitsIncomplete(own))) {
+    return "sold";
+  }
+  // A deposit on the day itself too: a payout ordered before it would read as reopened.
+  const last = lastDepositDate(own);
+  if (last && last >= date) return "added";
+  const account = linkedAccountOn(holding, accounts, date);
+  if (!account) return "link";
+  const amount = holding.fd ? fdValueOn(holding, own, date) : holding.autoPayout.amount;
+  if (amount === null || amount === undefined || !Number.isFinite(amount) || !(amount > 0)) return "amount";
+  return { date, amount, account };
+}
+
+/** The payout of a holding with "Pay it into this account at maturity" switched on
+ *  (`Holding.autoPayout`) when it applies on `asOf` (`autoPayoutState`), else null. */
+export function autoPayoutOf(holding: Holding, events: readonly HoldingEvent[], accounts: readonly Account[], asOf: string): AutoPayout | null {
+  const p = autoPayoutState(holding, events, accounts, asOf);
+  return typeof p === "string" ? null : p;
+}
+
+/** The sale an automatic payout stands for (`autoPayoutOf`), to read with the holding's stored
+ *  events: on the maturity date, for the payout's amount, ending the position (`closes`; a
+ *  holding tracked in units sells all of them). It moves the money into the linked account like
+ *  any sale of a linked holding. Null when no payout applies. */
+export function autoPayoutSale(holding: Holding, events: readonly HoldingEvent[], accounts: readonly Account[], asOf: string): HoldingEvent | null {
+  const p = autoPayoutOf(holding, events, accounts, asOf);
+  if (!p) return null;
+  const units = netUnits(events.filter((e) => !isAutoPayout(e)));
+  return {
+    id: `${AUTO_PAYOUT_ID}${holding.id}`,
+    holdingId: holding.id,
+    date: p.date,
+    type: "sell",
+    ...(units !== null && units > 0 ? { units, price: p.amount / units } : {}),
+    amount: p.amount,
+    closes: true,
+    // After anything else recorded that day, so it is the one that ends the position.
+    createdAt: `${p.date}T23:59:59.998Z`,
+  };
+}
+
+/** Every event to read for the holdings' figures on `asOf`: the stored ones, plus the sale of each
+ *  automatic payout that applies (`autoPayoutSale`). The same array when there is none. A payout
+ *  sale already in `events` isn't added twice. */
+export function withAutoPayouts(
+  holdings: readonly Holding[],
+  events: readonly HoldingEvent[],
+  accounts: readonly Account[],
+  asOf: string,
+): readonly HoldingEvent[] {
+  const on = holdings.filter((h) => h.autoPayout && !h.archived && !h.onchain);
+  if (on.length === 0) return events;
+  const ids = new Set(on.map((h) => h.id));
+  const own = new Map<ID, HoldingEvent[]>();
+  let already = false;
+  for (const e of events) {
+    if (!ids.has(e.holdingId)) continue;
+    if (isAutoPayout(e)) {
+      already = true;
+      continue;
+    }
+    const list = own.get(e.holdingId) ?? [];
+    list.push(e);
+    own.set(e.holdingId, list);
+  }
+  if (already) return events;
+  const sales: HoldingEvent[] = [];
+  for (const h of on) {
+    const sale = autoPayoutSale(h, own.get(h.id) ?? [], accounts, asOf);
+    if (sale) sales.push(sale);
+  }
+  return sales.length === 0 ? events : [...events, ...sales];
+}
+
+/** One holding's events with its automatic payout's sale when one applies on `asOf`
+ *  (`autoPayoutSale`). The same array when none does, or when it is already there. */
+export function withAutoPayout(holding: Holding, events: HoldingEvent[], accounts: readonly Account[], asOf: string): HoldingEvent[] {
+  if (events.some(isAutoPayout)) return events;
+  const sale = autoPayoutSale(holding, events, accounts, asOf);
+  return sale ? [...events, sale] : events;
+}
+
+/** One holding's events to read for its figures on `asOf`: with its automatic payout's sale when
+ *  one applies (`withAutoPayout`), and a deposit grown to `asOf` (`withFdAccrual`, which adds
+ *  nothing once a sale is on record). */
+export function withPayoutOrAccrual(holding: Holding, events: HoldingEvent[], accounts: readonly Account[], asOf: string): HoldingEvent[] {
+  return withFdAccrual(holding, withAutoPayout(holding, events, accounts, asOf), asOf);
+}
+
+/** Every movement linked holdings make on their accounts, oldest first, on `asOf` (today): their
+ *  stored events and each automatic payout that applies then (`withAutoPayouts`). Archived
+ *  holdings count too: a sold or settled holding's money still arrived. */
 export function cashMovements(
   holdings: readonly Holding[],
   events: readonly HoldingEvent[],
   accounts: readonly Account[],
+  asOf: string,
 ): CashMovement[] {
   const linked = new Map<ID, { holding: Holding; account: Account }>();
   for (const h of holdings) {
@@ -122,7 +268,7 @@ export function cashMovements(
   }
   if (linked.size === 0) return [];
   const out: CashMovement[] = [];
-  for (const e of events) {
+  for (const e of withAutoPayouts(holdings, events, accounts, asOf)) {
     const l = linked.get(e.holdingId);
     if (!l || !isValidIsoDate(e.date) || e.date < l.holding.cashLinkFrom!) continue;
     const amount = cashEffect(l.holding, e);

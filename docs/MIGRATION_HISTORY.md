@@ -1086,3 +1086,288 @@ None. Files written before 1.0.0 have no `appVersion` and read as unknown, which
   anyone with the folder can edit file properties. Nothing may rely on it for data safety without
   checking the data itself.
 - The version is readable by anyone with access to the folder, as the other file properties are.
+
+## 2026-12: A maturity date on holdings that aren't fixed deposits (new optional holding field)
+
+### Why
+
+A bond or treasury bill entered with units and prices, or with a cost and a value, had no maturity
+date: only "This is a fixed deposit" stored one, so the Dashboard's maturity reminder never listed
+them (backlog B25).
+
+### What changed in stored data
+
+- `Holding.maturityDate?: string`: an ISO date, typed in or looked up from a US Treasury CUSIP.
+  Only for a holding of the debt, gold or other class that isn't a fixed deposit. Nothing is
+  calculated from it, unless its payout at maturity is switched on (`autoPayout`, the entry below
+  on it).
+- A fixed deposit keeps its date in `fd.maturityDate` and never reads this field. Saving a holding
+  as a fixed deposit, or in a class that takes no date, leaves the field off.
+- Nothing else is stored. The CUSIP typed for the lookup isn't kept.
+
+### Migration path
+
+None. A holding without the field has no date, as before.
+
+### What an older copy of the app does with the new data
+
+- It ignores the field: no date on the card, and the Dashboard doesn't list the holding.
+- Its holding form saves `{ ...initial, ... }` (checked in a browser on the 1.0.0 build: renaming
+  a holding there kept `maturityDate`), so editing a holding there keeps the date. If it changes
+  the holding's class to one that takes no date, the date stays stored but is not read (the
+  current copy reads it only for debt, gold and other) and goes the next time a current copy saves
+  the holding from Edit details.
+- Its merge view names the field "maturity date", from its name.
+
+### Known limits
+
+- The lookup knows US Treasury bills, notes and bonds only. No source a web page can read has
+  Indian T-bills or G-secs (OpenFIGI answers only its own site; RBI publishes PDF lists), so
+  those dates are typed in.
+- The reminder ends with a sale on or after the maturity date (the payout), or, for a holding
+  entered with a quantity, with all of it sold. A holding whose payout isn't recorded stays
+  listed, and so does one entered without a quantity and sold before its date, until the date is
+  cleared in Edit details.
+
+## 2026-12: Pay a holding into its account at maturity (new optional holding field)
+
+### Why
+
+A treasury bill or a deposit linked to an account pays into that account by itself on its
+maturity date. Until the payout was recorded by hand, the app kept the holding as held and left
+the account short (backlog B26).
+
+### What changed in stored data
+
+- `Holding.autoPayout?: { amount?: number }`: present only when "Pay it into <account> at
+  maturity" is ticked. `{}` for a fixed deposit (it pays its value on that day, worked out from
+  its terms); `{ amount }` for anything else, what it pays in the holding's currency.
+- Nothing is stored for the payout itself. It is worked out when the data is read, as a sale on
+  the maturity date with the id `auto-payout:<holding id>`, and the store refuses to save an event
+  with such an id.
+
+### Migration path
+
+None. A holding without the field is off, as before.
+
+### What an older copy of the app does with the new data
+
+- It ignores the field: the holding stays held at its last value and the linked account's
+  balance doesn't include the payout, so a device on an older version shows a different net
+  worth for it until the real payout is recorded (settling the deposit, or a sale on or after the
+  maturity date), after which both agree.
+- Its holding form saves `{ ...initial, ... }` (checked in a browser on the 1.0.0 build: renaming
+  a holding there kept `autoPayout`), so editing a holding there keeps the setting.
+- Its merge view names the field "auto payout" from its name and shows its value as pairs ("none"
+  for a deposit's `{}`); the current copy says "pay out at maturity" and "on".
+
+### Known limits
+
+- If the credit is also entered or imported on the account, it counts twice; the form's ⓘ says so.
+- A bond tracked in units and sold in part before maturity still pays the amount typed until it
+  is changed. One entered without a quantity isn't paid out once a sale before maturity is on
+  record (the app can't tell what is left).
+
+## 2026-12: Money lent to people you know (new optional account and transaction fields)
+
+### Why
+
+Money lent to family or friends, repaid in parts, needed to count in net worth without counting
+as cash on hand or as money to retire on (backlog B27).
+
+### What changed in stored data
+
+- `Account.lentTo?: string`: on a cash account, the name of who its money was lent to. Missing or
+  blank, it is a plain cash account. Read only on a cash account. The form stores it trimmed; a
+  name typed on a cash account is dropped if the type is changed before saving, but a name already
+  stored stays shown and kept whatever the type until it is cleared.
+- `Transaction.lentCash?: boolean`: `true` on money lent or repaid in cash the app doesn't track,
+  recorded with the Record dialog. Such an entry is income or an expense on the lent account kept
+  out of reports (`excludeFromReports`), the shape a balance correction had, and the mark says it
+  isn't one, whatever its note and even once its account is no longer marked as money lent.
+  Missing on every other entry. Nothing else reads it.
+- Nothing else. Lending from and repayments into your accounts are ordinary transfers. Forgiving
+  the rest is an ordinary expense in the category picked.
+
+### Migration path
+
+None. An account without the field is plain cash, as before.
+
+### What an older copy of the app does with the new data
+
+- It ignores the field: the account is plain cash there, so its allocation counts the money as
+  cash and its retirement import counts it as savings. Net worth and every balance are the same on
+  both.
+- Its account form saves `{ ...initial, ... }` (checked in a browser on the 1.0.0 build: renaming
+  a money-lent account there kept `lentTo`), so editing the account there keeps the name.
+- It ignores `lentCash`. Its transaction form saves only the fields it knows, so editing such an
+  entry there drops the mark (the entry and every figure stay). On a money-lent account the entry
+  is still not taken for a correction, unless its note is Correct balance's own; it could be only
+  if the account's "Lent to" is cleared, or its type changed, after that.
+- Its merge view names the field "lent to" from its name, as the current copy does.
+
+### Known limits
+
+- Entries in cash the app doesn't track change net worth, as a balance correction does.
+
+## 2026-12: Holding values read at their price, refreshes that save only changes (no new stored field)
+
+### Why
+
+Backlog B11 with BUG-20 and BUG-22: a late trade left a refresh's value at the old quantity, a
+refresh could save a value that never showed, and every refresh saved a value for every holding.
+
+### What changed in stored data
+
+- Nothing changes shape. A refresh's value is the same "auto: live price" record with its price.
+- How a value is read: a refresh's value is units held now times its saved price, when every buy,
+  sale and opening has units; on a holding tracked in units, a typed value is not used once a buy
+  or sale was recorded after it, nor a refresh's value whose units can't price it once a buy, sale
+  or opening was. An opening leaves a typed value: correcting its cost, date or quantity saves it
+  anew, in 1.0.0 too. One dated the value's own day and saved after it still drops it, as before.
+  A deposit's worked-out value is never dropped this way.
+- What a refresh writes: nothing for a holding whose value shown is already the amount; over a
+  refresh's own value dated after today, keeping that record's id and date; nothing (with a reason)
+  when today's value was edited by hand, or typed by hand and still counts, or a value typed by hand
+  or a trade is dated after today.
+- New, per device and not synced: `pf-price-checks-v1` in localStorage, with the day of the last
+  automatic try, the time of the last refresh of every holding, the time each holding was last
+  read, why and when a refresh last couldn't read one, and what the last automatic refresh did
+  until it is dismissed. A missing or damaged record
+  means nothing was checked; damaged entries are dropped.
+
+### Migration path
+
+None.
+
+### What an older copy of the app does with the new data
+
+- It shows a refresh's saved amount, and keeps a typed value after a late trade, so a holding with a
+  trade recorded after its value can show a different value there until it is updated. Net worth on
+  the two copies differs by the same amount.
+- Its refresh saves under today's date as before, also when a value is dated later, and saves
+  unchanged values again. The records are the same shape, so both copies read them.
+- It ignores the localStorage record and never refreshes by itself.
+
+### Known limits
+
+- The 30 days are counted from each holding's newest refresh value's write time, which syncs, and
+  this device's own checks and last full refresh. A refresh on another device that found a price
+  unchanged saved nothing, so this device may refresh again; prices still unchanged then save
+  nothing either.
+- Two devices fall due at the same time. If one refreshes by itself and is closed before its
+  upload, and the other refreshes the same day, both write today's value under the same record id
+  with different write times, and the next sync asks about each such holding, even when the
+  amounts match. Nothing is lost.
+
+## 2026-12: Balance corrections as their own type (new entry type and optional field; snapshot version 4)
+
+### Why
+
+Correct balance recorded the difference from the bank's figure as income or an expense kept out of
+reports. Money lent or repaid in cash (B27) and a deposit's payout have that same shape, so the
+ledger could not tell them apart, or hide corrections without hiding those (backlog B28).
+
+### What changed in stored data
+
+- `Transaction.type` can be `"correction"`: it moves its account's balance and is never income or
+  spending. `Transaction.lowersBalance?: boolean`: on a correction, `true` when it lowers the
+  balance by `amount`; missing means it raises it. A correction keeps `excludeFromReports: true`,
+  which older copies read.
+- Converting (Settings, "Balance corrections", or by itself once the data is converted) rewrites
+  only each old correction's type, adds `lowersBalance` to one that was an expense, and sets
+  `updatedAt` and `author`. Account, date, amount, currency, note and the out-of-reports mark stay.
+- What counts as an old correction (`isOldCorrection`): income or an expense marked
+  `excludeFromReports`, not `excludeFromBalance`, not tied to a holding's sale (`txnId`), with a
+  note that doesn't start with "FD settled:" or "FD renewed:", without the mark `lentCash` (money
+  lent or repaid in cash), and on a money-lent account only with Correct balance's own note
+  ("Balance correction"). Money lent or repaid in cash, deposit and sale payouts and
+  reporting-only entries stay as they are.
+- The data counts as converted once it holds one entry of type `"correction"`. Settings are per
+  device and not synced, so there is no flag: converting on one device converts for all.
+- A snapshot that holds a correction says `schemaVersion: 4` (`docSchemaVersion`); without one it
+  says 3, as before. The IndexedDB version stays 3, so an older copy still opens its database on a
+  device that ran a newer one. The Drive file's own `schemaVersion` property stays 3; nothing reads
+  it.
+
+### Migration path
+
+- Nothing happens until someone taps Convert in Settings. With a sync folder, the app first lists
+  the folder's files and takes each other device's latest one (the highest version, then the
+  latest save; files from copies too old to record a device count as one device). It names every
+  device whose latest file came from a version before v1.1.0, or from a development copy, with who,
+  when and which version, and converts only when there is none, or when the owner confirms
+  "Convert anyway". Without a folder it converts at once.
+- After that, Correct balance writes the new type, and old corrections another device adds later
+  (one that hadn't updated, or hadn't yet received the converted data) are converted by
+  themselves, after the app's first look at the sync folder and not while a review of another
+  device's data is open. A merge whose result is converted converts the old ones in it in the
+  merge's own write (`mergeResult`), as it records card payments that fell due, so the merge can
+  still be undone; its message says how many.
+- Converting writes once, in one store write. A device that receives the converted entries sees
+  them as changed records, so its next start offers a review instead of loading them by itself.
+
+### What an older copy of the app does with the new data
+
+Checked in a browser on the 1.0.0 build (main at 170c509) with a correction raising a bank account
+by 300 and one lowering it by 250:
+- It reads `"correction"` as money leaving the account, whatever the direction: that bank showed
+  98,450 where a current copy shows 99,050. Reports are the same (both are kept out of them).
+- Its list shows a "correction" badge and "not in reports", with no sign on the amount.
+- Its edit form shows the type as "Expense" (it has no "correction" option) and offers a category
+  and the other fields of an expense. Saving unchanged keeps type `"correction"` but drops
+  `lowersBalance`, so a correction that lowered the balance raises it for current copies. Picking
+  a type there stores income or an expense kept out of reports, which a current copy converts back
+  (an expense lowering, income raising).
+- Its start refuses to load a snapshot that says version 4 by itself and offers a review instead,
+  where the owner can still load it. Its merges keep fields they don't know, so `lowersBalance`
+  survives a merge there, but it writes the result as version 3.
+- Its backup restore and merge undo don't look at the version.
+
+### Known limits
+
+- The device check is the guard: an older copy holding converted data counts every correction as
+  money leaving, and an edit there can turn a lowering correction into a raising one. It names
+  only devices that have written to the folder. A device writes there only when something changed
+  on it, so an updated device stays listed until it has changed something and synced; the card
+  says so. A device that doesn't sync, or a backup restored into an older copy, isn't covered.
+  CLAUDE.md lists v1.1.0 under "Never roll back past".
+- Restoring a backup from before converting brings the old form back (a restore replaces the
+  data): the Settings card offers to convert again.
+- Deleting every correction makes the data unconverted again: Correct balance then writes the old
+  form until Convert is tapped again (the card shows once there are old corrections to convert).
+- A payout entry whose sale was later deleted (deleting a deposit deletes its sales) keeps its
+  out-of-reports mark and loses its tie. With the app's note ("FD settled: ..." or "FD renewed:
+  ...") it stays as it is; with a note typed in its place, or one linked as the payout from an
+  entry already there, it converts as a correction. Its figures don't change, only its label.
+- A correction that raises a balance is no longer offered as a deposit's payout, and is no longer
+  counted by the check for interest entries. A correction that lowers a money-lent account still
+  counts as that person's last repayment, as the old expense did.
+
+## 2026-12: Money lent kept as a record only (new optional account field)
+
+### Why
+
+Some money lent may never come back, and shouldn't be counted as wealth, but who owes what should
+still be listed (backlog B29).
+
+### What changed in stored data
+
+- `Account.lentRecordOnly?: boolean`: `true` on a money-lent account (`lentTo` on a cash account)
+  leaves its balance out of net worth, the allocation, By account / broker and the total return.
+  Stored only when ticked. Missing, or on any other account, it changes nothing. The form keeps it
+  while it keeps the name, and drops both together.
+- Nothing else. Lending, repayments and forgiving are stored as before, so ticking or unticking
+  changes no entry and no balance.
+
+### Migration path
+
+None. An account without the field counts, as before.
+
+### What an older copy of the app does with the new data
+
+- It ignores the field and counts the account: 1.0.0 as plain cash. So its net worth is higher by
+  what is owed on such accounts until it is updated.
+- Its account form keeps the field (checked in a browser on the 1.0.0 build: renaming the account
+  there kept it).
+- Its merge view names the field "lent record only" from its stored name, with "yes" or "none".

@@ -22,6 +22,8 @@ import {
 import { NO_CATEGORY, paidCurrency, sharedMembers } from "../domain/choice";
 import { formatRate, fxEntry, postedAmounts } from "../domain/fx-entry";
 import { isAutopayTransaction } from "../domain/autopay";
+import { correctionContext, txnKind } from "../domain/corrections";
+import { firstOwnAccount, isRecordOnly } from "../domain/lent";
 import { usePortfolio } from "../state/context";
 import type { Category, HoldingEventType, Transaction, TxnType } from "../model/types";
 import { SHARED } from "../model/types";
@@ -67,7 +69,11 @@ const TYPE_OPTIONS: MultiOption[] = [
   { value: "income", label: "Income" },
   { value: "transfer", label: "Transfer" },
 ];
-const TYPE_TONE: Record<TxnType, BadgeTone> = { income: "green", expense: "red", transfer: "blue" };
+// The Type filter also offers balance corrections (B28), which Correct balance records, not
+// this form.
+const FILTER_TYPE_OPTIONS: MultiOption[] = [...TYPE_OPTIONS, { value: "correction", label: "Balance corrections" }];
+const TYPE_TONE: Record<TxnType, BadgeTone> = { income: "green", expense: "red", transfer: "blue", correction: "slate" };
+const TYPE_LABEL: Record<TxnType, string> = { income: "income", expense: "expense", transfer: "transfer", correction: "balance correction" };
 // A Record, so a new order can't be added without a label.
 const SORT_LABELS: Record<TxnSort, string> = {
   newest: "Newest first",
@@ -148,6 +154,13 @@ export function Expenses() {
   }, [state.categories]);
   const currencyOptions = useMemo<MultiOption[]>(() => currencies.map((c) => ({ value: c, label: c })), [currencies]);
 
+  // What each entry is in the Type filter and its badge: a balance correction still in the old
+  // form is a correction too (B28).
+  const kindOf = useMemo(() => {
+    const ctx = correctionContext(state.accounts, state.holdingEvents);
+    return (t: Transaction) => txnKind(t, ctx);
+  }, [state.accounts, state.holdingEvents]);
+  const hasCorrections = useMemo(() => state.transactions.some((t) => kindOf(t) === "correction"), [state.transactions, kindOf]);
   // The filter actually applied (rows and totals): each pick reduced to what it means against
   // the data that exists now, hidden controls dropped, the period turned into date bounds.
   const effFilter = useMemo<TxnFilter>(
@@ -159,14 +172,15 @@ export function Expenses() {
           people: state.people.map((p) => p.id),
           accounts: state.accounts.map((a) => a.id),
           categories: state.categories.map((c) => c.id),
+          hasCorrections,
         },
       ),
-    [filter, year, month, rangeFrom, rangeTo, currencies, state.people, state.accounts, state.categories],
+    [filter, year, month, rangeFrom, rangeTo, currencies, state.people, state.accounts, state.categories, hasCorrections],
   );
   // Ticking boxes in a filter sheet must stay instant even on a long ledger on a slow phone:
   // the list and totals follow the filter at lower priority and catch up as soon as React is idle.
   const appliedFilter = useDeferredValue(effFilter);
-  const compiled = useMemo(() => compileTxnFilter(appliedFilter, state.accounts), [appliedFilter, state.accounts]);
+  const compiled = useMemo(() => compileTxnFilter(appliedFilter, state.accounts, kindOf), [appliedFilter, state.accounts, kindOf]);
   // `rows` is the list as shown; `counted` is the same rows newest first, for the totals.
   const { shown: rows, counted } = useMemo(() => ledgerView(byDate, sorted, compiled.matches), [byDate, sorted, compiled]);
   // An owner filter counts each split transaction by the picked members' equal shares.
@@ -331,12 +345,14 @@ export function Expenses() {
             />
           </div>
         )}
-        <div className="sm:w-40">
+        <div className="sm:w-44">
           <MultiSelect
             title="Types"
             allLabel="All types"
-            options={TYPE_OPTIONS}
+            options={FILTER_TYPE_OPTIONS}
             value={effFilter.types}
+            // "All except Balance corrections", the pick with none made, doesn't fit on a phone.
+            shortSummary={effFilter.types?.except && effFilter.types.values.join() === "correction" ? "All but corrections" : undefined}
             onChange={(c) => updateFilter({ types: c })}
           />
         </div>
@@ -424,7 +440,9 @@ export function Expenses() {
       <Card className="flex flex-wrap items-center justify-between gap-2 py-3">
         <span className="text-sm font-medium text-slate-600">
           {periodLabel}
-          {effFilter.types || filter.text || secondaryCount > 0 ? " (filtered)" : ""}
+          {/* Corrections left out with no type picked (B28) aren't a filter the user set: the Type
+              button says so. */}
+          {(filter.types && effFilter.types) || filter.text || secondaryCount > 0 ? " (filtered)" : ""}
         </span>
         <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm">
           <span className="text-green-600">Income {formatMoney(totals.income, totals.base)}</span>
@@ -446,7 +464,7 @@ export function Expenses() {
               <InfoTip
                 label="Balance"
                 large
-                text={`What the app counts in ${sole.name}: its opening balance, its entries (those marked "not in reports" too, but not those marked "reporting only")${sole.interest ? ", the money its linked investments moved, and the interest the app estimates up to today" : ", and the money its linked investments moved"}. It counts every date, whatever period or filters the list shows, and entries dated after today too. ${sole.interest ? "A period's interest that rounds to 0.00 counts but isn't listed. " : ""}The same figure as in net worth. A transfer marked "not in balance" is left out, as its other account is gone or it has no exchange rate. Investments filed under the account are not in it: they are valued in Investments.`}
+                text={`What the app counts in ${sole.name}: its opening balance, its entries (balance corrections and those marked "not in reports" too, but not those marked "reporting only")${sole.interest ? ", the money its linked investments moved, and the interest the app estimates up to today" : ", and the money its linked investments moved"}. It counts every date, whatever period or filters the list shows, and entries dated after today too. ${sole.interest ? "A period's interest that rounds to 0.00 counts but isn't listed. " : ""}${isRecordOnly(sole) ? "Net worth leaves it out: the account is set to keep only a record of it." : "The same figure as in net worth."} A transfer marked "not in balance" is left out, as its other account is gone or it has no exchange rate. Investments filed under the account are not in it: they are valued in Investments.`}
               />
             </span>
             <span className={`text-sm font-semibold ${accountView.shown.below ? "text-red-600" : "text-slate-800"}`}>
@@ -550,7 +568,9 @@ export function Expenses() {
               const managed = isAutopayTransaction(t);
               // In one account's view a transfer says which way it went: into this account, or out.
               const way = sole ? transferDirection(t, sole.id) : undefined;
-              const sign = t.type === "expense" || way === "out" ? "−" : t.type === "income" || way === "in" ? "+" : "";
+              const kind = kindOf(t);
+              const lowers = t.type === "expense" || way === "out" || (t.type === "correction" && t.lowersBalance === true);
+              const sign = lowers ? "−" : t.type === "income" || t.type === "correction" || way === "in" ? "+" : "";
               const skip = accountView?.skipped.get(t.id);
               const part = share ? share(t) : 1;
               return (
@@ -565,9 +585,10 @@ export function Expenses() {
                   <div className="min-w-0">
                     {/* Wraps, so several badges on a phone don't squeeze each other or the note. */}
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                      <Badge tone={TYPE_TONE[t.type]}>{t.type}</Badge>
+                      <Badge tone={TYPE_TONE[kind]}>{TYPE_LABEL[kind]}</Badge>
                       {managed && <Badge>auto-pay</Badge>}
-                      {t.excludeFromReports && <Badge>not in reports</Badge>}
+                      {/* A correction is never in reports: its badge says enough. */}
+                      {t.excludeFromReports && kind !== "correction" && <Badge>not in reports</Badge>}
                       {t.excludeFromBalance && <Badge>reporting only</Badge>}
                       {skip && <Badge tone="amber">{skip === "rate" ? "not in balance: no rate" : "not in balance"}</Badge>}
                       <span className="min-w-0 max-w-full truncate text-sm font-medium text-slate-700">
@@ -581,7 +602,7 @@ export function Expenses() {
                   </div>
                   <div
                     className={`shrink-0 text-right text-sm font-semibold ${
-                      t.type === "income" ? "text-green-600" : "text-slate-800"
+                      t.type === "income" && kind !== "correction" ? "text-green-600" : "text-slate-800"
                     }`}
                   >
                     {/* What was paid (the merchant's currency when it differs), then what the
@@ -667,13 +688,17 @@ function ExtraRow({ row, holdingName }: { row: AccountExtraRow; holdingName?: st
       ? row.credited
         ? "Interest (estimated)"
         : "Interest so far (estimated)"
-      : `${(row.eventType && EXTRA_EVENT_LABEL[row.eventType]) ?? "Money moved by"} ${holdingName ?? "an investment"}`;
+      : row.auto
+        ? `Paid out at maturity: ${holdingName ?? "an investment"}`
+        : `${(row.eventType && EXTRA_EVENT_LABEL[row.eventType]) ?? "Money moved by"} ${holdingName ?? "an investment"}`;
   const how =
     row.kind === "interest"
       ? row.credited
         ? "credited on this day, as the app works it out"
         : "earned up to today, credited at the end of the period"
-      : "from Investments, not an entry";
+      : row.auto
+        ? "counted by the app until the real payout is recorded, not an entry"
+        : "from Investments, not an entry";
   return (
     <li className="flex items-center justify-between gap-3 bg-slate-50/60 px-4 py-3">
       <div className="min-w-0">
@@ -706,8 +731,13 @@ function TransactionForm({
   onDelete?: () => void;
 }) {
   const { state } = usePortfolio();
-  const firstAccount = state.accounts[0];
+  const firstAccount = firstOwnAccount(state.accounts);
   const [type, setType] = useState<TxnType>(initial?.type ?? "expense");
+  // Income and expenses have a category, a person and a paid-in currency; transfers and balance
+  // corrections (B28) don't.
+  const flow = type === "income" || type === "expense";
+  // A correction's direction. Corrections are recorded by Correct balance, so only edited here.
+  const [lowers, setLowers] = useState(initial?.lowersBalance === true);
   const [date, setDate] = useState(initial?.date ?? todayIso());
   const [accountId, setAccountId] = useState(initial?.accountId ?? firstAccount?.id ?? "");
   const initialMembers = initial ? sharedMembers(initial) : null;
@@ -716,7 +746,10 @@ function TransactionForm({
     initialMembers ? SPLIT : (initial?.personId ?? firstAccount?.personId ?? SHARED),
   );
   const [members, setMembers] = useState<string[]>(initialMembers ?? []);
-  const foreignInitial = initial?.originalAmount !== undefined && initial.originalCurrency !== undefined;
+  // A correction is edited in its account's currency (it has no paid-in field), whatever it was
+  // paid in before it was converted (B28).
+  const foreignInitial =
+    initial?.type !== "correction" && initial?.originalAmount !== undefined && initial.originalCurrency !== undefined;
   // The amount PAID, in the paid currency (the merchant's, when it differs from the account's).
   const [amount, setAmount] = useState<string>(
     foreignInitial ? String(initial!.originalAmount) : initial?.amount !== undefined ? String(initial.amount) : "",
@@ -787,7 +820,7 @@ function TransactionForm({
   const round = (n: number, dp: number): string => String(Math.round(n * 10 ** dp) / 10 ** dp);
 
   // --- Paid in another currency (income/expense only; transfers have their own target amount) ---
-  const paidIn = type !== "transfer" && payCcy ? payCcy : currency;
+  const paidIn = flow && payCcy ? payCcy : currency;
   const isForeign = paidIn !== currency;
   // Live rate: 1 paid-currency unit = ? account-currency units (null when no rate is known).
   const liveRate = isForeign ? tryConvert({ amount: 1, currency: paidIn }, currency, state.fx) : null;
@@ -805,7 +838,7 @@ function TransactionForm({
   const people = state.people
     .filter((p) => !p.archived || members.includes(p.id) || (initialMembers?.includes(p.id) ?? false))
     .sort((a, b) => a.name.localeCompare(b.name));
-  const isSplit = type !== "transfer" && personId === SPLIT;
+  const isSplit = flow && personId === SPLIT;
   const ownerOptions = [
     ...peopleChoices(state, personId === SPLIT ? undefined : personId),
     ...(people.length >= 2 || isSplit ? [{ value: SPLIT, label: "Split between…" }] : []),
@@ -839,6 +872,12 @@ function TransactionForm({
     posted !== null &&
     // A split needs at least two people (one person is just an owner).
     (!isSplit || members.length >= 2);
+  // A correction keeps the owner, split, category and paid-in amount it has: the form doesn't show
+  // them (B28). Moved to another account, it takes that account's owner, as Correct balance gives
+  // it; with another amount, what was paid no longer applies.
+  const kept = type === "correction" ? (initial ?? undefined) : undefined;
+  const stays = kept !== undefined && accountId === kept.accountId;
+  const paidKept = stays && posted !== null && posted.amount === kept.amount && posted.currency === kept.currency;
   const save = (): void => {
     if (!canSave || !posted) return;
     onSave({
@@ -848,23 +887,27 @@ function TransactionForm({
       accountId,
       // Transfers aren't owned by a person (they net across accounts), so we
       // don't carry a hidden personId that would leak into per-person filters.
-      personId: type === "transfer" || isSplit ? SHARED : personId,
-      sharedWith: isSplit ? [...members].sort() : undefined,
+      personId: kept ? (stays ? kept.personId : (account?.personId ?? SHARED)) : type === "transfer" || isSplit ? SHARED : personId,
+      sharedWith: kept ? (stays ? kept.sharedWith : undefined) : isSplit ? [...members].sort() : undefined,
       // `amount`/`currency` are always the ACCOUNT's side; a foreign payment adds what was paid.
       ...posted!,
-      categoryId: type === "transfer" ? undefined : leafCategoryId,
+      ...(paidKept ? { originalAmount: kept.originalAmount, originalCurrency: kept.originalCurrency } : {}),
+      categoryId: kept ? kept.categoryId : flow ? leafCategoryId : undefined,
       transferToAccountId: type === "transfer" ? transferTo || undefined : undefined,
       // Cross-currency: store the exact destination amount so the credit bypasses FX.
       transferToAmount: isCrossCurrency ? destNum : undefined,
       note: note || undefined,
       // Reporting-only (historical) transactions don't move account balances.
       // Not applicable to transfers.
-      excludeFromBalance: type !== "transfer" && excludeFromBalance ? true : undefined,
+      excludeFromBalance: flow && excludeFromBalance ? true : undefined,
+      lowersBalance: type === "correction" && lowers ? true : undefined,
       // The MIRROR flag (in balance, out of income/expense reports) is set
       // programmatically by FD settlement and has NO form field — preserve it on
       // edit so a plain re-save can't silently drop it and turn the settled corpus
       // back into "income" (which there's then no UI path to undo).
       excludeFromReports: initial?.excludeFromReports || undefined,
+      // Set by the Record dialog of a money-lent account, with no form field: kept the same way.
+      lentCash: (flow && initial?.lentCash) || undefined,
       updatedAt: new Date().toISOString(),
     });
   };
@@ -890,7 +933,8 @@ function TransactionForm({
             }}
             // Categories are shared across income & expense now, so switching type keeps
             // the chosen category (transfers ignore it — save() drops categoryId for them).
-            options={TYPE_OPTIONS}
+            // A correction stays one: it is the only type it is offered.
+            options={type === "correction" ? [{ value: "correction", label: "Balance correction" }] : TYPE_OPTIONS}
           />
         </Field>
         <div className="grid grid-cols-2 gap-3">
@@ -904,7 +948,7 @@ function TransactionForm({
         <Field label="Account">
           <Select value={accountId} onChange={selectAccount} options={accountOptions(state, accountId)} />
         </Field>
-        {type !== "transfer" && (
+        {flow && (
           <div className="grid grid-cols-2 gap-3">
             <Field label="Paid in" hint={isForeign ? undefined : "Change it if the merchant charged another currency."}>
               <Select
@@ -996,6 +1040,20 @@ function TransactionForm({
               </div>
             )}
           </>
+        ) : type === "correction" ? (
+          <Field
+            label="The correction"
+            hint="The difference Correct balance recorded between the app's balance and the bank's. It moves the balance, and is never income or spending."
+          >
+            <Select
+              value={lowers ? "lowers" : "raises"}
+              onChange={(v) => setLowers(v === "lowers")}
+              options={[
+                { value: "raises", label: "Raises the balance" },
+                { value: "lowers", label: "Lowers the balance" },
+              ]}
+            />
+          </Field>
         ) : (
           <>
             <Field label="Person">
@@ -1053,7 +1111,7 @@ function TransactionForm({
         <Field label="Note">
           <TextInput value={note} onChange={setNote} placeholder="Optional" />
         </Field>
-        {type !== "transfer" && (
+        {flow && (
           <label className="flex cursor-pointer items-start gap-2 text-sm text-slate-600">
             <input
               type="checkbox"

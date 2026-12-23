@@ -5,11 +5,12 @@
 // scan only when opened. Net-worth figures hide behind an eye (privacy); charts
 // expand with a chevron. Charts show values on hover, or on a tap on a phone.
 
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { formatCompactMoney, formatDate, formatMoney, formatPercent, monthKey, todayIso, withoutResidue } from "../../../lib/util/format";
 import { useNavigate } from "./navigation";
 import { tryConvert } from "../../../lib/money/currency";
-import { cashMovements } from "../domain/cash-link";
+import { withAutoPayout } from "../domain/cash-link";
+import { maturityToRecord } from "../domain/fd-settle";
 import { exposureOwners, exposureParts, exposureRows, UNASSIGNED, type ExposureKind } from "../domain/exposure";
 import { balanceChecks, type BalanceCheck } from "../domain/balance-checks";
 import { accountReturnFlows, netWorth, totalReturn, type AccountFlows } from "../domain/networth";
@@ -21,6 +22,7 @@ import type { InterestCredit } from "../../../lib/money/interest";
 import { accountRatePoints, holdingRatePoints, type RateHistory } from "../domain/fx-history";
 import { returnsFx, useRateHistory } from "./useRateHistory";
 import type { PortfolioState } from "../state/store";
+import type { AssetClass } from "../model/types";
 import { usePortfolio } from "../state/context";
 import { ApproxRatesNote, Badge, BarTrend, Donut, EmptyState, RevealCard, Select, StatCard } from "./components";
 import {
@@ -38,8 +40,21 @@ import {
   scanBalances,
 } from "./helpers";
 import { forgetKept, HOLDINGS_LIST_KEYS, useKeptState } from "./screen-memory";
+import { SettleFdModal } from "./SettleFd";
+import { InfoTip } from "../../../components/retirement/ui";
 
 type Scan = ReturnType<typeof scanBalances>;
+
+/** How the allocation names each slice. */
+const ALLOCATION_LABELS: Record<AssetClass, string> = {
+  equity: "Equity",
+  debt: "Debt",
+  cash: "Cash",
+  crypto: "Crypto",
+  gold: "Gold",
+  realestate: "Real estate",
+  other: "Other",
+};
 
 /** The full net-worth-derived view, from the shared scan: net worth, allocation, by-account,
  *  holdings and the returns. Pure, run only when at least one of those sections is open.
@@ -94,7 +109,11 @@ function computeHeavy(
     })
     .sort((a, b) => (b.value ?? 0) - (a.value ?? 0));
 
-  const allocation = Object.entries(nw.byAssetClass)
+  // Money lent (`Account.lentTo`) is its own slice: an asset, but not cash on hand.
+  const allocation = [
+    ...Object.entries(nw.byAssetClass).map(([cls, value]) => [ALLOCATION_LABELS[cls as AssetClass] ?? cls, value] as const),
+    ...(nw.owedToYou > 0 ? [["Owed to you", nw.owedToYou] as const] : []),
+  ]
     .map(([label, value], i) => ({ label, value: value ?? 0, color: PALETTE[i % PALETTE.length] }))
     .sort((a, b) => b.value - a.value);
 
@@ -115,7 +134,7 @@ function computeHeavy(
   });
   // Records that count an account's money twice (interest estimated and also entered, entries
   // before the opening balance's date): said on the cards that show balances.
-  const checks = balanceChecks(state.accounts, state.transactions, state.categories, cashMovements(state.holdings, state.holdingEvents, state.accounts));
+  const checks = balanceChecks(state.accounts, state.transactions, state.categories, scan.movements);
 
   // Returns convert each cashflow at the real rate of its own day (past rates fetched in the
   // background); balances and net worth above keep the plain lookup, unchanged.
@@ -149,18 +168,34 @@ export function Dashboard() {
   const { state } = usePortfolio();
   const { base } = displayFx(state); // cheap (no scan): just the latest rates + display ccy
 
-  // Fixed deposits matured or maturing within the "soon" window (a nudge to settle or
-  // renew), plus active FDs with no maturity date, which can't be tracked until one is
-  // added. Inactive FDs (settled, or sold out) are excluded, the same rule as the
-  // Investments "Closed" view. Only FDs that are due (or have no maturity) get their events scanned.
+  // Fixed deposits, and bonds or bills given a maturity date, matured or maturing within the
+  // "soon" window (a nudge to settle, renew or record the payout), plus active FDs with no
+  // maturity date, which can't be tracked until one is added. Inactive holdings (settled, or
+  // sold out) are excluded, the same rule as the Investments "Closed" view, and so is a bond or
+  // bill whose payout is on record. Only holdings that
+  // are due (or FDs with no maturity) get their events scanned.
   const today = todayIso();
-  const fdWatch = fdMaturityWatch(
-    state.holdings,
-    (id) => state.holdingEvents.filter((e) => e.holdingId === id),
-    today,
-    UI.FD_MATURITY_SOON_DAYS,
-  );
+  // With an automatic payout's sale when one applies: a holding paid out at maturity is done.
+  const eventsOf = (id: string) => {
+    const own = state.holdingEvents.filter((e) => e.holdingId === id);
+    const h = state.holdings.find((x) => x.id === id);
+    return h ? withAutoPayout(h, own, state.accounts, today) : own;
+  };
+  const fdWatch = fdMaturityWatch(state.holdings, eventsOf, today, UI.FD_MATURITY_SOON_DAYS);
+  // Bonds and bills are paid out by a sale, not settled or renewed: the wording follows what is listed.
+  const onlyDeposits = fdWatch.due.every((d) => d.holding.fd);
   const navigate = useNavigate();
+  // "Record maturity": the Settle dialog for one due deposit, opened on the holding as it is now
+  // (a sync can change it while the dialog is open). Then a line saying what happened.
+  const [opened, setOpened] = useState<{ id: string; name: string } | null>(null);
+  const recording = opened === null ? undefined : state.holdings.find((h) => h.id === opened.id);
+  const [notice, setNotice] = useState<{ text: string; done: boolean } | null>(null);
+  if (opened !== null && recording === undefined) {
+    // Deleted (in another tab, or by a merge) while its dialog was open: close it and say so,
+    // so it can't open again by itself if the deposit comes back.
+    setOpened(null);
+    setNotice({ text: `${opened.name} was removed while its Settle dialog was open, so nothing was recorded.`, done: false });
+  }
 
   // Every section starts closed when the app opens. One opened stays open on later visits to this
   // tab until the page reloads (screen-memory).
@@ -293,23 +328,47 @@ export function Dashboard() {
         </div>
       )}
 
+      {notice && (
+        <p className={`rounded-lg p-3 text-sm [overflow-wrap:anywhere] ${notice.done ? "bg-emerald-50 text-emerald-800" : "bg-amber-50 text-amber-800"}`} role="status">
+          {notice.text}
+        </p>
+      )}
+
       {(fdWatch.due.length > 0 || fdWatch.missingMaturity.length > 0) && (
         <div className="rounded-lg bg-amber-50 p-3 text-sm text-amber-800">
           {fdWatch.due.length > 0 && (
             <>
-              <div className="font-medium">
-                Fixed deposits matured or maturing in the next {UI.FD_MATURITY_SOON_DAYS} days
+              <div className="flex items-center font-medium">
+                {onlyDeposits ? "Fixed deposits" : "Investments"} matured or maturing in the next{" "}
+                {UI.FD_MATURITY_SOON_DAYS} days
+                <InfoTip
+                  large
+                  label={`${onlyDeposits ? "Fixed deposits" : "Investments"} matured or maturing`}
+                  text={`Fixed deposits, and bonds or bills given a maturity date, whose maturity date has passed or falls in the next ${UI.FD_MATURITY_SOON_DAYS} days. A bond or bill stays here until you record its payout in Investments: a sale dated on or after its maturity date. One the app pays into its account by itself (Pay it into ... at maturity, in Edit details) leaves the list on that date. One entered with a quantity also goes once all of it is sold; for one sold early without a quantity, clear its date in Edit details. For a fixed deposit, from the maturity date on, Record maturity opens the Settle dialog with that date, the value on it and the account the money goes to already filled in: the account the deposit is linked to on that date, otherwise the account it is held in if money can be paid into it, otherwise the first such account by name. An account in another currency gets the amount at that day's rate. Change anything that differs, for example tax the bank kept, or choose Renewed. Nothing is recorded until you tap Settle. A deposit with money added after its maturity date has no such button: settle it from Investments.`}
+                />
               </div>
               <ul className="mt-2 divide-y divide-amber-100">
                 {fdWatch.due.map(({ holding: h, info }) => (
-                  <li key={h.id} className="flex flex-wrap items-baseline justify-between gap-x-3 py-1.5">
-                    <span className="min-w-0">
+                  <li key={h.id} className="flex items-center justify-between gap-3 py-1.5">
+                    <span className="min-w-0 [overflow-wrap:anywhere]">
                       <span className="font-medium">{h.name}</span>
                       <span className="text-xs text-amber-700"> · {ownerLabel(state, h.personId)}</span>
+                      <span className="block text-xs">
+                        {formatDate(info.date)} · <span className="font-medium">{fdMaturityStatus(info.daysUntil)}</span>
+                      </span>
                     </span>
-                    <span className="text-xs">
-                      {formatDate(info.date)} · <span className="font-medium">{fdMaturityStatus(info.daysUntil)}</span>
-                    </span>
+                    {maturityToRecord(h, eventsOf(h.id), today) !== null && (
+                      <button
+                        aria-label={`Record maturity of ${h.name}`}
+                        className="min-h-11 shrink-0 rounded-md border border-amber-300 bg-white px-3 text-xs font-medium text-amber-900 hover:bg-amber-100"
+                        onClick={() => {
+                          setNotice(null);
+                          setOpened({ id: h.id, name: h.name });
+                        }}
+                      >
+                        Record maturity
+                      </button>
+                    )}
                   </li>
                 ))}
               </ul>
@@ -330,9 +389,23 @@ export function Dashboard() {
               navigate("investments");
             }}
           >
-            {fdWatch.due.length > 0 ? "Open Investments to settle or renew" : "Open Investments"}
+            {fdWatch.due.length > 0 && onlyDeposits ? "Open Investments to settle or renew" : "Open Investments"}
           </button>
         </div>
+      )}
+
+      {recording && (
+        <SettleFdModal
+          // A dialog of its own per deposit: one opened over another (its row's button is still
+          // reachable by keyboard) must not keep the first one's date, amount and account.
+          key={recording.id}
+          holding={recording}
+          onClose={() => setOpened(null)}
+          onSettled={() => {
+            setOpened(null);
+            setNotice({ text: `${recording.name} is settled and now under Closed in Investments.`, done: true });
+          }}
+        />
       )}
 
       <RevealCard
@@ -425,7 +498,7 @@ export function Dashboard() {
 
       <RevealCard
         title="Total return"
-        subtitle="Return on ALL your assets — investments plus cash & savings interest"
+        subtitle="Return on all the assets net worth counts: investments plus cash and savings interest"
         open={isOpen("totalreturn")}
         onToggle={() => toggle("totalreturn")}
       >
@@ -446,7 +519,7 @@ export function Dashboard() {
                 />
               </div>
               <p className="text-xs text-slate-400">
-                Your money-weighted return across everything you own except debt — investments plus cash,
+                Your money-weighted return across everything net worth counts except debt: investments plus cash,
                 savings interest and deposits, in {base}. Idle cash drags this down, so it usually reads
                 lower than the investments-only figure above; that gap is the cost of uninvested cash.
               </p>
@@ -461,7 +534,7 @@ export function Dashboard() {
 
       <RevealCard
         title="Allocation"
-        subtitle="All assets by class — holdings plus cash & deposits"
+        subtitle="The assets net worth counts, by class: holdings, cash, deposits, and money owed to you"
         open={isOpen("allocation")}
         onToggle={() => toggle("allocation")}
       >
@@ -475,7 +548,7 @@ export function Dashboard() {
                 {heavy.allocation.map((s) => (
                   <div key={s.label} className="flex items-center gap-2">
                     <span className="inline-block h-3 w-3 rounded-sm" style={{ background: s.color }} />
-                    <span className="capitalize text-slate-600">{s.label}</span>
+                    <span className="text-slate-600">{s.label}</span>
                     <span className="ml-auto font-medium text-slate-800">
                       {formatCompactMoney(s.value, base)}
                     </span>

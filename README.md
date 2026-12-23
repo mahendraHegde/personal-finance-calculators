@@ -27,19 +27,38 @@ and Kamino positions from their public APIs, and prices from Jupiter and DefiLla
 carry the wallet's address and token addresses, which are public on the chain anyway; never a key, a
 seed phrase or anything else from the app. To keep requests few, a service that can answer for
 several wallets at once (a node, Jupiter) is asked about them together, so it can see the addresses
-belong together. You can optionally sync an **end-to-end-encrypted** snapshot to a Google Drive
+belong together. These lookups also run by themselves once when the app opens if a holding's price
+hasn't been read for 30 days. You can optionally sync an **end-to-end-encrypted** snapshot to a Google Drive
 folder you choose, for backup and family sharing.
 
 - **Accounts, transactions & categories** — income / expense / transfer, multi-currency (per-date
   FX), two-level categories, per-family-member ownership, and a yearly income/expense breakdown.
+  Money lent to people you know is a cash account with their name: it is listed with what they
+  still owe, counted in net worth but not as cash (or left out of it, with a tick), and
+  repayments in parts take a few taps.
+  A balance correction (the difference Correct balance records from the bank's figure) is its own
+  type, left out of the list unless picked or one account is shown on its own. Corrections from
+  before v1.1.0 are converted from Settings.
 - **Investments** — holdings with buys/sells/dividends, since-inception **XIRR**, data-quality
   badges, and multi-broker support (the same security held across brokers). Optional **live prices**
   for stocks/ETFs and Indian mutual funds (GOOGLEFINANCE via your own Google Sheet), crypto
   (CoinGecko), and MF NAV (mfapi.in). **Crypto wallets** are read by public address, with no keys:
-  Solana (tokens, Jupiter Lend, Kamino) and Base and OP Mainnet (tokens, Aave v3).
+  Solana (tokens, Jupiter Lend, Kamino) and Base and OP Mainnet (tokens, Aave v3). A bond or bill can
+  have a maturity date, typed in or, for a US Treasury, looked up by CUSIP from the Treasury's
+  public data service. Each holding shows the date of its value and where it came from, marked
+  when old (7 days for a holding whose price is refreshed, 90 for one valued by hand), and why the last refresh couldn't
+  read it; its detail adds units, price per unit, average buy price, the gain split into price and
+  payouts, and since when it is held. A refresh saves nothing for a value that hasn't changed and
+  never replaces a value you typed for today while it still counts. If a holding's price hasn't been read for 30 days,
+  opening the app refreshes them all once, after sync has caught up.
 - **Dashboard** — net worth, per-person and family rollups, asset allocation, per-account/broker
   concentration, monthly income-vs-expense trend, and spending/income by category. Sections are
   hidden by default and computed on demand; financial figures sit behind an eye toggle for privacy.
+  Fixed deposits, and bonds or bills with a maturity date, that matured or mature within 30 days are
+  listed at the top, and Record maturity settles a matured deposit there, with its date, amount and
+  account filled in. A deposit, bond or bill linked to an account can instead be paid into it at
+  maturity by itself: ticked, the app counts the payout in the account on that day until the real
+  one is recorded.
 - **Backup & sync** — encrypted `.pfdb` file export/restore, and conflict-safe Google Drive sync
   (no auto-merge; changes are reviewed via a diff before applying). A passphrase derives a
   key that stays in the browser (envelope encryption: your passphrase wraps a per-folder data

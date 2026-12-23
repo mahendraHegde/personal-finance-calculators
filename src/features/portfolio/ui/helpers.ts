@@ -21,7 +21,7 @@ import { sharedMembers } from "../domain/choice";
 import { newestOnOrBefore, snapshotDates, sortedByDate } from "../domain/fx-history";
 import { accountBalancesByPerson, isAssetAccount, sumAccountBalances } from "../domain/networth";
 import { withoutResidue } from "../../../lib/util/format";
-import { cashMovements } from "../domain/cash-link";
+import { cashMovements, withAutoPayouts } from "../domain/cash-link";
 import { currentHoldingValue, withFdAccrual } from "../domain/holdings";
 import type { InterestCredit } from "../../../lib/money/interest";
 import { isAmountOrder, type TxnSort } from "../domain/transactions";
@@ -396,10 +396,21 @@ export function categoryPath(state: PortfolioState, categoryId?: string): string
   return `${parent?.name ?? "?"} › ${c.name}`;
 }
 
-/** Group holding events by holdingId. */
+/** Group holding events by holdingId: the stored events, for editing and settling. */
 export function eventsByHolding(state: PortfolioState): Map<string, HoldingEvent[]> {
+  return groupByHolding(state.holdingEvents);
+}
+
+/** Group holding events by holdingId for the figures on `today`: the stored events and the sale
+ *  of each automatic payout that applies then (`withAutoPayouts`), so a holding paid into its
+ *  account at maturity reads as sold, as the account's balance has the money. */
+export function eventsByHoldingOn(state: PortfolioState, today: string): Map<string, HoldingEvent[]> {
+  return groupByHolding(withAutoPayouts(state.holdings, state.holdingEvents, state.accounts, today));
+}
+
+function groupByHolding(events: readonly HoldingEvent[]): Map<string, HoldingEvent[]> {
   const map = new Map<string, HoldingEvent[]>();
-  for (const e of state.holdingEvents) {
+  for (const e of events) {
     const list = map.get(e.holdingId) ?? [];
     list.push(e);
     map.set(e.holdingId, list);
@@ -453,7 +464,7 @@ export function scanBalances(state: PortfolioState, today: string) {
   const fxAt = makeFxAt(state.fxRates, base, fx);
   // Money linked holdings moved in and out of their accounts (cash-link): in the balances, net
   // worth and Total return alike.
-  const movements = cashMovements(state.holdings, state.holdingEvents, state.accounts);
+  const movements = cashMovements(state.holdings, state.holdingEvents, state.accounts, today);
   const interestByAccount = new Map<string, number>();
   // Each interest-earning account's estimate per crediting period, for the reports and the ledger.
   const credits = new Map<string, InterestCredit[]>();
@@ -467,12 +478,14 @@ export function scanBalances(state: PortfolioState, today: string) {
     credits,
     balancesByPerson,
     balances: sumAccountBalances(balancesByPerson),
-    byHolding: eventsByHolding(state),
+    // With each automatic payout's sale (the money `movements` puts in the account).
+    byHolding: eventsByHoldingOn(state, today),
   };
 }
 
 /** Each holding's value today in its own currency (a fixed deposit grown to today), or null when
- *  it has none. */
+ *  it has none. `byHolding` holds the events for the figures on `today` (`eventsByHoldingOn`), so
+ *  a holding paid out at maturity has none. */
 export function holdingValuesToday(
   holdings: readonly Holding[],
   byHolding: ReadonlyMap<string, HoldingEvent[]>,

@@ -12,6 +12,7 @@ import { xirr, type Cashflow } from "../../../lib/money/xirr";
 import { holdingReturnFlows, settlementCredits, usedFallbackRate, type NativeHoldingFlows, type RateExact, type SettlementCredit } from "./holdings";
 import { sharedMembers } from "./choice";
 import type { CashMovement } from "./cash-link";
+import { isLentAccount, isRecordOnly } from "./lent";
 import type { Account, AccountType, AssetClass, Holding, HoldingEvent, ID, InterestPeriod, Owner, Transaction } from "../model/types";
 
 /** An account that holds assets: everything but cards and loans. Counted in the total return, and
@@ -66,7 +67,8 @@ export function transferEnds(
 }
 
 /** Signed effect of transaction `t` on `account`'s own-currency balance: income
- *  into it → +amount, expense on it → −amount, a transfer's source leg → −amount
+ *  into it → +amount, expense on it → −amount, a correction on it → ±amount (minus when
+ *  `lowersBalance`), a transfer's source leg → −amount
  *  and its destination leg → +credit (converted). 0 when `t` doesn't touch the
  *  account or is `excludeFromBalance`. This is the TOTAL effect on the account
  *  (both legs if a transfer somehow targets it twice); the sign rules live here so
@@ -75,6 +77,7 @@ export function accountTxnDelta(t: Transaction, account: Account, fx?: FxTable):
   if (t.excludeFromBalance) return 0;
   if (t.type === "income") return t.accountId === account.id ? t.amount : 0;
   if (t.type === "expense") return t.accountId === account.id ? -t.amount : 0;
+  if (t.type === "correction") return t.accountId === account.id ? (t.lowersBalance ? -t.amount : t.amount) : 0;
   let d = 0;
   if (t.accountId === account.id) d -= t.amount;
   if (t.transferToAccountId === account.id) {
@@ -216,7 +219,7 @@ export function accountBalancesByPerson(
       track(toId, t.date, credit);
       continue;
     }
-    // income / expense — a single leg on t.accountId (no-op if that account is gone).
+    // income / expense / correction: a single leg on t.accountId (no-op if that account is gone).
     // fx is irrelevant here (no transfer leg), but resolve it to a table for the type.
     const acct = byId.get(t.accountId);
     if (!acct) continue;
@@ -278,12 +281,17 @@ export interface NetWorthResult {
   liabilities: number;
   byPerson: Record<Owner, number>;
   byAssetClass: Partial<Record<AssetClass, number>>;
+  /** Positive balances of money-lent accounts (`isLentAccount`): an asset, but money someone
+   *  owes you rather than cash on hand, so kept out of `byAssetClass` and shown as its own slice.
+   *  One kept as a record only (`isRecordOnly`) is in none of these figures. */
+  owedToYou: number;
 }
 
 export function netWorth(input: NetWorthInput): NetWorthResult {
   const { fx } = input;
   const byPerson: Record<string, number> = {};
   const byAssetClass: Partial<Record<AssetClass, number>> = {};
+  let owedToYou = 0;
   let assets = 0;
   let liabilities = 0;
 
@@ -303,6 +311,7 @@ export function netWorth(input: NetWorthInput): NetWorthResult {
   // rollup can never diverge from the total — if an account's total is skipped
   // (non-finite / unconvertible), none of its per-person parts are counted either.
   for (const a of input.accounts) {
+    if (isRecordOnly(a)) continue; // money lent, kept as a record only
     const native = input.balances.get(a.id) ?? 0;
     if (!Number.isFinite(native)) continue; // a NaN balance would poison the total
     const v = tryConvert({ amount: native, currency: a.currency }, fx.base, fx);
@@ -314,7 +323,8 @@ export function netWorth(input: NetWorthInput): NetWorthResult {
     // allocation alongside holdings, instead of the donut being investments-only.
     if (v > 0) {
       const cls = ACCOUNT_ASSET_CLASS[a.type];
-      if (cls) byAssetClass[cls] = (byAssetClass[cls] ?? 0) + v;
+      if (isLentAccount(a)) owedToYou += v;
+      else if (cls) byAssetClass[cls] = (byAssetClass[cls] ?? 0) + v;
     }
     const persons = input.balancesByPerson?.get(a.id);
     if (!persons) {
@@ -349,6 +359,7 @@ export function netWorth(input: NetWorthInput): NetWorthResult {
     liabilities,
     byPerson,
     byAssetClass,
+    owedToYou,
   };
 }
 
@@ -358,7 +369,8 @@ export interface TotalReturn {
    *  is included, so it DRAGS the figure — this is a personal rate of return on
    *  total assets, not just investments (that's `portfolioReturn`). */
   xirr: number | null;
-  /** Base-currency value of the included assets (net worth excluding liabilities). */
+  /** Base-currency value of the included assets (net worth excluding liabilities), so without money
+   *  lent that is kept as a record only. */
   value: number;
   /** Holdings + accounts that contributed cashflows. */
   included: number;
@@ -381,6 +393,10 @@ export interface AccountFlows {
   flows: AccountFlow[];
   terminal: number;
 }
+
+/** Whether an account counts in the total return: not a card or loan, and not money lent kept as a
+ *  record only, so money moved to or from one of those leaves or comes into what is measured. */
+const inReturn = (a: Account): boolean => isAssetAccount(a) && !isRecordOnly(a);
 
 /** Each included account's native cashflows, exactly as `totalReturn` converts them. The past-rate
  *  planner (fx-history `accountRatePoints`) reads the same flows, so the dates and currencies it
@@ -426,7 +442,7 @@ export function accountReturnFlows(
   }
 
   for (const a of accounts) {
-    if (!isAssetAccount(a)) continue; // ex-liabilities
+    if (!inReturn(a)) continue;
     const txns = touching.get(a.id) ?? [];
     const mine = moved.get(a.id) ?? [];
     const terminal = balNow.get(a.id) ?? 0;
@@ -469,7 +485,7 @@ export function accountReturnFlows(
       const fromDeposit =
         credit && credit.received.amount === t.amount && credit.received.currency === (t.currency ?? a.currency) ? credit : undefined;
       const via =
-        src && isAssetAccount(src)
+        src && inReturn(src)
           ? { amount: -t.amount, currency: src.currency }
           : fromDeposit
             ? { amount: -fromDeposit.amount, currency: fromDeposit.currency }
@@ -553,7 +569,7 @@ export function totalReturn(
     }
     if (!convertible) continue;
 
-    flows.push(...accFlows);
+    for (const f of accFlows) flows.push(f); // not push(...accFlows): too many arguments for a long ledger (BUG-84)
     const termBase = tryConvert({ amount: terminal, currency: a.currency }, base, toBaseAt(asOf));
     if (termBase !== null && Number.isFinite(termBase)) value += termBase;
     included++;

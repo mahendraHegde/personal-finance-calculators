@@ -38,3 +38,14 @@ export const UI = {
    *  (the "· in N days" note on its card + the Dashboard banner). */
   FD_MATURITY_SOON_DAYS: 30,
 } as const;
+
+/** Prices and values of holdings (B11) */
+export const PRICES = {
+  /** The app refreshes prices by itself when it opens and no refresh, on any device, has run for
+   *  this many days. The Refresh prices button works as before. */
+  AUTO_REFRESH_DAYS: 30,
+  /** A value from a live price or a wallet is marked old after this many days. */
+  LIVE_OLD_DAYS: 7,
+  /** A value typed by hand is marked old after this many days. */
+  TYPED_OLD_DAYS: 90,
+} as const;

@@ -14,12 +14,15 @@ import { coinGeckoProvider } from "../../../lib/prices/coingecko";
 import { mfApiProvider } from "../../../lib/prices/mfapi";
 import { googleFinanceProvider, type GoogleFinanceOracle } from "../../../lib/prices/googlefinance";
 import { SignInRequiredError } from "../../../lib/google/drive-auth";
+import { NoPriceSheetError } from "../../../lib/google/sheets-oracle";
 import { buildValuations } from "../domain/prices";
 import type { Holding, HoldingEvent } from "../model/types";
 
 export interface PriceRunResult {
   valuations: HoldingEvent[];
   skipped: Array<{ holding: Holding; reason: string }>;
+  /** Holdings whose value is already what the price gives: nothing to write. */
+  unchanged: Holding[];
 }
 
 /** Build the price-provider registry. CoinGecko + mfapi.in are always present
@@ -77,7 +80,12 @@ export async function fetchPrices(
       } catch (e) {
         // A source that needs Google says so: "unavailable" sent the user to check a network that
         // was fine, when the fix is one tap on Reconnect.
-        const reason = e instanceof SignInRequiredError ? `${provider.label} needs Google reconnected (Settings, Google Drive sync)` : `${provider.label} unavailable`;
+        const reason =
+          e instanceof SignInRequiredError
+            ? `${provider.label} needs Google reconnected (Settings, Google Drive sync)`
+            : e instanceof NoPriceSheetError
+              ? `${provider.label}: ${e.message}`
+              : `${provider.label} unavailable`;
         for (const h of hs) skipped.push({ holding: h, reason });
         return;
       }
@@ -109,5 +117,5 @@ export async function fetchPrices(
   // bad price) and emits the valuation events.
   const priced = holdings.filter((h) => priceByHolding.has(h.id));
   const built = buildValuations(priced, eventsByHolding, priceByHolding, date);
-  return { valuations: built.valuations, skipped: [...skipped, ...built.skipped] };
+  return { valuations: built.valuations, skipped: [...skipped, ...built.skipped], unchanged: built.unchanged };
 }

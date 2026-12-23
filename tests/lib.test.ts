@@ -153,6 +153,32 @@ section("[xirr] +10% over one year");
   near(r ?? NaN, 0.1, 1e-4, "10% return");
 }
 
+section("[xirr] 200,000 flows, more than a browser lets one call take (BUG-84)");
+{
+  // 199,999 payments of 1 on 2021-01-01, repaid with 7% a year later (365 days): 199,999 x 1.07.
+  const many: { date: string; amount: number }[] = [];
+  for (let i = 0; i < 199_999; i++) many.push({ date: "2021-01-01", amount: -1 });
+  many.push({ date: "2022-01-01", amount: 199_999 * 1.07 });
+  near(xirr(many) ?? NaN, 0.07, 1e-9, "7% with 200,000 flows");
+  // Spread over the year: payment i of 1 on day (i mod 365) of 2021, all repaid on 2022-01-01
+  // with what 7% a year makes of each, 1.07^((365 - day) / 365). Their sum is the repayment, so
+  // the rate is 7% by construction.
+  const spread: { date: string; amount: number }[] = [];
+  let repaid = 0;
+  for (let i = 0; i < 200_000; i++) {
+    const day = i % 365;
+    spread.push({ date: new Date(Date.UTC(2021, 0, 1 + day)).toISOString().slice(0, 10), amount: -1 });
+    repaid += Math.pow(1.07, (365 - day) / 365);
+  }
+  spread.push({ date: "2022-01-01", amount: repaid });
+  near(xirr(spread) ?? NaN, 0.07, 1e-9, "7% with 200,000 flows on 365 dates");
+  // The rules that use the first and last date still hold at this size. All on one date and
+  // breaking even: without the one-date rule the sum is a flat zero and the guess would come back.
+  const oneDay = many.map((f, i) => ({ date: "2021-06-30", amount: i < 199_999 ? -1 : 199_999 }));
+  eq(xirr(oneDay), null, "200,000 flows all on one date: null");
+  eq(xirr([...many.slice(0, 150_000), { date: "not a date", amount: -1 }, many[many.length - 1]]), null, "one bad date among 150,000: null");
+}
+
 section("[xirr] not computable cases → null");
 {
   eq(xirr([{ date: "2020-01-01", amount: -1000 }]), null, "single flow → null");

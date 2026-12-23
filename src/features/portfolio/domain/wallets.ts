@@ -12,7 +12,7 @@ import { roundCents } from "../../../lib/money/currency";
 import type { Account, EvmChain, EvmToken, Holding, HoldingEvent, OnchainLink } from "../model/types";
 import { DEFAULT_EVM_TOKENS, evmTokenKey } from "./evm";
 import { currentHoldingValue, isClosed } from "./holdings";
-import { autoValuationId, refreshBlockedOn, WALLET_VALUATION_NOTE } from "./prices";
+import { refreshTarget, shownAlready, WALLET_VALUATION_NOTE } from "./prices";
 import { DEFAULT_SOLANA_TOKENS } from "./solana";
 
 /** A balance worth less than this (in USD) doesn't get a new holding: dust is not an asset. */
@@ -77,6 +77,11 @@ export const walletAccounts = (accounts: readonly Account[], holdings: readonly 
 /** The other accounts (not archived, not `exceptId`) whose wallet is `key`. */
 export const accountsWithWallet = (accounts: readonly Account[], key: string, exceptId?: string): Account[] =>
   accounts.filter((a) => a.id !== exceptId && !a.archived && walletKey(a.wallet) === key);
+
+/** Is wallet holding `h` read by one of `readers` (`walletAccounts`): its own account, with a
+ *  wallet of the holding's kind (Solana or EVM)? One that isn't keeps its last value (BUG-21). */
+export const walletReadsHolding = (readers: readonly Account[], h: Pick<Holding, "accountId" | "onchain" | "archived">): boolean =>
+  !h.archived && h.onchain !== undefined && readers.some((a) => a.id === h.accountId && a.wallet?.chain === linkFamily(h.onchain!));
 
 /** The account that reads wallet `key` among `accounts`, if any (see `walletReaders`). */
 export const readerOf = (
@@ -191,10 +196,15 @@ export interface WalletRead {
 export const emptyRead = (accountId: string): WalletRead => ({ accountId, positions: [], answered: new Set(), complete: new Set(), problems: [] });
 
 export interface WalletPlan {
+  /** The refresh's day: the store checks each value's record against storage for it. */
+  date: string;
   create: Holding[];
   valuations: HoldingEvent[];
-  /** Holdings whose value wasn't written this time, and why. */
-  skipped: { name: string; reason: string }[];
+  /** Holdings whose value is already what the wallet holds: nothing written for them. */
+  unchanged: string[];
+  /** Holdings whose value wasn't written this time, and why: `id` when it is about a holding
+   *  (not one that would be added). */
+  skipped: { name: string; reason: string; id?: string }[];
   /** Things worth a look that didn't stop anything (money that may count twice, a value that
    *  stopped updating or can't show). */
   notes: { name: string; reason: string }[];
@@ -285,7 +295,7 @@ export function planWalletRefresh(
   nowIso: string,
   onlyHoldings?: ReadonlySet<string>,
 ): WalletPlan {
-  const plan: WalletPlan = { create: [], valuations: [], skipped: [], notes: [] };
+  const plan: WalletPlan = { date, create: [], valuations: [], unchanged: [], skipped: [], notes: [] };
   const only = onlyHoldings && new Set(refreshTargets(holdings.filter((h) => onlyHoldings.has(h.id)), holdings).map((h) => h.id));
   const eventsOf = (id: string): HoldingEvent[] => [...(eventsByHolding.get(id) ?? [])];
   /** Already showing 0 (its value is 0, or its buys and sells net to nothing): a 0 isn't written
@@ -294,25 +304,28 @@ export function planWalletRefresh(
     const events = eventsOf(h.id);
     return currentHoldingValue(events) === 0 || isClosed(events);
   };
-  /** Write today's value; false when it isn't written (and why is reported). */
+  /** Write today's value; false when it isn't written (and why is reported, or it is the value
+   *  already shown). */
   const value = (h: Holding, amount: number, detail: string): boolean => {
-    const id = autoValuationId(h.id, date);
     const events = eventsOf(h.id);
-    const blocked = refreshBlockedOn(events, h.id, date);
-    if (blocked) {
-      const reason = blocked === "edited" ? "today's value was edited manually, not overwritten" : "a value for today was entered by hand, not overwritten";
-      plan.skipped.push({ name: h.name, reason });
+    const slot = refreshTarget(events, h.id, date);
+    if ("reason" in slot) {
+      plan.skipped.push({ name: h.name, reason: slot.reason, id: h.id });
       return false;
     }
     if (!plausible(amount)) {
-      plan.skipped.push({ name: h.name, reason: `implausible value for ${detail}` });
+      plan.skipped.push({ name: h.name, reason: `implausible value for ${detail}`, id: h.id });
       return false;
     }
     const rounded = roundCents(amount);
+    if (shownAlready(events, rounded)) {
+      plan.unchanged.push(h.id);
+      return false;
+    }
     plan.valuations.push({
-      id,
+      id: slot.id,
       holdingId: h.id,
-      date,
+      date: slot.date,
       type: "valuation",
       amount: rounded,
       note: `${WALLET_VALUATION_NOTE} · ${detail}`,
@@ -349,7 +362,7 @@ export function planWalletRefresh(
       else {
         const [keep, extra] = h.id === walletHoldingId(account.id, h.onchain!) ? [h, other] : [other, h];
         active.set(k, keep);
-        plan.skipped.push({ name: extra.name, reason: `is a second holding for the same wallet position as ${keep.name}: archive one of them` });
+        plan.skipped.push({ name: extra.name, reason: `is a second holding for the same wallet position as ${keep.name}: archive one of them`, id: extra.id });
       }
     }
     const archived = new Set(mine.filter((h) => h.archived).map((h) => linkKey(h.onchain!)));
@@ -382,7 +395,7 @@ export function planWalletRefresh(
       const newName = `${p.name} · ${account.name}`;
       if (p.valueUsd === null || !Number.isFinite(p.valueUsd)) {
         const what = p.missingPrice ?? p.detail;
-        if (h) plan.skipped.push({ name: h.name, reason: `no price for ${what}` });
+        if (h) plan.skipped.push({ name: h.name, reason: `no price for ${what}`, id: h.id });
         else if (!archived.has(k)) plan.skipped.push({ name: newName, reason: `not added: no price for ${what}` });
         continue;
       }
@@ -394,12 +407,13 @@ export function planWalletRefresh(
         const unread = receiptParents(p.link, [...active.values()]).find((x) => !read.complete.has(sourceOf(x.onchain!)));
         if (unread) {
           const why = `${unread.name} couldn't be read this time, and this may be a token it already counts`;
-          plan.skipped.push(h ? { name: h.name, reason: `not valued: ${why}; value left as it was` } : { name: newName, reason: `not added yet: ${why}` });
+          plan.skipped.push(h ? { name: h.name, reason: `not valued: ${why}; value left as it was`, id: h.id } : { name: newName, reason: `not added yet: ${why}` });
           continue;
         }
       }
       if (h) {
         if (roundCents(p.valueUsd) !== 0 || !settledAtZero(h)) value(h, p.valueUsd, p.detail);
+        else plan.unchanged.push(h.id); // read as 0, and 0 already shows
         continue;
       }
       if (!plausible(p.valueUsd)) {
@@ -431,10 +445,11 @@ export function planWalletRefresh(
         // receipt that was read (left alone, it would count the same money a second time).
         const parent = receipts.get(k);
         if (parent && read.answered.has(sourceOf(parent.link))) counted.push({ h, parent });
-        else plan.skipped.push({ name: h.name, reason: "couldn't be read this time; value left as it was" });
+        else plan.skipped.push({ name: h.name, reason: "couldn't be read this time; value left as it was", id: h.id });
         continue;
       }
       if (!settledAtZero(h)) value(h, 0, "none left in the wallet");
+      else plan.unchanged.push(h.id); // read as gone, and 0 already shows
     }
     // A receipt's holding: 0 once its parent position has a holding that counts the money (else
     // it keeps its last value, the only place the money is counted). Written whenever it doesn't
@@ -447,7 +462,7 @@ export function planWalletRefresh(
           plan.notes.push({ name: h.name, reason: `is a token ${parentHolding.name} already counts, so it's set to 0 here. Stop tracking it` });
         }
       } else {
-        plan.skipped.push({ name: h.name, reason: `is already counted in ${parent.name}, so it isn't valued on its own: stop tracking it` });
+        plan.skipped.push({ name: h.name, reason: `is already counted in ${parent.name}, so it isn't valued on its own: stop tracking it`, id: h.id });
       }
     }
     const behind = leftBehind.filter((h) => (currentHoldingValue(eventsOf(h.id)) ?? 0) !== 0);

@@ -40,7 +40,7 @@ const counts = (t: Transaction): boolean => !t.excludeFromBalance;
 export function entryEffect(t: Transaction, id: ID): number {
   return t.type === "transfer"
     ? (t.transferToAccountId === id ? (t.transferToAmount ?? t.amount) : 0) - (t.accountId === id ? t.amount : 0)
-    : t.type === "income"
+    : t.type === "income" || (t.type === "correction" && !t.lowersBalance)
       ? t.amount
       : -t.amount;
 }

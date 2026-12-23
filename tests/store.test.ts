@@ -281,7 +281,7 @@ section("[store] a buy paid from an account links the holding's cash in the same
   const h = store.getState().holdings.find((x) => x.id === "F")!;
   eq(`${h.cashAccountId}|${h.cashLinkFrom}`, "BRK|2026-03-01", "the holding is linked from the buy's day");
   const s = store.getState();
-  const bal = accountBalances(s.accounts, s.transactions, undefined, "2026-12-31", cashMovements(s.holdings, s.holdingEvents, s.accounts)).get("BRK");
+  const bal = accountBalances(s.accounts, s.transactions, undefined, "2026-12-31", cashMovements(s.holdings, s.holdingEvents, s.accounts, "2026-12-31")).get("BRK");
   eq(bal, -210, "the broker pays for this buy only: 1,000 - 1,210 (the 2025 buy is before the link)");
   const stored = ((await store.exportDocument()).data.holdings ?? []).find((x) => x.id === "F") as Holding | undefined;
   eq(`${stored?.cashAccountId}|${stored?.cashLinkFrom}`, "BRK|2026-03-01", "and both are stored");
@@ -304,7 +304,7 @@ section("[store] a buy unticked before the holding had a link stays out when a l
   await store.saveHoldingEvent({ id: "A", holdingId: "F", date: "2026-03-01", type: "buy", units: 40, price: 100, cashElsewhere: true });
   await store.saveHoldingEventWithLink({ id: "B", holdingId: "F", date: "2026-03-01", type: "buy", units: 10, price: 100 }, { accountId: "BRK", from: "2026-03-01" });
   const s = store.getState();
-  const moves = cashMovements(s.holdings, s.holdingEvents, s.accounts);
+  const moves = cashMovements(s.holdings, s.holdingEvents, s.accounts, "2026-12-31");
   eq(moves.map((m) => `${m.eventId}:${m.amount}`).join(","), "B:-1000", "only the ticked buy moves the broker");
   eq(accountBalances(s.accounts, s.transactions, undefined, "2026-12-31", moves).get("BRK"), 4000, "5,000 - 1,000: buy A stays out");
 }
@@ -319,7 +319,7 @@ section("[store] deleting a holding whose trades move a linked account asks firs
   await store.saveHoldingEvent({ id: "s", holdingId: "FD", date: "2026-12-01", type: "sell", amount: 108000, closes: true });
   const bal = (): number | undefined => {
     const st = store.getState();
-    return accountBalances(st.accounts, st.transactions, undefined, "2026-12-31", cashMovements(st.holdings, st.holdingEvents, st.accounts)).get("BNK");
+    return accountBalances(st.accounts, st.transactions, undefined, "2026-12-31", cashMovements(st.holdings, st.holdingEvents, st.accounts, "2026-12-31")).get("BNK");
   };
   eq(bal(), 508000, "the bank has the deposit's 8,000 gain");
   let refused = "";
@@ -1393,6 +1393,43 @@ section("[store] another tab's write is picked up when this tab is looked at aga
   ok(/addEventListener\("visibilitychange", lookedAtAgain\)/.test(provider) && /addEventListener\("focus", lookedAtAgain\)/.test(provider), "the app asks when the tab is shown again or focused");
   ok(/removeEventListener\("visibilitychange", lookedAtAgain\)/.test(provider) && /removeEventListener\("focus", lookedAtAgain\)/.test(provider) && /stopLooking\?\.\(\)/.test(provider), "and stops asking when the app closes");
   ok(/reloaded && active \? Promise\.all\(\[sync\.loadUndo\(\), sync\.recount\(\)\]\)/.test(provider), "after a reload it checks again whether a merge can be undone, and recounts what is waiting");
+}
+
+section("[store] a payout the app counts at maturity is never stored");
+{
+  const store = await createPortfolioStore(createMemoryStorage(SCHEMA));
+  await store.saveAccount({ id: "BRK", name: "Broker", type: "brokerage", currency: "INR", personId: "p1", openingBalance: 5000, openingBalanceDate: "2020-01-01" });
+  // Matured in 2020 and paid 1,000 into the broker, with nothing recorded for it.
+  await store.saveHolding({
+    id: "TB",
+    name: "Bill",
+    personId: "p1",
+    assetClass: "debt",
+    currency: "INR",
+    incomeMode: "accumulating",
+    maturityDate: "2020-06-01",
+    cashAccountId: "BRK",
+    cashLinkFrom: "2020-01-01",
+    autoPayout: { amount: 1000 },
+  });
+  let refused = "";
+  try {
+    await store.saveHoldingEvent({ id: "auto-payout:TB", holdingId: "TB", date: "2020-06-01", type: "sell", amount: 1000, closes: true });
+  } catch (e) {
+    refused = e instanceof Error ? e.message : String(e);
+  }
+  ok(refused.includes("can't be saved"), "saving the read-time sale is refused");
+  eq(store.getState().holdingEvents.length, 0, "and nothing is stored");
+  // Its payout still moves the broker, so deleting the holding asks first.
+  let asked = "";
+  try {
+    await store.deleteHolding("TB");
+  } catch (e) {
+    asked = e instanceof Error ? e.message : String(e);
+  }
+  ok(asked.includes("Confirm the delete"), "deleting it asks first: the broker would lose the 1,000");
+  await store.deleteHolding("TB", { cashChange: true });
+  eq(store.getState().holdings.length, 0, "confirmed, it goes");
 }
 
 done();

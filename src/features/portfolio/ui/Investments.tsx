@@ -1,8 +1,8 @@
 // Investments: holdings with XIRR/value/quality, legacy onboarding (opening +
 // valuation), and per-holding event management.
 
-import { useDeferredValue, useMemo, useState } from "react";
-import { formatCompactMoney, formatDate, formatMoney, formatPercent, todayIso } from "../../../lib/util/format";
+import { useDeferredValue, useMemo, useRef, useState } from "react";
+import { formatCompactMoney, formatDate, formatMoney, formatPercent, formatSmallMoney, todayIso } from "../../../lib/util/format";
 import { newId } from "../../../lib/util/id";
 import {
   currentHoldingValue,
@@ -19,20 +19,30 @@ import {
   countsInReturns,
   isHeld,
   isFdDueSoon,
+  maturityOpen,
   keptSaleFields,
   isValidIsoDate,
   portfolioReturn,
+  maturityDateToSave,
+  autoPayoutToSave,
+  offersMaturityDate,
   validateFdInput,
   withFdAccrual,
+  holdingMaturityDate,
   type FdFormErrors,
   type FdMaturity,
 } from "../domain/holdings";
 import { addTenureIso, type TenureUnit } from "../../../lib/util/date";
-import { UI } from "../../../config";
+import { PRICES, UI } from "../../../config";
 import { tryConvert } from "../../../lib/money/currency";
 import { usePortfolio, useSyncStatus } from "../state/context";
 import { useNavigate } from "./navigation";
-import { createPriceProviders, fetchPrices } from "../services/price-service";
+import { createPriceProviders } from "../services/price-service";
+import { keepRun, readPrices as readLivePrices } from "./price-refresh";
+import { beginRun, dismissAutoNews, usePriceNews, type AutoNews } from "./price-news";
+import { holdingFigures, overtakenText, refreshCanValue, shownFailure, stillFailing, valueAge, type HoldingFigures, type ValueAge } from "../domain/holding-figures";
+import { InfoTip } from "../../../components/retirement/ui";
+import { lookupTreasuryMaturity } from "../services/treasury-maturity";
 import type {
   Account,
   AssetClass,
@@ -41,6 +51,7 @@ import type {
   Holding,
   HoldingEvent,
   HoldingEventType,
+  ID,
   IncomeMode,
   OnchainLink,
   PriceSource,
@@ -77,8 +88,20 @@ import {
 } from "./components";
 import { FdRepairNotice, SettleFdModal } from "./SettleFd";
 import { repairCandidates } from "../domain/fd-settle";
-import { alsoLinkedFrom, buyPayers, buySource, cashLinkError, cashMovements, dividendMarked, linkedAccountOn } from "../domain/cash-link";
+import {
+  alsoLinkedFrom,
+  autoPayoutOf,
+  autoPayoutState,
+  buyPayers,
+  buySource,
+  cashLinkError,
+  cashMovements,
+  dividendMarked,
+  linkedAccountOn,
+  withPayoutOrAccrual,
+} from "../domain/cash-link";
 import { balanceBeforeBuy } from "../domain/balance-correction";
+import { firstOwnAccount } from "../domain/lent";
 import { isAssetAccount } from "../domain/networth";
 import {
   accountFilterChoices,
@@ -90,6 +113,7 @@ import {
   CURRENCY_CHOICES,
   displayFx,
   eventsByHolding,
+  eventsByHoldingOn,
   fdMaturityStatus,
   INTEREST_FREQUENCY_OPTIONS,
   makeFxAt,
@@ -97,6 +121,7 @@ import {
   ownerLabel,
   peopleChoices,
   personOptions,
+  QUALITY_LABEL,
   QUALITY_TONE,
 } from "./helpers";
 import { createLatestOnly } from "../../../lib/util/latest";
@@ -104,7 +129,6 @@ import { humanError } from "./sync-readings";
 import {
   deleteHolding,
   hasWalletNews,
-  refreshWallets,
   toggleTracking,
   walletReport,
   walletsUnread,
@@ -242,6 +266,9 @@ export function Investments() {
 
   const byHolding = useMemo(() => eventsByHolding(state), [state]);
   const today = todayIso(); // stable per calendar day → doesn't churn the memos below
+  // The events the figures read: with the sale of each automatic payout at maturity that applies
+  // today, so a holding paid into its account reads as sold, as that account has the money.
+  const figures = useMemo(() => eventsByHoldingOn(state, today), [state, today]);
   // Display currency + a per-date FX resolver, rebuilt only when rates/settings change.
   const fxCtx = useMemo(
     () => {
@@ -258,7 +285,7 @@ export function Investments() {
   // every holding that counts in returns (held ones, and settled fixed deposits with their
   // closing sale), not just the filtered ones the summary shows: changing a filter then never
   // starts a fetch, and the rates are there for whichever subset is picked.
-  const returnFlows = useMemo(() => holdingNativeFlows(state.holdings, byHolding, today), [state.holdings, byHolding, today]);
+  const returnFlows = useMemo(() => holdingNativeFlows(state.holdings, figures, today), [state.holdings, figures, today]);
   const ratePoints = useMemo(() => holdingRatePoints(returnFlows.included, fxCtx.base, today), [returnFlows, fxCtx.base, today]);
   const rateHistory = useRateHistory(ratePoints, fxCtx.base, state.fxRates, today);
   const retFx = useMemo(
@@ -274,7 +301,7 @@ export function Investments() {
     return new Map(
       state.holdings.map((h) => {
         const archived = !!h.archived;
-        const raw = byHolding.get(h.id) ?? [];
+        const raw = figures.get(h.id) ?? [];
         const events = withFdAccrual(h, raw, today);
         // A settled (archived) holding has NO ongoing value: its worth was realized at
         // settlement and now lives in an account or new deposits. Presenting its FD accrual
@@ -291,10 +318,37 @@ export function Investments() {
         //    can't drift; value-only and still-held holdings stay active.
         //  - archived: an FD that was withdrawn/renewed (its cash moved to an account).
         const inactive = !isHeld(h, events);
-        return [h.id, { value, baseValue, xirr, quality: dataQuality(events), inactive, archived }] as const;
+        // Its maturity line goes once it's settled, sold out, or a bond's payout is on record (or
+        // counted as paid automatically).
+        const maturityShown = maturityOpen(h, raw);
+        // Paid into its account at maturity by the app (nothing recorded): said on the card.
+        const paidOut = autoPayoutOf(h, byHolding.get(h.id) ?? [], state.accounts, today);
+        return [h.id, { value, baseValue, xirr, quality: dataQuality(events), inactive, archived, maturityShown, paidOut }] as const;
       }),
     );
-  }, [state.holdings, byHolding, fxCtx, today]);
+  }, [state.holdings, state.accounts, byHolding, figures, fxCtx, today]);
+  // How old each value is and where it came from, and why the last refresh didn't read it (B11).
+  // Apart from the rows: a refresh's record changing doesn't work out every XIRR again.
+  const priceNews = usePriceNews();
+  const checks = priceNews.checks;
+  const readers = useMemo(() => walletAccounts(state.accounts, state.holdings), [state.accounts, state.holdings]);
+  const valueNotes = useMemo(
+    () =>
+      new Map(
+        state.holdings.map((h) => {
+          const row = rows.get(h.id);
+          if (!row || row.archived) return [h.id, { age: null, failure: undefined, overtaken: undefined }] as const;
+          const events = withFdAccrual(h, figures.get(h.id) ?? [], today);
+          const age = row.paidOut ? null : valueAge(refreshCanValue(h, events, readers), events, today, checks.checked[h.id]);
+          // No value shown because a trade recorded after the value overtook it (BUG-22): say so.
+          const overtaken = row.value === null && !row.inactive ? overtakenText(events) : undefined;
+          // Sold out or paid out: nothing to read, so an older reason no longer applies.
+          const failure = row.inactive ? undefined : shownFailure(stillFailing(checks.failed?.[h.id], events), overtaken);
+          return [h.id, { age, failure, overtaken }] as const;
+        }),
+      ),
+    [state.holdings, rows, figures, today, checks, readers],
+  );
 
   // Settled deposits with no sale on record (settled before settling recorded one), each with
   // the sale to suggest: the user adds them one by one from the notice under the summary.
@@ -389,7 +443,7 @@ export function Investments() {
     // The flows were built once for every holding that counts in returns (above); the filtered
     // set reuses them. A settled fixed deposit counts through its closing sale (its realized
     // gain); one with no sale on record, or another archived holding, is left out there.
-    const agg = portfolioReturn(filtered, byHolding, fxCtx.base, retFx.fxAt, today, retFx.exact, subsetNativeFlows(returnFlows, filtered));
+    const agg = portfolioReturn(filtered, figures, fxCtx.base, retFx.fxAt, today, retFx.exact, subsetNativeFlows(returnFlows, filtered));
     let totalValue = 0;
     let missingFx = 0; // filtered holdings with a value we couldn't convert to base (no FX rate)
     for (const h of filtered) {
@@ -399,7 +453,7 @@ export function Investments() {
       if (r.value !== null && r.baseValue === null) missingFx++;
     }
     return { agg, totalValue, missingFx, base: fxCtx.base };
-  }, [filtered, byHolding, fxCtx, retFx, today, rows, returnFlows]);
+  }, [filtered, figures, fxCtx, retFx, today, rows, returnFlows]);
 
   // Value is in the display currency at today's rate and return is the card's XIRR. A holding
   // without the figure sorted on comes last either way: one showing a dash, or one whose
@@ -428,52 +482,46 @@ export function Investments() {
   const [walletNews, setWalletNews] = useState<WalletReport | null>(null);
   const [newsDesk] = useState(() => createLatestOnly<WalletReport>(setWalletNews));
 
-  /** Read live prices and wallets and save what was found: for every holding, or with `ids` just
-   *  those (wallet holdings bring the ones linked to them). Null when there is nothing to read. */
+  /** Read live prices and wallets and save what was found (price-refresh), and keep what each
+   *  holding's read found (price-news): for every holding, or with `ids` just those. */
   const readPrices = async (ids?: string[]) => {
-    // Read LIVE store state (not the render-closure `state`) so a refresh
-    // fired right after saving sees the new holding/event immediately.
-    const s = store.getState();
-    const targets = ids ? s.holdings.filter((h) => ids.includes(h.id)) : s.holdings;
-    // Nothing to price, unless a full refresh has wallets to read (they may hold the first holdings).
-    if (targets.length === 0 && (ids || walletAccounts(s.accounts, s.holdings).length === 0)) return null;
-    const byHolding = eventsByHolding(s);
-    // Tickers and wallets are read side by side; one failing doesn't hold up the other.
-    const [tickers, wallets] = await Promise.all([
-      // Report the count the store actually PERSISTED: it may drop valuations
-      // for holdings deleted mid-fetch or positions no longer held, so the fetched
-      // count can over-report.
-      fetchPrices(targets, byHolding, providers, s.fx, todayIso()).then(async (res) => ({
-        skipped: res.skipped.map((sk) => ({ name: sk.holding.name, reason: sk.reason })),
-        updated: res.valuations.length > 0 ? await store.addValuations(res.valuations) : 0,
-      })),
-      // Waits for any wallet refresh already running in this tab, then plans from the state then.
-      refreshWallets(store, ids),
-    ]);
-    return { tickers, wallets };
+    const run = await readLivePrices(store, providers, ids);
+    // Only a refresh of every holding counts as this device's last refresh: one holding read
+    // after its records changed says nothing about the others (the 30-day automatic refresh).
+    if (run) keepRun(store, run, { full: ids === undefined });
+    return run;
   };
+  const busy = refreshing || priceNews.running > 0;
 
   // The Refresh prices button: everything, with a spinner and a banner saying what happened.
   const refreshPrices = async (): Promise<void> => {
     setRefreshing(true);
     setPriceResult(null);
     const tellWallets = newsDesk.begin();
+    const end = beginRun();
     try {
       const run = await readPrices();
       if (!run) return;
       const { created, updated } = run.wallets.done;
-      setPriceResult({ updated: run.tickers.updated + updated + created.length, skipped: run.tickers.skipped, found: created });
+      const walletsUnchanged = run.wallets.wallets && "plan" in run.wallets.wallets ? run.wallets.wallets.plan.unchanged.length : 0;
+      setPriceResult({
+        updated: run.tickers.updated + updated + created.length,
+        unchanged: run.tickers.unchanged.length + walletsUnchanged,
+        skipped: run.tickers.skipped,
+        found: created,
+      });
       tellWallets(walletReport(run.wallets.wallets));
     } catch (e) {
       setPriceResult({ error: String(e) });
     } finally {
+      end();
       setRefreshing(false);
     }
   };
 
   // Re-value holdings right after their own records change (a transaction added, edited or
   // removed), so the user never has to hit the global button. Quiet: the value updating in place
-  // IS the feedback.
+  // IS the feedback, and a read that fails leaves its reason on the holding (price-news).
   const revalue = (ids: string[]): Promise<void> =>
     readPrices(ids).then(
       () => undefined,
@@ -495,14 +543,15 @@ export function Investments() {
     <div className="space-y-4">
       <div className="flex flex-wrap justify-end gap-2">
         {hasLivePriced && (
-          <Button variant="ghost" onClick={() => void refreshPrices()} disabled={refreshing}>
-            {refreshing ? "Refreshing…" : "↻ Refresh prices"}
+          <Button variant="ghost" onClick={() => void refreshPrices()} disabled={busy}>
+            {busy ? "Refreshing…" : "↻ Refresh prices"}
           </Button>
         )}
         <Button variant="ghost" onClick={() => setShowImport(true)}>Import CSV</Button>
         <Button onClick={() => setShowHoldingForm(true)}>+ Add holding</Button>
       </div>
 
+      {priceNews.auto && <AutoRefreshLine news={priceNews.auto} onDismiss={dismissAutoNews} />}
       <RefreshBanner
         result={priceResult}
         wallets={walletNews}
@@ -695,14 +744,15 @@ export function Investments() {
             <div className="grid gap-3 sm:grid-cols-2">
               {visible.map((h) => {
                 const m = rows.get(h.id);
+                const notes = valueNotes.get(h.id);
                 const value = m?.value ?? null;
                 const xirr = m?.xirr ?? null;
                 const quality = m?.quality ?? "value-only";
                 // A settled (archived) holding isn't part of the live portfolio, so a
                 // "% of total" against the active denominator would be misleading — omit it.
                 const alloc = !m?.archived && portfolioTotal > 0 && m?.baseValue != null ? m.baseValue / portfolioTotal : null;
-                // A settled FD has no future maturity to advertise (F5).
-                const maturity = m?.archived ? null : fdMaturityInfo(h, today);
+                // A settled FD, or a bond sold out or paid out, has no maturity to advertise (F5).
+                const maturity = m?.maturityShown ? fdMaturityInfo(h, today) : null;
                 return (
                   <Card key={h.id} className="hover:border-blue-300">
                     <div className="cursor-pointer" onClick={() => setDetailId(h.id)}>
@@ -714,8 +764,21 @@ export function Investments() {
                             {h.accountId && <> · {accountLabelById(state, h.accountId, { vsOwner: h.personId })}</>}
                           </div>
                           {maturity && <div className={`mt-0.5 text-xs ${fdMaturityTone(maturity)}`}>{fdMaturityText(maturity)}</div>}
+                          {m?.paidOut && (
+                            <div className="mt-0.5 text-xs text-slate-500">
+                              Paid into {m.paidOut.account.name} on {formatDate(m.paidOut.date)}
+                            </div>
+                          )}
                         </div>
-                        {m?.archived ? <Badge tone="slate">{h.onchain ? "not tracked" : "settled"}</Badge> : <Badge tone={QUALITY_TONE[quality]}>{quality}</Badge>}
+                        {m?.archived ? (
+                          <Badge tone="slate">{h.onchain ? "not tracked" : "settled"}</Badge>
+                        ) : m?.paidOut ? (
+                          <Badge tone="slate">paid out</Badge>
+                        ) : (
+                          <span className="shrink-0 whitespace-nowrap">
+                            <Badge tone={QUALITY_TONE[quality]}>{QUALITY_LABEL[quality]}</Badge>
+                          </span>
+                        )}
                       </div>
                       <div className="mt-3 flex items-end justify-between">
                         <div className="text-lg font-semibold text-slate-800">
@@ -726,6 +789,9 @@ export function Investments() {
                         </div>
                         <div className="text-sm text-slate-500">XIRR {formatPercent(xirr)}</div>
                       </div>
+                      {notes?.age && <ValueAgeLine age={notes.age} />}
+                      {notes?.overtaken && <div className="mt-1 text-xs text-amber-700">{notes.overtaken}.</div>}
+                      {notes?.failure && <div className="mt-1 text-xs text-amber-700">Last refresh: {notes.failure}.</div>}
                     </div>
                     <div className="mt-3 flex justify-between border-t border-slate-100 pt-2">
                       <button onClick={() => setDetailId(h.id)} className="text-xs text-slate-500 hover:underline">
@@ -835,6 +901,10 @@ function HoldingForm({
   // Cash link (cash-link.ts): the account this holding's money moves through, and from when.
   const [cashAccountId, setCashAccountId] = useState(initial?.cashAccountId ?? "");
   const [cashLinkFrom, setCashLinkFrom] = useState(initial?.cashLinkFrom ?? todayIso());
+  // "Pay it into this account at maturity" (cash-link `autoPayoutOf`), and what a holding that
+  // isn't a deposit pays then.
+  const [autoPay, setAutoPay] = useState(Boolean(initial?.autoPayout));
+  const [autoPayAmount, setAutoPayAmount] = useState(initial?.autoPayout?.amount !== undefined ? String(initial.autoPayout.amount) : "");
   const [priceSource, setPriceSource] = useState<string>(
     initial?.priceSource ?? defaultSource(initial?.assetClass ?? "equity"),
   );
@@ -852,6 +922,18 @@ function HoldingForm({
   const [fdRate, setFdRate] = useState(initial?.fd ? String(initial.fd.ratePct) : "");
   const [fdCompounding, setFdCompounding] = useState<FdCompounding>(initial?.fd?.compounding ?? "quarterly");
   const [fdMaturity, setFdMaturity] = useState(initial?.fd?.maturityDate ?? "");
+  // A bond's or bill's own maturity date (not a deposit's), and the US Treasury lookup that can
+  // fill it in. The CUSIP typed for the lookup isn't stored.
+  const [maturity, setMaturity] = useState(initial?.maturityDate ?? "");
+  const [cusipText, setCusipText] = useState("");
+  const [lookup, setLookup] = useState<{ busy: boolean; found?: string; error?: string }>({ busy: false });
+  const lookupRun = useRef(0);
+  // An answer still on its way no longer applies: the CUSIP or the date was changed, or the
+  // lookup was hidden (another class, or ticked as a deposit), so Save isn't held for it.
+  const stopLookup = (): void => {
+    lookupRun.current++;
+    setLookup({ busy: false });
+  };
   // Tenure is a helper that fills the maturity date (banks quote "1 year" / "444
   // days"); typing a maturity date directly clears it, so the two never disagree.
   const [tenure, setTenure] = useState("");
@@ -872,6 +954,7 @@ function HoldingForm({
   const pickAssetClass = (v: AssetClass): void => {
     setPriceSource((cur) => (cur === defaultSource(assetClass) ? defaultSource(v) : cur));
     setAssetClass(v);
+    if (v !== "debt") stopLookup(); // only debt offers the lookup
     // Leaving the debt class means it's no longer an FD — drop the FD toggle so it
     // can't linger (stale "Deposit amount" label, or FD terms saved on, say, gold).
     if (v !== "debt") setFdEnabled(false);
@@ -911,6 +994,7 @@ function HoldingForm({
   // doesn't have to set it separately (answers "when I pick FD, choose debt").
   const toggleFd = (on: boolean): void => {
     setFdEnabled(on);
+    if (on) stopLookup(); // a deposit has its own date, and no lookup
     if (on && assetClass !== "debt") setAssetClass("debt");
     // Re-derive the maturity on (re)enabling, in case the deposit date changed
     // while the FD box was hidden.
@@ -996,12 +1080,39 @@ function HoldingForm({
   // A fixed deposit's opening counts as money out of the linked account; a plain holding's doesn't.
   const fdSwitchMovesCash = Boolean(initial?.cashAccountId && cashAccountId && Boolean(initial?.fd) !== fdEnabled);
 
-  const save = async (): Promise<void> => {
-    if (!name.trim() || cashLinkProblem) return;
-    if (Object.keys(fdErrors).length > 0) {
-      setTriedSave(true);
-      return;
+  // Any holding of a class that matures (a bond, a treasury bill, a gold bond) can have a date,
+  // except a deposit (it has its own above) and a wallet holding.
+  const showMaturity = offersMaturityDate(assetClass, isFd, walletLinked);
+  const maturityError = showMaturity && maturity !== "" && !isValidIsoDate(maturity) ? "Enter a valid maturity date (dd/mm/yyyy)" : undefined;
+  // Paying out at maturity needs a linked account and a maturity date (a deposit's, or a bond's
+  // or bill's). A settled holding is done, so it isn't offered, nor is a deposit that pays its
+  // interest out: its value on the day can't be worked out from its terms.
+  const payoutDate = isFd ? fdMaturity : showMaturity ? maturity : "";
+  const payoutAccount = state.accounts.find((a) => a.id === cashAccountId);
+  const showAutoPay =
+    showCashLink && !initial?.archived && payoutAccount !== undefined && isValidIsoDate(payoutDate) && !(isFd && incomeMode === "payout");
+  const autoPayError =
+    showAutoPay && autoPay && !isFd && !((num(autoPayAmount) ?? 0) > 0) ? "Enter what it pays at maturity, like 10000" : undefined;
+  const runLookup = async (): Promise<void> => {
+    const run = ++lookupRun.current;
+    setLookup({ busy: true });
+    const r = await lookupTreasuryMaturity(cusipText);
+    if (run !== lookupRun.current) return; // a newer lookup, or an edit of the CUSIP, came since
+    if (r.ok) {
+      setMaturity(r.maturityDate);
+      setLookup({ busy: false, found: `${r.label} found: its maturity date is filled in above.` });
+    } else {
+      setLookup({ busy: false, error: r.error });
     }
+  };
+  const changeCusip = (v: string): void => {
+    stopLookup(); // an answer for the old text no longer applies
+    setCusipText(v);
+  };
+
+  // The holding as Save would store it: shared with the at-maturity hint, so the hint says what
+  // the app will really do with it.
+  const holdingDraft = (id: ID): Holding => {
     // FD terms only for a DEBT holding with FD enabled and a valid rate — the
     // `assetClass === "debt"` gate enforces the "fd ⇒ debt" invariant, so
     // reclassifying off debt (even for an existing FD) drops the FD instead of
@@ -1011,9 +1122,9 @@ function HoldingForm({
       assetClass === "debt" && fdEnabled && rate !== null && rate > 0
         ? { ratePct: rate, compounding: fdCompounding, maturityDate: fdMaturity || undefined }
         : undefined;
-    const holding: Holding = {
+    return {
       ...initial, // preserve fields not edited here (e.g. archived)
-      id: initial?.id ?? newId(),
+      id,
       name: name.trim(),
       personId,
       accountId: accountId || undefined,
@@ -1025,10 +1136,55 @@ function HoldingForm({
       ticker: showLivePricing ? ticker.trim() || undefined : undefined,
       priceSource: showLivePricing && priceSource ? (priceSource as PriceSource) : undefined,
       fd,
+      // Only where the form offers it: becoming a deposit, or a class that doesn't mature, drops it.
+      maturityDate: maturityDateToSave(assetClass, isFd, walletLinked, maturity),
       // Not editable here (a wallet holding, or a settled one with no link): kept as it was.
       cashAccountId: showCashLink ? cashAccountId || undefined : initial?.cashAccountId,
       cashLinkFrom: showCashLink ? (cashAccountId ? cashLinkFrom : undefined) : initial?.cashLinkFrom,
+      // Only where it's offered and ticked: without a link or a date it couldn't pay anything.
+      autoPayout: autoPayoutToSave(showAutoPay, autoPay, isFd, num(autoPayAmount)),
     };
+  };
+
+  // The event a new holding starts with (Save records it), or null when nothing was typed.
+  const firstEvent = (holdingId: ID, id: ID): HoldingEvent | null => {
+    // Only honour a unit quantity when the Quantity field was actually shown
+    // (live-priceable class). Otherwise a value typed for equity then reclassified
+    // to FD/gold/cash would leak in as phantom units on an amount-based holding.
+    const qty = showLivePricing ? num(quantity) : null;
+    const cost = num(invested);
+    const date = startDate || todayIso();
+    // Quantity AND cost → a real BUY (units × price): live-priceable AND a true
+    // cost basis for XIRR/gain.
+    if (qty !== null && qty > 0 && cost !== null && cost > 0) return { id, holdingId, date, type: "buy", units: qty, price: cost / qty };
+    // Quantity but NO cost → an UNKNOWN-BASIS opening (units, no amount). Still
+    // live-priceable (netUnits counts opening units), but NOT a zero-cost buy,
+    // so it shows as "cost-estimate", not "complete", and a later sale doesn't
+    // report the whole proceeds as a (fake) gain.
+    if (qty !== null && qty > 0) return { id, holdingId, date, type: "opening", units: qty };
+    // Cost but no quantity → amount-only cost basis. Can't be live-priced (no
+    // units); value comes from the manual "current value" valuation below.
+    if (cost !== null && cost > 0) return { id, holdingId, date, type: "opening", amount: cost };
+    return null;
+  };
+
+  // What the app will do at maturity with the holding as it would be saved: its stored events,
+  // or for a new one the event Save starts it with. "off" when the switch isn't ticked.
+  const payoutPreview = ((): ReturnType<typeof autoPayoutState> => {
+    if (!showAutoPay || !autoPay) return "off";
+    const id = initial?.id ?? "holding-being-entered";
+    const first = initial ? null : firstEvent(id, "event-being-entered");
+    const events = initial ? state.holdingEvents.filter((e) => e.holdingId === id) : first ? [first] : [];
+    return autoPayoutState(holdingDraft(id), events, state.accounts, todayIso());
+  })();
+
+  const save = async (): Promise<void> => {
+    if (!name.trim() || cashLinkProblem) return;
+    if (Object.keys(fdErrors).length > 0 || maturityError || autoPayError) {
+      setTriedSave(true);
+      return;
+    }
+    const holding = holdingDraft(initial?.id ?? newId());
     await store.saveHolding(holding);
 
     // Editing an existing holding only updates its properties; its lots/events
@@ -1038,46 +1194,8 @@ function HoldingForm({
       return;
     }
 
-    // Only honour a unit quantity when the Quantity field was actually shown
-    // (live-priceable class). Otherwise a value typed for equity then reclassified
-    // to FD/gold/cash would leak in as phantom units on an amount-based holding.
-    const qty = showLivePricing ? num(quantity) : null;
-    const cost = num(invested);
-    const date = startDate || todayIso();
-    if (qty !== null && qty > 0 && cost !== null && cost > 0) {
-      // Quantity AND cost → a real BUY (units × price): live-priceable AND a true
-      // cost basis for XIRR/gain.
-      await store.saveHoldingEvent({
-        id: newId(),
-        holdingId: holding.id,
-        date,
-        type: "buy",
-        units: qty,
-        price: cost / qty,
-      });
-    } else if (qty !== null && qty > 0) {
-      // Quantity but NO cost → an UNKNOWN-BASIS opening (units, no amount). Still
-      // live-priceable (netUnits counts opening units), but NOT a zero-cost buy —
-      // so it shows as "cost-estimate", not "complete", and a later sale doesn't
-      // report the whole proceeds as a (fake) gain.
-      await store.saveHoldingEvent({
-        id: newId(),
-        holdingId: holding.id,
-        date,
-        type: "opening",
-        units: qty,
-      });
-    } else if (cost !== null && cost > 0) {
-      // Cost but no quantity → amount-only cost basis. Can't be live-priced (no
-      // units); value comes from the manual "current value" valuation below.
-      await store.saveHoldingEvent({
-        id: newId(),
-        holdingId: holding.id,
-        date,
-        type: "opening",
-        amount: cost,
-      });
-    }
+    const first = firstEvent(holding.id, newId());
+    if (first) await store.saveHoldingEvent(first);
     // A manual current value only makes sense when there's no live source to
     // fetch it; otherwise the refresh provides it (units × live price). A new FD is
     // valued by its interest, so the field is hidden and any value typed before
@@ -1258,6 +1376,63 @@ function HoldingForm({
           </div>
         )}
 
+        {showMaturity && (
+          <div className="rounded-lg bg-slate-50 p-3">
+            {/* Typing a date here, even half of one, wins over a lookup still running. */}
+            <div onInput={stopLookup}>
+              <Field
+                label="Maturity date (optional)"
+                hint="For a bond or bill: the Dashboard reminds you when it's due"
+                error={triedSave ? maturityError : undefined}
+                info={
+                  `The day it pays back. The holding shows it, and the Dashboard lists it from ${UI.FD_MATURITY_SOON_DAYS} days before until you record its payout: a sale dated on or after that day. ` +
+                  "One entered with a quantity also goes once all of it is sold. If you sell one entered without a quantity before then, clear this date. " +
+                  "Nothing is calculated from it unless you link an account under Cash and tick Pay it into ... at maturity: then the app counts the payout into that account from this day, and the Dashboard stops listing it. " +
+                  (assetClass === "debt"
+                    ? "A US Treasury bill, note or bond can be looked up below; for others, Indian ones included, type it in from your statement."
+                    : "Type it in from your statement.")
+                }
+              >
+                <TextInput value={maturity} onChange={setMaturity} type="date" />
+              </Field>
+            </div>
+            {assetClass === "debt" && (
+              <div className="mt-2">
+                <div className="flex items-end gap-2">
+                  <div
+                    className="min-w-0 flex-1"
+                    // Enter here looks the date up. Left to the dialog, it would press Save instead.
+                    onKeyDown={(e) => {
+                      if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      if (!lookup.busy && cusipText.trim() !== "") void runLookup();
+                    }}
+                  >
+                    <Field label="US Treasury? Look the date up by CUSIP or ISIN">
+                      <TextInput value={cusipText} onChange={changeCusip} placeholder="e.g. 912797WQ6" />
+                    </Field>
+                  </div>
+                  <Button variant="ghost" className="min-h-11 shrink-0" disabled={lookup.busy || cusipText.trim() === ""} onClick={() => void runLookup()}>
+                    {lookup.busy ? "Looking up…" : "Look up"}
+                  </Button>
+                </div>
+                {lookup.found && (
+                  <p className="mt-1 text-xs text-emerald-700" role="status">
+                    {lookup.found}
+                  </p>
+                )}
+                {lookup.error && (
+                  <p className="mt-1 text-xs text-red-600" role="alert">
+                    {lookup.error}
+                  </p>
+                )}
+                <p className="mt-1 text-xs text-slate-400">Sends only the CUSIP to the US Treasury's public data service.</p>
+              </div>
+            )}
+          </div>
+        )}
+
         {showLivePricing && (
           <LivePriceFields
             priceSource={priceSource}
@@ -1308,7 +1483,7 @@ function HoldingForm({
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <Field
                 label="Its money moves through"
-                info="Link the account this holding is bought from and paid back into (your broker's cash, or the bank account a fixed deposit comes from). Its balance then counts each buy and its fee as money out (except a buy you unticked under Paid from), each sale less its fee and each dividend or interest payout as money in, and a fixed deposit's opening as money out. Nothing is stored for each trade: it is worked out from this holding's history. Only an account in the same currency can be linked for now. Set it back to Not linked and the account goes back to its own entries alone. A device with an older version of the app ignores the link, so there the account still shows the money it spent."
+                info="Link the account this holding is bought from and paid back into (your broker's cash, or the bank account a fixed deposit comes from). Its balance then counts each buy and its fee as money out (except a buy you unticked under Paid from), each sale less its fee and each dividend or interest payout as money in, and a fixed deposit's opening as money out; with Pay it into ... at maturity ticked, also its payout from its maturity date on. Nothing is stored for each trade: it is worked out from this holding's history. Only an account in the same currency can be linked for now. Set it back to Not linked and the account goes back to its own entries alone. A device with an older version of the app ignores the link, so there the account still shows the money it spent."
               >
                 <Select
                   value={cashAccountId}
@@ -1334,6 +1509,35 @@ function HoldingForm({
               )}
             </div>
             {cashLinkProblem && <p className="text-sm text-red-600">{cashLinkProblem}</p>}
+            {showAutoPay && (
+              <Field
+                label="At maturity"
+                info={`From its maturity date on, the app counts this holding as paid into ${payoutAccount.name} on that day, until you record the real payout (${isFd ? "settle it" : "add a sale dated on or after that day"}). ${payoutAccount.name}'s balance goes up by what it pays, and the holding moves to Closed. Nothing is stored for the payout: it is worked out each time, so unticking this takes it away again. ${isFd ? "A fixed deposit pays its value on that day, worked out from its terms. Not for a deposit the bank renews by itself: renew it here instead." : "It pays the amount you type below."} Don't also enter the credit as income on ${payoutAccount.name}, or import it from a statement: it would count twice. So would a balance correction you already made to cover it: delete that one. Nothing is paid if money was put in on or after that day, or the link doesn't count on it${isFd ? "" : ", or, for one entered without a quantity, any of it was sold before"}. A device with an older version of the app ignores this, so there the holding stays held until the payout is recorded.`}
+              >
+                <label className="flex min-h-11 cursor-pointer items-center gap-2 text-sm text-slate-700">
+                  <input type="checkbox" className="h-4 w-4" checked={autoPay} onChange={(e) => setAutoPay(e.target.checked)} />
+                  {`Pay it into ${accountLabel(state, payoutAccount)} at maturity`}
+                </label>
+              </Field>
+            )}
+            {showAutoPay && autoPay && !isFd && (
+              <Field
+                label={`It pays at maturity (${currency})`}
+                error={triedSave ? autoPayError : undefined}
+                info="What it pays on its maturity date: for a bond or bill, its face value and any last coupon. If you sell part of it before then, change this. If part of it was entered or sold as an amount, without a quantity, any sale before then stops the automatic payout, as the app can't tell what is left."
+              >
+                <NumberInput value={autoPayAmount} onChange={setAutoPayAmount} placeholder="e.g. 10000" />
+              </Field>
+            )}
+            {showAutoPay && autoPay && (
+              <AutoPayoutHint
+                state={payoutPreview}
+                currency={currency}
+                isFd={isFd}
+                canMoveLink={!cashDateLocked}
+                sinceEmpty={!initial && !isFd && !startDate && firstEvent("holding-being-entered", "event-being-entered") !== null}
+              />
+            )}
             {fdSwitchMovesCash && (
               <p className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800">
                 {fdEnabled
@@ -1352,12 +1556,122 @@ function HoldingForm({
           <Button variant="ghost" onClick={onClose}>
             Cancel
           </Button>
-          <Button onClick={() => void save()} disabled={!name.trim() || cashLinkProblem !== undefined}>
+          {/* Not while a lookup runs: its answer would come after the save and be lost. */}
+          <Button onClick={() => void save()} disabled={!name.trim() || cashLinkProblem !== undefined || lookup.busy}>
             Save
           </Button>
         </div>
       </div>
     </Modal>
+  );
+}
+
+const SOLD_BEFORE =
+  "a sale dated before its maturity date is recorded, and the app can't tell what is left: part of it was entered or sold as an amount, without a quantity, or more was sold than put in. If that sale wasn't the payout, record the payout as a sale";
+
+/** The holding form's line under "Pay it into ... at maturity": what the app will count once the
+ *  holding is saved, or why it won't, when its maturity date has come (`state` is
+ *  `autoPayoutState` for the holding as it would be saved). Nothing before that day. */
+function AutoPayoutHint({
+  state,
+  currency,
+  isFd,
+  canMoveLink,
+  sinceEmpty,
+}: {
+  state: ReturnType<typeof autoPayoutState>;
+  currency: Holding["currency"];
+  isFd: boolean;
+  /** Whether the form lets the link's start change. */
+  canMoveLink: boolean;
+  /** A new holding with something to record and no "Since" date: Save dates it today. */
+  sinceEmpty: boolean;
+}) {
+  if (typeof state !== "string") {
+    return (
+      <p className="text-xs text-slate-600">
+        Its maturity date has come: once saved, it counts as paid into {state.account.name} on {formatDate(state.date)}:{" "}
+        {formatMoney(state.amount, currency)}.
+      </p>
+    );
+  }
+  if (state === "done") {
+    return <p className="text-xs text-slate-600">Nothing is counted: it is already settled or sold out, or its payout is recorded.</p>;
+  }
+  const why =
+    state === "sold"
+      ? SOLD_BEFORE
+      : state === "added"
+        ? sinceEmpty
+          ? `with "Since" empty it counts as bought today, on or after its maturity date. Set "Since" to the day you bought it`
+          : "money was put in on or after its maturity date. Record the payout yourself"
+        : state === "link"
+          ? `its cash link doesn't count on its maturity date${canMoveLink ? `. Set "Counts from" to that day or earlier` : ""}`
+          : state === "amount" && isFd
+            ? "its value on its maturity date can't be worked out from its terms (money was taken out or paid out, or no deposit is recorded). Settle it to record the payout"
+            : null;
+  if (!why) return null;
+  return (
+    <p className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800" role="status">
+      Its maturity date has come, but once saved it isn't paid out automatically: {why}.
+    </p>
+  );
+}
+
+/** What "Pay it into this account at maturity" did or will do for the holding in its detail:
+ *  the payout the app counts, when it will count one, or why it can't once the date has passed.
+ *  Nothing when the switch is off or the real payout is on record. */
+function AutoPayoutNote({
+  holding,
+  events,
+  state,
+  accounts,
+}: {
+  holding: Holding;
+  events: readonly HoldingEvent[];
+  state: ReturnType<typeof autoPayoutState>;
+  accounts: readonly Account[];
+}) {
+  const date = holdingMaturityDate(holding);
+  const record = holding.fd ? "settle it" : `add a sale dated ${date ? formatDate(date) : "on its maturity date"} or later`;
+  if (typeof state !== "string") {
+    // A sale before maturity leaves less to pay than a typed amount for all of it.
+    const soldBefore = !holding.fd && events.some((e) => e.type === "sell" && e.date < state.date);
+    return (
+      <p className="mb-2 rounded-md bg-slate-50 px-3 py-2 text-xs text-slate-600" role="status">
+        Paid into {state.account.name} on {formatDate(state.date)}: {formatMoney(state.amount, holding.currency)}. The app counts it because
+        "Pay it into {state.account.name} at maturity" is on; nothing is recorded. To record what really arrived, {record}, and this stops.
+        {soldBefore && ` Part of it was sold before it matured: check that ${formatMoney(state.amount, holding.currency)} is still what it pays, under Edit details.`}
+      </p>
+    );
+  }
+  if (state === "not-yet" && date && isValidIsoDate(date)) {
+    const later = autoPayoutState(holding, events, accounts, date);
+    if (typeof later === "string") return null;
+    return (
+      <p className="mb-2 text-xs text-slate-500">
+        On {formatDate(date)} it counts as paid into {later.account.name}
+        {holding.fd ? " at its value that day" : `: ${formatMoney(later.amount, holding.currency)}`}.
+      </p>
+    );
+  }
+  const why =
+    state === "sold"
+      ? SOLD_BEFORE
+      : state === "link"
+      ? "its cash link doesn't count on its maturity date. Under Edit details, link its cash from that day or earlier"
+      : state === "added"
+        ? "money was put in on or after its maturity date. Record the payout yourself"
+        : state === "amount"
+          ? holding.fd
+            ? "its value on its maturity date can't be worked out from its terms (it pays its interest out, money was taken out or paid out, or no deposit is recorded). Settle it to record the payout"
+            : "no amount to pay is set. Add one under Edit details, or record the payout as a sale"
+          : null;
+  if (!why) return null;
+  return (
+    <p className="mb-2 rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800" role="status">
+      Its maturity date has come, but it isn't paid out automatically: {why}.
+    </p>
   );
 }
 
@@ -1395,7 +1709,178 @@ function walletHoldingText(holding: Holding, link: OnchainLink, reader: Account 
 
 /** What the Refresh prices button did: how many values were saved, which ticker holdings were
  *  skipped and why, and the holdings found new in a wallet. Or why it failed outright. */
-type PriceResult = { updated: number; skipped: WalletLine[]; found: string[] } | { error: string };
+type PriceResult = { updated: number; unchanged: number; skipped: WalletLine[]; found: string[] } | { error: string };
+
+/** A price per unit: as money normally is from 1 up, and with four significant figures below 1
+ *  (a token at $0.0001234 would read $0.00). */
+const perUnit = (n: number, currency: Holding["currency"]): string => formatSmallMoney(n, currency);
+
+/** Where a value came from, in the detail view. */
+const VALUE_SOURCE: Record<ValueAge["source"], string> = {
+  live: "live price",
+  wallet: "read from the wallet",
+  typed: "typed by hand",
+  computed: "worked out from the rate",
+};
+
+/** One figure of the detail view: a label over its value. */
+function Figure({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <div>
+      <dt className="text-xs text-slate-400">{label}</dt>
+      <dd className="text-slate-800">{children}</dd>
+    </div>
+  );
+}
+
+/** The figures beside a holding's value (B11), each worked out from its records. */
+function HoldingFiguresBlock({
+  holding,
+  fig,
+  age,
+  lastFailure,
+  overtaken,
+  settled,
+  canRefresh,
+  showGain,
+}: {
+  holding: Holding;
+  fig: HoldingFigures;
+  age: ValueAge | null;
+  lastFailure?: string;
+  /** Why no value shows: a trade recorded after it (`overtakenText`). */
+  overtaken?: string;
+  settled: boolean;
+  /** A refresh can value it (`refreshCanValue`): an old value then says to tap Refresh prices. */
+  canRefresh: boolean;
+  showGain: boolean;
+}) {
+  const ccy = holding.currency;
+  const tip = [
+    `Value as of: the date of the value shown and where it came from. It is marked old after ${PRICES.LIVE_OLD_DAYS} days for a holding the price refresh can value, ${PRICES.TYPED_OLD_DAYS} days for one you value by hand. A refresh that finds the same value saves nothing, and this device notes when it checked instead (another device doesn't see that note, and it no longer counts once the value is edited).`,
+    "Units held: units bought, including an opening quantity, minus units sold. When part of the holding was entered as an amount with no units, the units and the price per unit aren't known.",
+    "Price per unit: a live price as read, or else the value divided by the units held.",
+    "Average buy price: what you paid per unit over all buys and the opening quantity, fees included. Units entered without a cost are left out, and sales don't change it. It isn't shown when a buy or the opening has a cost but no units.",
+    "Gain: value now, plus money from sales and dividends, minus what you paid. Paid out is the dividends and interest paid to you; the rest is from the price, sales included (and any adjustment). With no cost recorded, or no value to date, the gain isn't known. A settled deposit with no sale on record, or a holding you stopped tracking, shows none.",
+    "Held since: the first buy or opening.",
+  ].join(" ");
+  const signed = (n: number): string => (n > 0 ? `+${formatMoney(n, ccy)}` : formatMoney(n, ccy));
+  return (
+    <div className="rounded-lg border border-slate-200 p-3 text-sm">
+      <div className="mb-2 flex items-center gap-1 text-xs font-medium text-slate-500">
+        Figures <InfoTip text={tip} label="Figures" large />
+      </div>
+      <dl className="grid grid-cols-2 gap-x-4 gap-y-2 sm:grid-cols-3">
+        {age && (
+          <Figure label="Value as of">
+            {formatDate(age.date)}
+            <span className="block text-xs text-slate-500">{VALUE_SOURCE[age.source]}</span>
+            {age.checked && <span className="block text-xs text-slate-500">unchanged on {formatDate(age.checked)}</span>}
+            {age.old && (
+              <span className="block text-xs text-amber-700">
+                {age.days} days old{canRefresh ? ": tap Refresh prices" : ": add a new value"}
+              </span>
+            )}
+          </Figure>
+        )}
+        {fig.partNoUnits ? (
+          <Figure label="Units held">
+            not known
+            <span className="block text-xs text-slate-500">part has no quantity</span>
+          </Figure>
+        ) : (
+          fig.units !== null && <Figure label="Units held">{fig.units.toLocaleString(undefined, { maximumFractionDigits: 8 })}</Figure>
+        )}
+        {!settled && fig.pricePerUnit !== null && <Figure label="Price per unit">{perUnit(fig.pricePerUnit, ccy)}</Figure>}
+        {fig.averageBuyPrice !== null && <Figure label="Average buy price">{perUnit(fig.averageBuyPrice, ccy)}</Figure>}
+        {showGain && <Figure label="Gain">{fig.gain === null ? "not known" : signed(fig.gain)}</Figure>}
+        {showGain && fig.fromPrice !== null && fig.paidOut !== 0 && (
+          <>
+            <Figure label="From the price">{signed(fig.fromPrice)}</Figure>
+            <Figure label="Paid out">{formatMoney(fig.paidOut, ccy)}</Figure>
+          </>
+        )}
+        {fig.heldSince && <Figure label="Held since">{formatDate(fig.heldSince)}</Figure>}
+      </dl>
+      {overtaken && <p className="mt-2 text-xs text-amber-700">{overtaken}.</p>}
+      {lastFailure && <p className="mt-2 text-xs text-amber-700">Last price refresh: {lastFailure}.</p>}
+    </div>
+  );
+}
+
+/** Where a value came from, as a line's opening words. */
+const VALUE_FROM: Record<ValueAge["source"], string> = {
+  live: "Price of",
+  wallet: "Wallet read on",
+  typed: "Value typed for",
+  computed: "Interest worked out to",
+};
+
+/** A value's date and source on a card, with "N days old" past the limit for its kind (B11). */
+function ValueAgeLine({ age }: { age: ValueAge }) {
+  return (
+    <div className={`mt-1 text-xs ${age.old ? "text-amber-700" : "text-slate-400"}`}>
+      {VALUE_FROM[age.source]} {formatDate(age.date)}
+      {age.checked && <> · unchanged on {formatDate(age.checked)}</>}
+      {age.old && <> · {age.days} days old</>}
+    </div>
+  );
+}
+
+/** What a wallet read has to say: holdings it added, services it couldn't read, things worth a
+ *  look (some are said only once, by the refresh that found them). */
+function WalletNews({ found, problems, notes }: { found: readonly string[]; problems: readonly string[]; notes: readonly WalletLine[] }) {
+  return (
+    <>
+      {found.length > 0 && (
+        <p className="text-xs text-green-700">
+          New from your wallets: {found.join(", ")}. Each is a holding you can rename or re-class, or stop tracking from
+          its details.
+        </p>
+      )}
+      {problems.length > 0 && (
+        <p className="text-xs text-amber-700">Wallets: {problems.join("; ")}. Those values were left as they were; try again later.</p>
+      )}
+      {notes.length > 0 && (
+        <ul className="text-xs text-amber-700">
+          {notes.map((n, i) => (
+            <li key={i}>
+              <span className="font-medium">{n.name}</span>: {n.reason}.
+            </li>
+          ))}
+        </ul>
+      )}
+    </>
+  );
+}
+
+/** What the automatic refresh did when the app opened (B11), kept on this device until dismissed:
+ *  it runs by itself, so the person may not know it happened. */
+function AutoRefreshLine({ news, onDismiss }: { news: AutoNews; onDismiss: () => void }) {
+  const day = formatDate(news.day);
+  return (
+    <div className="space-y-1 rounded-lg border border-slate-200 bg-white p-3 text-sm">
+      <div className="flex items-start justify-between gap-3">
+        <span className="text-slate-700">
+          {news.error !== null ? (
+            <>
+              Prices weren't refreshed by themselves on {day}: {news.error}. Tap Refresh prices to try again.
+            </>
+          ) : (
+            <>
+              Prices were refreshed by themselves on {day}, as some hadn't been for {PRICES.AUTO_REFRESH_DAYS} days: {news.updated} updated, {news.unchanged} unchanged
+              {news.failed > 0 && <>, {news.failed} not refreshed (the reason is on each one)</>}.
+            </>
+          )}
+        </span>
+        <button onClick={onDismiss} className="min-h-11 shrink-0 px-2 text-xs text-slate-400 hover:underline">
+          dismiss
+        </button>
+      </div>
+      <WalletNews found={news.found} problems={news.problems} notes={news.notes} />
+    </div>
+  );
+}
 
 /** The result of the last refresh. Its wallet part (`wallets`) can also stand alone: a change to
  *  what is tracked reads the wallets again without the button being pressed. */
@@ -1426,6 +1911,7 @@ function RefreshBanner({
             {result ? (
               <>
                 Updated <b>{result.updated}</b>
+                {result.unchanged > 0 && <> · {result.unchanged} unchanged</>}
                 {skipped.length > 0 && <> · skipped {skipped.length}</>}
               </>
             ) : (
@@ -1436,26 +1922,7 @@ function RefreshBanner({
             dismiss
           </button>
         </div>
-        {result && result.found.length > 0 && (
-          <p className="text-xs text-green-700">
-            New from your wallets: {result.found.join(", ")}. Each is a holding you can rename or re-class, or stop
-            tracking from its details.
-          </p>
-        )}
-        {news && news.problems.length > 0 && (
-          <p className="text-xs text-amber-700">
-            Wallets: {news.problems.join("; ")}. Those values were left as they were; try again later.
-          </p>
-        )}
-        {news && news.notes.length > 0 && (
-          <ul className="text-xs text-amber-700">
-            {news.notes.map((n, i) => (
-              <li key={i}>
-                <span className="font-medium">{n.name}</span>: {n.reason}.
-              </li>
-            ))}
-          </ul>
-        )}
+        <WalletNews found={result?.found ?? []} problems={news?.problems ?? []} notes={news?.notes ?? []} />
         {skipped.length > 0 && (
           <ul className="text-xs text-slate-500">
             {skipped.map((sk, i) => (
@@ -1502,7 +1969,7 @@ function HoldingDetail({
   // Deleting a holding whose cash is linked takes its movements out of the account too: say by
   // how much and ask first (the store refuses it otherwise).
   const [confirmCash, setConfirmCash] = useState(false);
-  const moved = cashMovements([holding], state.holdingEvents.filter((e) => e.holdingId === holding.id), state.accounts);
+  const moved = cashMovements([holding], state.holdingEvents.filter((e) => e.holdingId === holding.id), state.accounts, todayIso());
   const movedAccount = moved.length > 0 ? state.accounts.find((a) => a.id === moved[0].accountId) : undefined;
   const movedNet = moved.reduce((s, m) => s + m.amount, 0);
   const remove = (): void => {
@@ -1524,11 +1991,22 @@ function HoldingDetail({
       (e: unknown) => setTrackingNote(`That change wasn't saved: ${humanError(e)}`),
     );
   };
-  // Accrue an FD to today for value/return; the event LIST still shows raw events
-  // (the synthetic FD valuation is a read-time estimate, not a real ledger entry).
-  const accrued = withFdAccrual(holding, events, todayIso());
+  // Accrue an FD to today for value/return, or read it as sold when it was paid into its account
+  // at maturity automatically; the event LIST still shows raw events (the synthetic FD valuation
+  // and payout are read-time figures, not real ledger entries).
+  const payout = autoPayoutState(holding, events, state.accounts, todayIso());
+  const paidOut = typeof payout === "string" ? null : payout;
+  const accrued = withPayoutOrAccrual(holding, events, state.accounts, todayIso());
   const pnl = holdingPnl(accrued);
   const xirr = holdingXirr(accrued);
+  // B11: the figures beside the value, how old it is, and why the last refresh didn't read it.
+  const priceNews = usePriceNews();
+  const fig = holdingFigures(accrued);
+  const readers = walletAccounts(state.accounts, state.holdings);
+  const canRefresh = refreshCanValue(holding, accrued, readers);
+  const age = holding.archived || paidOut ? null : valueAge(canRefresh, accrued, todayIso(), priceNews.checks.checked[holding.id]);
+  const overtaken = holding.archived || !isHeld(holding, accrued) ? undefined : overtakenText(accrued);
+  const lastFailure = isHeld(holding, accrued) ? shownFailure(stillFailing(priceNews.checks.failed?.[holding.id], accrued), overtaken) : undefined;
   // A settled (archived) holding has no ONGOING value: its worth was realized and now lives
   // in an account or new deposits, so its value shows "—" like a sold-out position's. Its
   // XIRR is the realized one once its closing sale is on record, else "—" too.
@@ -1543,7 +2021,9 @@ function HoldingDetail({
       <div className="space-y-4">
         <div className="grid grid-cols-3 gap-2 text-center">
           <div className="rounded-lg bg-slate-50 p-2">
-            <div className="text-xs text-slate-400">{settled ? (holding.onchain ? "Value (not tracked)" : "Value (settled)") : "Value"}</div>
+            <div className="text-xs text-slate-400">
+              {settled ? (holding.onchain ? "Value (not tracked)" : "Value (settled)") : paidOut ? "Value (paid out)" : "Value"}
+            </div>
             <div className="font-semibold text-slate-800">
               {settled || pnl.value === null ? "—" : formatMoney(pnl.value, holding.currency)}
             </div>
@@ -1557,6 +2037,18 @@ function HoldingDetail({
             <div className="font-semibold text-slate-800">{settled && !countsInReturns(holding, events) ? "—" : formatPercent(xirr)}</div>
           </div>
         </div>
+        <HoldingFiguresBlock
+          holding={holding}
+          fig={fig}
+          age={age}
+          lastFailure={lastFailure}
+          overtaken={overtaken}
+          settled={settled}
+          canRefresh={canRefresh}
+          // The gain is shown where the top row counts a return (XIRR): a settled deposit with no
+          // sale on record, or a holding no longer tracked, has none.
+          showGain={countsInReturns(holding, events)}
+        />
 
         <div>
           <div className="mb-2 flex items-center justify-between gap-2">
@@ -1582,6 +2074,7 @@ function HoldingDetail({
               </Button>
             )}
           </div>
+          <AutoPayoutNote holding={holding} events={events} state={payout} accounts={state.accounts} />
           {sorted.length === 0 ? (
             <EmptyState>No events yet.</EmptyState>
           ) : (
@@ -1611,10 +2104,15 @@ function HoldingDetail({
                     })()}
                   </span>
                   <span className="flex items-center gap-3">
-                    <span className="text-slate-700">
+                    <span className="text-right text-slate-700">
                       {e.units !== undefined && e.price !== undefined
                         ? `${e.units} × ${e.price}`
                         : formatMoney(e.amount ?? 0, holding.currency)}
+                      {/* A refresh's value keeps its price: the value shown is the units held now
+                          times it (BUG-22), which can differ from the amount saved then. */}
+                      {e.type === "valuation" && e.units === undefined && e.price !== undefined && (
+                        <span className="block whitespace-nowrap text-xs text-slate-400">{perUnit(e.price, holding.currency)} a unit</span>
+                      )}
                     </span>
                     <button
                       onClick={(ev) => {
@@ -1645,7 +2143,9 @@ function HoldingDetail({
             </p>
           )}
           {(() => {
-            if (settled) return null; // a settled FD has no future maturity to advertise
+            // A settled FD, or a bond sold out or paid out (by hand, or counted as paid into its
+            // account at maturity), has no maturity to advertise.
+            if (!maturityOpen(holding, accrued)) return null;
             const m = fdMaturityInfo(holding, todayIso());
             return m ? <span className={`ml-1 ${fdMaturityTone(m)}`}>· {fdMaturityText(m)}</span> : null;
           })()}
@@ -1841,7 +2341,7 @@ function EventForm({
     setTakeOut(on);
     setTouched(true);
     if (on && source.kind === "open" && !payers.some((a) => a.id === payFrom)) {
-      setPayFrom(payers.find((a) => a.id === holding?.accountId)?.id ?? payers[0]?.id ?? "");
+      setPayFrom(payers.find((a) => a.id === holding?.accountId)?.id ?? firstOwnAccount(payers)?.id ?? "");
     }
   };
   const cost = type === "buy" && fin(units) && fin(price) && okFee ? Number(units) * Number(price) + (fee.trim() !== "" ? Number(fee) : 0) : null;
@@ -1923,6 +2423,14 @@ function EventForm({
             <TextInput value={date} onChange={setDate} type="date" />
           </Field>
         </div>
+        {isValidIsoDate(date) && date > todayIso() && (
+          // BUG-20: a date after today hides every value before it, and a refresh can't help.
+          <p className="text-xs text-amber-700">
+            {type === "valuation"
+              ? "This date is after today. Until that day this value is the one shown, and Refresh prices won't replace it."
+              : "This date is after today. Until that day the holding shows no value (needs value), and Refresh prices can't fill one in."}
+          </p>
+        )}
         {usesUnits ? (
           <>
             <div className="grid grid-cols-2 gap-3">

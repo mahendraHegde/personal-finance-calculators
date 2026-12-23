@@ -45,22 +45,22 @@ There are 84 entries: 2 Critical, 20 High, 32 Medium and 30 Low. BUG-80 and BUG-
 | BUG-17 | Importing both a bank and a card statement counts card payments twice in reports and invents income | Import, transactions, reports | High | Confirmed by probe (a known design limit: the wizard does not mention it) | S for a warning, M to L for pairing | Low | Yes |
 | BUG-18 | Importing part of a holding's history deletes the owner's cost estimate and collapses the cost basis | Import, holdings | High | Confirmed by probe | M | Medium (keeping an estimate can count money twice, so the choice must be visible) | Yes |
 | BUG-19 | Restoring a damaged plain backup can wipe most of the local database while the screen still shows the old data | Storage, restore | High | Confirmed by reading (the browser database was not run; rests on standard IndexedDB behaviour) | S to M | Low | Yes, soon |
-| BUG-20 | A price or wallet refresh has no visible effect when a value with a later date exists, and still says "Updated" | Investments, refresh | High | Confirmed by probe (wallet refresh), confirmed by reading (ticker price refresh) | S to M | Medium (the rule "never overwrite a value entered by hand" must stay intact) | Yes |
+| BUG-20 | A price or wallet refresh has no visible effect when a value with a later date exists, and still says "Updated" | Investments, refresh | High | Confirmed by probe (wallet refresh), confirmed by reading (ticker price refresh) | S to M | Medium (the rule "never overwrite a value entered by hand" must stay intact) | Fixed |
 | BUG-21 | Wallet holdings keep counting at their last value, with no warning, once no account reads the wallet any more | Wallets | High | Confirmed by probe | M | Low (do not archive holdings automatically, their cost records live on them) | Yes |
-| BUG-22 | A buy or sell dated in the past leaves the saved value at the old quantity | Investments, valuation | Medium | Confirmed by probe | S | Low | Yes |
+| BUG-22 | A buy or sell dated in the past leaves the saved value at the old quantity | Investments, valuation | Medium | Confirmed by probe | S | Low | Fixed |
 | BUG-23 | A sale can leave a holding with negative units: property or gold entered by value cannot be sold, and overselling is accepted | Investments, sell | Medium | Confirmed by probe | M | Low | Yes |
 | BUG-24 | A fixed deposit shows no value for the rest of the evening after an entry dated today, for people west of UTC | Investments, fixed deposits, time zones | Medium | Confirmed by probe | S | Low | Yes |
-| BUG-25 | The "As of" date of an opening balance is ignored: older transactions added later are counted on top of it | Accounts, balances | Medium | Confirmed by probe | M | Medium (changes balances of accounts that have rows before the date) | Yes |
+| BUG-25 | The "As of" date of an opening balance is ignored: older transactions added later are counted on top of it | Accounts, balances | Medium | Confirmed by probe | M | Medium (changes balances of accounts that have rows before the date) | Partly fixed. The rest: Yes |
 | BUG-26 | Editing the amount of a transfer between two currencies keeps the old amount on the receiving side | Transactions, transfers | Medium | Confirmed by reading | S | Low | Yes |
 | BUG-27 | Number fields do not accept a decimal comma, and two places drop the typed value silently | Forms | Medium | Confirmed by reading | S | Low | Yes |
 | BUG-28 | Card auto-pay pays a statement a second time when it was paid by hand before the due date | Accounts, card auto-pay | Medium | Confirmed by probe | M | Medium (auto-pay rows are derived on every device) | Later |
 | BUG-29 | Restore applies any JSON that parses: a file without a numeric version cuts the device off from sync while it says "synced" | Sync, restore | Medium | Confirmed by probe | S to M | Low (files that load today could be refused, so keep accepting numbers written as text) | Yes |
 | BUG-30 | "Change password" says existing backups stay readable, but a backup downloaded earlier opens on a new device only with the old password | Backup, password | Medium | Confirmed by probe | S | Low | Yes, soon |
-| BUG-31 | A restore cannot be completed when the folder holds a snapshot this device has not read | Sync, restore | Medium | Confirmed by probe | M | High (it is exactly the overwrite the upload guard exists to stop) | Later |
+| BUG-31 | A restore cannot be completed when the folder holds a snapshot this device has not read | Sync, restore | Medium | Confirmed by probe | M | High (it is exactly the overwrite the upload guard exists to stop) | Partly fixed. The rest: Later |
 | BUG-32 | The merge dialog lists conflicts that are not real differences | Sync, merge | Medium | Confirmed by probe | S | Low | Yes |
-| BUG-33 | If a save or delete fails, the form still closes and nothing is said | Forms, robustness | Medium | Confirmed by reading | M | Low | Yes |
+| BUG-33 | If a save or delete fails, the form still closes and nothing is said | Forms, robustness | Medium | Confirmed by reading | M | Low | Partly fixed. The rest: Yes |
 | BUG-34 | A lending service that answers "OK" with an empty or partial list sets real positions to 0, with no warning | Wallets, Solana lending | Medium | Confirmed by probe for the app's behaviour. Not known whether the services ever answer this way (no live service was contacted) | S for a banner line, M for the rest | Low for the banner line. Medium for the rest (a closed position could keep its value if a service really drops closed rows) | Yes |
-| BUG-35 | Recording a buy dated today on a wallet holding blanks its value, and a failed re-read says nothing | Wallets | Medium | Confirmed by probe | S | Low | Yes |
+| BUG-35 | Recording a buy dated today on a wallet holding blanks its value, and a failed re-read says nothing | Wallets | Medium | Confirmed by probe | S | Low | Partly fixed. The rest: Yes |
 | BUG-36 | Returns show a total loss after money moves between two positions of the same wallet | Wallets, returns | Medium | Confirmed by probe | S for a note, M to L for a "moved to" action | Low for the note | Yes |
 | BUG-37 | After a forgotten-password reset, reloading the same tab stalls sync on "Vault doesn't match" (known, from the sync review) | Sync, folder password | Medium | Confirmed by probe (known, from the sync review; still true) | S | Low | Yes |
 | BUG-38 | An interrupted forgotten-password reset leaves no way forward in the app after reopening (known, from the sync review) | Sync, folder password | Medium | Confirmed by probe (known, from the sync review; still true) | M | Medium (touches the rule for dropping a key and the check before every upload) | Yes |
@@ -109,7 +109,7 @@ There are 84 entries: 2 Critical, 20 High, 32 Medium and 30 Low. BUG-80 and BUG-
 | BUG-81 | A card payment is recorded with this device's old card settings when another device changed them before the due date | Sync, card auto-pay | Medium | Confirmed by probe | M | Medium (when auto-pay runs is shared by every review path) | Fixed |
 | BUG-82 | A merge asks which amount to keep for a card payment that auto-pay works out again anyway | Sync, merge, card auto-pay | Low | Confirmed by probe | S | Low | Fixed |
 | BUG-83 | A tab keeps showing data another tab has since changed, such as a merge that tab undid | Sync, two tabs | Low | Confirmed by probe | S | Low | Fixed |
-| BUG-84 | With a large history, opening Net worth, Holdings, a return or a breakdown on the Dashboard blanks the whole app | Returns, Dashboard | High | Confirmed in the browser | S | Low | Yes, soon |
+| BUG-84 | With a large history, opening Net worth, Holdings, a return or a breakdown on the Dashboard blanks the whole app | Returns, Dashboard | High | Confirmed in the browser | S | Low | Fixed |
 
 ## The bugs in detail
 
@@ -593,6 +593,8 @@ Area: Investments, refresh. Severity: High. Confidence: Confirmed by probe (wall
 
 **Worth fixing.** Yes. "Updated" next to a number that did not change is the kind of error nobody notices.
 
+**Status. Fixed** (2026-12-22), with B11. A price or wallet refresh finds the record it writes to with `refreshTarget` (`src/features/portfolio/domain/prices.ts`), used by both plans (`buildValuations`, and `value()` in `domain/wallets.ts`) and checked again inside the write (`addValuations` and `applyWalletRefresh` in `state/store.ts`). A refresh's own value dated after today is written over, keeping its id and date, so the fresh reading is the one shown: the audit's case now shows 500 and 0. A value typed by hand dated after today is kept, and the holding is skipped with "a value entered by hand is dated D, after today, so today's wasn't saved. Correct its date if it's wrong". A buy, sale, dividend, opening or adjustment dated after today skips it with "a sale is dated D, after today, so no value can show before then and today's wasn't saved" (the latest such date). A value typed for today keeps the refresh off only while it counts, so these reasons are not hidden behind it. The banner and the holding's card show the reason. The transaction form warns when the date is after today. Tests: "[refresh] BUG-20", "[refresh] the price refresh" and "[store] the refresh's checks" in `tests/holding-values.test.ts`, "[solana] BUG-20" in `tests/solana.test.ts`. Nothing stored changes. An older copy of the app still saves under today's date there, as before.
+
 ### BUG-21. Wallet holdings keep counting at their last value, with no warning, once no account reads the wallet any more
 
 Area: Wallets. Severity: High. Confidence: Confirmed by probe. Effort: M. Fix risk: Low (do not archive holdings automatically, their cost records live on them). Worth fixing: Yes.
@@ -638,6 +640,8 @@ Area: Investments, valuation. Severity: Medium. Confidence: Confirmed by probe. 
 **Stored data.** No repair. The next successful refresh overwrites the value.
 
 **Worth fixing.** Yes. Half-sold positions can show at full value with no sign that anything is off.
+
+**Status. Fixed** (2026-12-22), with B11. A refresh's value keeps its price, and is read as units held now times that price when every buy, sale and opening has units (`currentHoldingValue` in `src/features/portfolio/domain/holdings.ts`, with `isPricedMark` in `domain/marks.ts`): the audit's case now shows 750 and a gain of 500, with no refresh needed. On a holding tracked in units, a value typed by hand is dropped ("needs value") when a buy or sale, with or without units, was recorded after it was saved, whatever date it carries (`lateTrade`). An opening isn't a trade but what was held all along: correcting its cost, "Since" date or quantity saves it anew, and leaves the typed value, unless both carry the same day (the date rule, as before). A refresh's value is dropped when the units held now can't price it (sold below zero, or part with no units) and a buy, sale or opening was recorded after it. The card and the detail then say which value no longer counts and why (`overtakenBy`, `overtakenText`), as they do for a value with a record saved after it the same day. Only a trade recorded after the value does this: editing an older buy or sale leaves the value counting, as the date rule did before. Tests: the "[values] BUG-22" sections in `tests/holding-values.test.ts`. Nothing stored changes. An older copy of the app still shows the saved amount; values it saves are read the same way here.
 
 ### BUG-23. A sale can leave a holding with negative units: property or gold entered by value cannot be sold, and overselling is accepted
 
@@ -713,6 +717,8 @@ Area: Accounts, balances. Severity: Medium. Confidence: Confirmed by probe. Effo
 **Stored data.** No migration. A changed rule would correct affected balances by itself.
 
 **Worth fixing.** Yes. The label promises a balance "as of" a day, and the common habit of importing older statements breaks it without any sign.
+
+**Status. Partly fixed** (2026-12-14). The Dashboard, with Net worth or By account / broker open, warns when an account has entries or linked trades dated before its "As of" date, with how much they add up to and what to do (`before-opening` in `src/features/portfolio/domain/balance-checks.ts`; tests: `tests/exposure.test.ts`), and a buy paid from an account says so when it is dated before that day. Left: the balance still counts those entries until the owner corrects them, and typing or importing any other old entry says nothing at that moment.
 
 ### BUG-26. Editing the amount of a transfer between two currencies keeps the old amount on the receiving side
 
@@ -843,6 +849,8 @@ Area: Sync, restore. Severity: Medium. Confidence: Confirmed by probe. Effort: M
 
 **Worth fixing.** Later, together with the two merge items above, since they share the design question of how deletions travel.
 
+**Status. Partly fixed** (2026-12-14), with BUG-04. A restore remembers the records it removed, so Pull latest and then Merge suggests leaving them out, where it used to bring them back (tests: `tests/google.test.ts`, `tests/deletions.test.ts`). Left: there is still no "publish this device's data over the folder", and a record the restore took back to an older version is still compared with the folder's newer one.
+
 ### BUG-32. The merge dialog lists conflicts that are not real differences
 
 Area: Sync, merge. Severity: Medium. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes.
@@ -874,6 +882,8 @@ Area: Forms, robustness. Severity: Medium. Confidence: Confirmed by reading. Eff
 **Stored data.** No repair.
 
 **Worth fixing.** Yes. Failures are rare, but when storage is full every entry is lost one by one with no message.
+
+**Status. Partly fixed** (2026-12-14). Adding or editing a holding's transaction waits for the save, and the form stays open with "Not saved" and the reason when it fails (`EventForm` in `src/features/portfolio/ui/Investments.tsx`; no test covers it). Left: saving or deleting in the transaction list, the person and account forms, deleting a holding's entry, the display currency, manual exchange rates, and one notice for any failed write.
 
 ### BUG-34. A lending service that answers "OK" with an empty or partial list sets real positions to 0, with no warning
 
@@ -916,6 +926,8 @@ Area: Wallets. Severity: Medium. Confidence: Confirmed by probe. Effort: S. Fix 
 **Stored data.** No repair.
 
 **Worth fixing.** Yes. Following the app's own advice makes 10,000 leave net worth without a word.
+
+**Status. Partly fixed** (2026-12-22), with B11. A re-read that fails is no longer silent: the holding's card shows the reason ("Last refresh: ...") until a value is saved after it (`src/features/portfolio/ui/price-news.ts`, tests: `tests/holding-values.test.ts`). Left: the value still leaves net worth until a read succeeds.
 
 ### BUG-36. Returns show a total loss after money moves between two positions of the same wallet
 
@@ -1714,16 +1726,18 @@ The retirement calculator's Portfolio import gathers an account's flows the same
 
 **Suggested fix.** Find the first and last date with one loop instead of spreading the list, in `xirr`, and append with a loop in `totalReturn`. A test with 200,000 flows, which fails today in Node too (its limit is lower than 200,000), pins it. No stored data changes.
 
+**Status. Fixed** (2026-12-20). `xirr` finds the first and last date in one loop (`src/lib/money/xirr.ts`). The three places that add one account's or one holding's flows to a longer list add them one at a time: `totalReturn` (`P/domain/networth.ts`), `holdingReturnFlows` (`P/domain/holdings.ts`, the same spread, found while fixing; Total return and Portfolio return both use it) and the retirement calculator's Portfolio import (`src/utils/portfolioImport.ts`). The other calls that spread a list into arguments are over lists that stay short whatever the history, for example a deposit's rate bands, one page of a Drive listing (at most 1,000) and the card auto-payments a merge adds. Tests: "[xirr] 200,000 flows, more than a browser lets one call take (BUG-84)" in `tests/lib.test.ts`, "[totalReturn / portfolioReturn] 200,000 entries in one account or one holding (BUG-84)" in `tests/portfolio.test.ts` and "[P1] Portfolio import: a holding with 200,000 trades (BUG-84)" in `tests/retirement-extras.test.ts`. Each fails with the same `RangeError` in Node when its fix is taken out. In Chrome, with the made-up data from the steps above, each of the six sections now opens, at 390 px and 1280 px: Net worth in about 0.85 s (it works the heavy figures out first), Total return in about 0.75 s (opening it builds every account's flows again for the past-rate lookup and works the heavy figures out again; about 0.4 to 0.5 s at 100,000 on the builds before and after the fix), the other four in about 0.1 s or less. The build before the fix still blanks on each of them. Nothing stored changes.
+
 ## Already in the backlog, not repeated as bugs
 
 These were seen again during the audit. `docs/BACKLOG.md` already describes them, so they have no entry above.
 
 - No confirmation and no undo when deleting a transaction, a holding or one entry of a holding (B01).
-- No account shows its own balance anywhere, so a wrong balance cannot be spotted (B04). This makes BUG-01 and the opening-balance items much harder to notice.
+- No account shows its own balance anywhere, so a wrong balance cannot be spotted (B04, whose balances per account are built: Show balances on the Accounts screen, and one account's balance above its transactions). This made BUG-01 and the opening-balance items much harder to notice.
 - The category list is not added up under parent categories (B06).
 - The ledger totals and the category list use today's exchange rate, the monthly chart uses each day's rate, so the same period can show two totals (B07).
-- A value of any age counts as current, the fund price's own date is thrown away, and a value typed today loses to a price refresh (B11).
-- There is no way back after Replace, Merge or Restore (B03). Several sync items above would hurt much less with it.
+- A value of any age counts as current, the fund price's own date is thrown away, and a value typed today loses to a price refresh (B11, done 2026-12-22 except the fund price's own date).
+- There is no way back after Replace, Merge or Restore (B03; Merge has one now, Undo merge). Several sync items above would hurt much less with it.
 - Import does not remember a bank's column mapping, and rows typed by hand are not compared with file rows (B08). Also seen in the import and in the same spirit: the first line with text is always taken as the header, only commas are accepted as the separator, "row N" in messages counts data rows and not file lines, and an import id contains the full note text.
 - A row deleted on one device can come back after a merge. The backlog lists this under "Considered and not recommended". Two of its consequences are new and are entered above as bugs, because nobody deleted anything on purpose there: the doubled holding after "Set quantity held", and the restore that does not hold.
 - Two tabs refreshing wallets at once, and a receipt token that keeps its value when its position answers without it (both under "Considered and not recommended").

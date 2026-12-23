@@ -127,7 +127,7 @@ section("[account-view] the list adds up to the balance");
   const spend: Transaction = { id: "t1", date: "2026-01-11", type: "expense", accountId: "B", personId: "p1", amount: 2000, currency: "INR", updatedAt: "" };
   const holding = { id: "H", name: "Fund", personId: "p1", currency: "INR", assetClass: "equity", incomeMode: "payout", cashAccountId: "B", cashLinkFrom: "2026-01-01" } as Holding;
   const payout: HoldingEvent = { id: "d1", holdingId: "H", date: "2026-02-05", type: "dividend", amount: 500 };
-  const moves = cashMovements([holding], [payout], [acc]);
+  const moves = cashMovements([holding], [payout], [acc], "2026-12-31");
   const interestOut = new Map<string, number>();
   const creditsOut = new Map<string, InterestCredit[]>();
   const balance = sumAccountBalances(accountBalancesByPerson([acc], [spend], undefined, "2026-03-16", moves, interestOut, creditsOut)).get("B")!;
@@ -401,6 +401,48 @@ section("[account-view] the interest estimate in the reports");
   eq([...interestYears(faint)].sort().join(","), "2022,2024", "the same for years: 2023 and 2026 have nothing to show");
   eq(interestYears(inBase).sort().join(","), "2025,2026", "each year with interest once");
   eq(`${interestInYear(inBase, "2025")}|${interestInYear(inBase, "2026")}|${interestInYear(inBase, "")}|${interestInYear(inBase, "2024")}`, "640|100|740|0", "by year, and all years");
+}
+
+section("[account-view] a holding paid into its account at maturity, in the shared scan");
+{
+  // A bill on the broker: bought on 1 Mar 2026 for 9,600 (10 at 960), matures 1 Jun 2026 and
+  // pays 10,000 into the broker, which opened with 20,000. Today is 16 Jun 2026.
+  const broker: Account = { id: "K", name: "Broker", type: "brokerage", currency: "INR", personId: "p1", openingBalance: 20000, openingBalanceDate: "2026-01-01" };
+  const bill = {
+    id: "TB",
+    name: "Bill",
+    personId: "p1",
+    accountId: "K",
+    currency: "INR",
+    assetClass: "debt",
+    incomeMode: "accumulating",
+    cashAccountId: "K",
+    cashLinkFrom: "2026-01-01",
+    maturityDate: "2026-06-01",
+    autoPayout: { amount: 10000 },
+  } as Holding;
+  const bought: HoldingEvent = { id: "b", holdingId: "TB", date: "2026-03-01", type: "buy", units: 10, price: 960 };
+  const value: HoldingEvent = { id: "v", holdingId: "TB", date: "2026-05-20", type: "valuation", amount: 9950, createdAt: "2026-05-20T10:00:00.000Z" };
+  const state = {
+    accounts: [broker],
+    transactions: [],
+    holdings: [bill],
+    holdingEvents: [bought, value],
+    fxRates: [],
+    fx: { base: "INR", rates: { INR: 1 } },
+    settings: { displayCurrency: "INR" },
+  } as unknown as PortfolioState;
+  const scan = scanBalances(state, "2026-06-16");
+  // 20,000 - 9,600 + 10,000 = 20,400.
+  eq(scan.balances.get("K"), 20400, "the broker has the payout");
+  eq(holdingValuesToday([bill], scan.byHolding, "2026-06-16").get("TB"), null, "and the bill is worth nothing now, so net worth counts it once");
+  eq(heldByAccount([bill], scan.byHolding).get("K")?.length, undefined, "it is no longer one of the broker's holdings");
+  const rows = accountExtraRows(broker, scan.movements, undefined, () => "buy");
+  eq(rows.map((r) => `${r.id}:${r.kind === "investment" ? `${r.eventType}:${r.auto === true}` : ""}:${r.delta}`).join(","), "inv:b:buy:false:-9600,inv:auto-payout:TB:sell:true:10000", "the ledger lists the payout as the app's, not an entry");
+  // Before its day: still held, worth its value, and the broker has only the buy.
+  const may = scanBalances(state, "2026-05-31");
+  eq(`${may.balances.get("K")}|${holdingValuesToday([bill], may.byHolding, "2026-05-31").get("TB")}`, "10400|9950", "on 31 May: 10,400 in the broker and the bill worth 9,950");
+  eq(heldByAccount([bill], may.byHolding).get("K")?.length, 1, "and the broker still holds it");
 }
 
 done();

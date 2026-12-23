@@ -11,6 +11,7 @@ import { DB_NAME, SCHEMA } from "../model/schema";
 import { createPortfolioStore } from "./store";
 import { SyncController } from "./sync-controller";
 import { isAutopayTransaction } from "../domain/autopay";
+import { correctionContext, correctionsConverted, oldCorrections } from "../domain/corrections";
 import { fetchUsdRates } from "../../../lib/fx/fx-service";
 import { FX } from "../../../config";
 import { PortfolioContext, usePortfolio, useSyncStatus, type PortfolioContextValue } from "./context";
@@ -127,6 +128,7 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
   return (
     <PortfolioContext.Provider value={ctx}>
       <AutopayReconciler />
+      <CorrectionConverter />
       {children}
     </PortfolioContext.Provider>
   );
@@ -173,5 +175,39 @@ function AutopayReconciler(): null {
     }, RECONCILE_DEBOUNCE_MS);
     return () => clearTimeout(id);
   }, [ready, active, state.transactions, state.accounts, state.fx, store, sync]);
+  return null;
+}
+
+/** Once the data is converted (it holds a balance correction of its own type, B28), converts the
+ *  old corrections another device adds later: one that hadn't updated, or hadn't yet received the converted data. A merge converts them in its own write (`mergeResult`), so its undo stays on offer.
+ *  Held like the auto-pay payments: not before this app start's first look at the sync folder,
+ *  nor while a review of another device's data is open. */
+function CorrectionConverter(): null {
+  const { state, store, sync } = usePortfolio();
+  const [looked, setLooked] = useState(false);
+  useEffect(() => {
+    let live = true;
+    void sync.afterFirstLook(FIRST_LOOK_WAIT_MS).then(() => {
+      if (live) setLooked(true);
+    });
+    return () => {
+      live = false;
+    };
+  }, [sync]);
+  const held = useSyncStatus().autopayHeld === true;
+  const ready = state.ready && looked && !held;
+  const due = useMemo(
+    () =>
+      correctionsConverted(state.transactions) &&
+      oldCorrections(state.transactions, correctionContext(state.accounts, state.holdingEvents)).length > 0,
+    [state.transactions, state.accounts, state.holdingEvents],
+  );
+  useEffect(() => {
+    if (!ready || !due) return;
+    const id = setTimeout(() => {
+      if (sync.getStatus().autopayHeld !== true) void store.convertCorrections().catch(() => undefined);
+    }, RECONCILE_DEBOUNCE_MS);
+    return () => clearTimeout(id);
+  }, [ready, due, store, sync]);
   return null;
 }

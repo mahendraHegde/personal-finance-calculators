@@ -11,7 +11,8 @@ import { SHARED } from "../model/types";
 import { effectiveChoice, NO_ACCOUNT, NO_CATEGORY, paidCurrency, picker, sharedMembers, type Choice } from "./choice";
 
 export interface TxnFilter {
-  /** Expense / income / transfer. */
+  /** Expense / income / transfer / correction, as `compileTxnFilter`'s `kindOf` says (an old
+   *  balance correction is a "correction" there, B28). */
   types?: Choice;
   /** Whose transaction it is: a person id or SHARED (shared by everyone). A transaction SPLIT
    *  between some people (`sharedWith`) is matched through its members, and counts only the
@@ -70,10 +71,13 @@ export const inPeriod = (f: Pick<TxnFilter, "from" | "to" | "month">, date: stri
 
 /** The filter as one predicate plus the share function, built ONCE per pass: every pick turns
  *  into a Set lookup and the account→holder map is built a single time, so a pass over the
- *  whole ledger stays O(transactions) whatever is ticked. */
+ *  whole ledger stays O(transactions) whatever is ticked. `kindOf` is what the type pick is
+ *  matched against: the ledger passes `txnKind`, so a correction still in the old form is a
+ *  correction there too (B28). */
 export function compileTxnFilter(
   f: TxnFilter,
   accounts: readonly Pick<Account, "id" | "personId">[] = [],
+  kindOf: (t: Transaction) => TxnType = (t) => t.type,
 ): { matches: (t: Transaction) => boolean; share: ShareOf } {
   const text = f.text?.trim().toLowerCase();
   const type = f.types ? picker(f.types) : null;
@@ -87,7 +91,7 @@ export function compileTxnFilter(
   // "all except" pick keeps it and an "only" pick doesn't.
   const held = (id: string): boolean => holder!(holderOf!.get(id) ?? NO_ACCOUNT);
   const matches = (t: Transaction): boolean => {
-    if (type && !type(t.type)) return false;
+    if (type && !type(kindOf(t))) return false;
     if (!inPeriod(f, t.date)) return false;
     if (category && !category(t.categoryId ?? NO_CATEGORY)) return false;
     if (currency && !currency(paidCurrency(t))) return false;
@@ -135,9 +139,15 @@ export interface LedgerContext {
   accounts: readonly string[];
   /** Category ids. NO_CATEGORY is always valid on top of these. */
   categories: readonly string[];
+  /** Whether the ledger has a balance correction (B28). With no type picked they are then left
+   *  out, except in one account's own view, where its running balance needs them. Missing: none. */
+  hasCorrections?: boolean;
 }
 
-const TXN_TYPES: readonly TxnType[] = ["expense", "income", "transfer"];
+const TXN_TYPES: readonly TxnType[] = ["expense", "income", "transfer", "correction"];
+
+/** The type pick with none made, when the ledger has corrections and shows more than one account. */
+export const WITHOUT_CORRECTIONS: Choice = { except: true, values: ["correction"] };
 
 /** The filter the ledger actually applies, rows AND totals alike.
  *
@@ -151,12 +161,16 @@ export function ledgerFilter(sel: LedgerSelection, ctx: LedgerContext): TxnFilte
   const raw = sel.filter;
   const owners = [SHARED, ...ctx.people];
   const hasAccounts = ctx.accounts.length > 0;
+  const accounts = hasAccounts ? effectiveChoice(raw.accounts, ctx.accounts) : undefined;
+  // One account on its own (`ledgerAccount`'s rule) lists its corrections, so the entries add up
+  // to its balance.
+  const oneAccount = accounts ? !accounts.except && accounts.values.length === 1 : ctx.accounts.length === 1;
   const f: TxnFilter = {
     text: raw.text,
-    types: effectiveChoice(raw.types, TXN_TYPES),
+    types: effectiveChoice(raw.types ?? (ctx.hasCorrections && !oneAccount ? WITHOUT_CORRECTIONS : undefined), TXN_TYPES),
     owners: effectiveChoice(raw.owners, owners),
     holders: hasAccounts ? effectiveChoice(raw.holders, owners) : undefined,
-    accounts: hasAccounts ? effectiveChoice(raw.accounts, ctx.accounts) : undefined,
+    accounts,
     categories: effectiveChoice(raw.categories, [NO_CATEGORY, ...ctx.categories]),
     currencies: ctx.currencies.length > 1 ? effectiveChoice(raw.currencies, ctx.currencies) : undefined,
   };
@@ -250,7 +264,7 @@ export function monthlyTotals(
 ): MonthlyPoint[] {
   const map = new Map<string, MonthlyPoint>();
   for (const t of txns) {
-    if (t.type === "transfer") continue;
+    if (t.type === "transfer" || t.type === "correction") continue;
     if (t.excludeFromReports) continue; // internal asset move (e.g. FD settlement) — not earnings/spend
     const fx = fxAt(t.date);
     const m = monthKey(t.date);

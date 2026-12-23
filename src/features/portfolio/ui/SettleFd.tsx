@@ -29,6 +29,7 @@ import {
   type SettleRequest,
 } from "../domain/fd-settle";
 import { linkedAccountOn } from "../domain/cash-link";
+import { firstOwnAccount } from "../domain/lent";
 import { Button, Field, Modal, NumberInput, Select, TextInput } from "./components";
 import { accountLabel, canHoldHoldings, displayFx, INTEREST_FREQUENCY_OPTIONS, makeFxAt } from "./helpers";
 
@@ -97,7 +98,7 @@ export function SettleFdModal({ holding, onClose, onSettled }: { holding: Holdin
   const events = useMemo(() => state.holdingEvents.filter((e) => e.holdingId === holding.id), [state.holdingEvents, holding.id]);
   const accounts = payableAccounts(state.accounts, holding.accountId);
   const accountOptions = accounts.map((a) => ({ value: a.id, label: accountLabel(state, a, { currency: true }) }));
-  const defaultAccount = holding.accountId && accounts.some((a) => a.id === holding.accountId) ? holding.accountId : (accounts[0]?.id ?? "");
+  const defaultAccount = holding.accountId && accounts.some((a) => a.id === holding.accountId) ? holding.accountId : (firstOwnAccount(accounts)?.id ?? "");
   const fxOn = useMemo(() => {
     const { fx, base } = displayFx(state);
     return makeFxAt(state.fxRates, base, fx);

@@ -473,8 +473,8 @@ section("[evm] a deposit token isn't valued while a position that may count it c
   const both = stubEvm({ chains: { base: aaveBase({ aWETH: 10n ** 18n }) }, prices });
   const b1 = await planWallets({ accounts: [rabby()], holdings: [aaveH, tokH], eventsByHolding: new Map([V("aave", 2000), V("atok", 2000)]), evmTokens: [aTok], date: DATE, nowIso: NOW, holdingIds: ["atok"] }, both);
   const b1v = Object.fromEntries(b1!.plan.valuations.map((v) => [v.holdingId, v.amount]));
-  ok(JSON.stringify(b1v) === JSON.stringify({ aave: 2000, atok: 0 }) || JSON.stringify(b1v) === JSON.stringify({ atok: 0, aave: 2000 }),
-    "refreshing only the deposit token's holding sets it to 0 (it is Aave's), never $2,000, and re-reads the Aave holding that counts it ($2,000): the deposit counts once");
+  ok(JSON.stringify(b1v) === JSON.stringify({ atok: 0 }) && b1!.plan.unchanged.includes("aave"),
+    "refreshing only the deposit token's holding sets it to 0 (it is Aave's), never $2,000, and re-reads the Aave holding that counts it ($2,000, as shown, so not written again): the deposit counts once");
   ok(both.log.rpc.length === 4 && both.log.rpc.every((x) => EVM_RPC.base.includes(x.url)), "four calls, all on Base: the token's balance and Aave's three");
   const b2 = await planWallets({ accounts: [rabby()], holdings: [aaveH, tokH], eventsByHolding: new Map([V("aave", 2000), V("atok", 0)]), evmTokens: [aTok], date: DATE, nowIso: NOW, holdingIds: ["atok"] }, failing());
   ok(!b2!.plan.valuations.some((v) => v.holdingId === "atok") && b2!.plan.skipped.some((x) => x.name === "atok" && x.reason.includes("value left as it was")),

@@ -36,12 +36,18 @@ export function crossRate(from: CurrencyCode, to: CurrencyCode, fx: FxTable): nu
   return r !== null && Number.isFinite(r) && r > 0 ? r : null;
 }
 
-/** The settle date to suggest: the maturity date once it has passed, else today. */
-export function defaultSettleDate(holding: Holding, events: readonly HoldingEvent[], today: string): string {
+/** The maturity date, when the deposit can be settled on it: a real date, today or before, and
+ *  not before money was last added. Null otherwise, also when there is no maturity date. The
+ *  Dashboard offers "Record maturity" only then, so its dialog always starts at that date. */
+export function maturityToRecord(holding: Holding, events: readonly HoldingEvent[], today: string): string | null {
   const m = holding.fd?.maturityDate;
   const last = lastDepositDate(events);
-  if (m && isValidIsoDate(m) && m <= today && (!last || m >= last)) return m;
-  return today;
+  return m && isValidIsoDate(m) && m <= today && (!last || m >= last) ? m : null;
+}
+
+/** The settle date to suggest: the maturity date once it has passed, else today. */
+export function defaultSettleDate(holding: Holding, events: readonly HoldingEvent[], today: string): string {
+  return maturityToRecord(holding, events, today) ?? today;
 }
 
 /** Why `date` can't be the day the deposit was settled, or undefined when it can. */

@@ -86,7 +86,7 @@ import { DriveSyncProvider, folderHasSyncData, parseMoveNotice, type MoveNotice 
 import { SheetsOracle } from "../../../lib/google/sheets-oracle";
 import { isNetworkFailure } from "../../../lib/util/http";
 import { newId } from "../../../lib/util/id";
-import { SCHEMA } from "../model/schema";
+import { docSchemaVersion, KNOWN_DOC_VERSION, SCHEMA } from "../model/schema";
 import type { AppSettings, SnapshotDoc, SnapshotProvenance } from "../model/types";
 import { todayIso } from "../../../lib/util/format";
 import { mergeResult } from "./merge-result";
@@ -98,6 +98,7 @@ import { indexedDbUndoKeeper, timedUndoKeeper, type MergeUndoKeeper, type MergeU
 const UNDO_TIMEOUT_MS = 20_000;
 import { SYNC } from "../../../config";
 import { APP_VERSION } from "../../../version";
+import { devicesBehind, type DeviceBehind } from "../domain/corrections";
 
 /** Known plaintext encrypted under the vault key so a passphrase can be proven
  *  correct (a wrong passphrase must never become "ready" and poison the folder
@@ -1234,7 +1235,7 @@ export class SyncController {
         const { doc: local, fingerprint } = await this.store.exportWithFingerprint();
         const merged = applyChoices(planMerge(local.data, doc.data), {});
         await this.store.applyDocument(
-          { schemaVersion: local.schemaVersion, version: Math.max(local.version, doc.version), data: merged },
+          { schemaVersion: docSchemaVersion(merged), version: Math.max(local.version, doc.version), data: merged },
           { dirty: true, seenSnapshotKey: key, expect: fingerprint, stay },
         );
         incorporated.push(key);
@@ -1579,8 +1580,9 @@ export class SyncController {
 
   /** A GOOGLEFINANCE price oracle bound to this session's OAuth, or null when
    *  Drive isn't configured (no client id yet). The sheet id is persisted in
-   *  device-local settings via the store. */
-  priceOracle(): SheetsOracle | null {
+   *  device-local settings via the store. `create: false`: it never makes the sheet (the
+   *  automatic refresh). */
+  priceOracle(opts: { create?: boolean } = {}): SheetsOracle | null {
     const auth = this.auth;
     if (!auth) return null;
     // The sheet is not a sync operation, so nothing else brings this tab up to date before it
@@ -1596,7 +1598,7 @@ export class SyncController {
     return new SheetsOracle(tokens, {
       getSheetId: () => this.store.getState().settings.priceSheetId,
       setSheetId: (id) => this.store.saveSettings({ priceSheetId: id }),
-    });
+    }, opts);
   }
 
   /** May `grant`'s account sync on this device? Returns when it may, remembering it the first
@@ -2996,7 +2998,7 @@ export class SyncController {
       // peer keeps its own copy either way. So: never automatically.
       const known = new Set(SCHEMA.collections.map((c) => c.name));
       const knownSchema =
-        remote.doc.schemaVersion <= SCHEMA.version &&
+        remote.doc.schemaVersion <= KNOWN_DOC_VERSION &&
         Object.keys(remote.doc.data).every((name) => known.has(name));
       // Remember it for a look on coming back when what the snapshot holds decides that it needs a
       // review, or when it came too late to be loaded by itself (the screen had stopped waiting):
@@ -3110,6 +3112,16 @@ export class SyncController {
     const now = this.nowIso();
     this.set({ lastCheck: { at: newest.at > now ? now : newest.at, behind }, problem: undefined });
     return behind;
+  }
+
+  /** The devices in the sync folder whose latest file was written by a copy that doesn't read
+   *  balance corrections of their own type (B28, `devicesBehind`): Settings asks before converting
+   *  while there are any. Null when this device has no folder. It lists the folder, so it can fail
+   *  as any look can (offline, signed out). */
+  async devicesNotReadingCorrections(): Promise<DeviceBehind[] | null> {
+    const provider = this.provider;
+    if (!provider) return null;
+    return devicesBehind(await provider.list(), this.store.getState().settings.deviceId);
   }
 
   /** This tab just reloaded data another tab wrote (BUG-83), such as a merge: recount the newest
@@ -3432,12 +3444,12 @@ export class SyncController {
     choices: Record<string, ConflictChoice> = {},
     deletionChoices: Record<string, DeletionChoice> = {},
     opts: { asOf?: string } = {},
-  ): Promise<{ publishable: boolean; undoable: boolean; paymentsRecorded: number }> {
+  ): Promise<{ publishable: boolean; undoable: boolean; paymentsRecorded: number; correctionsConverted: number }> {
     return this.serialize(async () => {
       // A card payment that fell due is recorded in the merge's own write (BUG-81, see
       // `mergeResult`, which the dialog's figures use too). `asOf` is today; tests pass a day.
       const held = this.store.getState();
-      const { data, paymentsRecorded } = mergeResult(preview.plan, choices, deletionChoices, {
+      const { data, paymentsRecorded, correctionsConverted } = mergeResult(preview.plan, choices, deletionChoices, {
         asOf: opts.asOf ?? todayIso(),
         fx: held.fx,
         stamp: { updatedAt: new Date().toISOString(), author: held.settings.author },
@@ -3489,9 +3501,9 @@ export class SyncController {
       try {
         await this.store.applyDocument(
           {
-            // Our OWN schema version: `data` is a mix of local and remote records written by
-            // this build, so labelling it with the remote's would be a lie.
-            schemaVersion: local.schemaVersion,
+            // Worked out from `data`, a mix of local and remote records written by this build, so
+            // never the remote's label (B28: whether it holds a correction of its own type).
+            schemaVersion: docSchemaVersion(data),
             version: Math.max(preview.doc.version, local.version),
             data,
           },
@@ -3541,8 +3553,9 @@ export class SyncController {
       // push guard WILL refuse, so the UI must not promise "tap Sync now". A failed listing is
       // reported separately — the merge is saved and the guard re-checks on the next attempt.
       // The success message counts the card payments the merge recorded, and says so: they aren't
-      // in the counts the merge dialog showed.
-      return { publishable: preview.ackBlocked === null, undoable, paymentsRecorded };
+      // in the counts the merge dialog showed. It also says how many balance corrections it
+      // converted (B28): the dialog didn't show those either.
+      return { publishable: preview.ackBlocked === null, undoable, paymentsRecorded, correctionsConverted };
     });
   }
 

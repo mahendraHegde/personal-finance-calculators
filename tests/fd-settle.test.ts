@@ -22,6 +22,7 @@ import {
   defaultSettleDate,
   linkedTxnIds,
   markSaleError,
+  maturityToRecord,
   planMarkSale,
   planRepairSale,
   planSettle,
@@ -222,6 +223,32 @@ section("[fd-settle] settle date: default and limits");
   eq(defaultSettleDate(fd(), [opening, { ...opening, id: "o3", date: "2026-02-01", type: "buy" }], TODAY), TODAY, "topped up after maturity: today");
   // The cent tolerance is a cent, not a rupee: 1 short is a rest of 1.
   eq(renewRest(116665, [{ amount: 116664 }]), 1, "a rupee short is a rest");
+}
+
+section("[fd-settle] Record maturity: offered only when the maturity date can be the settle date");
+{
+  const due = (maturityDate?: string) => fd({ fd: { ratePct: 8, compounding: "annually", maturityDate } });
+  // TODAY is 2026-12-13; the deposit (opening) started 2024-01-01.
+  eq(maturityToRecord(due("2026-01-01"), [opening], TODAY), "2026-01-01", "matured in January: that date");
+  eq(maturityToRecord(due(TODAY), [opening], TODAY), TODAY, "maturing today: today is the maturity date");
+  eq(maturityToRecord(due("2026-12-14"), [opening], TODAY), null, "maturing tomorrow: not yet");
+  eq(maturityToRecord(due(), [opening], TODAY), null, "no maturity date: nothing to record");
+  eq(maturityToRecord(due("2026-02-30"), [opening], TODAY), null, "an impossible date: nothing to record");
+  eq(maturityToRecord(fd({ fd: undefined }), [opening], TODAY), null, "not a deposit: nothing to record");
+  // Money added after the maturity date: settling on the maturity date would come before it.
+  const topUp: HoldingEvent = { ...opening, id: "o4", date: "2026-02-01", type: "buy" };
+  eq(maturityToRecord(due("2026-01-01"), [opening, topUp], TODAY), null, "topped up after maturity: not offered");
+  // Added on the maturity date itself: settling that day is allowed (settleDateError agrees).
+  const sameDay: HoldingEvent = { ...opening, id: "o5", date: "2026-01-01", type: "buy" };
+  eq(maturityToRecord(due("2026-01-01"), [opening, sameDay], TODAY), "2026-01-01", "topped up on the maturity date: still offered");
+  eq(settleDateError("2026-01-01", [opening, sameDay], TODAY), undefined, "and that date is a valid settle date");
+  // A valuation or a dividend after maturity is not money put in.
+  const later: HoldingEvent[] = [opening, { id: "v", holdingId: "FD", date: "2026-06-01", type: "valuation", amount: 1 }];
+  eq(maturityToRecord(due("2026-01-01"), later, TODAY), "2026-01-01", "a later valuation doesn't block it");
+  // Whenever it is offered, the dialog starts at that same date.
+  for (const [h, ev] of [[due("2026-01-01"), [opening]], [due(TODAY), [opening]], [due("2026-01-01"), [opening, sameDay]]] as const) {
+    eq(defaultSettleDate(h, ev, TODAY), maturityToRecord(h, ev, TODAY), `dialog starts at the maturity date (${h.fd?.maturityDate})`);
+  }
 }
 
 section("[fd-settle] withdraw: the sale, the entry, the archive");

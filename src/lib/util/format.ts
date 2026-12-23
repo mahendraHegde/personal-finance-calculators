@@ -12,18 +12,44 @@ function localeFor(currency: CurrencyCode): string | undefined {
   return currency === "INR" ? "en-IN" : undefined;
 }
 
+/** Money formatters, made once per locale, currency and digits: making one per call is slow with
+ *  hundreds of amounts on a screen. */
+const moneyFormats = new Map<string, Intl.NumberFormat>();
+
 export function formatMoney(amount: number, currency: CurrencyCode): string {
   if (!Number.isFinite(amount)) return "—";
   const locale = localeFor(currency);
+  const digits = Math.abs(amount) >= 1000 ? 0 : 2;
+  const key = `${locale}|${currency}|${digits}`;
   try {
-    return new Intl.NumberFormat(locale, {
-      style: "currency",
-      currency,
-      maximumFractionDigits: Math.abs(amount) >= 1000 ? 0 : 2,
-    }).format(amount);
+    let f = moneyFormats.get(key);
+    if (!f) {
+      f = new Intl.NumberFormat(locale, { style: "currency", currency, maximumFractionDigits: digits });
+      moneyFormats.set(key, f);
+    }
+    return f.format(amount);
   } catch {
     // Unknown currency code → fall back to a plain number + code.
     return `${amount.toLocaleString(locale, { maximumFractionDigits: 2 })} ${currency}`;
+  }
+}
+
+/** An amount under 1 with four significant figures (at least two), so a token's price per unit
+ *  reads $0.0000001234 rather than $0.00. Anything else as `formatMoney` prints it. */
+export function formatSmallMoney(amount: number, currency: CurrencyCode): string {
+  // 0.99995 rounds to 1 at four figures, and reads as money from 1 up does.
+  if (!Number.isFinite(amount) || amount === 0 || Math.abs(Number(amount.toPrecision(4))) >= 1) return formatMoney(amount, currency);
+  const locale = localeFor(currency);
+  const key = `${locale}|${currency}|sig`;
+  try {
+    let f = moneyFormats.get(key);
+    if (!f) {
+      f = new Intl.NumberFormat(locale, { style: "currency", currency, minimumSignificantDigits: 2, maximumSignificantDigits: 4 });
+      moneyFormats.set(key, f);
+    }
+    return f.format(amount);
+  } catch {
+    return `${amount.toPrecision(4)} ${currency}`;
   }
 }
 
@@ -100,8 +126,21 @@ export function parseStoredDate(iso: string): Date {
   return m ? new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : new Date(iso);
 }
 
+let dayFormat: Intl.DateTimeFormat | undefined;
+
 export function formatDate(iso: string): string {
   if (!iso) return "—";
+  // A stored day is formatted by one formatter made once: making one per call (what
+  // toLocaleDateString does) is slow with hundreds of dates on a screen. The day is read in UTC,
+  // so it can't move to another day if the device's time zone changes while the app is open.
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+  if (m) {
+    const ms = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+    if (!Number.isNaN(ms)) {
+      dayFormat ??= new Intl.DateTimeFormat(undefined, { year: "numeric", month: "short", day: "numeric", timeZone: "UTC" });
+      return dayFormat.format(ms);
+    }
+  }
   const d = parseStoredDate(iso);
   if (Number.isNaN(d.getTime())) return iso;
   return d.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });

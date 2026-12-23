@@ -13,6 +13,14 @@ import { createPriceProviders, fetchPrices } from "../src/features/portfolio/ser
 import type { Holding, HoldingEvent } from "../src/features/portfolio/model/types";
 import type { FxTable } from "../src/lib/money/currency";
 import { done, eq, near, ok, section } from "./_harness";
+import {
+  cusipCheckDigit,
+  FISCAL_DATA_AUCTIONS,
+  isinCheckDigit,
+  lookupTreasuryMaturity,
+  maturityFromAuctions,
+  treasuryCusip,
+} from "../src/features/portfolio/services/treasury-maturity";
 
 const FX: FxTable = { base: "USD", rates: { USD: 1, INR: 80 } };
 
@@ -373,6 +381,106 @@ section("[fetchPrices] a source that needs Google says to reconnect, not that it
   const reason = (id: string) => skipped.find((s) => s.holding.id === id)?.reason ?? "";
   ok(/reconnect/i.test(reason("s")) && reason("s").includes("Settings"), `signed out of Google: "${reason("s")}"`);
   ok(/unavailable/.test(reason("c")) && !/reconnect/i.test(reason("c")), `any other failure is still "unavailable": "${reason("c")}"`);
+}
+
+section("[treasury] CUSIP and ISIN check digits, worked out by hand");
+{
+  // 912797WQ6: values 9,1,2,7,9,7,W=32,Q=26; every second doubled: 9,2,2,14,9,14,32,52; digit sums
+  // 9+2+2+5+9+5+5+7 = 44, so the check is 10 - 4 = 6.
+  eq(cusipCheckDigit("912797WQ"), 6, "912797WQ6: 6");
+  // 037833100: 0,6,7,16,3,6,1,0 → 0+6+7+7+3+6+1+0 = 30 → 0.
+  eq(cusipCheckDigit("03783310"), 0, "037833100: 0");
+  // US0378331005: U=30, S=28 gives 3028037833100; Luhn from the right, the last doubled: 45 → 5.
+  eq(isinCheckDigit("US037833100"), 5, "US0378331005: 5");
+  // IN0020230085 (7.18% GS 2033): I=18, N=23 gives 1823002023008 → 5.
+  eq(isinCheckDigit("IN002023008"), 5, "IN0020230085: 5");
+  // US912797WQ6?: 302891279732266 → digit sums from the right 3,6,4,2,6,7,9,7,4,1,9,8,4,0,6 = 76 → 4.
+  eq(isinCheckDigit("US912797WQ6"), 4, "US912797WQ64: 4");
+}
+
+section("[treasury] what can be looked up: checked before anything is sent");
+{
+  eq(JSON.stringify(treasuryCusip("912797WQ6")), JSON.stringify({ cusip: "912797WQ6" }), "a Treasury CUSIP");
+  eq(JSON.stringify(treasuryCusip(" 912797 wq6 ")), JSON.stringify({ cusip: "912797WQ6" }), "spaces and lower case are fine");
+  eq(JSON.stringify(treasuryCusip("US912797WQ64")), JSON.stringify({ cusip: "912797WQ6" }), "a US ISIN gives its CUSIP");
+  const err = (x: string): string => {
+    const r = treasuryCusip(x);
+    return "error" in r ? r.error : "no error";
+  };
+  ok(err("912797WQ7").includes("doesn't match the rest"), "a CUSIP with a wrong last character is refused");
+  ok(err("US912797WQ65").includes("ISIN's last digit"), "an ISIN with a wrong last digit is refused");
+  ok(err("037833100").includes("start with 912"), "a valid CUSIP that isn't a Treasury one is refused (never sent)");
+  ok(err("US0378331005").includes("start with 912"), "and so is a US ISIN that isn't one");
+  ok(err("IN0020230085").includes("Only US Treasury"), "an Indian ISIN gets told to type the date");
+  ok(err("").includes("Enter the CUSIP"), "nothing typed");
+  ok(err("912797WQ").includes("Enter the CUSIP"), "too short");
+  ok(err("912797WQX").includes("doesn't match the rest"), "a letter where the check digit goes");
+}
+
+section("[treasury] the maturity date in the Treasury's answer");
+{
+  const row = (cusip: string, maturity: string, type = "Bill", term = "17-Week") => ({
+    cusip,
+    security_type: type,
+    security_term: term,
+    issue_date: "2026-09-22",
+    maturity_date: maturity,
+  });
+  const one = maturityFromAuctions({ data: [row("912797WQ6", "2027-01-19")] }, "912797WQ6");
+  eq(JSON.stringify(one), JSON.stringify({ ok: true, maturityDate: "2027-01-19", label: "Treasury Bill" }), "one auction: its date");
+  // A reopening is auctioned again under the same CUSIP, with the same maturity.
+  const reopened = maturityFromAuctions(
+    { data: [row("912797WQ6", "2027-01-19"), row("912797WQ6", "2027-01-19", "Bill", "4-Week")] },
+    "912797WQ6",
+  );
+  eq(reopened.ok && reopened.maturityDate, "2027-01-19", "two auctions of one bill: the one date");
+  const split = maturityFromAuctions({ data: [row("912797WQ6", "2027-01-19"), row("912797WQ6", "2027-02-16")] }, "912797WQ6");
+  ok(!split.ok && split.error.includes("more than one maturity date"), "two different dates: none is trusted");
+  const other = maturityFromAuctions({ data: [row("912797WZ6", "2027-02-16")] }, "912797WQ6");
+  ok(!other.ok && other.error.includes("no auction of 912797WQ6"), "another CUSIP's row is ignored");
+  const bad = maturityFromAuctions({ data: [row("912797WQ6", "2027-02-30"), row("912797WQ6", "")] }, "912797WQ6");
+  ok(!bad.ok, "a date that isn't a real day is ignored");
+  ok(!maturityFromAuctions({ data: [] }, "912797WQ6").ok, "no rows");
+  ok(!maturityFromAuctions(null, "912797WQ6").ok, "not an answer at all");
+  ok(!maturityFromAuctions({ data: "x" }, "912797WQ6").ok, "data that isn't a list");
+  const mixed = maturityFromAuctions({ data: [row("912797WQ6", "2027-01-19", "Bill"), row("912797WQ6", "2027-01-19", "CMB")] }, "912797WQ6");
+  eq(mixed.ok && mixed.label, "Treasury security", "two kinds named: a plain label");
+}
+
+section("[treasury] the lookup: what it sends and how it fails");
+{
+  const urls: string[] = [];
+  const answer = (body: unknown, status = 200): typeof fetch =>
+    (async (url: RequestInfo | URL) => {
+      urls.push(String(url));
+      return new Response(JSON.stringify(body), { status });
+    }) as typeof fetch;
+  const found = await lookupTreasuryMaturity(
+    "us912797wq64",
+    answer({ data: [{ cusip: "912797WQ6", security_type: "Bill", maturity_date: "2027-01-19" }] }),
+  );
+  eq(found.ok && found.maturityDate, "2027-01-19", "an ISIN typed in lower case finds the bill");
+  eq(urls.length, 1, "one request");
+  ok(urls[0].startsWith(FISCAL_DATA_AUCTIONS + "?"), "to the Treasury's auction records");
+  ok(urls[0].includes("filter=cusip:eq:912797WQ6&"), "filtered on the CUSIP alone");
+  ok(!urls[0].includes("US912797WQ64") && !urls[0].toLowerCase().includes("us912797wq64"), "the ISIN as typed isn't sent");
+
+  urls.length = 0;
+  const refused = await lookupTreasuryMaturity("037833100", answer({ data: [] }));
+  ok(!refused.ok && urls.length === 0, "a CUSIP that isn't a Treasury one sends nothing");
+
+  const down = await lookupTreasuryMaturity("912797WQ6", answer({ error: "x" }, 503));
+  ok(!down.ok && down.error.includes("(503)"), "an error status says so");
+  const offline = await lookupTreasuryMaturity("912797WQ6", (async () => {
+    throw new TypeError("Failed to fetch");
+  }) as typeof fetch);
+  ok(!offline.ok && offline.error.startsWith("Couldn't reach"), "no network: says so");
+  const slow = await lookupTreasuryMaturity("912797WQ6", (async () => {
+    throw new DOMException("The operation timed out.", "TimeoutError");
+  }) as typeof fetch);
+  ok(!slow.ok && slow.error.startsWith("Couldn't reach"), "no answer in time: the same as no network");
+  const garbled = await lookupTreasuryMaturity("912797WQ6", (async () => new Response("<html>", { status: 200 })) as typeof fetch);
+  ok(!garbled.ok && garbled.error.includes("couldn't be read"), "an answer that isn't JSON: says so");
 }
 
 done();

@@ -77,7 +77,7 @@ export function useInterestTerms(initial: Account | undefined, currency: string,
   const balance = useMemo(() => {
     if (!initial) return Number(openingBalance) > 0 ? Number(openingBalance) : 0;
     const { fx, base } = displayFx(state);
-    const moved = cashMovements(state.holdings, state.holdingEvents, state.accounts);
+    const moved = cashMovements(state.holdings, state.holdingEvents, state.accounts, today);
     return accountBalances(state.accounts, state.transactions, makeFxAt(state.fxRates, base, fx), today, moved).get(initial.id) ?? 0;
   }, [initial, openingBalance, state, today]);
 

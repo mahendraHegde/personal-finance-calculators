@@ -16,6 +16,7 @@ import { forgottenAddition } from "../state/sync-controller";
 import { UI } from "../../../config";
 import { Badge, Button, Modal } from "./components";
 import {
+  changesToShow,
   collectionLabel,
   day,
   humanField,
@@ -25,6 +26,7 @@ import {
   sectionCounts,
   showValue,
   SYNC_HELP,
+  typeWord,
   type DisplayContext,
 } from "./merge-labels";
 
@@ -50,7 +52,7 @@ function summarize(rec: Keyed, display?: DisplayContext): string {
   const parts: string[] = [];
   if (typeof r.date === "string" && r.date) parts.push(day(r.date));
   if (typeof r.name === "string" && r.name) parts.push(r.name);
-  if (typeof r.type === "string") parts.push(r.type);
+  if (typeof r.type === "string") parts.push(typeWord(r.type));
   if (typeof r.amount === "number") {
     parts.push(display ? money_(r.amount, rec, display) : String(r.amount));
   }
@@ -139,7 +141,7 @@ function CollectionSection({
                   <span className="ml-1 rounded bg-amber-100 px-1 font-semibold text-amber-900">can't tell which is newer</span>
                 )}
                 <ul className="ml-4 text-slate-500">
-                  {m.changes.map((f) => {
+                  {changesToShow(m, display).map((f) => {
                     const before = (m.before as unknown as Record<string, unknown>)[f];
                     const after = (m.after as unknown as Record<string, unknown>)[f];
                     return (

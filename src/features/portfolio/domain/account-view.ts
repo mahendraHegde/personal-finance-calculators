@@ -7,7 +7,7 @@ import { tryConvert, type CurrencyCode, type FxTable } from "../../../lib/money/
 import type { InterestCredit } from "../../../lib/money/interest";
 import { monthKey, withoutResidue } from "../../../lib/util/format";
 import type { Account, Holding, HoldingEvent, HoldingEventType, ID, Transaction } from "../model/types";
-import type { CashMovement } from "./cash-link";
+import { isAutoPayout, type CashMovement } from "./cash-link";
 import { isHeld } from "./holdings";
 import { transferEnds, type FxSource } from "./networth";
 import { hasPeriod, touchesAccount, type MonthlyPoint, type TxnFilter } from "./transactions";
@@ -111,6 +111,9 @@ export type AccountExtraRow =
       holdingId: ID;
       /** The trade or payout behind it; undefined when its event can't be found. */
       eventType?: HoldingEventType;
+      /** An automatic payout at maturity (`Holding.autoPayout`): counted by the app, not a
+       *  recorded sale. */
+      auto?: boolean;
     }
   | {
       kind: "interest";
@@ -144,7 +147,7 @@ export function accountExtraRows(
       amount: Math.abs(m.amount),
       currency: account.currency,
       holdingId: m.holdingId,
-      eventType: eventType(m.eventId),
+      ...(isAutoPayout({ id: m.eventId }) ? { eventType: "sell" as const, auto: true } : { eventType: eventType(m.eventId) }),
     });
   }
   for (const c of credits ?? []) {

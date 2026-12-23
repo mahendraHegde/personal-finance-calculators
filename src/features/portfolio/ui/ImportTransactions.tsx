@@ -37,6 +37,7 @@ import {
 import type { AccountType, Category, ID, Owner } from "../model/types";
 import { tradeTwins } from "../domain/balance-checks";
 import { cashMovements } from "../domain/cash-link";
+import { firstOwnAccount } from "../domain/lent";
 import { SHARED } from "../model/types";
 import { usePortfolio } from "../state/context";
 import { Badge, Button, Field, Modal, Select, Stepper } from "./components";
@@ -96,7 +97,7 @@ export function ImportTransactions({ onClose }: { onClose: () => void }) {
   const [showSkipped, setShowSkipped] = useState(false);
 
   // Step-1 defaults (used for rows whose file doesn't say).
-  const [defaultAccountId, setDefaultAccountId] = useState(state.accounts[0]?.id ?? "");
+  const [defaultAccountId, setDefaultAccountId] = useState(firstOwnAccount(state.accounts)?.id ?? "");
   // SHARED unless the file names an owner — a back-filled statement isn't implicitly
   // "mine", and attributing years of history to one person skews every per-person figure.
   const [defaultPersonId, setDefaultPersonId] = useState<Owner>(SHARED);
@@ -388,7 +389,7 @@ export function ImportTransactions({ onClose }: { onClose: () => void }) {
   // money would count twice. Warn only; the user decides.
   const tradeLike = useMemo(() => {
     if (!plan || plan.transactions.length === 0) return 0;
-    const moves = cashMovements(state.holdings, state.holdingEvents, state.accounts);
+    const moves = cashMovements(state.holdings, state.holdingEvents, state.accounts, todayIso());
     if (moves.length === 0) return 0;
     const planned = new Set(plan.transactions.map((t) => t.id));
     const all = [...state.transactions, ...plan.transactions];

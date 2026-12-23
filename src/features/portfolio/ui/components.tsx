@@ -187,6 +187,7 @@ export function MultiSelect({
   options,
   value,
   onChange,
+  shortSummary,
 }: {
   /** Sheet heading, e.g. "Currencies". */
   title: string;
@@ -196,6 +197,9 @@ export function MultiSelect({
   /** The effective pick (undefined = everything). */
   value: Choice | undefined;
   onChange: (c: Choice) => void;
+  /** Said on the button in place of the summary, for a pick whose summary doesn't fit there. The
+   *  sheet still shows the summary. */
+  shortSummary?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -266,7 +270,7 @@ export function MultiSelect({
         aria-haspopup="dialog"
         className={`${inputCls} flex items-center justify-between gap-2 bg-white text-left ${value ? "border-blue-300 text-blue-800" : "text-slate-700"}`}
       >
-        <span className="truncate">{summary}</span>
+        <span className="truncate">{shortSummary ?? summary}</span>
         <ChevronDown size={16} className="shrink-0 text-slate-400" aria-hidden="true" />
       </button>
       {/* Portalled to <body>: these triggers often sit inside a <label> (Field), and a sheet
@@ -661,7 +665,9 @@ export function Modal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end justify-center bg-black/40 p-0 sm:items-center sm:p-4"
+      // m-0: a parent's space-y would otherwise give the overlay a bottom margin, leaving a strip
+      // of the page under it uncovered and tappable.
+      className="fixed inset-0 z-50 m-0 flex items-end justify-center bg-black/40 p-0 sm:items-center sm:p-4"
       onClick={onClose}
     >
       <div
@@ -784,7 +790,7 @@ export function Donut({
       <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center px-6 text-center leading-tight">
         {active ? (
           <>
-            <span className="text-xs capitalize text-slate-500">{active.label}</span>
+            <span className="text-xs text-slate-500">{active.label}</span>
             <span className="text-sm font-semibold text-slate-800">{fmt(Math.max(0, active.value))}</span>
             <span className="text-xs text-slate-400">
               {total > 0 ? Math.round((Math.max(0, active.value) / total) * 100) : 0}%

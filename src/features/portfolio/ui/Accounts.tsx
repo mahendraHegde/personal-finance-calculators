@@ -4,7 +4,7 @@
 
 import { useMemo, useState } from "react";
 import { newId } from "../../../lib/util/id";
-import { formatMoney, todayIso, withoutResidue } from "../../../lib/util/format";
+import { formatDate, formatMoney, todayIso, withoutResidue } from "../../../lib/util/format";
 import { Eye, EyeOff } from "lucide-react";
 import { InfoTip } from "../../../components/retirement/ui";
 import { accountSummaries, type AccountSummary } from "../domain/account-view";
@@ -14,6 +14,8 @@ import { usePortfolio } from "../state/context";
 import { cashMovements, movementCounts } from "../domain/cash-link";
 import { useInterestTerms } from "./InterestTerms";
 import { CorrectBalanceModal } from "./CorrectBalance";
+import { LentDialog } from "./MoneyLent";
+import { isLentAccount, isRecordOnly, lastRepayments, lentToSave, recordOnlyToSave } from "../domain/lent";
 import { isAssetAccount } from "../domain/networth";
 import type { Account, AccountType, Category, InterestFrequency, Person } from "../model/types";
 import { SHARED } from "../model/types";
@@ -109,15 +111,18 @@ type FormState =
   | { kind: "person"; rec?: Person }
   | { kind: "account"; rec?: Account }
   | { kind: "correct"; rec: Account }
+  | { kind: "lent"; rec: Account }
   | { kind: "category"; rec?: Category }
   | null;
 
 export function Accounts() {
   const { state, store } = usePortfolio();
-  // Accounts whose balance counts linked holdings' buys, sales and payouts (cash-link).
+  // Accounts whose balance counts linked holdings' buys, sales and payouts (cash-link). Worked out
+  // again on a new day too: a payout at maturity starts counting on its day.
+  const today = todayIso();
   const moves = useMemo(
-    () => movementCounts(cashMovements(state.holdings, state.holdingEvents, state.accounts)),
-    [state.holdings, state.holdingEvents, state.accounts],
+    () => movementCounts(cashMovements(state.holdings, state.holdingEvents, state.accounts, today)),
+    [state.holdings, state.holdingEvents, state.accounts, today],
   );
   // Each account's balance, and for one with investments filed under it its cash, holdings and
   // total: hidden until the eye is tapped (like net worth on Home), and worked out only then, with
@@ -144,6 +149,16 @@ export function Accounts() {
   }, [showBalances, state]);
   const [form, setForm] = useState<FormState>(null);
   const [error, setError] = useState<string | null>(null);
+  // Money lent to someone (B27), by their name. An archived one is listed too while it still has
+  // a balance, which is known only once balances are shown.
+  const lent = useMemo(
+    () =>
+      state.accounts
+        .filter((a) => isLentAccount(a) && (!a.archived || Math.abs(summaries?.rows.get(a.id)?.cash ?? 0) > 0.005))
+        .sort((a, b) => (a.lentTo ?? "").localeCompare(b.lentTo ?? "")),
+    [state.accounts, summaries],
+  );
+  const lastRepaid = useMemo(() => lastRepayments(lent.map((a) => a.id), state.transactions), [lent, state.transactions]);
   const [del, setDel] = useState<{ kind: EntityKind; rec: Entity } | null>(null);
   const [merge, setMerge] = useState<Category | null>(null); // category to merge INTO another
 
@@ -264,7 +279,7 @@ export function Accounts() {
             <InfoTip
               label="Balances"
               large
-              text={`An account's balance is its opening balance, its entries (not those ticked "For reporting only"), the money its linked investments moved and, if it earns interest, the app's estimate of that interest up to today, in the account's own currency (and in ${summaries.base} when that differs, at today's rate). Entries dated after today count too, as in net worth. A minus means overdrawn, or owed on a card or loan. An account with investments filed under it that are still held (not sold out, settled or archived) also shows their value today in ${summaries.base}, and the total with its cash. A dash means a figure can't be worked out, with the reason.`}
+              text={`An account's balance is its opening balance, its entries (not those ticked "For reporting only"), the money its linked investments moved and, if it earns interest, the app's estimate of that interest up to today, in the account's own currency (and in ${summaries.base} when that differs, at today's rate). Entries dated after today count too, as in net worth. One marked "not in net worth" (money lent, kept as a record only) shows its balance here, but net worth leaves it out. A minus means overdrawn, or owed on a card or loan. An account with investments filed under it that are still held (not sold out, settled or archived) also shows their value today in ${summaries.base}, and the total with its cash. A dash means a figure can't be worked out, with the reason.`}
             />
           </p>
         )}
@@ -277,7 +292,7 @@ export function Accounts() {
                 <span className={nameCls(a.archived)}>
                   {a.name}{" "}
                   <span className="text-xs text-slate-400">
-                    {a.type} · {a.currency} · {ownerLabel(state, a.personId)}
+                    {isLentAccount(a) ? `cash lent to ${a.lentTo?.trim()}${isRecordOnly(a) ? ", not in net worth" : ""}` : a.type} · {a.currency} · {ownerLabel(state, a.personId)}
                     {moves.get(a.id) ? ` · includes ${moves.get(a.id)} investment movement${moves.get(a.id) === 1 ? "" : "s"}` : ""}
                   </span>
                   {summaries && summaries.rows.get(a.id) && (
@@ -290,6 +305,46 @@ export function Accounts() {
           </ul>
         )}
       </Card>
+
+      {lent.length > 0 && (
+        <Card>
+          <div className="mb-2 flex items-center">
+            <SectionTitle>Owed to you</SectionTitle>
+            <InfoTip
+              label="Owed to you"
+              large
+              text={`Each cash account with a name under Lent to (Edit the account). Its balance is what that person still owes you: what you lent, less what they paid back. It counts in net worth, and the Dashboard's allocation shows it as owed to you rather than cash, unless the account is set to leave it out of net worth: then it is only listed here, marked "not in net worth". The retirement calculator leaves it out either way. Record lets you add more lent, a repayment, or forgive the rest. Lending and repayments are transfers with one of your accounts; with cash the app doesn't track, an entry on this account alone, kept out of income and spending. Forgiving the rest is recorded as spending, the one point where the money is lost. Last paid back is the latest transfer out of the account, or entry lowering it that is kept out of reports (a balance correction down counts too). An archived account is listed while it still has a balance, once balances are shown; archiving doesn't change what net worth counts.`}
+            />
+          </div>
+          <ul className="divide-y divide-slate-100 text-sm">
+            {lent.map((a) => {
+              const last = lastRepaid.get(a.id) ?? "";
+              const owed = summaries?.rows.get(a.id)?.cash;
+              return (
+                <li key={a.id} className="flex items-center justify-between gap-2 py-2">
+                  <span className="min-w-0">
+                    <span className="text-slate-700">{a.lentTo?.trim()}</span>
+                    {a.archived && <span className="text-xs text-slate-400">{" (archived)"}</span>}
+                    {owed !== undefined && " "}
+                    {owed !== undefined && (
+                      <span className="ml-1 text-xs font-medium text-slate-800">
+                        {owed > 0.005 ? `owes ${formatMoney(owed, a.currency)}` : owed < -0.005 ? `paid back ${formatMoney(-owed, a.currency)} more than lent` : "nothing owed"}
+                      </span>
+                    )}
+                    <span className="block text-xs text-slate-400">
+                      {a.name}
+                      {isRecordOnly(a) ? " · not in net worth" : ""} · {last ? `last paid back ${formatDate(last)}` : "nothing paid back yet"}
+                    </span>
+                  </span>
+                  <Button variant="ghost" className="min-h-11 shrink-0" onClick={() => setForm({ kind: "lent", rec: a })}>
+                    Record<span className="sr-only"> for {a.lentTo?.trim()}</span>
+                  </Button>
+                </li>
+              );
+            })}
+          </ul>
+        </Card>
+      )}
 
       <Card>
         <div className="mb-3 flex items-center justify-between">
@@ -345,6 +400,7 @@ export function Accounts() {
         />
       )}
       {form?.kind === "correct" && <CorrectBalanceModal account={form.rec} onClose={() => setForm(null)} />}
+      {form?.kind === "lent" && <LentDialog key={form.rec.id} account={form.rec} onClose={() => setForm(null)} />}
       {form?.kind === "category" && <CategoryForm initial={form.rec} onClose={() => setForm(null)} />}
       {merge && <MergeCategoryDialog source={merge} onClose={() => setMerge(null)} />}
       {del && <DeleteDialog kind={del.kind} rec={del.rec} onClose={() => setDel(null)} />}
@@ -480,6 +536,12 @@ function AccountForm({
   const [type, setType] = useState<AccountType>(initial?.type ?? "bank");
   const [currency, setCurrency] = useState(initial?.currency ?? state.settings.displayCurrency);
   const [personId, setPersonId] = useState(initial?.personId ?? state.people[0]?.id ?? SHARED);
+  const [lentTo, setLentTo] = useState(typeof initial?.lentTo === "string" ? initial.lentTo : "");
+  const lentToKept = typeof initial?.lentTo === "string" && initial.lentTo.trim() !== "";
+  // The name as Save would store it. The record-only tick is shown, and saved, only beside a name.
+  const lentName = lentToSave(type, lentTo, lentToKept);
+  const [recordOnly, setRecordOnly] = useState(initial?.lentRecordOnly === true);
+  const leftOut = isRecordOnly({ type, lentTo: lentName, lentRecordOnly: recordOnly });
   const [openingBalance, setOpeningBalance] = useState(
     initial?.openingBalance !== undefined ? String(initial.openingBalance) : "",
   );
@@ -592,6 +654,28 @@ function AccountForm({
         <Field label="Owner">
           <Select value={personId} onChange={setPersonId} options={personOptions(state, true, personId)} />
         </Field>
+        {/* Shown for a cash account, and for any account that already has a name (an older copy
+            may have changed its type), so an edit here never drops the name unseen. */}
+        {(type === "cash" || lentToKept) && (
+          <Field
+            label="Lent to (optional)"
+            hint={type === "cash" ? undefined : "Only a cash account counts as money lent: change the type to cash, or clear the name."}
+            info="For money you lent to someone: put their name here, and this account's balance is what they still owe you. It still counts in net worth (unless you tick Leave out of net worth, shown once there is a name), and the Dashboard's allocation shows it as owed to you rather than cash; the retirement calculator leaves it out. It is listed under Owed to you, where you record more lent, a repayment, or forgiving the rest. If they already owed you money, put what they owe today in the opening balance, dated today, and record only repayments after that. Leave empty for a plain cash account."
+          >
+            <TextInput value={lentTo} onChange={setLentTo} placeholder="e.g. Ravi" ariaLabel="Lent to" />
+          </Field>
+        )}
+        {lentName !== undefined && (
+          <Field
+            label="Record only"
+            info={`Tick it to only keep a record of what ${lentName} owes you. The balance stays on this account and under Owed to you, but net worth, the Dashboard's allocation and account list, and the total return leave it out. Money you lend from one of your accounts then lowers net worth as it leaves (it isn't recorded as spending), and a repayment into one raises it. Cash the app doesn't track, and forgiving what is left, don't change net worth; forgiving is still recorded as spending. You can tick or untick it at any time: nothing recorded changes, only whether net worth counts this account. A device with an older version of the app ignores this and counts it.`}
+          >
+            <label className="flex min-h-11 cursor-pointer items-center gap-2 text-sm text-slate-700">
+              <input type="checkbox" className="h-4 w-4" checked={recordOnly} onChange={(e) => setRecordOnly(e.target.checked)} />
+              Leave out of net worth
+            </label>
+          </Field>
+        )}
         <div className="grid grid-cols-2 gap-3">
           <Field label="Opening balance (optional)">
             <NumberInput value={openingBalance} onChange={setOpeningBalance} placeholder="e.g. 50000" />
@@ -601,8 +685,9 @@ function AccountForm({
           </Field>
         </div>
         <p className="-mt-1 text-xs text-slate-400">
-          Money already in the account before your first tracked entry. It counts toward the balance and
-          net worth, but isn't recorded as income.
+          {leftOut
+            ? "Already owed to you before your first tracked entry. It counts toward the balance, but not net worth, and isn't recorded as income."
+            : "Money already in the account before your first tracked entry. It counts toward the balance and net worth, but isn't recorded as income."}
         </p>
         {initial && onCorrect && isAssetAccount(initial) && (
           <div className="flex flex-wrap items-center gap-2 rounded-md bg-slate-50 px-3 py-2 text-xs text-slate-500">
@@ -786,6 +871,10 @@ function AccountForm({
                 // Switching interest off keeps the history: switching it back on resumes it.
                 interestHistory: composed ? composed.history : initial?.interestHistory,
                 wallet: showWallet && wallet ? wallet : undefined,
+                // On a cash account, or kept as it was where the field was shown for an existing
+                // name; a name typed on a cash account and the type then changed is dropped.
+                lentTo: lentName,
+                lentRecordOnly: recordOnlyToSave(lentName, recordOnly),
               });
               onClose();
             }}

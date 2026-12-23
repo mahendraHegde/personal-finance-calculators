@@ -1,6 +1,6 @@
 // Portfolio feature root: provider + responsive tab navigation + view switch.
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Boxes, LayoutDashboard, Receipt, Settings as SettingsIcon, TrendingUp } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { SYNC } from "../../../config";
@@ -22,6 +22,9 @@ import { Expenses } from "./Expenses";
 import { Investments } from "./Investments";
 import { Accounts } from "./Accounts";
 import { Settings } from "./Settings";
+import { autoRefresh, autoRefreshMayStart } from "./price-refresh";
+import { createPriceProviders } from "../services/price-service";
+import type { StartupCheck } from "../state/sync-controller";
 
 type Tab = TabId;
 
@@ -83,11 +86,13 @@ function CheckingOverlay() {
  *  stand, and in what order, lives in `syncSituation` — this only binds actions to handlers. */
 function SyncNotice({
   onReview,
+  onReconnect,
   onSettings,
   onDismissApplied,
   dismissedApplied,
 }: {
   onReview: () => void;
+  onReconnect: () => Promise<StartupCheck>;
   onSettings: () => void;
   onDismissApplied: () => void;
   dismissedApplied: number | null;
@@ -100,7 +105,7 @@ function SyncNotice({
     review: onReview,
     // Called from the tap itself (Google's window only opens from one). A sign-in that doesn't
     // work comes back as a sentence in this same notice; a device found behind goes to review.
-    reconnect: () => void sync.reconnect().then((check) => check.kind === "review" && onReview()),
+    reconnect: () => void onReconnect().then((check) => check.kind === "review" && onReview()),
     "dismiss-applied": onDismissApplied,
     "dismiss-moved": () => void sync.dismissMoveNotice(),
   };
@@ -179,9 +184,28 @@ function NoEncryptionBanner({ onFix }: { onFix: () => void }) {
 
 function Shell({ onGating }: { onGating?: (gating: boolean) => void }) {
   const [tab, setTab] = useState<Tab>("dashboard");
-  const { sync } = usePortfolio();
+  const { sync, store } = usePortfolio();
   const status = useSyncStatus();
   const [inFlight, setInFlight] = useState(0);
+  // The automatic price refresh (B11) runs only once this device has looked at the shared folder
+  // and found nothing newer (or has none): one that refreshed while behind would write values a
+  // newer snapshot also has, and the next sync would ask about each holding. It decides itself
+  // whether one is due (30 days without a refresh, not tried today).
+  const phase = useRef(status.phase);
+  phase.current = status.phase;
+  const caughtUp = useCallback(
+    (kind: StartupCheck["kind"] | "skipped", full: boolean): void => {
+      if (autoRefreshMayStart(kind, full, phase.current)) void autoRefresh(store, () => createPriceProviders({ googleFinance: sync.priceOracle({ create: false }) ?? undefined })).catch(() => {});
+    },
+    [sync, store],
+  );
+  // Google signs the app out about every hour, so the look on start often can't read the folder,
+  // and the one Reconnect makes is the first to catch this device up. Called from the tap itself.
+  const reconnect = useCallback(async (): Promise<StartupCheck> => {
+    const check = await sync.reconnect();
+    caughtUp(check.kind, phase.current !== "locked" && phase.current !== "no-vault");
+    return check;
+  }, [sync, caughtUp]);
   const [reviewRequest, setReviewRequest] = useState(0);
   const [dismissedApplied, setDismissedApplied] = useState<number | null>(null);
   const done = useRef<"none" | "locked" | "full">("none");
@@ -220,12 +244,13 @@ function Shell({ onGating }: { onGating?: (gating: boolean) => void }) {
         }
         // `done.current === claim` first: a newer run may already own the slot.
         if (done.current === claim && refundsCheckSlot(result.kind, claim)) done.current = "none";
+        caughtUp(result.kind, claim === "full");
       })
       // A rejection here would poison `chain` for the rest of the session, so the post-unlock
       // check would never run — and the overlay's `.finally` is the only thing that lifts `inert`.
       .catch(() => {})
       .finally(() => setInFlight((n) => Math.max(0, n - 1)));
-  }, [sync, status.phase]);
+  }, [sync, status.phase, caughtUp]);
 
   // Item I-2: when the app comes back after `SYNC.RETURN_LOOK_AFTER_MS` or more out of sight, the
   // same look as on start, on the same chain. The screen waits for it as on start, so nothing is
@@ -271,6 +296,7 @@ function Shell({ onGating }: { onGating?: (gating: boolean) => void }) {
       };
       chain.current = chain.current
         .then(() => sync.lookOnReturn({ beforeDownload, wentOutOfSight: () => look.outOfSight }))
+        .then((result) => caughtUp(result.kind, true))
         .catch(() => {})
         .finally(() => {
           ended = true;
@@ -282,7 +308,7 @@ function Shell({ onGating }: { onGating?: (gating: boolean) => void }) {
     };
     document.addEventListener("visibilitychange", changed);
     return () => document.removeEventListener("visibilitychange", changed);
-  }, [sync]);
+  }, [sync, caughtUp]);
 
   // Also while the folder is looked at again after a reconnect or a change of account: a device
   // that was signed out may be behind, and that has to be known before the next edit, as on start.
@@ -333,6 +359,7 @@ function Shell({ onGating }: { onGating?: (gating: boolean) => void }) {
       <NoEncryptionBanner onFix={() => setTab("settings")} />
       <SyncNotice
         onReview={openReview}
+        onReconnect={reconnect}
         onSettings={() => setTab("settings")}
         onDismissApplied={() => setDismissedApplied(status.appliedVersion ?? null)}
         dismissedApplied={dismissedApplied}
@@ -344,7 +371,7 @@ function Shell({ onGating }: { onGating?: (gating: boolean) => void }) {
         {tab === "investments" && <Investments />}
         {tab === "accounts" && <Accounts />}
         {tab === "settings" && (
-          <Settings reviewRequest={reviewRequest} onReviewHandled={() => setReviewRequest(0)} />
+          <Settings reviewRequest={reviewRequest} onReviewHandled={() => setReviewRequest(0)} onReconnect={reconnect} />
         )}
       </main>
 

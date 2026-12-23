@@ -3,7 +3,7 @@
 // the alternative had one calling a collection "HoldingEvents" and the other "investment
 // transactions" — and so the component files export only components (fast refresh).
 
-import type { Keyed } from "../../../lib/sync/diff";
+import type { Keyed, Modified } from "../../../lib/sync/diff";
 import { updatedAt, type MergeDeletion } from "../../../lib/sync/merge";
 import { formatDate, formatDateTime, formatMoneyExact, parseStoredDate } from "../../../lib/util/format";
 
@@ -140,7 +140,7 @@ export function describe(collection: string, rec: Keyed, ctx: DisplayContext): s
     case "transactions": {
       const amount = num(r.amount);
       const money = amount !== null ? money_(amount, rec, ctx) : "";
-      const what = str(r.note) || str(r.type);
+      const what = str(r.note) || typeWord(str(r.type));
       return [day(r.date), money, what].filter(Boolean).join(" · ");
     }
     case "holdingEvents": {
@@ -214,6 +214,9 @@ const FIELD_LABEL: Record<string, string> = {
   onchain: "wallet position",
   cashAccountId: "cash account",
   cashLinkFrom: "cash link start",
+  autoPayout: "pay out at maturity",
+  lentTo: "lent to",
+  lentRecordOnly: '"leave out of net worth" tick',
   holdingId: "investment",
   createdAt: "recorded time",
   ref: "reference",
@@ -236,6 +239,8 @@ const FIELD_LABEL: Record<string, string> = {
   // its own negation next to a "no".
   excludeFromBalance: "excluded from balances",
   excludeFromReports: "excluded from reports",
+  lentCash: "money lent in cash mark",
+  lowersBalance: "way the correction moves the balance",
   archived: "archived",
   closes: "ends the position",
   txnId: "linked account entry",
@@ -246,6 +251,9 @@ const FIELD_LABEL: Record<string, string> = {
   updatedAt: "last-edited time",
   author: "edited by",
 };
+/** A record's `type` as words: a balance correction (B28) is stored as "correction". */
+export const typeWord = (type: string): string => (type === "correction" ? "balance correction" : type);
+
 /** camelCase → words, as a fallback so no raw field name ever reaches the user. */
 export const humanField = (f: string): string =>
   FIELD_LABEL[f] ?? f.replace(/Id$/, "").replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase();
@@ -273,7 +281,7 @@ const REF_COLLECTION: Record<string, string> = {
 const TIMESTAMP_FIELDS = new Set(["updatedAt", "createdAt", "savedAt"]);
 
 /** Fields stored as an explicit boolean, so an ABSENT value means "no" rather than "missing". */
-const BOOLEAN_FIELDS = new Set(["archived", "closes", "cashElsewhere", "excludeFromBalance", "excludeFromReports", "dueNextMonth"]);
+const BOOLEAN_FIELDS = new Set(["archived", "closes", "cashElsewhere", "excludeFromBalance", "excludeFromReports", "lentCash", "dueNextMonth", "lentRecordOnly"]);
 
 /** The shared-owner sentinel. It is a VALUE, not a `people` row, so looking it up in the
  *  records would report "(no longer exists)" — false, and it would push the user to adopt the
@@ -322,6 +330,33 @@ export function makeNameResolver(record: RecordResolver): NameResolver {
   };
 }
 
+/** The changed fields to list for a record, with the way a balance correction moves the balance
+ *  ("lowersBalance", B28) listed when, and only when, it reads differently on the two sides. A
+ *  correction converted from the old form gains that field, yet reads the same (an expense lowers
+ *  the balance, and so does the correction it became): the row is left out, and the type's row
+ *  says it. A correction that raises the balance against an expense changes it with no change to
+ *  the field (absent on both): the row is added, as it is what choosing between them decides. */
+export function changesToShow(m: Pick<Modified<Keyed>, "before" | "after" | "changes">, display?: DisplayContext): string[] {
+  if (!display) return m.changes;
+  const read = (rec: Keyed) => showValue("lowersBalance", (rec as unknown as Record<string, unknown>).lowersBalance, rec, display);
+  const isCorrection = (rec: Keyed) => (rec as unknown as { type?: unknown }).type === "correction";
+  const differs = read(m.before) !== read(m.after);
+  const shown = m.changes.filter((f) => f !== "lowersBalance" || differs);
+  const added = differs && !shown.includes("lowersBalance") && (isCorrection(m.before) || isCorrection(m.after));
+  return added ? [...shown, "lowersBalance"] : shown;
+}
+
+/** Which way an entry moves its balance, for the "lowersBalance" field (B28): on a correction the
+ *  field says (absent, it raises it); income and an expense say it by their type, as a correction
+ *  still in the old form does. On anything else the field means nothing. */
+function directionWord(value: unknown, rec: Keyed): string {
+  const type = (rec as unknown as { type?: unknown }).type;
+  if (type === "correction") return value === true ? "lowers it" : "raises it";
+  if (type === "expense") return "lowers it";
+  if (type === "income") return "raises it";
+  return "none";
+}
+
 /** Render a field VALUE for display. The two sides must not only DIFFER textually, they must
  *  be understandable: an id shown as a UUID is as undecidable as showing nothing.
  *
@@ -335,10 +370,12 @@ export function showValue(
   ctx: DisplayContext,
   otherValue?: unknown,
 ): string {
+  if (field === "lowersBalance") return directionWord(value, rec);
   if (typeof value === "boolean") return value ? "yes" : "no";
   if (value === undefined || value === null || value === "") {
     // Absent means "not split" (one owner, or shared by everyone), never "split between nobody".
     if (field === "sharedWith") return "not split";
+    if (field === "autoPayout") return "off";
     return BOOLEAN_FIELDS.has(field) ? "no" : "none";
   }
   if (typeof value === "number") {
@@ -377,7 +414,7 @@ export function showValue(
     // "choose between Groceries and Travel", which is the whole point of the screen.
     const target = REF_COLLECTION[field];
     if (target) return ctx.name(target, value) ?? "(no longer exists)";
-    return value;
+    return field === "type" ? typeWord(value) : value;
   }
   if (Array.isArray(value) && field === "sharedWith") {
     // People ids → names, as everywhere else on this screen.
@@ -391,6 +428,11 @@ export function showValue(
       return Array.isArray(e.bands) ? `${when}: ${e.bands.length} balance bands` : `${when}: ${String(e.ratePct)}%`;
     });
     return parts.length > 0 ? parts.join("; ") : "none";
+  }
+  if (field === "autoPayout" && typeof value === "object") {
+    // On for a deposit has no fields (it pays its value then), so the generic pairs would say "none".
+    const amount = (value as { amount?: unknown }).amount;
+    return typeof amount === "number" ? `on, pays ${money_(amount, rec, ctx)}` : "on";
   }
   if (typeof value === "object") {
     // Nested settings (auto-pay, interest, deposit terms) — readable pairs, not JSON, with any

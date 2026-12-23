@@ -50,14 +50,21 @@ export function xirr(cashflows: Cashflow[], guess = 0.1): number | null {
   // would otherwise slip past the bisection bracket check and return an absurd
   // rate. Reject instead of inventing a number.
   const times = valid.map((c) => toMs(c.date));
-  if (times.some((t) => !Number.isFinite(t))) return null;
-
-  const t0 = Math.min(...times);
+  // The first and last date in one pass. Math.min(...times) would pass every flow as an
+  // argument, and a browser refuses a call with that many (Chrome from about 125,000, Safari
+  // from 65,536: BUG-84), which a long ledger's Total return reaches.
+  let t0 = Infinity;
+  let tEnd = -Infinity;
+  for (const t of times) {
+    if (!Number.isFinite(t)) return null;
+    if (t < t0) t0 = t;
+    if (t > tEnd) tEnd = t;
+  }
   // Zero-day span (every flow on ONE date): there's no elapsed time to annualize
-  // over, so an IRR is undefined regardless of the net. Reject explicitly — a
+  // over, so an IRR is undefined regardless of the net. Reject explicitly: a
   // break-even 0-span series makes NPV a constant zero, which would otherwise let
   // Newton's first step return the initial guess as a bogus "solved" rate.
-  if (t0 === Math.max(...times)) return null;
+  if (t0 === tEnd) return null;
   // Collapse flows that share a date by summing their amounts: they have the same
   // `years`, so NPV is IDENTICAL, but the solved vector shrinks from one-per-leg to
   // one-per-distinct-date. This keeps npv/bisection fast when a caller passes a flow

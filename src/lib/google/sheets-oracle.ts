@@ -56,21 +56,35 @@ export interface OracleSheetStore {
   setSheetId: (id: string) => Promise<void>;
 }
 
+/** The device has no price sheet (or it was deleted), and this oracle may not make one: the
+ *  automatic refresh adds no file to the user's Drive by itself, only Refresh prices does. */
+export class NoPriceSheetError extends Error {
+  /** `deleted`: the device had one, and it answers as gone. The message is the holding's reason. */
+  constructor(deleted = false) {
+    super(deleted ? "this device's price sheet was deleted, tap Refresh prices to make a new one" : "this device has no price sheet yet, tap Refresh prices to make one");
+    this.name = "NoPriceSheetError";
+  }
+}
+
 export class SheetsOracle {
   private readonly auth: TokenSource;
   private readonly store: OracleSheetStore;
   /** Coalesces concurrent first-time creates so two quotes don't each mint a
    *  scratch sheet (which would orphan one in the user's Drive). */
   private creating: Promise<string> | null = null;
+  /** May make the sheet when there is none (false: NoPriceSheetError instead). */
+  private readonly mayCreate: boolean;
 
-  constructor(auth: TokenSource, store: OracleSheetStore) {
+  constructor(auth: TokenSource, store: OracleSheetStore, opts: { create?: boolean } = {}) {
     this.auth = auth;
     this.store = store;
+    this.mayCreate = opts.create ?? true;
   }
 
   private ensureSheet(): Promise<string> {
     const existing = this.store.getSheetId();
     if (existing) return Promise.resolve(existing);
+    if (!this.mayCreate) return Promise.reject(new NoPriceSheetError());
     if (!this.creating) {
       this.creating = this.createSheet().finally(() => {
         this.creating = null;
@@ -139,6 +153,7 @@ export class SheetsOracle {
     let write = await this.writeFormulas(sheetId, unique);
     if (write.status === 404) {
       // Stored sheet was deleted/inaccessible — make a fresh one and retry once.
+      if (!this.mayCreate) throw new NoPriceSheetError(true);
       sheetId = await this.createSheet();
       write = await this.writeFormulas(sheetId, unique);
     }
