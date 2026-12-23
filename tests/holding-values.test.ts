@@ -502,10 +502,10 @@ section("[values] a value overtaken by a trade recorded after it says so (review
   const late = ev("b2", { date: "2026-12-15", type: "buy", units: 10, price: 14, createdAt: at("2026-12-22", 10) });
   const o = overtakenBy([buy, typed, late]);
   eq(`${o?.value.id}|${o?.trade.id}`, "t|b2", "the value and the buy that overtook it");
-  eq(overtakenText([buy, typed, late]), "The value of Dec 22, 2026 no longer counts: a buy was recorded after it. Add a new value", "the line on the card and in the detail");
+  eq(overtakenText([buy, typed, late]), `The value of ${formatDate("2026-12-22")} no longer counts: a buy was recorded after it. Add a new value`, "the line on the card and in the detail");
   eq(overtakenText([buy, typed]), undefined, "the value counts: no line");
   eq(overtakenText([buy, ev("t2", { date: "2026-12-10", type: "valuation", amount: 1500, createdAt: at("2026-12-10") }), ev("s", { date: "2026-12-12", type: "sell", units: 10, price: 15, createdAt: at("2026-12-12") })]), undefined, "a sale dated after the value: the history shows why, no line");
-  eq(overtakenText([buy, typed, { ...late, type: "sell" }]), "The value of Dec 22, 2026 no longer counts: a sale was recorded after it. Add a new value", "a sale names a sale");
+  eq(overtakenText([buy, typed, { ...late, type: "sell" }]), `The value of ${formatDate("2026-12-22")} no longer counts: a sale was recorded after it. Add a new value`, "a sale names a sale");
   // The refresh on 22 Dec: the typed value no longer counts, so nothing it would hide counts, and
   // it writes today's value (review r5, finding 1).
   eq(JSON.stringify(refreshTarget([buy, typed, late], H, "2026-12-22")), JSON.stringify({ id: "auto-h-2026-12-22", date: "2026-12-22" }), "the refresh: it no longer counts, so today's value is written");
@@ -532,7 +532,7 @@ section("[values] a record added later the same day as today's typed value (revi
   const typed = ev("t", { date: "2026-12-22", type: "valuation", amount: 1500, createdAt: at("2026-12-22", 9) });
   const today = ev("b2", { date: "2026-12-22", type: "buy", units: 10, price: 15, createdAt: at("2026-12-22", 10) });
   eq(currentHoldingValue([buy, typed, today]), null, "(the 1,500 no longer counts)");
-  eq(overtakenText([buy, typed, today]), "The value of Dec 22, 2026 no longer counts: a buy was recorded after it. Add a new value", "the card and the detail say why");
+  eq(overtakenText([buy, typed, today]), `The value of ${formatDate("2026-12-22")} no longer counts: a buy was recorded after it. Add a new value`, "the card and the detail say why");
   eq(JSON.stringify(refreshTarget([buy, typed, today], H, "2026-12-22")), JSON.stringify({ id: "auto-h-2026-12-22", date: "2026-12-22" }), "the refresh writes today's value");
   const run = buildValuations([holding], new Map([[H, [buy, typed, today]]]), new Map([[H, 16]]), "2026-12-22");
   eq(run.valuations.map((v) => `${v.id}:${v.amount}`).join(), "auto-h-2026-12-22:1760", "110 x 16 = 1,760 written");
@@ -541,11 +541,11 @@ section("[values] a record added later the same day as today's typed value (revi
   eq(overtakenText([buy, typed, today, written]), undefined, "with no line");
   // A dividend recorded after it the same day: named as a dividend, and the refresh writes.
   const div = ev("d", { date: "2026-12-22", type: "dividend", amount: 30, createdAt: at("2026-12-22", 10) });
-  eq(overtakenText([buy, typed, div]), "The value of Dec 22, 2026 no longer counts: a dividend was recorded after it. Add a new value", "a dividend names a dividend");
+  eq(overtakenText([buy, typed, div]), `The value of ${formatDate("2026-12-22")} no longer counts: a dividend was recorded after it. Add a new value`, "a dividend names a dividend");
   eq(JSON.stringify(refreshTarget([buy, typed, div], H, "2026-12-22")), JSON.stringify({ id: "auto-h-2026-12-22", date: "2026-12-22" }), "and the refresh writes today's value");
   // A buy dated 23 Dec: the reason names its date, no longer hidden by "kept".
   const tomorrow = ev("b3", { date: "2026-12-23", type: "buy", units: 10, price: 15, createdAt: at("2026-12-22", 10) });
-  eq(JSON.stringify(refreshTarget([buy, typed, tomorrow], H, "2026-12-22")), JSON.stringify({ reason: "a buy is dated Dec 23, 2026, after today, so no value can show before then and today's wasn't saved" }), "a buy dated tomorrow: its date named");
+  eq(JSON.stringify(refreshTarget([buy, typed, tomorrow], H, "2026-12-22")), JSON.stringify({ reason: `a buy is dated ${formatDate("2026-12-23")}, after today, so no value can show before then and today's wasn't saved` }), "a buy dated tomorrow: its date named");
   eq(overtakenText([buy, typed, tomorrow]), undefined, "a record dated after the value: the history shows why, no line");
   // Same day, order not known (a record with no time): no line, as it can't say "after".
   eq(overtakenText([buy, typed, { ...today, createdAt: undefined }]), undefined, "same day, order unknown: no line");
@@ -575,19 +575,19 @@ section("[values] a record added later the same day as today's typed value (revi
   eq(JSON.stringify(refreshTarget([buy, dec18, intoBuy], H, "2026-12-22")), JSON.stringify({ reason: EDITED_TODAY }), "edited into a buy: not written over, with the reason it always had");
   // Review r6, LOW 1: the refresh's own record edited by hand, and a buy dated 23 Dec: the buy's
   // date is the reason, as a new value today wouldn't show either.
-  eq(JSON.stringify(refreshTarget([buy, edited, tomorrow], H, "2026-12-22")), JSON.stringify({ reason: "a buy is dated Dec 23, 2026, after today, so no value can show before then and today's wasn't saved" }), "edited, and a buy dated tomorrow: its date named");
+  eq(JSON.stringify(refreshTarget([buy, edited, tomorrow], H, "2026-12-22")), JSON.stringify({ reason: `a buy is dated ${formatDate("2026-12-23")}, after today, so no value can show before then and today's wasn't saved` }), "edited, and a buy dated tomorrow: its date named");
   // Review r6, LOW 3: 1,500 typed for 22 Dec and 1,600 typed for 23 Dec, both counting: the later
   // one hides today's, so its date is named, not "kept".
   const typed23ok = ev("t4", { date: "2026-12-23", type: "valuation", amount: 1600, createdAt: at("2026-12-22", 9) });
   eq(currentHoldingValue([buy, typed, typed23ok]), 1600, "(the 23 Dec value shows)");
-  eq(JSON.stringify(refreshTarget([buy, typed, typed23ok], H, "2026-12-22")), JSON.stringify({ reason: "a value entered by hand is dated Dec 23, 2026, after today, so today's wasn't saved. Correct its date if it's wrong" }), "both counting: the later one's date named");
+  eq(JSON.stringify(refreshTarget([buy, typed, typed23ok], H, "2026-12-22")), JSON.stringify({ reason: `a value entered by hand is dated ${formatDate("2026-12-23")}, after today, so today's wasn't saved. Correct its date if it's wrong` }), "both counting: the later one's date named");
   // A second refresh the same day, after one wrote beside a stale typed value: it writes again,
   // 110 x 17 = 1,870.
   const first = { ...run.valuations[0]!, createdAt: at("2026-12-22", 11) };
   const again = buildValuations([holding], new Map([[H, [buy, typed, today, first]]]), new Map([[H, 17]]), "2026-12-22");
   eq(again.valuations.map((v) => `${v.id}:${v.amount}`).join(), "auto-h-2026-12-22:1870", "a second refresh at 17: 1,870 written over the first");
   // An adjustment recorded after it is named as one.
-  eq(overtakenText([buy, typed, ev("a", { date: "2026-12-22", type: "adjustment", amount: -20, createdAt: at("2026-12-22", 10) })]), "The value of Dec 22, 2026 no longer counts: an adjustment was recorded after it. Add a new value", "an adjustment names an adjustment");
+  eq(overtakenText([buy, typed, ev("a", { date: "2026-12-22", type: "adjustment", amount: -20, createdAt: at("2026-12-22", 10) })]), `The value of ${formatDate("2026-12-22")} no longer counts: an adjustment was recorded after it. Add a new value`, "an adjustment names an adjustment");
   // Review r6, NIT 1: a deposit's worked-out value with a deposit saved later that day (the evening
   // west of UTC): it comes back by itself, so no "add a new value".
   const fdAccrual = ev("fd-accrual:h", { date: "2026-12-22", type: "valuation", amount: 10500, createdAt: "2026-12-22T23:59:59.999Z" });
@@ -603,7 +603,7 @@ section("[values] a record added later the same day as today's typed value (revi
   eq(JSON.stringify(refreshTarget([buy, edited, ahead], H, "2026-12-22")), JSON.stringify({ id: "auto-h-2026-12-23", date: "2026-12-23" }), "edited, and a later refresh value: that one is written over");
   // A value typed for 23 Dec overtaken, next to one typed for 22 Dec: its date is named.
   const typed23 = ev("t3", { date: "2026-12-23", type: "valuation", amount: 1600, createdAt: at("2026-12-22", 9) });
-  eq(JSON.stringify(refreshTarget([buy, typed, typed23, today], H, "2026-12-22")), JSON.stringify({ reason: "a value entered by hand is dated Dec 23, 2026, after today, so today's wasn't saved. Correct its date if it's wrong" }), "a typed value dated tomorrow: its date named, not \"today's value\"");
+  eq(JSON.stringify(refreshTarget([buy, typed, typed23, today], H, "2026-12-22")), JSON.stringify({ reason: `a value entered by hand is dated ${formatDate("2026-12-23")}, after today, so today's wasn't saved. Correct its date if it's wrong` }), "a typed value dated tomorrow: its date named, not \"today's value\"");
 }
 
 section("[import] the preview reads the imported records as recorded last (review r4, LOW 1)");
