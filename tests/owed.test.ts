@@ -3,7 +3,7 @@
 // payments auto-pay records. Expected figures are worked out by hand in the comments.
 
 import { diffCollections } from "../src/lib/sync/diff";
-import { formatDate } from "../src/lib/util/format";
+import { formatDate, formatMoney } from "../src/lib/util/format";
 import { createMemoryStorage } from "../src/lib/storage/memory-adapter";
 import { isAutopayTransaction } from "../src/features/portfolio/domain/autopay";
 import { balanceChecks } from "../src/features/portfolio/domain/balance-checks";
@@ -384,7 +384,7 @@ section("[owed] other edits saved with the side: the date, the currency, and a p
   const loan = loans.getState().accounts.find((a) => a.id === "L")!;
   const inDollars = openingEffect(loans.getState(), { ...loan, openingBalance: -500000, currency: "USD" }, "2026-03-01");
   eq(inDollars.netWorth, -40500000, "another currency too: both sides at their own rate");
-  eq(effectLines(inDollars)[0], "Its balance goes from ₹5,00,000 in your favour to $500,000 owed.", "each figure in its own currency");
+  eq(effectLines(inDollars)[0], `Its balance goes from ₹5,00,000 in your favour to ${formatMoney(500000, "USD")} owed.`, "each figure in its own currency");
   // There is no rate for pounds: net worth counted the 5,00,000 and then leaves the account out.
   const inPounds = openingEffect(loans.getState(), { ...loan, openingBalance: -500000, currency: "GBP" }, "2026-03-01");
   eq(effectLines(inPounds)[1], "Net worth goes down by ₹5,00,000: it leaves this account out from now on, as there is no exchange rate from GBP to INR.", "to a currency with no rate");

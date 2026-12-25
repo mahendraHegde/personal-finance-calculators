@@ -21,6 +21,7 @@ import { editTime, planMerge } from "../src/lib/sync/merge";
 import { layoutKey, recallLayout, rememberLayout, skippedStatuses, statusesToKeep } from "../src/features/portfolio/ui/import-layouts";
 import type { Account, AccountType, Holding, HoldingEvent, Transaction } from "../src/features/portfolio/model/types";
 import { done, eq, ok, section } from "./_harness";
+import { formatDate } from "../src/lib/util/format";
 
 const TODAY = "2026-12-23";
 type Store = Awaited<ReturnType<typeof createPortfolioStore>>;
@@ -609,11 +610,11 @@ section("[auto-pay] the review names a payment that the file ends, and the entry
   // May's file. Its payment of 1,200 as money in puts the card 1,100 ahead, so June's 1,000 is paid already.
   const may = "Date,Note,Amount\n05/05/2026,PAYMENT RECEIVED,1200\n12/05/2026,Hat,-100\n";
   const money = { payments: { ...all("money" as const), from: "" } };
-  const out = "“Bill of july” (₹1,000 on Jul 5, 2026) was taken out earlier because auto-pay recorded it, and it stays out.";
-  eq(await named(may, money), `With this file auto-pay no longer records its payment of ₹1,000 on Jul 5, 2026. ${out}`, "the payment that ends, and the entry that was out for it");
+  const out = `“Bill of july” (₹1,000 on ${formatDate("2026-07-05")}) was taken out earlier because auto-pay recorded it, and it stays out.`;
+  eq(await named(may, money), `With this file auto-pay no longer records its payment of ₹1,000 on ${formatDate("2026-07-05")}. ${out}`, "the payment that ends, and the entry that was out for it");
   eq(await named(may, { payments: { ...all("leave" as const), from: "" } }), "", "nothing to say when the payment stays");
   // 1,000 - 400.
-  eq(await named("Date,Note,Amount\n12/06/2026,Refund,400\n"), `With this file auto-pay's payment of ₹1,000 on Jul 5, 2026 becomes ₹600. ${out}`, "a payment that gets lower");
+  eq(await named("Date,Note,Amount\n12/06/2026,Refund,400\n"), `With this file auto-pay's payment of ₹1,000 on ${formatDate("2026-07-05")} becomes ₹600. ${out}`, "a payment that gets lower");
   eq(await named("Date,Note,Amount\n12/06/2026,Belt,-400\n"), "", "one that gets higher is not a payment that is missing");
   await bring(store, may, say(money), card);
   eq(balance(store), 98700, "what the review said: 1,000 more in the bank, with neither of the two there");

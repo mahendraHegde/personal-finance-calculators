@@ -1262,7 +1262,7 @@ section("[undo] a card payment in each file: what was there before is there agai
   // stays out, as it was, and an undo of a file from before that gives it back. Once the refund is undone auto-pay
   // records the payment again. Both are there then, and the message says so: 100,000 - 1,000 - 1,000.
   const spent = txn("bill", { date: "2026-07-05", amount: 1000, note: "My bill" });
-  const ALSO = "Auto-pay now records a payment for the same amount as “My bill” (₹1,000 on Jul 5, 2026). If they are the same payment and you keep the card's imports, delete the entry, not auto-pay's. If you will undo those imports too, wait: auto-pay's payment goes with them.";
+  const ALSO = `Auto-pay now records a payment for the same amount as “My bill” (₹1,000 on ${formatDate("2026-07-05")}). If they are the same payment and you keep the card's imports, delete the entry, not auto-pay's. If you will undo those imports too, wait: auto-pay's payment goes with them.`;
   const shop: Files = { ...known, first: ["Date,Note,Amount\n2026-07-01,Rent,-9000\n", {}], back: ["Date,Note,Amount\n2026-06-12,Refund,1000\n", card], more: ["Date,Note,Amount\n2026-06-14,Belt,-1000\n", card] };
   eq((await run(shop, "jun back more -more -back", [spent])).now, "99000 0 no bill | 100000 0 no bill | 99000 0 no bill | 100000 0 no bill | 99000 0 no bill", "the newest undone: as before it, also when that was without the payment");
   const again = await run(shop, "first jun back -first -back", [spent]);
@@ -1571,7 +1571,7 @@ section("[undo] on two devices: a card payment the app recorded goes with the im
     const said = text(await phone.store.undoImportBatch(mine.id));
     await phone.store.reconcileAutopay(TODAY);
     eq(now(phone), "89000, 1000, 3", "the payment stays, as the tablet's file has it, and so does the bill, which a person typed");
-    eq(said, "Import undone. Took out 1 transaction. Put back 1 entry. / Auto-pay now records a payment for the same amount as “My bill” (₹1,000 on Jul 6, 2026). If they are the same payment and you keep the card's imports, delete the entry, not auto-pay's. If you will undo those imports too, wait: auto-pay's payment goes with them.", "and the undo names the two");
+    eq(said, `Import undone. Took out 1 transaction. Put back 1 entry. / Auto-pay now records a payment for the same amount as “My bill” (₹1,000 on ${formatDate("2026-07-06")}). If they are the same payment and you keep the card's imports, delete the entry, not auto-pay's. If you will undo those imports too, wait: auto-pay's payment goes with them.`, "and the undo names the two");
   }
 }
 
@@ -1822,7 +1822,7 @@ section("[undo] what the history and the question say");
   const result = { transactions: 0, events: 0, holdings: 0, accounts: 0, categories: 0, people: 0, putBack: 0, changedBack: 0, madeOther: 0, keptChanged: [], keptUsed: [], handedOver: [], newerOpening: [], rests: [] };
   eq(
     text({ ...result, alsoPaid: [1, 2, 3, 4, 5, 6, 7].map((n) => txn(`t${n}`, { date: `2026-0${n}-05`, amount: n * 100.5, note: n === 2 ? undefined : `Bill ${n}` })) }),
-    "Import undone. / Auto-pay now records payments for the same amounts as “Bill 1” (₹100.50 on Jan 5, 2026), “No note” (₹201 on Feb 5, 2026), “Bill 3” (₹301.50 on Mar 5, 2026), “Bill 4” (₹402 on Apr 5, 2026), “Bill 5” (₹502.50 on May 5, 2026) and 2 more. If you keep the card's imports, delete the ones that are the same payment, not auto-pay's. If you will undo those imports too, wait: auto-pay's payments go with them.",
+    `Import undone. / Auto-pay now records payments for the same amounts as “Bill 1” (₹100.50 on ${formatDate("2026-01-05")}), “No note” (₹201 on ${formatDate("2026-02-05")}), “Bill 3” (₹301.50 on ${formatDate("2026-03-05")}), “Bill 4” (₹402 on ${formatDate("2026-04-05")}), “Bill 5” (₹502.50 on ${formatDate("2026-05-05")}) and 2 more. If you keep the card's imports, delete the ones that are the same payment, not auto-pay's. If you will undo those imports too, wait: auto-pay's payments go with them.`,
     "entries next to auto-pay's payments: the first five",
   );
   const paid = rec("D", 1, { removedTransactions: [txn("c")], paidBy: { c: { payment: "autopay:CC:2026-09-28", since: "2026-12-01T10:00:00.000Z" } } });
