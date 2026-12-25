@@ -1,14 +1,16 @@
 // Small, reusable UI primitives + dependency-free SVG charts. Mobile-first
 // Tailwind. Kept generic so every screen composes from the same vocabulary.
 
-import { useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import type { ChangeEvent, KeyboardEvent, ReactNode } from "react";
+import type { ChangeEvent, KeyboardEvent, ReactNode, Ref } from "react";
 import { ChevronDown, ChevronUp, Eye, EyeOff, SlidersHorizontal } from "lucide-react";
 import { ddmmyyyyToIso, formatDdmmyyyy, isoToDdmmyyyy } from "../../../lib/util/date";
 import { withoutResidue } from "../../../lib/util/format";
+import { numberProblem } from "../../../lib/util/number";
 import { ALL, choiceSummary, normalizeChoice, picker, setPicked, type Choice } from "../domain/choice";
 import { InfoTip } from "../../../components/retirement/ui";
+import { FieldAround, ReportToDialog, UnreadableFields, unreadableText, useProblems } from "./number-fields";
 
 export function Button({
   children,
@@ -16,25 +18,31 @@ export function Button({
   variant = "primary",
   type = "button",
   disabled,
+  label,
   className = "",
 }: {
   children: ReactNode;
   onClick?: () => void;
+  /** For a screen reader, when the words on the button don't say what it is about. */
+  label?: string;
   variant?: "primary" | "ghost" | "danger";
   type?: "button" | "submit";
   disabled?: boolean;
   className?: string;
 }) {
+  // The primary button saves the dialog it is in: off while a number in it can't be read.
+  const cantRead = useContext(UnreadableFields).size > 0 && variant === "primary";
   const styles: Record<string, string> = {
     primary: "bg-blue-600 text-white hover:bg-blue-700 disabled:bg-blue-300",
-    ghost: "bg-slate-100 text-slate-700 hover:bg-slate-200",
-    danger: "bg-red-50 text-red-700 hover:bg-red-100",
+    ghost: "bg-slate-100 text-slate-700 hover:bg-slate-200 disabled:opacity-60",
+    danger: "bg-red-50 text-red-700 hover:bg-red-100 disabled:opacity-60",
   };
   return (
     <button
       type={type}
       onClick={onClick}
-      disabled={disabled}
+      disabled={disabled || cantRead}
+      aria-label={label}
       // Exposes the variant so Modal can find the PRIMARY action button for
       // Enter-to-submit (and deliberately never the "danger"/"ghost" ones).
       data-variant={variant}
@@ -58,7 +66,12 @@ export function Card({ children, className = "" }: { children: ReactNode; classN
  *  (the connector lines collapse, labels stay). Purely presentational. */
 export function Stepper({ steps, current }: { steps: string[]; current: number }) {
   return (
-    <ol className="flex items-center gap-1 text-xs sm:gap-2" aria-label="Progress">
+    <>
+    {/* On a phone the names don't fit beside each other. */}
+    <p className="text-sm font-medium text-slate-600 sm:hidden">
+      Step {current + 1} of {steps.length}: {steps[current]}
+    </p>
+    <ol className="hidden items-center gap-1 text-xs sm:flex sm:gap-2" aria-label="Progress">
       {steps.map((label, i) => {
         const state = i < current ? "done" : i === current ? "active" : "todo";
         return (
@@ -85,6 +98,7 @@ export function Stepper({ steps, current }: { steps: string[]; current: number }
         );
       })}
     </ol>
+    </>
   );
 }
 
@@ -421,13 +435,15 @@ export function Field({
   error?: string;
   info?: ReactNode;
 }) {
-  return (
-    <label className="block">
-      <span className={`mb-1 flex items-center text-xs font-medium ${error ? "text-red-600" : "text-slate-500"}`}>
-        {label}
-        {info !== undefined && <InfoTip text={info} label={label} large />}
-      </span>
-      {children}
+  // A number in it that can't be read is said first: until it can, the other message is about
+  // something the user didn't type.
+  const [problems, report] = useProblems();
+  const around = useMemo(() => ({ label, report }), [label, report]);
+  error = [...problems.values()][0] ?? error;
+  const name = `mb-1 text-xs font-medium ${error ? "text-red-600" : "text-slate-500"}`;
+  const body = (
+    <>
+      <FieldAround value={around}>{children}</FieldAround>
       {error ? (
         <span className="mt-1 block text-xs font-normal text-red-600" role="alert">
           {error}
@@ -435,7 +451,28 @@ export function Field({
       ) : hint ? (
         <span className="mt-1 block text-xs font-normal text-slate-400">{hint}</span>
       ) : null}
-    </label>
+    </>
+  );
+  if (info === undefined) {
+    return (
+      <label className="block">
+        <span className={`flex items-center ${name}`}>{label}</span>
+        {body}
+      </label>
+    );
+  }
+  // The ⓘ is a button. Inside the label it would be what the label names, and the box would have no
+  // name for a screen reader: so it sits beside the label, in the same line.
+  return (
+    <div className="grid grid-cols-[auto_minmax(0,1fr)] items-center">
+      <label className="contents">
+        <span className={name}>{label}</span>
+        <span className="col-span-2 row-start-2 min-w-0">{body}</span>
+      </label>
+      <span className="col-start-2 row-start-1 mb-1 flex items-center text-xs font-medium text-slate-500">
+        <InfoTip text={info} label={label} large />
+      </span>
+    </div>
   );
 }
 
@@ -546,28 +583,91 @@ function DateInput({
   );
 }
 
-// Holds the RAW string so partial input ("1.", "-", "1.5") survives keystrokes —
-// callers parse with Number(...) only at validation/save. inputMode gives a
-// numeric keypad on mobile without the type="number" coercion quirks.
+// Holds the RAW string so partial input ("1.", "-", "1.5") survives keystrokes: callers read it
+// with `readNumber` at validation and save. inputMode gives a numeric keypad on mobile without the
+// type="number" coercion quirks. Text that isn't a plain number (a comma, above all) is said under
+// the field, and keeps the dialog's Save off (number-fields).
 export function NumberInput({
   value,
   onChange,
+  onBlur,
   placeholder,
+  label,
+  disabled,
 }: {
   value: string;
   onChange: (v: string) => void;
+  onBlur?: () => void;
   placeholder?: string;
+  /** For a field with no `Field` around it to name it. */
+  label?: string;
+  disabled?: boolean;
 }) {
-  return (
+  const id = useId();
+  const field = useContext(FieldAround);
+  const toDialog = useContext(ReportToDialog);
+  const problem = numberProblem(value);
+  const name = field?.label ?? label ?? "";
+  const toField = field?.report;
+  // Before the next key can be pressed, so Enter right after a comma finds Save off.
+  useLayoutEffect(() => {
+    toField?.(id, problem);
+    toDialog?.(id, problem === undefined ? undefined : name);
+  }, [id, problem, name, toField, toDialog]);
+  useLayoutEffect(
+    () => () => {
+      toField?.(id, undefined);
+      toDialog?.(id, undefined);
+    },
+    [id, toField, toDialog],
+  );
+  // Where decimals are written with a comma, a phone's number pad has a comma and no point. Once
+  // one was typed, the field asks for the whole keyboard, which has both.
+  const [wholeKeyboard, setWholeKeyboard] = useState(false);
+  const input = (
     <input
       type="text"
-      inputMode="decimal"
+      inputMode={wholeKeyboard ? "text" : "decimal"}
       value={value}
       placeholder={placeholder}
-      onChange={(e: ChangeEvent<HTMLInputElement>) => onChange(e.target.value)}
-      className={inputCls}
+      aria-label={field ? undefined : label}
+      aria-invalid={problem ? true : undefined}
+      aria-describedby={problem && !field ? `${id}-problem` : undefined}
+      disabled={disabled}
+      onChange={(e: ChangeEvent<HTMLInputElement>) => {
+        if (e.target.value.includes(",")) setWholeKeyboard(true);
+        onChange(e.target.value);
+      }}
+      onBlur={onBlur}
+      className={problem ? inputCls.replace("border-slate-300", "border-red-400") : inputCls}
     />
   );
+  if (field || !problem) return input;
+  return (
+    <span className="block w-full min-w-0">
+      {input}
+      <span id={`${id}-problem`} className="mt-1 block text-xs font-normal text-red-600" role="alert">
+        {problem}
+      </span>
+    </span>
+  );
+}
+
+/** Why a save failed, beside the button that asked for it (`useSaving`). Nothing when it didn't. */
+export function SaveError({ text }: { text: string | null }) {
+  return text === null ? null : (
+    <p className="break-words text-sm text-red-600" role="alert">
+      {text}
+    </p>
+  );
+}
+
+/** Why the dialog's Save is off, when a number in it can't be read: which field it is, as it may be
+ *  scrolled out of sight. Nothing otherwise. `Modal` shows it under its content. */
+export function UnreadableNote({ className = "" }: { className?: string }) {
+  const names = useContext(UnreadableFields);
+  if (names.size === 0) return null;
+  return <p className={`text-sm text-red-600 ${className}`}>{unreadableText([...names.values()])}</p>;
 }
 
 export function Select({
@@ -601,6 +701,24 @@ export function Select({
   );
 }
 
+/** Tab goes round inside the dialog instead of out to the page behind it. */
+function keepInside(e: KeyboardEvent<HTMLDivElement>, dialog: HTMLDivElement | null): void {
+  const stops = [...(dialog?.querySelectorAll<HTMLElement>("a[href], button, input, select, textarea, [tabindex]") ?? [])].filter(
+    (el) => !el.matches(":disabled, [tabindex='-1']") && el.getClientRects().length > 0,
+  );
+  const [first, last] = [stops[0], stops[stops.length - 1]];
+  const at = document.activeElement;
+  const to = e.shiftKey ? (at === first || at === dialog ? last : undefined) : at === last ? first : undefined;
+  if (!to) return;
+  e.preventDefault();
+  to.focus();
+}
+
+/** What a wizard can do with its dialog. */
+export interface DialogHandle {
+  close: () => void;
+}
+
 export function Modal({
   title,
   children,
@@ -609,10 +727,20 @@ export function Modal({
   autoFocus = true,
   scrollPaddingBottom,
   info,
+  leave,
+  ownNote = false,
+  ref,
 }: {
   title: string;
   children: ReactNode;
   onClose: () => void;
+  /** For a dialog that shows `UnreadableNote` itself, in the bar its buttons are stuck in. */
+  ownNote?: boolean;
+  /** For a dialog that holds work a stray tap must not lose. "busy": it can't be closed, as something
+   *  is being saved. A text: a tap outside, or on ×, asks with that text before it closes. */
+  leave?: "busy" | string;
+  /** For a wizard that closes the dialog itself, asking first as × does (`useBackButton`). */
+  ref?: Ref<DialogHandle>;
   /** An ⓘ after the title that explains the dialog, opened by a tap. */
   info?: ReactNode;
   /** Roomier dialog for multi-field forms (holdings, transactions). */
@@ -625,15 +753,36 @@ export function Modal({
   autoFocus?: boolean;
 }) {
   const contentRef = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+  const [asking, setAsking] = useState(false);
+  const [unread, reportUnread] = useProblems();
+  const close = (): void => {
+    if (leave === "busy") return;
+    if (leave === undefined) return onClose();
+    setAsking(true);
+    contentRef.current?.scrollTo({ top: 0 });
+  };
+  useImperativeHandle(ref, () => ({ close }));
 
   // Autofocus the first field when the dialog opens, so you can start typing
-  // immediately (standard form UX).
+  // immediately (standard form UX). Without one the dialog itself gets the focus, so the keyboard
+  // and a screen reader are in it. When it closes, the focus goes back to where it was.
   useEffect(() => {
-    if (!autoFocus) return;
-    const first = contentRef.current?.querySelector<HTMLElement>(
-      "input:not([type=checkbox]):not([type=radio]):not([type=button]):not([disabled]), select:not([disabled]), textarea:not([disabled])",
-    );
+    const content = contentRef.current;
+    const before = content?.contains(document.activeElement) ? null : document.activeElement;
+    const first = autoFocus
+      ? content?.querySelector<HTMLElement>(
+          "input:not([type=checkbox]):not([type=radio]):not([type=button]):not([disabled]), select:not([disabled]), textarea:not([disabled])",
+        )
+      : null;
     first?.focus();
+    if (!content?.contains(document.activeElement)) content?.focus({ preventScroll: true });
+    return () => {
+      if (before instanceof HTMLElement && before.isConnected) return before.focus({ preventScroll: true });
+      // What opened it is gone (saving took it away): the dialog under this one, so Escape and Tab
+      // still work there.
+      [...document.querySelectorAll<HTMLElement>('[role="dialog"]')].pop()?.focus({ preventScroll: true });
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- once, on open
   }, []);
 
@@ -643,6 +792,14 @@ export function Modal({
   // modifier held, during IME composition, or when the primary button is disabled
   // (an invalid form) — matching exactly what a manual click would do.
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>): void => {
+    if (e.key === "Tab" || e.key === "Escape") {
+      // Dialogs nest: only the one the key was pressed in answers.
+      if (e.nativeEvent.isComposing || (e.target as HTMLElement).closest('[role="dialog"]') !== contentRef.current) return;
+      if (e.key === "Tab") return keepInside(e, contentRef.current);
+      // An open ⓘ closes first, by itself.
+      if (!contentRef.current?.querySelector('[role="tooltip"]')) close();
+      return;
+    }
     if (e.key !== "Enter" || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.nativeEvent.isComposing) return;
     const t = e.target as HTMLElement;
@@ -668,32 +825,56 @@ export function Modal({
       // m-0: a parent's space-y would otherwise give the overlay a bottom margin, leaving a strip
       // of the page under it uncovered and tappable.
       className="fixed inset-0 z-50 m-0 flex items-end justify-center bg-black/40 p-0 sm:items-center sm:p-4"
-      onClick={onClose}
+      onClick={close}
     >
       <div
         ref={contentRef}
-        className={`max-h-[90vh] w-full overflow-y-auto rounded-t-2xl bg-white p-5 shadow-xl sm:rounded-2xl ${wide ? "max-w-2xl" : "max-w-lg"}`}
+        className={`max-h-[90vh] w-full overflow-y-auto rounded-t-2xl bg-white p-5 shadow-xl outline-none sm:rounded-2xl ${wide ? "max-w-2xl" : "max-w-lg"}`}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
         style={scrollPaddingBottom ? { scrollPaddingBottom } : undefined}
         onClick={(e) => e.stopPropagation()}
         onKeyDown={onKeyDown}
       >
         <div className="mb-4 flex items-center justify-between gap-3">
           <h3 className="flex min-w-0 items-center break-words text-lg font-semibold text-slate-800">
-            <span className="min-w-0">{title}</span>
+            <span id={titleId} className="min-w-0">{title}</span>
             {info !== undefined && <InfoTip text={info} label={title} large />}
           </h3>
           {/* 44 px square, the size a finger can hit; pulled into the padding so the title row
               keeps its height. */}
           <button
             type="button"
-            onClick={onClose}
+            onClick={close}
+            disabled={leave === "busy"}
             aria-label="Close"
-            className="-my-2 -mr-3 inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-2xl leading-none text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+            className="-my-2 -mr-3 inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-full text-2xl leading-none text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-40"
           >
             ×
           </button>
         </div>
-        {children}
+        {asking && leave !== undefined && leave !== "busy" && (
+          <div className="mb-4 rounded-lg bg-amber-50 p-3 text-sm text-amber-800" role="alertdialog" aria-label={leave}>
+            <p>{leave}</p>
+            <div className="mt-2 flex flex-wrap gap-2">
+              {/* Not the primary button: Enter in a field presses that one, and it must stay the form's. */}
+              <Button variant="ghost" className="min-h-11" onClick={() => setAsking(false)}>
+                Keep going
+              </Button>
+              <Button variant="danger" className="min-h-11" onClick={onClose}>
+                Leave
+              </Button>
+            </div>
+          </div>
+        )}
+        <ReportToDialog value={reportUnread}>
+          <UnreadableFields value={unread}>
+            {children}
+            {!ownNote && <UnreadableNote className="mt-3 text-right" />}
+          </UnreadableFields>
+        </ReportToDialog>
       </div>
     </div>
   );

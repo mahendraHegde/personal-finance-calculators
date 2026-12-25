@@ -4,9 +4,10 @@
 // fix rather than earnings or spending. Nothing else is touched, and the entry can be edited or
 // deleted like any other.
 
-import type { FxTable } from "../../../lib/money/currency";
+import { roundCents, type FxTable } from "../../../lib/money/currency";
+import { formatMoneyExact } from "../../../lib/util/format";
 import type { Account, Holding, HoldingEvent, ID, Transaction } from "../model/types";
-import { cashMovements } from "./cash-link";
+import { cashMovements, type CashMovement } from "./cash-link";
 import { accountBalances } from "./networth";
 
 /** The note a correction entry gets unless the user writes another. */
@@ -47,6 +48,28 @@ export function balanceBeforeBuy(
   // maturity date stops its automatic payout, so that payout mustn't count as money to pay with.
   const holdingEvents = [...kept, { id: "buy-being-entered", holdingId, date, type: "buy" as const, units: 0, price: 0 }];
   return balanceOn(payer, { ...state, holdings, holdingEvents }, fxAt, date);
+}
+
+/** By how much each account's balance goes up or down when `next` is saved in place of the holding as it is
+ *  (its link, its terms, its payout at maturity), in words: the balances as they are shown today, with every
+ *  movement of the holding and the estimated interest. Undefined when none changes. */
+export function balanceEffect(
+  next: Holding,
+  state: { accounts: readonly Account[]; transactions: readonly Transaction[]; holdings: readonly Holding[]; holdingEvents: readonly HoldingEvent[] },
+  fxAt: (date: string) => FxTable,
+  today: string,
+  name: (a: Account) => string,
+): string | undefined {
+  const moved = (holdings: readonly Holding[]): CashMovement[] => cashMovements(holdings, state.holdingEvents, state.accounts, today);
+  const [now, then] = [moved(state.holdings.filter((h) => h.id === next.id)), moved([next])];
+  if (JSON.stringify(now) === JSON.stringify(then)) return undefined;
+  const others = moved(state.holdings.filter((h) => h.id !== next.id));
+  const [before, after] = [now, then].map((own) => accountBalances([...state.accounts], [...state.transactions], fxAt, today, [...others, ...own])) as [Map<ID, number>, Map<ID, number>];
+  const parts = state.accounts.flatMap((a) => {
+    const by = roundCents(after.get(a.id)! - before.get(a.id)!);
+    return by === 0 ? [] : [`the balance of ${name(a)} goes ${by > 0 ? "up" : "down"} by ${formatMoneyExact(Math.abs(by), a.currency)}`];
+  });
+  return parts.length === 0 ? undefined : `Saved like this, ${parts.join(" and ")}.`;
 }
 
 /** Entries and linked holdings' movements on the account dated after `date`: how many, and what

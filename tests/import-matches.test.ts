@@ -1,0 +1,949 @@
+// Rows of a file that are here already, whoever put them there: typed by hand, read from another
+// file, the other side of a transfer, a payment auto-pay records (BUG-14, 15, 17, 51, 70, 86, 87, 89,
+// 90, 93, 102). Every expected figure is worked out by hand from the rows in the test.
+
+import { parseCsvTable } from "../src/lib/util/csv";
+import { createMemoryStorage } from "../src/lib/storage/memory-adapter";
+import { SCHEMA } from "../src/features/portfolio/model/schema";
+import { alignFor, createPortfolioStore, withFirstTime } from "../src/features/portfolio/state/store";
+import { correctionContext, txnKind } from "../src/features/portfolio/domain/corrections";
+import { alignMarks, balanceChecks, sureDoubles } from "../src/features/portfolio/domain/balance-checks";
+import { deletedByHand, isMadeFrom, NEW_ENTITY } from "../src/features/portfolio/domain/import/common";
+import { cantGo, doubledEvents, doubledTransactions, rowsPassedOn } from "../src/features/portfolio/domain/import/doubles";
+import { cardPayments } from "../src/features/portfolio/domain/import/matches";
+import { answeredPlan, coveredByAutopay, type Covered, joinable, lessPaid, NO_ANSWERS, questions, reportingOnly, reviewedPlan, withPlan, type ReviewState } from "../src/features/portfolio/domain/import/review";
+import { planTransactionImport, toCanonicalTxnRows, type TxnColumnMap, type TxnImportContext, type TxnImportPlan } from "../src/features/portfolio/domain/import/transactions";
+import { lessPaidText } from "../src/features/portfolio/ui/import-figures";
+import { figuresOf } from "../src/features/portfolio/ui/merge-figures";
+import { combineDeletions, DELETION_CAP } from "../src/lib/sync/deletions";
+import type { Keyed } from "../src/lib/sync/diff";
+import { editTime, planMerge } from "../src/lib/sync/merge";
+import { layoutKey, recallLayout, rememberLayout, skippedStatuses, statusesToKeep } from "../src/features/portfolio/ui/import-layouts";
+import type { Account, AccountType, Holding, HoldingEvent, Transaction } from "../src/features/portfolio/model/types";
+import { done, eq, ok, section } from "./_harness";
+
+const TODAY = "2026-12-23";
+type Store = Awaited<ReturnType<typeof createPortfolioStore>>;
+const NONE: ReadonlySet<number> = new Set();
+const all = <T extends string>(answer: T): { answer: T; except: ReadonlySet<number> } => ({ answer, except: NONE });
+
+const account = (id: string, type: AccountType = "bank", over: Partial<Account> = {}): Account => ({ id, name: id, type, currency: "INR", personId: "p1", ...over });
+const newStore = async (accounts: Account[], disk = createMemoryStorage(SCHEMA)): Promise<Store> => {
+  const store = await createPortfolioStore(disk);
+  await store.saveSettings({ displayCurrency: "INR" });
+  await store.savePerson({ id: "p1", name: "Asha" });
+  for (const a of accounts) await store.saveAccount(a);
+  return store;
+};
+const typed = (id: string, date: string, amount: number, over: Partial<Transaction> = {}): Transaction => ({
+  id, date, type: "expense", accountId: "Bank", personId: "p1", amount, currency: "INR", updatedAt: "", ...over,
+});
+/** The plan for a file against what the store holds: a minus is money out. */
+const planOn = (store: Store, csv: string, over: Partial<TxnImportContext> = {}, map: Partial<TxnColumnMap> = {}): TxnImportPlan => {
+  const s = store.getState();
+  const ctx = correctionContext(s.accounts, s.holdingEvents);
+  const { rows, skipped } = toCanonicalTxnRows(parseCsvTable(csv), { date: "Date", amount: "Amount", note: "Note", ...map }, { dayFirst: true, mode: "sign", expenseIsNegative: true });
+  return planTransactionImport(rows, {
+    defaultAccountId: "Bank", defaultPersonId: "p1", defaultCurrency: "INR", newAccountType: "bank",
+    accounts: s.accounts, people: s.people, categories: s.categories, transactions: s.transactions,
+    deletions: s.settings.deletions, isCorrection: (t) => txnKind(t, ctx) === "correction", parseSkipped: skipped, ...over,
+  });
+};
+const say = (over: Partial<ReviewState> = {}): ReviewState => ({ ...NO_ANSWERS, count: "yes", ...over });
+const covered = (store: Store, plan: TxnImportPlan, r: ReviewState): Covered =>
+  coveredByAutopay(store.getState(), withPlan(store.getState(), reviewedPlan(plan, r)), TODAY);
+/** Import the way the wizard does: answers, then one write. The app then records the payments that
+ *  card auto-pay works out. */
+const bring = async (store: Store, csv: string, r: ReviewState, over: Partial<TxnImportContext> = {}, map: Partial<TxnColumnMap> = {}) => {
+  const plan = planOn(store, csv, over, map);
+  const ready = answeredPlan(plan, r, covered(store, plan, r));
+  if (!ready) throw new Error("a question is open");
+  const res = await store.applyTransactionImport(ready, { label: "x.csv" });
+  await store.reconcileAutopay(TODAY);
+  return res;
+};
+const balance = (store: Store, id = "Bank"): number => figuresOf(store.getState(), TODAY).balances.get(id) ?? 0;
+/** Reports: money out and in, transfers aside. */
+const reports = (store: Store): string => {
+  const sum = (k: string): number => store.getState().transactions.filter((t) => t.type === k && !t.excludeFromReports).reduce((s, t) => s + t.amount, 0);
+  return `out ${sum("expense")}, in ${sum("income")}`;
+};
+const found = (p: TxnImportPlan): string => `new ${p.transactions.length}, same ${p.same.length}, pairs ${p.pairs.length}, payments ${p.payments.length}, left out ${p.leftOut.length}`;
+
+const JAN = "Date,Note,Amount\n11/01/2026,NEFT RENT,-25000\n12/01/2026,Shop,-500\n";
+
+section("[same] a rent typed by hand that is also in the file is asked about, and counts once (BUG-87)");
+{
+  const start = async (): Promise<Store> => {
+    const store = await newStore([account("Bank", "bank", { openingBalance: 100000, openingBalanceDate: "2026-01-01" })]);
+    await store.saveTransaction(typed("mine", "2026-01-10", 25000, { note: "Rent" }));
+    return store;
+  };
+  const store = await start();
+  const plan = planOn(store, JAN);
+  eq(found(plan), "new 2, same 1, pairs 0, payments 0, left out 0", "the rent of the 11th looks like the one typed for the 10th");
+  eq(`${plan.same[0]!.row.note} / ${plan.same[0]!.stored.note}`, "NEFT RENT / Rent", "both are shown");
+  eq(answeredPlan(plan, say()), null, "nothing is written before the question is answered");
+  const res = await bring(store, JAN, say({ same: all("same") }));
+  // 100,000 - 25,000 - 500.
+  eq(`${res.transactions}|${res.changed}|${balance(store)}|${store.getState().transactions.length}`, "1|1|74500|2", "the same: 74,500, and one rent");
+  eq(store.getState().transactions.find((t) => t.id === "mine")!.note, "Rent", "the typed one stays as it was typed");
+  eq(found(planOn(store, JAN)), "new 0, same 0, pairs 0, payments 0, left out 2", "the same file again: both rows are known, nothing is asked");
+  await store.undoImportBatch(res.batch!.id);
+  eq(`${found(planOn(store, JAN))}|${balance(store)}`, "new 2, same 1, pairs 0, payments 0, left out 0|75000", "undone: the shop goes, and the rent is asked about again");
+
+  const two = await start();
+  await bring(two, JAN, say({ same: all("different") }));
+  eq(balance(two), 49500, "a different payment: both count, 100,000 - 25,000 - 25,000 - 500");
+  const one = await start();
+  await bring(one, JAN, say({ same: { answer: "same", except: new Set([1]) } }));
+  eq(balance(one), 49500, "unticked in the group: imported too");
+  // Both rows left out: there is nothing to ask.
+  eq([...questions(plan, say({ leaveOut: new Set([1]) }))].join() + "|" + [...questions(plan, say())].join(), "count|same,count", "the rent's row unticked: its question goes");
+  // Two rows that look like typed ones. One is unticked, and then "the same" is said of the rest.
+  const some = await newStore([account("Bank", "bank", { openingBalance: 1000 })]);
+  await some.saveTransaction(typed("a", "2026-03-01", 100));
+  await some.saveTransaction(typed("b", "2026-03-10", 200));
+  const twoRows = "Date,Note,Amount\n01/03/2026,x,-100\n10/03/2026,y,-200\n";
+  await bring(some, twoRows, say({ same: all("same"), leaveOut: new Set([1]) }));
+  eq(some.getState().transactions.map((t) => `${t.id}:${t.importedAs?.length ?? 0}`).sort().join(), "a:0,b:1", "the unticked row leaves its entry as it was");
+  eq(found(planOn(some, twoRows)), "new 1, same 1, pairs 0, payments 0, left out 1", "so the next import asks about it again");
+  // The same money read a third way: every row it stood for is kept.
+  await bring(store, JAN, say({ same: all("same") }));
+  const other = JAN.replace("NEFT RENT", "RENT JAN");
+  await bring(store, other, say({ same: all("same") }));
+  eq(`${store.getState().transactions.length}|${found(planOn(store, JAN))}|${found(planOn(store, other))}`, "2|new 0, same 0, pairs 0, payments 0, left out 2|new 0, same 0, pairs 0, payments 0, left out 2", "the typed rent stands for the rows of both files");
+}
+
+section("[same] how close is close: a few days for a typed entry, the same day for another file's row, each used once");
+{
+  const store = await newStore([account("Bank"), account("Other")]);
+  await store.saveTransaction(typed("a", "2026-01-10", 100));
+  await store.saveTransaction(typed("b", "2026-01-12", 100));
+  const at = (days: string[], amount = -100): string => `Date,Note,Amount\n${days.map((d) => `${d}/01/2026,x,${amount}`).join("\n")}\n`;
+  const pairs = (csv: string): string => planOn(store, csv).same.map((m) => `${m.row.date.slice(8)}-${m.stored.date.slice(8)}`).sort().join(" ") || "none";
+  eq(pairs(at(["10", "12"])), "10-10 12-12", "two of 100, two typed: each with its own day");
+  eq(pairs(at(["12", "13"])), "12-12 13-10", "the closest day goes first, the other takes what is left");
+  eq(pairs(at(["16"])), "16-12", "four days after");
+  eq(pairs(at(["17"])), "none", "five days after: another payment");
+  eq(pairs(at(["10"], 100)), "none", "money in is not money out");
+  // An entry that stands for a file's row goes by the day in that file, not by the day typed.
+  await store.saveTransaction(typed("c", "2026-03-10", 100, { importedAs: ["imptxn:Bank:2026-03-12|x#0"] }));
+  const march = (day: string): string => planOn(store, `Date,Note,Amount\n${day}/03/2026,y,-100\n`).same.map((m) => m.stored.id).join() || "none";
+  eq(["10", "11", "12"].map(march).join(), "none,none,c", "typed for the 10th, on the bank's 12th: only the 12th is the same payment");
+  eq(pairs(at(["10"], -100.01)), "none", "one cent off is another amount");
+  eq(planOn(store, at(["10"]), { defaultAccountId: "Other" }).same.length, 0, "another account's entry isn't it");
+  await bring(store, at(["20"]), say());
+  eq(pairs(at(["21"]).replace("x", "y")), "none", "a row of another file, one day apart: another payment");
+  eq(pairs(at(["20"]).replace("x", "y")), "20-20", "the same day: asked, whatever its text says (BUG-102)");
+  eq(planOn(store, `${at(["20"])}20/01/2026,y,-100\n`).same.length, 0, "but not when the stored one is a row of this very file");
+  await store.saveTransaction(typed("fix", "2026-01-25", 100, { type: "correction", lowersBalance: true }));
+  eq(pairs(at(["25"])), "none", "a balance correction is no payment");
+}
+
+section("[same] the same file with a column read differently, or a category changed by the bank (BUG-14, BUG-102)");
+{
+  const store = await newStore([account("Bank", "bank", { openingBalance: 100000 })]);
+  await bring(store, JAN, say());
+  const bare = planOn(store, JAN, {}, { note: undefined });
+  eq(found(bare), "new 2, same 2, pairs 0, payments 0, left out 0", "without the description column every row is asked about");
+  await bring(store, JAN, say({ same: all("same") }), {}, { note: undefined });
+  eq(`${balance(store)}|${found(planOn(store, JAN, {}, { note: undefined }))}|${found(planOn(store, JAN))}`, "74500|new 0, same 0, pairs 0, payments 0, left out 2|new 0, same 0, pairs 0, payments 0, left out 2", "told once, both ways of reading it are known from then on");
+}
+
+section("[here] rows here for reporting only can be made to count (BUG-90)");
+{
+  const store = await newStore([account("Bank", "bank", { openingBalance: 100000 })]);
+  await bring(store, JAN, say({ count: "no" }));
+  eq(balance(store), 100000, "for reporting only: the balance stays");
+  const plan = planOn(store, JAN);
+  eq(answeredPlan(plan, NO_ANSWERS)!.changes!.length, 0, "the file again: nothing changes by itself, and nothing has to be answered");
+  const res = await bring(store, JAN, { ...NO_ANSWERS, makeCount: true });
+  eq(`${res.changed}|${balance(store)}`, "2|74500", "made to count: 100,000 - 25,000 - 500");
+  await store.undoImportBatch(res.batch!.id);
+  eq(balance(store), 100000, "undo makes them reporting only again");
+  // A transfer for reporting only has two accounts: it isn't offered with one account's rows.
+  const two = await newStore([account("Bank"), account("Other")]);
+  await two.saveTransaction(typed("t", "2026-01-11", 25000, { type: "transfer", transferToAccountId: "Other", excludeFromBalance: true, personId: "shared" }));
+  await bring(two, JAN, say({ count: "no", same: all("same") }));
+  eq(reportingOnly(planOn(two, JAN)).map((t) => t.note).join(), "Shop", "the shop can be made to count, the transfer can't");
+}
+
+section("[here] a second purchase just like the first can be brought in anyway (BUG-51)");
+{
+  const store = await newStore([account("Bank")]);
+  await bring(store, JAN, say());
+  const plan = planOn(store, JAN);
+  eq(plan.leftOut.map((l) => `${plan.rowOf.get(l.row.id)}:${l.stored?.note}`).join(), "1:NEFT RENT,2:Shop", "the rows left out are listed with what stands for them");
+  await bring(store, JAN, say({ bring: new Set([2]) }));
+  eq(`${store.getState().transactions.map((t) => t.note).sort().join()}|${balance(store)}`, "NEFT RENT,Shop,Shop|-26000", "the shop is there twice, the rent once");
+  eq(found(planOn(store, JAN)), "new 0, same 0, pairs 0, payments 0, left out 2", "and the file adds nothing by itself after that");
+}
+
+section("[here] a row deleted by hand stays deleted unless asked for, an undone import can come back (BUG-70)");
+{
+  const store = await newStore([account("Bank")]);
+  const res = await bring(store, JAN, say());
+  await store.deleteTransaction(store.getState().transactions.find((t) => t.note === "Shop")!.id);
+  const plan = planOn(store, JAN);
+  eq(`${found(plan)}|${plan.leftOut.filter((l) => !l.stored).map((l) => l.row.note)}`, "new 0, same 0, pairs 0, payments 0, left out 2|Shop", "the deleted shop is left out, and said so");
+  await bring(store, JAN, say({ bring: new Set([2]) }));
+  eq(balance(store), -25500, "ticked: it is back, once");
+  await store.undoImportBatch(res.batch!.id);
+  ok(planOn(store, JAN).leftOut.every((l) => l.stored) , "nothing an undo took out counts as deleted by hand");
+  const list = [{ collection: "transactions", id: "a", at: "2026-01-01T00:00:00.000Z" }, { collection: "transactions", id: "b", at: "2026-01-02T00:00:00.000Z" }, { collection: "accounts", id: "c", at: "2026-01-02T00:00:00.000Z" }];
+  eq([...deletedByHand(list, "transactions")].join(), "a", "one alone is by hand, one deleted with its account isn't");
+}
+
+section("[here] a row deleted by hand stays deleted in another folder and from a backup (BUG-70)");
+{
+  // -25,000 rent and -500 shop. The shop was deleted by hand: -25,000 stays, whatever comes between.
+  const store = await newStore([account("Bank")]);
+  await bring(store, JAN, say());
+  await store.deleteTransaction(store.getState().transactions.find((t) => t.note === "Shop")!.id);
+  const backup = JSON.parse(JSON.stringify(await store.exportDocument())) as Awaited<ReturnType<Store["exportDocument"]>>;
+  await store.pointSyncAt({ folder: { id: "F1", name: "Family" } });
+  const res = await bring(store, JAN + "13/01/2026,Tea,-20\n", say());
+  eq(balance(store), -25020, "connected to a folder: the next file adds only what is new, 20");
+  await store.undoImportBatch(res.batch!.id);
+  await store.pointSyncAt({ folder: { id: "F2", name: "Elsewhere" } });
+  await bring(store, JAN + "13/01/2026,Tea,-20\n", say());
+  eq(balance(store), -25020, "an import that was undone comes in again after a move, the shop doesn't");
+  const fresh = await createPortfolioStore(createMemoryStorage(SCHEMA));
+  await fresh.saveSettings({ displayCurrency: "INR" });
+  await fresh.applyDocument(backup, { dirty: true, recordRemoved: true });
+  await bring(fresh, JAN, say());
+  eq(balance(fresh), -25000, "restored on a new device");
+  const plan = planOn(fresh, JAN);
+  eq(plan.leftOut.filter((l) => !l.stored).map((l) => l.row.note).join(), "Shop", "and the review lists it");
+  const back = await bring(fresh, JAN, say({ bring: new Set([2]) }));
+  eq(balance(fresh), -25500, "ticked: it is back");
+  await fresh.undoImportBatch(back.batch!.id);
+  await bring(fresh, JAN, say());
+  eq(balance(fresh), -25500, "and that undone: it can come in again");
+}
+
+section("[here] an import undone, made again in another folder and undone there at once: other devices can still have it (BUG-70)");
+{
+  // What an import that never left the device wrote is on no list when it is undone (BUG-100). The first folder has these rows.
+  const store = await newStore([account("Bank")]);
+  const undo = async (id: string): Promise<string> => {
+    await store.undoImportBatch(id);
+    return (store.getState().settings.deletions ?? []).filter((d) => d.collection === "transactions").map((d) => d.at === store.getState().settings.deletions![0]!.at).join();
+  };
+  const first = await bring(store, JAN, say());
+  await store.exportForPublish();
+  eq(await undo(first.batch!.id), "true,true", "undone after it was sent: both rows are on the list");
+  await store.pointSyncAt({ folder: { id: "F1", name: "Family" } });
+  const again = await bring(store, JAN, say());
+  eq(balance(store), -25500, "(it comes in again without a question)");
+  eq(await undo(again.batch!.id), "true,true", "undone before anything was sent there: listed all the same");
+  const other = await bring(store, "Date,Note,Amount\n20/01/2026,Tea,-20\n", say());
+  eq(await undo(other.batch!.id), "true,true", "a file that no device ever had: nothing is added to the list");
+
+  // The first folder's list had no room left for them.
+  const full = await newStore([account("Bank")]);
+  const one = await bring(full, JAN, say());
+  await full.exportForPublish();
+  await full.undoImportBatch(one.batch!.id);
+  const later = Array.from({ length: DELETION_CAP }, (_, i) => ({ collection: "transactions", id: `old${i}`, at: new Date(Date.now() + 60_000 + i).toISOString() }));
+  await full.applyDocument(await full.exportDocument(), { dirty: true, learnDeletions: later });
+  await full.pointSyncAt({ folder: { id: "F1", name: "Family" } });
+  const two = await bring(full, JAN, say());
+  await full.undoImportBatch(two.batch!.id);
+  eq(full.getState().settings.deletions!.filter((d) => d.collection === "transactions").length, 2, "nor may it be left out when the list before the move was cut");
+}
+
+section("[here] a typed entry matched to a row and then deleted by hand: the row stays out too (BUG-70)");
+{
+  const store = await newStore([account("Bank")]);
+  await store.saveTransaction(typed("mine", "2026-01-05", 500, { note: "Groceries" }));
+  const csv = "Date,Note,Amount\n05/01/2026,SHOP UPI 12,-500\n";
+  await bring(store, csv, say({ same: all("same") }));
+  const rows = store.getState().transactions[0]!.importedAs!;
+  await store.deleteTransaction("mine");
+  const [one] = store.getState().settings.deletions!;
+  eq(`${rows.length}|${one!.id}|${one!.rows?.join() === rows.join()}`, "1|mine|true", "the deletion says which row the entry stood for");
+  eq(`${found(planOn(store, csv))}`, "new 0, same 0, pairs 0, payments 0, left out 1", "so the next import of the file leaves it out, and lists it");
+  await bring(store, csv, say({ bring: new Set([1]) }));
+  eq(`${store.getState().transactions.map((t) => t.id).join()}`, rows[0]!, "ticked: it is back, as a row of the file");
+  // Two devices' lists as one, and what an entry deleted with others says.
+  const at = "2026-02-01T00:00:00.000Z";
+  eq(combineDeletions([[{ collection: "transactions", id: "a", at, rows: ["r", 5] }], [{ collection: "transactions", id: "b", at: "x", rows: ["q"] }]]).map((d) => `${d.id}:${d.rows}`).join(), "a:r", "kept when lists are joined, without what isn't a row");
+  const [full, bare] = [{ collection: "transactions", id: "a", at, rows: ["r"] }, { collection: "transactions", id: "a", at }];
+  eq([combineDeletions([[full], [bare]]), combineDeletions([[bare], [full]])].map((l) => l.map((d) => d.rows).join()).join("|"), "r|r", "and when a copy of version 1.1.0 dropped them from one of the lists");
+}
+
+section("[made] the same file on two devices makes the same records (BUG-86)");
+{
+  const csv = "Date,Note,Amount,Bank,Who,Cat,Sub\n01/02/2026,a,-10,New Bank,Ravi,Travel,Flights\n02/02/2026,b,-20,New Bank,Ravi,Travel,\n";
+  const map = { account: "Bank", person: "Who", category: "Cat", subcategory: "Sub" };
+  const over = { accountMap: { "New Bank": NEW_ENTITY }, personMap: { Ravi: NEW_ENTITY }, fileCurrency: "INR" };
+  const [one, two] = [await newStore([account("Bank")]), await newStore([account("Bank")])];
+  for (const s of [one, two]) await bring(s, csv, say(), over, map);
+  const ids = (s: Store): string => [s.getState().accounts, s.getState().people, s.getState().categories, s.getState().transactions].flatMap((l) => l.map((x) => x.id)).sort().join("\n");
+  eq(ids(one), ids(two), "the same ids on both");
+  // Asha and Ravi, Bank and New Bank, Travel and Flights, two rows.
+  eq(`${ids(one).split("\n").length}|${new Set(ids(one).split("\n")).size}`, "8|8", "and each record once");
+
+  // Renamed since: the link from the file's name is remembered with the import (BUG-15).
+  const made = one.getState().accounts.find((a) => a.name === "New Bank")!;
+  await one.saveAccount({ ...made, name: "Salary account" });
+  eq(JSON.stringify(one.getState().settings.importAliases?.["account:new bank"]), JSON.stringify({ id: made.id, name: "New Bank" }), "the file's name leads to the account that was made");
+  eq(isMadeFrom(made.id, "acc", ["new bank", "INR", made.personId]), true, "and its id says which name it was made from");
+  eq(found(planOn(one, csv, { ...over, accountMap: { "New Bank": made.id }, personMap: {} }, map)), "new 0, same 0, pairs 0, payments 0, left out 2", "so the file adds nothing");
+  const another = planOn(one, csv, over, map);
+  eq(another.newAccounts.map((a) => a.id === made.id).join(), "false", "creating one on purpose makes another account, not the renamed one again");
+}
+
+const BANK = "Date,Note,Amount\n05/02/2026,CC BILLPAY,-20000\n";
+const CARD = "Date,Note,Amount\n10/01/2026,Restaurant,-20000\n06/02/2026,PAYMENT RECEIVED,20000\n";
+const onCard = { defaultAccountId: "Card" };
+const bankAndCard = (over: Partial<Account> = {}): Promise<Store> => newStore([account("Bank", "bank", { openingBalance: 100000 }), account("Card", "creditcard", over)]);
+const after = (s: Store): string => `Bank ${balance(s)}, Card ${balance(s, "Card")}, ${reports(s)}, ${s.getState().transactions.length} entries`;
+
+section("[transfers] a card bill in the bank's file and in the card's is one transfer (BUG-17)");
+{
+  const right = "Bank 80000, Card 0, out 20000, in 0, 2 entries";
+  for (const [order, first, second] of [["bank first", BANK, CARD], ["card first", CARD, BANK]] as const) {
+    const store = await bankAndCard();
+    const ctx = (csv: string): Partial<TxnImportContext> => (csv === CARD ? onCard : {});
+    await bring(store, first, say({ payments: { ...all("money"), from: "" } }), ctx(first));
+    const plan = planOn(store, second, ctx(second));
+    eq(`${plan.pairs.length}|${[...questions(plan, say())].join()}`, "1|count,pairs", `${order}: the second file's side is asked about`);
+    const before = after(store);
+    const res = await bring(store, second, say({ pairs: all("transfer") }), ctx(second));
+    eq(after(store), right, `${order}: 100,000 - 20,000, the card at 0, spending 20,000 and no income`);
+    eq([found(planOn(store, BANK)), found(planOn(store, CARD, onCard))].join("|"), "new 0, same 0, pairs 0, payments 0, left out 1|new 0, same 0, pairs 0, payments 0, left out 2", `${order}: both files again add nothing`);
+    await store.undoImportBatch(res.batch!.id);
+    eq(after(store), before, `${order}: undo puts back what the first import had`);
+  }
+  // Both sides in one file.
+  const store = await bankAndCard();
+  const csv = "Date,Note,Amount,Acc\n10/01/2026,Restaurant,-20000,Card\n05/02/2026,CC BILLPAY,-20000,Bank\n06/02/2026,PAYMENT RECEIVED,20000,Card\n";
+  await bring(store, csv, say({ pairs: all("transfer") }), {}, { account: "Acc" });
+  eq(after(store), right, "both in one file: one transfer");
+  eq(found(planOn(store, csv, {}, { account: "Acc" })), "new 0, same 0, pairs 0, payments 0, left out 3", "and all three rows are known afterwards");
+  // Two bills in one file: each pair by itself, by the number of its row.
+  const bills = "Date,Note,Amount,Acc\n05/02/2026,BILL A,-300,Bank\n05/02/2026,GOT A,300,Card\n20/02/2026,BILL B,-400,Bank\n20/02/2026,GOT B,400,Card\n";
+  const joined = async (over: Partial<ReviewState>): Promise<string> => {
+    const s = await bankAndCard();
+    const r = say({ payments: { ...all("money"), from: "" }, ...over });
+    await bring(s, bills, r, {}, { account: "Acc" });
+    return s.getState().transactions.map((t) => `${t.note} ${t.type === "transfer" ? "moved" : t.type}`).sort().join(", ");
+  };
+  eq(await joined({ pairs: all("transfer") }), "BILL A moved, BILL B moved", "both joined");
+  eq(await joined({ pairs: { answer: "transfer", except: new Set([3]) } }), "BILL A moved, BILL B expense, GOT B income", "one unticked in the group: it stays two entries");
+  eq(await joined({ pairs: all("transfer"), leaveOut: new Set([4]) }), "BILL A moved, BILL B expense", "the card's side of one left out: the bank's stays money out, not a transfer");
+  // Kept apart, or not a pair at all.
+  const apart = await bankAndCard();
+  await bring(apart, csv, say({ pairs: all("separate") }), {}, { account: "Acc" });
+  eq(after(apart), "Bank 80000, Card 0, out 40000, in 20000, 3 entries", "kept as two entries: spending and income, as the files say");
+  eq(planOn(apart, "Date,Note,Amount\n20/02/2026,x,-20000\n").pairs.length, 0, "14 days apart is no pair");
+  eq(planOn(apart, "Date,Note,Amount\n20/03/2026,x,-7\n21/03/2026,y,7\n").pairs.length, 0, "out and back in on one account is no pair");
+  // 300 typed as paid from a third account, and a file with 300 out of the bank and 300 into the card.
+  const third = await newStore([account("Bank"), account("Card", "creditcard"), account("Third")]);
+  await third.saveTransaction(typed("t", "2026-02-05", 300, { accountId: "Third" }));
+  const both = planOn(third, "Date,Note,Amount,Acc\n05/02/2026,OUT,-300,Bank\n05/02/2026,IN,300,Card\n", {}, { account: "Acc" });
+  eq(both.pairs.map((p) => `${p.row.note}+${p.other.id === "t" ? "typed" : p.other.note}`).join(), "IN+typed", "a row is in one pair at most");
+  // 100 rupees out and 100 dollars in are not one transfer.
+  const usd = await newStore([account("Bank"), account("Dollars", "bank", { currency: "USD" })]);
+  await usd.saveTransaction(typed("r", "2026-02-05", 100));
+  eq(planOn(usd, "Date,Note,Amount\n05/02/2026,IN,100\n", { defaultAccountId: "Dollars", defaultCurrency: "USD" }).pairs.length, 0, "the same figure in another currency is no pair");
+  // A transfer typed by hand, and the file of the account it went to.
+  const moved = await newStore([account("Bank"), account("Dollars", "bank", { currency: "USD" })]);
+  await moved.saveTransaction(typed("t", "2026-02-05", 800, { type: "transfer", transferToAccountId: "Dollars", transferToAmount: 10, personId: "shared" }));
+  eq(planOn(moved, "Date,Note,Amount\n06/02/2026,IN,10\n", { defaultAccountId: "Dollars", defaultCurrency: "USD" }).same.map((m) => m.stored.id).join(), "t", "10 dollars arrived: that is the transfer");
+}
+
+section("[transfers] sides that don't both count can't be one transfer");
+{
+  const store = await bankAndCard();
+  await bring(store, CARD, say({ count: "no", payments: { ...all("money"), from: "" } }), onCard);
+  const plan = planOn(store, BANK);
+  eq(`${questions(plan, say()).has("pairs")}|${questions(plan, say({ count: "no" })).has("pairs")}`, "false|true", "the card's side is for reporting only: asked only when the bank's is too");
+  await bring(store, BANK, say({ count: "no", pairs: all("transfer") }));
+  eq(after(store), "Bank 100000, Card 0, out 20000, in 0, 2 entries", "both for reporting only: no balance moves, and reports have the meal alone");
+}
+
+section("[transfers] an entry that is turned round isn't one side of a transfer any more");
+{
+  // Stored as 300 out of the bank; the file has that row as 300 in, and 300 into the card.
+  const store = await bankAndCard();
+  await bring(store, "Date,Note,Amount\n05/02/2026,BILL,-300\n", say());
+  const plan = planOn(store, "Date,Note,Amount,Acc\n05/02/2026,BILL,300,Bank\n06/02/2026,GOT,300,Card\n", {}, { account: "Acc" });
+  eq(`${plan.turnedRows.length}|${plan.pairs.length}`, "1|1", "the same entry is in both questions");
+  eq((["leave", "add", "turn"] as const).map((turned) => questions(plan, say({ turned })).has("pairs")).join(), "true,true,false", "turned to money in, it can't have paid the card");
+  const r = reviewedPlan(plan, say({ turned: "turn", pairs: all("transfer") }));
+  eq(`${r.changes!.map((c) => c.fields.type).join()}|${r.transactions.length}`, "income|1", "it is turned, and the card's 300 stays an entry of its own");
+}
+
+section("[transfers] an entry that is made to count, and a row that doesn't, or the reverse");
+{
+  // The bill is here for reporting only. The next file has it again, and the card's side of it.
+  const store = await bankAndCard();
+  await bring(store, BANK, say({ count: "no" }));
+  const plan = planOn(store, "Date,Note,Amount,Acc\n05/02/2026,CC BILLPAY,-20000,Bank\n06/02/2026,PAYMENT RECEIVED,20000,Card\n", {}, { account: "Acc" });
+  eq(found(plan), "new 1, same 0, pairs 1, payments 0, left out 1", "the bill is here already, and could be one transfer with the card's row");
+  const can = (count: "yes" | "no", makeCount: boolean): number => joinable(plan, say({ count, makeCount })).length;
+  eq(`${can("yes", false)}${can("no", false)}${can("yes", true)}${can("no", true)}`, "0110", "only when both count or neither does, with what the tick says about the bill");
+  const joined = reviewedPlan(plan, say({ makeCount: true, pairs: all("transfer") }));
+  await store.applyTransactionImport(joined, { label: "both.csv" });
+  eq(after(store), "Bank 80000, Card 20000, out 0, in 0, 1 entries", "both count: 20,000 moved from the bank to the card");
+}
+
+section("[same] one entry for reporting only that stands for two rows of the file");
+{
+  const store = await bankAndCard();
+  const two = "Date,Note,Amount\n05/02/2026,RENT A,-100\n05/02/2026,RENT B,-100\n";
+  const ids = planOn(store, two).transactions.map((t) => t.id);
+  await store.saveTransaction(typed("rent", "2026-02-05", 100, { excludeFromBalance: true, importedAs: ids }));
+  const plan = planOn(store, two);
+  eq(`${found(plan)}|${reportingOnly(plan).map((t) => t.id).join()}`, "new 0, same 0, pairs 0, payments 0, left out 2|rent", "one entry to make count, not two");
+  await store.applyTransactionImport(reviewedPlan(plan, say({ makeCount: true })), { label: "two.csv" });
+  eq(balance(store), 99900, "100 out, once");
+}
+
+section("[transfers] undone after a person's change: no link to an owner or category that is gone");
+{
+  const store = await bankAndCard();
+  await store.saveCategory({ id: "bills", name: "Bills" });
+  await store.savePerson({ id: "p2", name: "Ravi" });
+  await store.saveTransaction(typed("t", "2026-02-05", 20000, { categoryId: "bills", personId: "p2", sharedWith: ["p1", "p2"] }));
+  const res = await bring(store, CARD, say({ pairs: all("transfer") }), onCard);
+  eq(store.getState().transactions.find((t) => t.id === "t")!.type, "transfer", "the typed bill and the card's row are one transfer");
+  await store.deleteCategory("bills");
+  await store.deletePerson("p2");
+  await store.undoImportBatch(res.batch!.id);
+  const t = store.getState().transactions.find((x) => x.id === "t")!;
+  eq(`${t.type}|${t.categoryId}|${t.personId}|${t.sharedWith?.join()}`, "expense|undefined|shared|p1", "money out again, without the category and person that were deleted since");
+}
+
+section("[payments] only the card's file: the payment can come from an account you choose");
+{
+  const store = await bankAndCard();
+  const plan = planOn(store, CARD, onCard);
+  eq(`${plan.payments.map((t) => t.note)}|${answeredPlan(plan, say())}|${answeredPlan(plan, say({ payments: { ...all("from"), from: "" } }))}`, "PAYMENT RECEIVED|null|null", "asked, and an account has to be chosen");
+  await bring(store, CARD, say({ payments: { ...all("from"), from: "Bank" } }), onCard);
+  eq(after(store), "Bank 80000, Card 0, out 20000, in 0, 2 entries", "a transfer from the bank");
+  eq(found(planOn(store, BANK)), "new 1, same 1, pairs 0, payments 0, left out 0", "the bank's own file then finds it");
+  await bring(store, BANK, say({ same: all("same") }));
+  eq(`${after(store)}|${found(planOn(store, BANK))}`, "Bank 80000, Card 0, out 20000, in 0, 2 entries|new 0, same 0, pairs 0, payments 0, left out 1", "and it is still one payment, known from both sides");
+  const note = (n: string, type: "income" | "expense" = "income"): boolean => cardPayments([typed("x", "2026-01-01", 5, { type, accountId: "Card", note: n })], [account("Card", "creditcard")]).length > 0;
+  eq(["PAYMENT - THANK YOU", "Autopay", "NEFT CR 123", "Refund of payment", "Cashback", "AMAZON"].map((n) => note(n)).join(), "true,true,true,false,false,false", "what reads like a payment, and what like a refund");
+  eq(`${note("PAYMENT", "expense")}|${cardPayments([typed("x", "2026-01-01", 5, { type: "income", note: "PAYMENT" })], [account("Bank")]).length}`, "false|0", "only money into a card or loan");
+  // Two payments, one of them not from there.
+  const twice = "Date,Note,Amount\n06/02/2026,PAYMENT A,300\n07/02/2026,PAYMENT B,400\n";
+  const some = await bankAndCard();
+  eq(`${questions(planOn(some, twice, onCard), say({ leaveOut: new Set([1, 2]) })).has("payments")}|${questions(planOn(some, twice, onCard), say({ leaveOut: new Set([1]) })).has("payments")}`, "false|true", "with both rows unticked there is nothing to ask");
+  await bring(some, twice, say({ payments: { answer: "from", except: new Set([2]), from: "Bank" } }), onCard);
+  eq(some.getState().transactions.map((t) => `${t.note} ${t.type}`).sort().join(), "PAYMENT A transfer,PAYMENT B income", "one unticked in the group: it stays money in");
+  // Nothing new to write but an account, which only the changed entry needs (and its owner).
+  const fresh = await bankAndCard();
+  await fresh.saveTransaction(typed("bill", "2026-02-05", 300, { note: "Card bill" }));
+  const before = JSON.stringify([fresh.getState().accounts, fresh.getState().people, after(fresh)]);
+  const csv = "Date,Note,Amount,Acc,Who\n06/02/2026,GOT IT,300,New card,Ravi\n";
+  const res = await bring(fresh, csv, say({ pairs: all("transfer") }), { accountMap: { "New card": NEW_ENTITY }, personMap: { Ravi: NEW_ENTITY }, fileCurrency: "INR" }, { account: "Acc", person: "Who" });
+  const { transactions, accounts, people } = fresh.getState();
+  const made = accounts.find((a) => a.id === transactions[0]!.transferToAccountId);
+  eq(`${transactions.length}|${transactions[0]!.type}|${made?.name}|${people.find((p) => p.id === made?.personId)?.name}|${made ? balance(fresh, made.id) : "none"}`, "1|transfer|New card|Ravi|300", "the typed bill goes to an account the file named: the account and its owner are made");
+  // Two typed bills, each paid to an account the file names. One is deleted while the review is open:
+  // its account would have nothing in it.
+  const late = await bankAndCard();
+  await late.saveTransaction(typed("bill", "2026-02-05", 300, { note: "Card bill" }));
+  await late.saveTransaction(typed("two", "2026-02-05", 400, { note: "Other bill" }));
+  const both = `${csv}06/02/2026,GOT IT,400,Second card,Meera\n`;
+  const maps = { accountMap: { "New card": NEW_ENTITY, "Second card": NEW_ENTITY }, personMap: { Ravi: NEW_ENTITY, Meera: NEW_ENTITY }, fileCurrency: "INR" };
+  const open = answeredPlan(planOn(late, both, maps, { account: "Acc", person: "Who" }), say({ pairs: all("transfer") }))!;
+  await late.deleteTransaction("bill");
+  await late.applyTransactionImport(open);
+  eq([late.getState().accounts, late.getState().people].map((l) => l.map((x) => x.name).sort().join()).join("|"), "Bank,Card,Second card|Asha,Meera", "then no account and no person is made for that one");
+  await fresh.undoImportBatch(res.batch!.id);
+  eq(JSON.stringify([fresh.getState().accounts, fresh.getState().people, after(fresh)]), before, "undo takes the account and its owner out again");
+}
+
+section("[auto-pay] a card that pays itself is paid once, in either order (BUG-93)");
+{
+  // 20,000 on 10 January: statement of the 20th, paid by the app on 5 February.
+  const auto = { autopay: { fromAccountId: "Bank", statementDay: 20, dueDay: 5, dueNextMonth: true, since: "2026-01-01" } };
+  const right = "Bank 80000, Card 0, out 20000, in 0, 2 entries";
+  const store = await bankAndCard(auto);
+  const card = planOn(store, CARD, onCard);
+  eq(found(card), "new 2, same 0, pairs 0, payments 1, left out 0", "the card's file: its payment row is asked about");
+  await bring(store, CARD, say({ payments: { ...all("leave"), from: "" } }), onCard);
+  eq(after(store), right, "left out: the app's own payment is the only one");
+  eq(found(planOn(store, BANK)), "new 1, same 1, pairs 0, payments 0, left out 0", "the bank's file finds the app's payment");
+  await bring(store, BANK, say({ same: all("same") }));
+  eq(`${after(store)}|${found(planOn(store, BANK))}`, `${right}|new 0, same 0, pairs 0, payments 0, left out 1`, "still one payment, and the bank's row is known");
+
+  const other = await bankAndCard(auto);
+  await bring(other, BANK, say());
+  const plan = planOn(other, CARD, onCard);
+  const leave = say({ payments: { ...all("leave"), from: "" } });
+  const twice = covered(other, plan, leave);
+  eq(`${[...twice.keys()].map((t) => t.note)}|${answeredPlan(plan, leave, twice)}`, "CC BILLPAY|null", "the bank first: its payment is the one auto-pay now adds, so it is asked about");
+  const res = await bring(other, CARD, { ...leave, covered: "out" }, onCard);
+  eq(`${res.removed}|${after(other)}`, `1|${right}`, "taken out: the balances are right");
+  // Two card files and the bank's, in every order. January's 1,000 is paid on 5 February, February's 500
+  // on 5 March, by the bank: 98,500 left, and nothing owed.
+  {
+    const [janCard, febCard, theBank] = ["10/01/2026,Shoes,-1000", "10/02/2026,Fuel,-500", "05/02/2026,CARD BILL,-1000\n05/03/2026,CARD BILL,-500"].map((l) => `Date,Note,Amount\n${l}\n`) as [string, string, string];
+    for (const order of ["jfb", "jbf", "fjb", "fbj", "bjf", "bfj"]) {
+      const one = await bankAndCard(auto);
+      for (const f of order) await bring(one, { j: janCard, f: febCard, b: theBank }[f]!, say({ same: all("same"), payments: { ...all("leave"), from: "" }, covered: "out" }), f === "b" ? {} : onCard);
+      const paidOn = one.getState().transactions.filter((t) => t.id.startsWith("autopay:")).map((t) => `${t.date} ${t.amount}`).sort().join(", ");
+      eq(`${after(one)}|${paidOn}`, "Bank 98500, Card 0, out 1500, in 0, 4 entries|2026-02-05 1000, 2026-03-05 500", `${[...order].map((f) => ({ j: "January", f: "February", b: "the bank" })[f]).join(", ")}: each month is paid once, on its day`);
+    }
+  }
+
+  const kept = await bankAndCard(auto);
+  await bring(kept, BANK, say());
+  await bring(kept, CARD, { ...leave, covered: "keep" }, onCard);
+  eq(balance(kept), 60000, "kept: the bank pays twice, as asked");
+  eq(covered(kept, planOn(kept, "Date,Note,Amount\n01/03/2026,x,-5\n", onCard), say()).size, 0, "and the next file for the card doesn't ask about that payment again");
+  // Auto-pay was switched on in March: the payment of 6 February isn't one the app records.
+  const march = await bankAndCard({ autopay: { ...auto.autopay, since: "2026-03-01" } });
+  await bring(march, BANK, say());
+  eq(found(planOn(march, CARD, onCard)), "new 2, same 0, pairs 1, payments 0, left out 0", "a payment from before auto-pay is paired with the bank's row");
+  eq(covered(other, planOn(other, "Date,Note,Amount\n01/03/2026,x,-5\n"), say()).size, 0, "a file with nothing to do with the card asks nothing");
+  // The bank's file has the payment twice over: as a new row, and next to one here for reporting only.
+  const both = await bankAndCard(auto);
+  const csv = "Date,Note,Amount,Acc\n10/01/2026,Restaurant,-20000,Card\n05/02/2026,CC BILLPAY,-20000,Bank\n";
+  const one = planOn(both, csv, {}, { account: "Acc" });
+  eq([...covered(both, one, say()).keys()].map((t) => t.note).join(), "CC BILLPAY", "the purchase and its payment in one file: the payment is asked about");
+  await bring(both, csv, say({ covered: "out" }), {}, { account: "Acc" });
+  eq(after(both), right, "taken out: it isn't written, and auto-pay's payment is the only one");
+  eq(found(planOn(both, csv, {}, { account: "Acc" })), "new 0, same 0, pairs 0, payments 0, left out 2", "and it is known the next time");
+  // An entry changed in another tab while the review was open stays, so no payment stands for its row.
+  const open = await bankAndCard(auto);
+  await bring(open, BANK, say());
+  const openPlan = planOn(open, CARD, onCard);
+  const ready = answeredPlan(openPlan, { ...leave, covered: "out" }, covered(open, openPlan, leave))!;
+  const bill = open.getState().transactions.find((t) => t.note === "CC BILLPAY")!;
+  await open.saveTransaction({ ...bill, amount: 19000 });
+  const wrote = await open.applyTransactionImport(ready, { label: "card.csv" });
+  await open.reconcileAutopay(TODAY);
+  eq(`${wrote.removed}|${wrote.dropped.length}|${open.getState().transactions.filter((t) => t.importedAs).length}`, "0|1|0", "it wasn't taken out, and the payment doesn't say it is that row");
+  // A payment that is matched in the card's file, and moved to a typed bill's amount by the same file: undo
+  // takes both rows back. (700 owed. The file has 300 more, bought before, and 700 received.)
+  const odd = await bankAndCard(auto);
+  await bring(odd, "Date,Note,Amount\n10/01/2026,Shoes,-700\n", say(), onCard);
+  await bring(odd, "Date,Note,Amount\n05/02/2026,CARD BILL,-1000\n", say());
+  const twoRows = await bring(odd, "Date,Note,Amount\n11/01/2026,Hat,-300\n05/02/2026,PAYMENT RECEIVED,700\n", say({ same: all("same"), covered: "out" }), onCard);
+  const marks = (store: Store): string => store.getState().transactions.filter((t) => t.id.startsWith("autopay:")).map((t) => `${t.amount} ${(t.importedAs ?? []).map((id) => id.split(":")[1]).join()}`).join();
+  eq(`${balance(odd)}|${marks(odd)}`, "99000|1000 Card,Bank", "one payment of 1,000 for both rows");
+  eq(twoRows.batch!.changedTransactions?.map((c) => `${c.id.split(":")[0]} ${(c.to.importedAs as string[]).length}`).join(), "autopay 2", "written down as one change");
+  await odd.undoImportBatch(twoRows.batch!.id);
+  await odd.reconcileAutopay(TODAY);
+  eq(`${balance(odd)}|${marks(odd)}`, "98300|700 ", "undone: 700 and the bank's 1,000, as before");
+  const past = await bankAndCard(auto);
+  await bring(past, BANK, say({ count: "no" }));
+  eq(covered(past, planOn(past, CARD, onCard), leave).size, 0, "one for reporting only moves no money, so nothing is paid twice");
+  // A payment due after today isn't recorded yet, so nothing can be there twice.
+  const soon = await bankAndCard(auto);
+  await soon.saveTransaction(typed("next", "2027-01-05", 700, { note: "Card bill" }));
+  eq(covered(soon, planOn(soon, "Date,Note,Amount\n10/12/2026,Shoes,-700\n", onCard), say()).size, 0, "the payment of 5 January is still to come");
+  // An entry this import would change as well is taken out as it was stored, once.
+  const changed = await bankAndCard(auto);
+  await changed.saveTransaction(typed("mine", "2026-02-05", 20000, { note: "Card bill" }));
+  const mixed = `${csv.replace("CC BILLPAY", "BILLPAY 7")}`;
+  const mixedPlan = planOn(changed, mixed, {}, { account: "Acc" });
+  const r = say({ same: all("same"), covered: "out" });
+  const written = reviewedPlan(mixedPlan, r, covered(changed, mixedPlan, r));
+  eq(`${written.changes!.length}|${written.remove!.map((t) => `${t.id}:${t.importedAs}`)}`, "0|mine:undefined", "not changed and removed at once, and undo gets the entry as it was");
+}
+
+section("[auto-pay] every payment it will record is found, also when one was entered as a transfer (BUG-93)");
+{
+  // 1,000 in January, 1,500 in February and 1,800 in March, each paid on the 5th two weeks after the
+  // statement of the 20th: 4,300 in all. A transfer already here makes the next statement look smaller,
+  // so those payments are found one after another.
+  const auto = { autopay: { fromAccountId: "Bank", statementDay: 20, dueDay: 5, dueNextMonth: true, since: "2026-01-01" } };
+  const cardFile = "Date,Note,Amount\n10/01/2026,Shoes,-1000\n10/02/2026,Fuel,-1500\n10/03/2026,Trip,-1800\n";
+  const bankFile = "Date,Note,Amount\n05/02/2026,CARD BILL,-1000\n05/03/2026,CARD BILL,-1500\n05/04/2026,CARD BILL,-1800\n";
+  const paid = (id: string, date: string, amount: number, over: Partial<Transaction> = {}): Transaction => typed(id, date, amount, { type: "transfer", transferToAccountId: "Card", personId: "shared", ...over });
+  const months = [["2026-02-05", 1000], ["2026-03-05", 1500], ["2026-04-05", 1800]] as const;
+  const right = "Bank 95700, Card 0, out 4300, in 0, 6 entries";
+  const out = say({ same: all("same"), payments: { ...all("leave"), from: "" }, covered: "out" });
+
+  const three = await bankAndCard(auto);
+  for (const [date, amount] of months) await three.saveTransaction(paid(`t${amount}`, date, amount));
+  const plan = planOn(three, cardFile, onCard);
+  eq([...covered(three, plan, out).keys()].map((t) => t.amount).join(), "1000,1500,1800", "three transfers entered by hand: all three are named");
+  await bring(three, cardFile, out, onCard);
+  eq(after(three), right, "taken out: each month is paid once");
+
+  const one = await bankAndCard(auto);
+  await one.saveTransaction(paid("t1000", "2026-02-05", 1000));
+  await bring(one, bankFile, out);
+  await bring(one, cardFile, out, onCard);
+  eq(after(one), right, "one entered as a transfer, the others from the bank's file");
+
+  // An old payment of 500 from another card bill: January's statement is 1,000, and only looks like 500
+  // until that is out. The 500 of 6 March is something else.
+  const other = await bankAndCard(auto);
+  await other.saveTransaction(paid("t1000", "2026-02-05", 1000));
+  await other.saveTransaction(typed("shop", "2026-03-06", 500));
+  eq([...covered(other, planOn(other, cardFile, onCard), out).keys()].map((t) => t.id).join(), "t1000", "an entry of the amount a statement only seems to owe isn't taken for its payment");
+  await other.saveTransaction(typed("gift", "2026-02-06", 1000));
+  eq([...covered(other, planOn(other, cardFile, onCard), out).keys()].map((t) => t.id).join(), "t1000", "nor a second one of the same amount, once a payment has its entry");
+}
+
+section("[auto-pay] the review names a payment that the file ends, and the entry that is out for it (BUG-93)");
+{
+  // Three bills typed on the bank. June's card file makes auto-pay record the one of July, and the typed one is out.
+  const store = await newStore([
+    account("Bank", "bank", { openingBalance: 100000, openingBalanceDate: "2025-12-31" }),
+    account("Card", "creditcard", { autopay: { fromAccountId: "Bank", statementDay: 20, dueDay: 5, dueNextMonth: true, since: "2026-01-01" } }),
+  ]);
+  for (const [id, date, amount] of [["may", "2026-05-05", 1200], ["june", "2026-06-05", 100], ["july", "2026-07-05", 1000]] as const) await store.saveTransaction(typed(id, date, amount, { note: `Bill of ${id}` }));
+  const card = { defaultAccountId: "Card" };
+  await bring(store, "Date,Note,Amount\n10/06/2026,Shoes,-1000\n", say({ covered: "out" }), card);
+  eq(balance(store), 97700, "100,000 less the three bills, one of them auto-pay's now");
+  const named = async (csv: string, over: Partial<ReviewState> = {}): Promise<string> => {
+    const plan = planOn(store, csv, card);
+    const r = say({ covered: "out", ...over });
+    const after = withPlan(store.getState(), reviewedPlan(plan, r, covered(store, plan, r)));
+    return lessPaid(store.getState(), after, await store.listImportBatches(), TODAY).map(lessPaidText).join(" / ");
+  };
+  // May's file. Its payment of 1,200 as money in puts the card 1,100 ahead, so June's 1,000 is paid already.
+  const may = "Date,Note,Amount\n05/05/2026,PAYMENT RECEIVED,1200\n12/05/2026,Hat,-100\n";
+  const money = { payments: { ...all("money" as const), from: "" } };
+  const out = "“Bill of july” (₹1,000 on Jul 5, 2026) was taken out earlier because auto-pay recorded it, and it stays out.";
+  eq(await named(may, money), `With this file auto-pay no longer records its payment of ₹1,000 on Jul 5, 2026. ${out}`, "the payment that ends, and the entry that was out for it");
+  eq(await named(may, { payments: { ...all("leave" as const), from: "" } }), "", "nothing to say when the payment stays");
+  // 1,000 - 400.
+  eq(await named("Date,Note,Amount\n12/06/2026,Refund,400\n"), `With this file auto-pay's payment of ₹1,000 on Jul 5, 2026 becomes ₹600. ${out}`, "a payment that gets lower");
+  eq(await named("Date,Note,Amount\n12/06/2026,Belt,-400\n"), "", "one that gets higher is not a payment that is missing");
+  await bring(store, may, say(money), card);
+  eq(balance(store), 98700, "what the review said: 1,000 more in the bank, with neither of the two there");
+  eq(await named("Date,Note,Amount\n13/06/2026,Refund,50\n"), "", "it is said once, by the import that does it");
+}
+
+section("[auto-pay] a payment that is in the bank's file and in the card's: both are named (BUG-93)");
+{
+  // 1,000 on 10 June: the statement of the 20th, paid on 5 July. The bank's file has it on the 6th, the card's on
+  // the 5th. 100,000 - 9,000 - 1,000 = 90,000, with a text that is known as a payment and with one that isn't.
+  const auto = { autopay: { fromAccountId: "Bank", statementDay: 20, dueDay: 5, dueNextMonth: true, since: "2026-01-01" } };
+  const bankFile = "Date,Note,Amount\n01/07/2026,RENT,-9000\n06/07/2026,CARD BILL,-1000\n";
+  const cardFile = (note: string, more = ""): string => `Date,Note,Amount\n10/06/2026,SHOES,-1000\n05/07/2026,${note},1000\n${more}`;
+  const out = (over: Partial<ReviewState> = {}): ReviewState => say({ same: all("same"), covered: "out", ...over });
+  const from = out({ payments: { ...all("from"), from: "Bank" } });
+  const named = (store: Store, csv: string, r: ReviewState): string => [...covered(store, planOn(store, csv, onCard), r).keys()].map((t) => `${t.date.slice(5)} ${t.note ?? t.id}`).sort().join(", ");
+  for (const [note, r, how] of [["AUTO DEBIT RECD", out(), "not known as a payment"], ["PAYMENT RECEIVED", out({ payments: { ...all("money"), from: "" } }), "as money in"], ["PAYMENT RECEIVED", from, "from the bank"]] as const) {
+    const store = await bankAndCard(auto);
+    await bring(store, bankFile, out());
+    eq(named(store, cardFile(note), r), `07-05 ${note}, 07-06 CARD BILL`, `${how}: the card's row and the bank's`);
+    await bring(store, cardFile(note), r, onCard);
+    eq(after(store), "Bank 90000, Card 0, out 10000, in 0, 3 entries", `${how}: paid once`);
+  }
+
+  // What is something else isn't named, however near: it would be taken out. The bank also sent 1,000 to the
+  // second card on 5 July, and the card's file has a second 1,000 on the 7th.
+  const two = await bankAndCard(auto);
+  await two.saveAccount(account("Second card", "creditcard"));
+  await two.saveTransaction(typed("sent", "2026-07-05", 1000, { type: "transfer", transferToAccountId: "Second card", personId: "shared" }));
+  eq(named(two, cardFile("PAYMENT RECEIVED", "07/07/2026,PAYMENT RECEIVED,1000\n"), from), "07-05 PAYMENT RECEIVED", "not the money sent elsewhere, nor the second row");
+  // A transfer from the bank to the card is both sides, so the refund of the 7th isn't the payment.
+  const typedOne = await bankAndCard(auto);
+  await typedOne.saveTransaction(typed("paid", "2026-07-06", 1000, { type: "transfer", transferToAccountId: "Card", personId: "shared" }));
+  await typedOne.saveTransaction(typed("refund", "2026-07-07", 1000, { type: "income", accountId: "Card" }));
+  eq(named(typedOne, "Date,Note,Amount\n10/06/2026,SHOES,-1000\n", out()), "07-06 paid", "an entry that has the bank and the card");
+  await typedOne.saveTransaction(typed("refund", "2026-07-05", 1000, { type: "income", accountId: "Card" }));
+  eq(named(typedOne, "Date,Note,Amount\n10/06/2026,SHOES,-1000\n", out()), "07-05 refund", "nor is the transfer named beside a nearer entry on the card: it would be the card's side twice");
+  // Paid two days after the statement: 1,000 bought, 500 paid on the 19th, so 500 is owed on the 20th and paid on
+  // the 22nd. The 500 of the 19th is in that already, and is another payment.
+  const quick = await bankAndCard({ autopay: { ...auto.autopay, dueDay: 22, dueNextMonth: false } });
+  await quick.saveTransaction(typed("early", "2026-06-19", 500, { type: "transfer", transferToAccountId: "Card", personId: "shared" }));
+  eq(named(quick, "Date,Note,Amount\n10/06/2026,SHOES,-1000\n", out()), "", "a payment that the statement counted already");
+
+  // Three years of transfers typed by hand, 1,000 to 1,035, each for the purchase of the 10th before it.
+  const years = await bankAndCard({ autopay: { ...auto.autopay, since: "2023-01-01" } });
+  const month = (n: number, day: string): string => `${2023 + Math.floor(n / 12)}-${String((n % 12) + 1).padStart(2, "0")}-${day}`;
+  for (let n = 0; n < 36; n++) await years.saveTransaction(typed(`p${n}`, month(n + 1, "05"), 1000 + n, { type: "transfer", transferToAccountId: "Card", personId: "shared" }));
+  const file = `Date,Note,Amount\n${Array.from({ length: 36 }, (_, n) => `${month(n, "10").split("-").reverse().join("/")},SHOP,-${1000 + n}`).join("\n")}\n`;
+  const list = [...covered(years, planOn(years, file, onCard), out())];
+  eq(`${list.length}|${list.every(([t, payment]) => payment === `autopay:Card:${month(Number(t.id.slice(1)), "20")}`)}`, "36|true", "each one for the statement that it paid");
+}
+
+section("[correction] rows a balance correction stood for don't count twice (BUG-89)");
+{
+  const store = await newStore([account("Bank", "bank", { openingBalance: 100000, openingBalanceDate: "2026-01-01" })]);
+  await store.saveTransaction(typed("fix", "2026-01-31", 25500, { type: "correction", lowersBalance: true }));
+  eq(balance(store), 74500, "corrected to what the bank said");
+  const plan = planOn(store, JAN);
+  eq(plan.corrections.map((t) => t.id).join(), "fix", "the review names the correction");
+  eq(["yes", "correct", "no"].map((count) => figuresOf(withPlan(store.getState(), reviewedPlan(plan, say({ count: count as "yes" }))), TODAY).balances.get("Bank")).join(), "49000,74500,74500", "counted with it 49,000, in its place 74,500, for reporting only 74,500");
+  const res = await bring(store, JAN, say({ count: "correct" }));
+  eq(`${balance(store)}|${res.removed}|${store.getState().transactions.map((t) => t.note).sort().join()}`, "74500|1|NEFT RENT,Shop", "the rows are there and the correction is not");
+  eq(planOn(store, "Date,Note,Amount\n01/03/2026,x,-5\n").corrections.length, 0, "rows from after a correction have nothing to do with it");
+}
+
+section("[write] an entry changed while the review was open isn't changed over the hand's work");
+{
+  const store = await newStore([account("Bank")]);
+  await store.saveTransaction(typed("mine", "2026-01-10", 25000, { note: "Rent" }));
+  const ready = answeredPlan(planOn(store, JAN), say({ same: all("same") }))!;
+  await store.saveTransaction(typed("mine", "2026-01-10", 26000, { note: "Rent" }));
+  const res = await store.applyTransactionImport(ready);
+  eq(`${res.transactions}|${res.changed}|${res.dropped.length}`, "1|0|1", "the shop is written, and the rent that no longer matches is named");
+  eq(planOn(store, JAN).transactions.map((t) => t.note).join(), "NEFT RENT", "the next import offers that row again");
+}
+{
+  // The bill entered by hand is to go for auto-pay's payment, and auto-pay is switched off meanwhile.
+  const store = await bankAndCard({ autopay: { fromAccountId: "Bank", statementDay: 20, dueDay: 5, dueNextMonth: true, since: "2026-01-01" } });
+  await store.saveTransaction(typed("bill", "2026-02-05", 1000));
+  const plan = planOn(store, "Date,Note,Amount\n10/01/2026,Shoes,-1000\n", onCard);
+  const r = say({ covered: "out" });
+  const ready = answeredPlan(plan, r, covered(store, plan, r))!;
+  eq(ready.remove?.map((t) => t.id).join(), "bill", "(the bill is to be taken out)");
+  await store.saveAccount(account("Card", "creditcard"));
+  const said = await store.applyTransactionImport(ready).then(() => "written", (e: Error) => e.message);
+  ok(said.startsWith("a card's auto-pay was changed while this import was open"), "refused, as nothing would pay the card then");
+  eq(store.getState().transactions.map((t) => t.id).join(), "bill", "and nothing is written");
+}
+
+section("[doubles] entries a past import put in twice are listed, and one goes at a time");
+{
+  const list = (rows: Transaction[], accounts = [account("Bank"), account("Card", "creditcard")]): string =>
+    doubledTransactions(rows, accounts).map((d) => `${d.first.id}+${d.second.id}`).join(" ") || "none";
+  const row = (key: string, date: string, amount: number, note: string, at: string, over: Partial<Transaction> = {}): Transaction =>
+    typed(`imptxn:Bank:${key}#0`, date, amount, { note, updatedAt: at, ...over });
+  const [jan, feb] = ["2026-01-31T10:00:00.000Z", "2026-02-28T10:00:00.000Z"];
+  const rent = row("a", "2026-01-11", 100, "NEFT RENT", jan);
+  eq(list([rent, typed("mine", "2026-01-08", 100)]), `mine+${rent.id}`, "typed three days before the bank's row: the typed one is named first");
+  eq(list([rent, typed("mine", "2026-01-06", 100)]), "none", "five days: another payment");
+  eq(list([typed("x", "2026-01-08", 100), typed("y", "2026-01-08", 100)]), "none", "two typed by hand are the person's own business");
+  eq(list([rent, row("b", "2026-01-11", 100, "Neft-Rent / HDFC", feb)]), `${rent.id}+imptxn:Bank:b#0`, "read twice with more in the note");
+  eq(list([rent, row("b", "2026-01-11", 100, "", feb)]), `${rent.id}+imptxn:Bank:b#0`, "read again without the note");
+  eq(list([rent, row("b", "2026-01-11", 100, "Shop", feb)]), "none", "another note: another payment");
+  eq(list([rent, row("b", "2026-01-12", 100, "NEFT RENT", feb)]), "none", "another day in the file: another payment");
+  eq(list([rent, row("b", "2026-01-11", 100, "NEFT RENT 2", jan)]), "none", "two rows of one import");
+  eq(list([rent, { ...rent, id: "imptxn:Bank:a#1", updatedAt: feb }]), "none", "the second of two equal rows of a file");
+  eq(list([rent, typed("mine", "2026-01-11", 100), typed("later", "2026-01-13", 100)]), `mine+${rent.id}`, "the closest one, once");
+  eq(list([rent, typed("mine", "2026-01-11", 100, { importedAs: [rent.id.replace("#0", "#1")] })]), "none", "it stands for a row like it already");
+  eq(list([row("p", "2026-01-11", 100, "BILLPAY", jan), typed("autopay:Card:2026-01-01", "2026-01-11", 100, { type: "transfer", transferToAccountId: "Card" })]), "autopay:Card:2026-01-01+imptxn:Bank:p#0", "the bank's row for a payment auto-pay recorded");
+
+  const buy = (id: string, date: string, over: Partial<HoldingEvent> = {}): HoldingEvent => ({ id, holdingId: "h", type: "buy", date, units: 10, price: 12, createdAt: jan, ...over });
+  const events = (rows: HoldingEvent[]): string => doubledEvents(rows).map((d) => `${d.first.id}+${d.second.id}`).join(" ") || "none";
+  eq(events([buy("import:h:k#0", "2026-01-05", { price: undefined, amount: 120 }), buy("mine", "2026-01-06")]), "mine+import:h:k#0", "10 at 12 typed, 10 for 120 from the broker");
+  eq(events([buy("import:h:k#0", "2026-01-05", { price: undefined, amount: 120 }), buy("m", "2026-01-06", { price: undefined, amount: 120, units: 9 })]), "none", "9 for 120 isn't 10 for 120");
+  eq([buy("m", "2026-01-06", { type: "sell" }), buy("m", "2026-01-06", { units: 9 }), buy("m", "2026-01-06", { holdingId: "g" }), buy("m", "2026-01-06", { price: 13 })].map((e) => events([buy("import:h:k#0", "2026-01-05"), e])).join(), "none,none,none,none", "a sale, other units, another holding, another price: not the same");
+  eq(events([buy("import:h:v#0", "2026-01-05", { type: "valuation" }), buy("m", "2026-01-05", { type: "valuation" })]), "none", "values are not trades");
+
+  // Two devices: on one the row was imported, on the other it was answered to be the typed entry, and
+  // the sync brought both together. Typed as 5 Jan and 99.50, so nothing but the row's id says it.
+  const mine = typed("mine", "2026-01-05", 99.5, { importedAs: [rent.id] });
+  eq(list([rent, mine]), `mine+${rent.id}`, "an entry that stands for a row, and the row itself: whatever its day and amount");
+  eq(list([rent, typed("near", "2026-01-10", 100), mine]), `mine+${rent.id}`, "the sure pair goes before a likely one");
+  eq(list([mine, typed("also", "2026-01-20", 100, { importedAs: ["x", rent.id] })]), "also+mine", "two entries that stand for one row");
+  eq(events([buy("import:h:k#0", "2026-01-05"), buy("m", "2026-01-25", { units: 9, importedAs: ["import:h:k#0"] })]), "m+import:h:k#0", "the same for a trade");
+  eq(sureDoubles([mine, typed("x", "2026-01-05", 99.5)]).length, 0, "an entry that stands for a row that isn't here is no double");
+  // The Home screen says so, with what the second one does to the balance: 100 out.
+  const twice = (rows: Transaction[]): string => balanceChecks([account("Bank"), account("Other")], rows, []).map((c) => `${c.accountId}:${c.kind}:${c.count}:${c.amount}`).join();
+  eq(twice([rent, mine]), "Bank:file-rows:1:-100", "told on the Home screen, for the account it is on");
+  eq(twice([rent, { ...mine, excludeFromBalance: true }]), "", "not when only one of the two moves the balance");
+  eq(twice([{ ...rent, excludeFromBalance: true }, mine]), "", "whichever one that is");
+
+  // One goes; the file then finds the other.
+  const disk = createMemoryStorage(SCHEMA);
+  const store = await newStore([account("Bank")], disk);
+  await bring(store, JAN, say());
+  await store.saveTransaction(typed("mine", "2026-01-10", 25000, { note: "Rent" }));
+  const [d] = doubledTransactions(store.getState().transactions, store.getState().accounts);
+  eq(`${d!.first.note}+${d!.second.note}|${balance(store)}`, "Rent+NEFT RENT|-50500", "the rent is there twice");
+  await store.saveHolding({ id: "fd", name: "FD", assetClass: "fd", currency: "INR", personId: "p1" });
+  await store.saveHoldingEvent({ id: "end", holdingId: "fd", type: "sell", date: "2026-01-10", amount: 1, closes: true, txnId: d!.second.id });
+  const [entryAt, saleAt] = [d!.first.updatedAt, editTime(store.getState().holdingEvents[0] as unknown as Keyed)];
+  await new Promise((r) => setTimeout(r, 3));
+  eq(`${await store.dropDouble("transactions", d!.second.id, "mine")}|${balance(store)}|${store.getState().holdingEvents[0]!.txnId}`, "true|-25500|mine", "the file's one goes, and a deposit that named it names the one that stays");
+  eq(`${store.getState().transactions.find((t) => t.id === "mine")!.updatedAt === entryAt}|${editTime(store.getState().holdingEvents[0] as unknown as Keyed) === saleAt}`, "true|true", "and neither is edited by that");
+  eq((await createPortfolioStore(disk)).getState().holdingEvents[0]!.txnId, "mine", "and so it is on the disk");
+  eq(found(planOn(store, JAN)), "new 0, same 0, pairs 0, payments 0, left out 2", "importing the file again brings nothing back");
+  eq(`${await store.dropDouble("transactions", d!.second.id, "mine")}|${await store.dropDouble("transactions", "mine", "gone")}|${store.getState().transactions.length}`, "false|false|2", "one that is gone: nothing happens");
+  await store.saveHoldingEvent({ id: "e1", holdingId: "fd", type: "buy", date: "2026-01-01", amount: 5 });
+  await store.saveHoldingEvent({ id: "import:fd:k#0", holdingId: "fd", type: "buy", date: "2026-01-01", amount: 5 });
+  const typedAt = store.getState().holdingEvents.find((e) => e.id === "e1")!.editedAt;
+  await new Promise((r) => setTimeout(r, 3));
+  await store.dropDouble("holdingEvents", "import:fd:k#0", "e1");
+  eq(store.getState().holdingEvents.find((e) => e.id === "e1")!.editedAt, typedAt, "the one that stays isn't edited by that");
+  eq(store.getState().holdingEvents.filter((e) => e.type === "buy").map((e) => `${e.id}:${e.importedAs}`).join(), "e1:import:fd:k#0", "the same for a trade");
+
+  // Two marked as one row, and both are right: the mark goes, and the other rows it stands for stay.
+  const marks = await newStore([account("Bank")]);
+  await marks.saveTransaction(rent);
+  await marks.saveTransaction({ ...mine, importedAs: ["other", rent.id] });
+  await marks.saveHolding({ id: "h", name: "H", assetClass: "equity", currency: "INR", personId: "p1" });
+  await marks.saveHoldingEvent(buy("import:h:k#0", "2026-01-05"));
+  await marks.saveHoldingEvent(buy("m", "2026-01-25", { importedAs: ["import:h:k#0"] }));
+  const sure = (): string => [sureDoubles(marks.getState().transactions), sureDoubles(marks.getState().holdingEvents)].map((l) => l.length).join();
+  eq(sure(), "1,1", "one pair of entries, one of trades");
+  const times = (): string => [...marks.getState().transactions.map((t) => t.updatedAt), ...marks.getState().holdingEvents.map((e) => e.editedAt)].join();
+  const edited = times();
+  await new Promise((r) => setTimeout(r, 3));
+  await marks.keepDoubles("transactions", "mine", rent.id);
+  await marks.keepDoubles("holdingEvents", "m", "import:h:k#0");
+  eq(times(), edited, "that answer is no edit of them");
+  eq(`${sure()}|${marks.getState().transactions.find((t) => t.id === "mine")!.importedAs}|${marks.getState().holdingEvents.find((e) => e.id === "m")!.importedAs}`, "0,0|other|undefined", "neither is said to be one any more, on this device or after a sync");
+  eq(`${marks.getState().transactions.length}|${marks.getState().holdingEvents.length}`, "2|2", "and nothing is deleted");
+  const saved = marks.getState().version;
+  await marks.keepDoubles("transactions", "mine", rent.id);
+  await marks.keepDoubles("transactions", "gone", rent.id);
+  eq(marks.getState().version, saved, "said again, or of one that is gone: nothing is written");
+  eq(marks.getState().transactions.find((t) => t.id === rent.id)!.importedAs?.join(), rent.id, "the row's own entry says that it is that row, for a device that still has the mark");
+  // Two transfers, each joined to the other's row on its own device: one tap says it of both.
+  const crossed = await newStore([account("Bank")]);
+  await crossed.saveTransaction({ ...rent, importedAs: ["mine", "other"] });
+  await crossed.saveTransaction({ ...mine, importedAs: [rent.id, "third"] });
+  await crossed.keepDoubles("transactions", rent.id, "mine");
+  eq(crossed.getState().transactions.map((t) => t.importedAs?.join()).join("|"), `other,${rent.id}|third,mine`, "each stands for itself, and for the other rows it had");
+  eq(sureDoubles(crossed.getState().transactions).length, 0, "nothing is left to ask");
+  // Neither is the row itself: two typed entries that each device matched to it.
+  await marks.saveTransaction({ ...mine, id: "a", importedAs: ["imptxn:x#0"] });
+  await marks.saveTransaction({ ...mine, id: "b", importedAs: ["imptxn:x#0"] });
+  eq(sure(), "1,0", "two that both stand for one row are a pair");
+  await marks.keepDoubles("transactions", "b", "a");
+  eq(`${sure()}|${marks.getState().transactions.find((t) => t.id === "a")!.importedAs}`, "0,0|imptxn:x#0", "and can be told apart: one of them still stands for the row");
+}
+
+section("[doubles] a transfer and one side of it: only the side can go");
+{
+  // On one device the card bill was typed as a transfer and matched to both files; on the other both
+  // rows were imported. After the sync 5,000 left the bank twice.
+  const store = await newStore([account("Bank"), account("Card", "creditcard")]);
+  const [out, inn] = [typed("imptxn:Bank:b#0", "2026-01-10", 5000), typed("imptxn:Card:c#0", "2026-01-10", 5000, { type: "income", accountId: "Card" })];
+  const moved = typed("moved", "2026-01-09", 5000, { type: "transfer", transferToAccountId: "Card", personId: "shared", importedAs: [out.id, inn.id] });
+  for (const t of [out, inn, moved]) await store.saveTransaction(t);
+  const both = (): string => `${balance(store)} ${balance(store, "Card")}`;
+  eq(both(), "-10000 10000", "counted twice in both accounts");
+  eq(`${cantGo(moved, out)}|${cantGo(out, moved)}|${await store.dropDouble("transactions", "moved", out.id)}|${both()}`, "transfer|null|false|-10000 10000", "the transfer can't go for the bank's row: the card would keep 5,000 too much");
+  eq(`${await store.dropDouble("transactions", out.id, "moved")}|${await store.dropDouble("transactions", inn.id, "moved")}|${both()}`, "true|true|-5000 5000", "the two rows go: 5,000 moved once");
+  eq(store.getState().transactions.map((t) => `${t.id}=${t.importedAs?.join()}`).join(), "moved=imptxn:Bank:b#0,imptxn:Card:c#0", "and the transfer stands for both");
+  eq([{ ...moved, id: "again" }, { ...moved, id: "again", accountId: "Other" }, { ...moved, id: "again", transferToAccountId: "Other" }].map((t) => String(cantGo(moved, t))).join(), "null,transfer,transfer", "one of two equal transfers can go, not one between other accounts");
+  eq(cantGo(typed("autopay:Card:2026-01-01", "2026-01-11", 100, { type: "transfer", transferToAccountId: "Card" }), moved), "autopay", "auto-pay would record its own again");
+
+  eq(rowsPassedOn(inn, { ...moved, importedAs: [out.id] }, [inn, moved]).join(), inn.id, "the row of the account it went to is its row as well");
+  // What the one that stays stands for: rows of its own accounts, and none that is an entry itself.
+  const [kept, other] = [typed("kept", "2026-01-10", 5000), typed("imptxn:Bank:z#0", "2026-01-10", 7)];
+  const goes = { ...out, importedAs: ["imptxn:Card:q#0", other.id, "imptxn:Bank:y#0", "x"] };
+  eq(rowsPassedOn(goes, kept, [goes, kept, other]).join(), "imptxn:Bank:b#0,imptxn:Bank:y#0", "not the card's row, nor one that is here as an entry");
+  eq(rowsPassedOn({ ...goes, id: "imptxn:Card:m#0" }, { ...kept, importedAs: ["imptxn:Bank:y#0"] }, [goes, kept, other]).length, 0, "nor one it stands for already");
+}
+
+section("[doubles] a sync keeps the mark of a row whichever copy of the entry is kept");
+{
+  const X = "imptxn:Bank:x#0";
+  const [early, late] = ["2026-02-01T00:00:00.000Z", "2026-02-02T00:00:00.000Z"];
+  const typedHere = typed("t", "2026-01-10", 700, { updatedAt: early, importedAs: [X] }); // here: "it is that row"
+  const there = (over: Partial<Transaction> = {}): Transaction => typed("t", "2026-01-10", 700, { updatedAt: late, ...over });
+  const row = typed(X, "2026-01-10", 700, { updatedAt: early, note: "BIGMART" }); // there: imported
+  const merge = (mine: Transaction[], theirs: Transaction[]): string => {
+    const [l, r] = [{ transactions: mine as unknown as Keyed[] }, { transactions: theirs as unknown as Keyed[] }];
+    const p = planMerge(l, r, { align: alignFor(l, r) });
+    const rows = p.merged.transactions as unknown as Transaction[];
+    const t = rows.find((x) => x.id === "t")!;
+    return `${p.conflicts.map((c) => c.changedFields.filter((f) => f !== "updatedAt").join("+")).join()}|${t.categoryId ?? "-"} ${t.importedAs?.length ?? 0}|sure ${sureDoubles(rows).length}`;
+  };
+  eq(merge([typedHere], [there(), row]), "|- 1|sure 1", "nothing else differs: nothing is asked, and the two are found as one row");
+  eq(merge([typedHere], [there({ categoryId: "food" }), row]), "categoryId|food 1|sure 1", "their later copy with a category is kept, with the mark");
+  eq(merge([there({ categoryId: "food" }), row], [typedHere]), "categoryId|food 1|sure 1", "the same from the other device");
+  eq(merge([typedHere], [there()]), "|- 1|sure 0", "the row isn't here as an entry: nothing is asked, and the next import of the file still knows it");
+  eq(merge([typedHere], [there(), { ...row, importedAs: [X] }]), "|- 0|sure 0", "said to be two payments on the other device: not asked again");
+  eq(merge([there(), { ...row, importedAs: [X] }], [typedHere]), "|- 0|sure 0", "the same from there");
+  eq(merge([typedHere], [there({ accountId: "Card" }), row]).split("|").slice(1).join("|"), "- 0|sure 0", "moved to another account there: it isn't that row");
+  eq(merge([typedHere, row], [there({ importedAs: [X] }), { ...row, importedAs: [X], updatedAt: late }]).split("|")[2], "sure 1", "the mark in both copies stays");
+  const [a, b] = alignMarks([typedHere, row], [])({ ...typedHere, importedAs: ["w", X] }, { ...typedHere, importedAs: ["w"] });
+  eq(`${a.importedAs}|${b.importedAs}`, `imptxn:Bank:x#0,w|imptxn:Bank:x#0,w`, "both copies the same, so there is nothing to choose between");
+  const kept = alignMarks([{ ...typedHere, importedAs: ["w", X] }, row], [there({ importedAs: [X] }), { ...row, importedAs: [X] }])({ ...typedHere, importedAs: ["w", X] }, there({ importedAs: [X] }));
+  eq(kept.map((t) => t.importedAs!.includes(X)).join(), "true,true", "a row that both copies stand for stays, also when they differ in another one");
+  // Told the same on both devices, in another order.
+  const order = (mine: string[], theirs: string[]): string => merge([{ ...typedHere, importedAs: mine }], [there({ importedAs: theirs })]);
+  eq(`${order(["w", "v"], ["v", "w"])} ${order(["w", "v"], ["v"])}`, "|- 2|sure 0 |- 2|sure 0", "the same rows in another order aren't a difference, and neither is one row more");
+  // Marks alone never make a conflict, also without `align`.
+  eq(planMerge({ transactions: [typedHere] as unknown as Keyed[] }, { transactions: [there({ importedAs: ["w"] })] as unknown as Keyed[] }).conflicts.length, 0, "nor are they a choice of their own");
+  eq(planMerge({ holdings: [{ id: "H", name: "Infosys", importSymbols: ["INFY"] } as Keyed] }, { holdings: [{ id: "H", name: "Infosys" }] }).conflicts.length, 0, "nor is a name that files use for a holding");
+  // Here two entries were told apart, so only `u` stands for the row. There both still do.
+  const u = typed("u", "2026-01-10", 700, { importedAs: [X] });
+  eq(alignMarks([typedHere, u], [there(), u])(typedHere, there()).map((t) => t.importedAs?.join() ?? "-").join("|"), "-|-", "another entry stands for the row on both devices: this one doesn't");
+  // The account was changed on one device, with a row of each account on the copies: each keeps its own.
+  const places = alignFor({ transactions: [typedHere] as unknown as Keyed[] }, {})("transactions", { ...typedHere, importedAs: [X] } as unknown as Keyed, there({ accountId: "Card", importedAs: ["imptxn:Card:y#0"] }) as unknown as Keyed, () => false);
+  eq(places.map((t) => (t as unknown as Transaction).importedAs!.join()).join("|"), `${X}|imptxn:Card:y#0`, "copies in two accounts: neither gets the other's row");
+  // One device made a transfer of it: it is still the money of the bank's row, but it wasn't the card's.
+  const Z = "imptxn:Card:2026-01-10|income|700|||THANK YOU#0";
+  const moved = alignMarks([], [])({ ...typedHere, importedAs: [X, Z] }, there({ type: "transfer", transferToAccountId: "Card" }));
+  eq(moved.map((t) => t.importedAs?.join() ?? "-").join("|"), `${[X, Z].sort().join()}|${[X, Z].sort().join()}`, "a transfer there: it gets both rows, one for each side of it");
+  eq(alignMarks([], [])({ ...typedHere, importedAs: [X] }, there({ type: "transfer", accountId: "Cash", transferToAccountId: "Card" })).map((t) => t.importedAs?.join() ?? "-").join("|"), `${X}|-`, "a transfer between two others: it doesn't");
+  // The amount was changed on one device: the other copy gets no row that is about other money.
+  const only = (a: Transaction, b: Transaction): string => alignMarks([], [])(a, b).map((t) => `${t.amount} ${t.importedAs?.length ?? 0}`).join("|");
+  const R = "imptxn:Bank:2026-01-10|expense|700|||SHOP#0";
+  eq(only({ ...typedHere, importedAs: [R] }, there({ amount: 1700 })), "700 1|1700 0", "another amount there: the row stays with the copy that says what it says");
+  eq(only({ ...typedHere, importedAs: [R] }, there({ currency: "USD" })), "700 1|700 0", "nor for another currency");
+  eq(only({ ...typedHere, importedAs: [R] }, there({ type: "income" })), "700 1|700 0", "nor for money the other way");
+  eq(only({ ...typedHere, amount: 1700, importedAs: [R] }, there()), "1700 1|700 1", "changed after the import, and the other copy says what the row says: both have it");
+  eq(only({ ...typedHere, type: "transfer", transferToAccountId: "Card", transferToAmount: 8, importedAs: [Z] }, there({ type: "transfer", transferToAccountId: "Card", transferToAmount: 9 })), "700 1|700 0", "the other side of a transfer: by what arrived there");
+  const trade = (units: number, over: Partial<HoldingEvent> = {}): HoldingEvent => ({ id: "e", holdingId: "H", type: "buy", date: "2026-01-05", units, price: 10, ...over });
+  eq([trade(5), trade(6), trade(5, { price: 11 }), trade(5, { type: "sell" })].map((b) => alignMarks([], [])(trade(5, { importedAs: ["import:H:h:x#0"] }), b)[1].importedAs?.length ?? 0).join(), "1,0,0,0", "a trade: by its kind, units and price");
+  // Edited on one device after the import, and only a note on the other one: that copy says what the row says.
+  const [BUY, DIV] = ["import:H:h:2026-01-05|buy|5|10|50#0", "import:H:r:N1|2026-01-05|dividend|||50#0"];
+  const div = (amount: number, over: Partial<HoldingEvent> = {}): HoldingEvent => ({ id: "e", holdingId: "H", type: "dividend", date: "2026-01-05", amount, ...over });
+  const other = (edited: HoldingEvent, noted: HoldingEvent): number => alignMarks([], [])(edited, noted)[1].importedAs?.length ?? 0;
+  eq([other(trade(6, { importedAs: [BUY] }), trade(5)), other(trade(6, { importedAs: [BUY] }), trade(4)), other(trade(6, { importedAs: [BUY] }), trade(5, { type: "sell" })), other(div(90, { importedAs: [DIV] }), div(50)), other(div(90, { importedAs: [DIV] }), div(40))].join(), "1,0,0,1,0", "so it stands for it: 5 at 10 and 50 are the row's, and not when it says something else");
+  // The row is an entry too on one device and stands for another entry on that device only: still a pair to look at.
+  const IN = "imptxn:Bank:2026-01-10|income|700|||PAY#0";
+  eq(only({ ...typedHere, type: "income", importedAs: [IN] }, there({ type: "income", accountId: "Card" })), "700 1|700 0", "nor for the same money in another account");
+  const twoOfIt = alignMarks([], [])({ ...row, importedAs: [X] }, { ...row, amount: 900 });
+  eq(twoOfIt.map((t) => t.importedAs?.join()).join("|"), `${X}|${X}`, "but that a row is another payment is said of the entry, whatever its amount");
+  eq(alignMarks([typedHere, u], [there()])(typedHere, there()).map((t) => t.importedAs?.join() ?? "-").join("|"), `${X}|${X}`, "another entry stands for it on one device only: both copies keep it, and the two are listed as one row");
+  eq(alignMarks([], [])({ ...typedHere, importedAs: ["w", "v"] }, { ...typedHere, importedAs: ["v", "w"] }).map((x) => x.importedAs!.join()).join("|"), "v,w|v,w", "and both have one order from then on");
+}
+
+section("[doubles] a sync, and a card's payment that one device knows from the bank's file");
+{
+  const X = "imptxn:Bank:x#0";
+  const pay = (over: Partial<Transaction> = {}): Transaction => typed("autopay:Card:2026-01-05", "2026-01-05", 1000, { type: "transfer", transferToAccountId: "Card", personId: "shared", updatedAt: "2026-01-06T00:00:00.000Z", ...over });
+  const row = typed(X, "2026-01-05", 1000);
+  const after = (mine: Transaction[], theirs: Transaction[]): string => {
+    const align = alignFor({ transactions: mine as unknown as Keyed[] }, { transactions: theirs as unknown as Keyed[] });
+    return align("transactions", mine[0] as unknown as Keyed, theirs[0] as unknown as Keyed).map((t) => `${(t as unknown as Transaction).amount} ${(t as unknown as Transaction).importedAs?.length ?? 0}`).join("|");
+  };
+  eq(after([pay({ importedAs: [X] })], [pay({ amount: 700 })]), "1000 1|1000 1", "the amount of the bank's file goes with its row, whichever copy is kept");
+  eq(after([pay({ amount: 700 })], [pay({ importedAs: [X] })]), "1000 1|1000 1", "the same from the other device");
+  eq(after([pay({ importedAs: [X] })], [pay({ amount: 700 }), row]), "1000 1|1000 1", "the row is an entry there: the payment still stands for it, or nothing would say that the two are one");
+}
+
+section("[doubles] a sync keeps a holding's names in files, and the earlier time an entry was recorded");
+{
+  const holding = { id: "H", name: "Infosys", personId: "p1", assetClass: "equity", currency: "INR" } as unknown as Keyed;
+  const align = alignFor({}, {});
+  const names = (x?: string[], y?: string[]): string => align("holdings", { ...holding, importSymbols: x } as Keyed, { ...holding, importSymbols: y } as Keyed).map((h) => (h as unknown as Holding).importSymbols?.join() ?? "-").join("|");
+  eq([names(["INFY"], ["TCS", "INFY"]), names(undefined, ["INFY"]), names()].join(" "), "INFY,TCS|INFY,TCS INFY|INFY -|-", "both copies get the names of either");
+  const e = (createdAt?: string, over: Partial<HoldingEvent> = {}): HoldingEvent => ({ id: "e", holdingId: "H", type: "buy", date: "2026-01-05", units: 1, amount: 10, createdAt, ...over });
+  const times = (x: HoldingEvent, y: HoldingEvent): string => withFirstTime(x, y).map((v) => v.createdAt ?? "-").join();
+  eq([times(e("1"), e("2")), times(e("2"), e("1")), times(e("1"), e()), times(e("1"), e("2", { amount: 11 }))].join(" "), "1,1 1,1 1,- 1,2", "the same entry: the earlier one; none on one copy, or another amount: as they are");
+  const auto = { type: "valuation", note: "auto: live price" } as const;
+  eq(`${times(e("1", auto), e("2", auto))} ${times(e("2", auto), e("1", auto))}`, "2,2 2,2", "a value that a refresh wrote again is about what was there the second time");
+}
+
+section("[layout] the columns of the last file like this are remembered on the device");
+{
+  const kept = new Map<string, string>();
+  (globalThis as { localStorage?: unknown }).localStorage = { getItem: (k: string) => kept.get(k) ?? null, setItem: (k: string, v: string) => void kept.set(k, v) };
+  const headers = ["Date", "Note", "Amount"];
+  const key = layoutKey("bank", "Bank", headers);
+  eq(recallLayout(key, headers), undefined, "nothing remembered yet");
+  rememberLayout(key, { col: { date: "Date", amount: "Amount", note: "" }, dayFirst: false, over: "balance" });
+  eq(JSON.stringify(recallLayout(key, headers)), '{"col":{"date":"Date","amount":"Amount","note":""},"dayFirst":false,"over":"balance"}', "read back as it was");
+  eq([recallLayout(layoutKey("bank", "Card", headers), headers), recallLayout(layoutKey("broker", "Bank", headers), headers), recallLayout(key, ["Date"])].join(), ",,", "not for another account, another kind of import, or a file without its columns");
+  // Which rows to leave out by their status: as said before, and a new word goes by what it says.
+  const skipped = new Set(["Held", "Pending"]);
+  const status = statusesToKeep(["Done", "Held", "Pending"], skipped, { col: {}, status: { Old: false, Held: true } });
+  eq(JSON.stringify(status), '{"Old":false,"Held":false,"Done":true,"Pending":false}', "each status is kept with its answer, next to those of the files before");
+  eq([...skippedStatuses(["Done", "Held", "Rejected", "Fresh", "Old"], { col: {}, status })].join(), "Held,Rejected,Old", "a rejected row stays out though no file had one before");
+  eq([...skippedStatuses(["Rejected"], { col: {}, status: { Rejected: true } })].join() + [...skippedStatuses(["Done", "Rejected", "constructor"], null)].join(), "Rejected", "unless the person ticked it; with no file before, the words decide");
+  for (let i = 0; i < 40; i++) rememberLayout(layoutKey("bank", `a${i}`, headers), { col: {} });
+  ok(recallLayout(key, headers) === undefined && recallLayout(layoutKey("bank", "a10", headers), headers) !== undefined && (JSON.parse([...kept.values()][0]!) as unknown[]).length === 30, "the newest 30 are kept");
+  [...kept.keys()].forEach((k) => kept.set(k, "{broken"));
+  eq(recallLayout(key, headers), undefined, "something else in storage: nothing remembered, and no error");
+}
+
+done();

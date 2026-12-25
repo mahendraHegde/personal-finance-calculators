@@ -9,6 +9,7 @@ import { openIndexedDB } from "../../../lib/storage/indexeddb-adapter";
 import { todayIso } from "../../../lib/util/format";
 import { DB_NAME, SCHEMA } from "../model/schema";
 import { createPortfolioStore } from "./store";
+import { errorWords, reportFailedWrite } from "./failed-writes";
 import { SyncController } from "./sync-controller";
 import { isAutopayTransaction } from "../domain/autopay";
 import { correctionContext, correctionsConverted, oldCorrections } from "../domain/corrections";
@@ -96,7 +97,7 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
           fxFetching = true;
           void fetchUsdRates()
             .then((table) => (active ? store.cacheFxRates(table) : undefined))
-            .catch(() => {})
+            .catch((e: unknown) => reportFailedWrite(e, "Today's exchange rates weren't saved"))
             .finally(() => {
               fxFetching = false;
             });
@@ -104,7 +105,7 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
         refreshFxIfStale();
         fxTimer = setInterval(refreshFxIfStale, FX_MAX_AGE_MS);
       } catch (e) {
-        if (active) setError(String(e));
+        if (active) setError(errorWords(e));
       }
     })();
     return () => {
@@ -171,7 +172,7 @@ function AutopayReconciler(): null {
     if (!ready || !active) return;
     // Checked again when the wait is over: a review can have opened during it.
     const id = setTimeout(() => {
-      if (sync.getStatus().autopayHeld !== true) void store.reconcileAutopay(todayIso());
+      if (sync.getStatus().autopayHeld !== true) void store.reconcileAutopay(todayIso()).catch((e: unknown) => reportFailedWrite(e, "A card's auto-pay wasn't recorded"));
     }, RECONCILE_DEBOUNCE_MS);
     return () => clearTimeout(id);
   }, [ready, active, state.transactions, state.accounts, state.fx, store, sync]);
@@ -205,7 +206,7 @@ function CorrectionConverter(): null {
   useEffect(() => {
     if (!ready || !due) return;
     const id = setTimeout(() => {
-      if (sync.getStatus().autopayHeld !== true) void store.convertCorrections().catch(() => undefined);
+      if (sync.getStatus().autopayHeld !== true) void store.convertCorrections().catch((e: unknown) => reportFailedWrite(e, "Older balance corrections weren't converted"));
     }, RECONCILE_DEBOUNCE_MS);
     return () => clearTimeout(id);
   }, [ready, due, store, sync]);

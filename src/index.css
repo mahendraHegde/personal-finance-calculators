@@ -3,3 +3,8 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+/* What a finger can hit: 44 px, for the boxes and buttons of every dialog. */
+[role="dialog"] :is(select, button[data-variant], input:not([type="checkbox"], [type="radio"])) {
+  min-height: 2.75rem;
+}

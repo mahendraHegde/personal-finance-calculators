@@ -12,7 +12,7 @@
 //      is the overwhelming majority and needs no user involvement at all.
 //   2. A record BOTH sides changed differently is a CONFLICT. It is never resolved
 //      silently: it's returned for the user to choose, with a suggestion. The edit time is
-//      `updatedAt`, or else `editedAt`. With one on both copies, the newer copy is suggested;
+//      `updatedAt`, or else `editedAt`; what the app wrote by itself isn't an edit (`writtenByApp`). With one on both copies, the newer copy is suggested;
 //      with one on only one copy, that copy (the other was not saved since edit times were
 //      recorded); with none, this device's.
 //
@@ -26,8 +26,8 @@
 // pushed out of the capped list) still looks like "not seen yet": that record is kept, and comes
 // back. That's the recoverable direction (delete it again), unlike silent data loss.
 
-import { BOOKKEEPING, sameEmptiness, type DatasetDiff, type Keyed, type Modified } from "./diff";
-import { deletionKey, type Deletion } from "./deletions";
+import { BOOKKEEPING, MARKS, sameEmptiness, type DatasetDiff, type Keyed, type Modified } from "./diff";
+import { byHand, combineDeletions, deletionKey, IMPORTED_ROW, marksOff, presentIn, ROW_MARK, rowsIn, rowsOf, type Deletion } from "./deletions";
 
 /** Which side a conflict was resolved in favour of. */
 export type ConflictChoice = "mine" | "theirs";
@@ -81,12 +81,15 @@ export type DeletionChoice = "delete" | "keep";
  *    last can't be told: keep it.
  *  - "joining" (deleted on the other device only): this device's first merge in this folder, so
  *    its rows were never in the folder to be deleted there: keep it.
+ *  - "in-file": it stands for a row of an imported file (`importedAs`), the device that deleted it didn't
+ *    know of that import, and no other entry stands for the row. Deleted, that money would be in no
+ *    entry: keep it.
  *  - "used": a record that stays in the merge uses it (an expense's account, a trade's
  *    investment), and deleting it would leave that record pointing at nothing: kept.
  *  - "with": part of a record that stays (a trade of an investment), deleted together with it on
  *    the same device at the same moment: keep it with that record, so the record comes back
  *    whole. */
-export type DeletionReason = "deleted" | "edited-after" | "clock" | "joining" | "used" | "with";
+export type DeletionReason = "deleted" | "edited-after" | "clock" | "joining" | "in-file" | "used" | "with";
 
 /** A record one device still has and the other deleted (BUG-03, BUG-04). */
 export interface MergeDeletion {
@@ -138,6 +141,8 @@ export interface MergeContext {
    *  Two copies that differ only in these are not a choice for the person: whichever is kept, the
    *  app then writes the same value. Without it, every field is a choice. */
   recomputed?: Recomputed;
+  /** The two copies of a record with what has to be in both whichever is kept, or as they are. */
+  align?: (collection: string, mine: Keyed, theirs: Keyed) => readonly [Keyed, Keyed];
 }
 
 /** See `MergeContext.recomputed`. Undefined or empty: none of the record's fields. */
@@ -230,17 +235,44 @@ export function updatedAt(rec: Keyed): number | undefined {
   return Number.isFinite(t) ? t : undefined;
 }
 
+/** `rec` as the app writes it by itself at `at`: a row of a file, what an undo puts back, a correction
+ *  in its new form. `at` goes where the edit time goes, as the record is newer than an earlier deletion
+ *  of it. But no person edited it then, and over a copy that one did edit it isn't suggested. So the
+ *  time of the last edit is kept in `author`, which no version of the app compares, next to `at`: a
+ *  later save changes one of the two, and is an edit again. */
+export function writtenByApp<T extends Keyed>(rec: T, at: string): T {
+  const edited = editTime(rec);
+  return { ...rec, [timeField(rec)]: at, author: `app ${at}${edited === undefined ? "" : ` ${new Date(edited).toISOString()}`}` };
+}
 
-/** Fields that genuinely differ, with both values. Excludes `id`, bookkeeping and the fields the
- *  app works out again (`skip`). */
+/** When a person last edited `rec` (`updatedAt`, but see `writtenByApp`). */
+export function editTime(rec: Keyed): number | undefined {
+  const t = updatedAt(rec);
+  const [, at, edited] = /^app (\S+) ?(\S*)$/.exec(String((rec as { author?: unknown }).author)) ?? [];
+  if (at === undefined || Date.parse(at) !== t) return t;
+  return edited ? Date.parse(edited) : undefined;
+}
+
+/** The two times that say which copy is the newer: of the last edit, or, when that is the same, of the
+ *  last write. */
+function times(a: Keyed, b: Keyed): [number | undefined, number | undefined] {
+  const [x, y] = [editTime(a), editTime(b)];
+  return x === y ? [updatedAt(a), updatedAt(b)] : [x, y];
+}
+
+/** The field a record keeps its edit time in. */
+const timeField = (rec: Keyed): "updatedAt" | "editedAt" => ("updatedAt" in rec ? "updatedAt" : "editedAt");
+
+/** Fields that genuinely differ, with both values. Excludes `id`, bookkeeping, the marks of files (both
+ *  copies get those, see `MergeContext.align`) and the fields the app works out again (`skip`). */
 function differencesBetween(a: Keyed, b: Keyed, skip?: ReadonlySet<string>): FieldDifference[] {
   const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
   const out: FieldDifference[] = [];
   for (const k of keys) {
-    if (k === "id" || BOOKKEEPING.has(k) || skip?.has(k)) continue;
+    if (k === "id" || BOOKKEEPING.has(k) || MARKS.has(k) || skip?.has(k)) continue;
     const av = (a as unknown as Record<string, unknown>)[k];
     const bv = (b as unknown as Record<string, unknown>)[k];
-    if (sameEmptiness(av, bv)) continue;
+    if (sameEmptiness(k, av, bv)) continue;
     if (stableString(av) !== stableString(bv)) out.push({ field: k, mine: av, theirs: bv });
   }
   return out.sort((x, y) => x.field.localeCompare(y.field));
@@ -261,8 +293,7 @@ export function suggestFor(
   theirs: Keyed,
   now: number = Date.now(),
 ): Pick<MergeConflict, "suggestion" | "suggestionFromTimestamps" | "suggestionFromOneTimestamp" | "timestampsEqual" | "clockAhead"> {
-  const aAt = updatedAt(mine);
-  const bAt = updatedAt(theirs);
+  const [aAt, bAt] = times(mine, theirs);
   const bothTimestamped = aAt !== undefined && bAt !== undefined;
   const oneTimestamped = !bothTimestamped && (aAt !== undefined || bAt !== undefined);
   const latest = now + CLOCK_SLACK_MS;
@@ -372,6 +403,38 @@ function instant(now: string | undefined): number {
   return Number.isFinite(t) ? t : Date.now();
 }
 
+/** The records that `diff` adds and that this device knows as deleted (`here`: `everDeleted`), or that are the
+ *  same entry as one it does, going by the rows of files, as `deletionKey`s: they are asked about before a load.
+ *  However they were deleted, and whatever brought them there: a merge that kept one, or an import that made it
+ *  anew, writes a later time, and doesn't say that anyone knew of the deletion. Not among them is what the app made
+ *  again by itself (`madeAgain`), nor one in `asked`, which is asked about as a deletion. */
+export function rowsBack(diff: DatasetDiff, here: readonly Deletion[], asked: readonly MergeDeletion[] = [], madeAgain?: (collection: string, record: Keyed, deleted: number) => boolean): Set<string> {
+  const gone = new Map<string, number>();
+  for (const d of here) {
+    if (d.collection === ROW_MARK) continue;
+    for (const id of [deletionKey(d.collection, d.id), ...(IMPORTED_ROW.test(d.id) ? [d.id] : []), ...(d.rows ?? [])]) gone.set(id, Math.max(Date.parse(d.at), gone.get(id) ?? -Infinity));
+  }
+  const back = new Set<string>();
+  if (gone.size === 0) return back;
+  const skip = new Set(asked.filter((d) => d.deletedOn === "here" && d.suggestion === "delete").map((d) => deletionKey(d.collection, d.id)));
+  for (const [collection, { added }] of Object.entries(diff.collections)) {
+    for (const r of added) {
+      const key = deletionKey(collection, r.id);
+      if (!skip.has(key) && [key, r.id, ...rowsOf(r)].some((id) => gone.has(id)) && !madeAgain?.(collection, r, gone.get(key) ?? Infinity)) back.add(key);
+    }
+  }
+  return back;
+}
+
+/** `r` without the marks (`importedAs`) that were taken off (`marksOff`): a copy that still has one is of
+ *  before that, or came back since. */
+export function withoutMarks<T extends Keyed>(r: T, off: ReadonlySet<string>): T {
+  if (off.size === 0 || !rowsOf(r).some((id) => off.has(id))) return r;
+  const { importedAs, ...rest } = r as T & { importedAs: string[] };
+  const left = importedAs.filter((id) => id === r.id || !off.has(id));
+  return (left.length > 0 ? { ...rest, importedAs: left } : rest) as unknown as T;
+}
+
 /**
  * Records one device has and the other deleted, keyed by `deletionKey`, each with the choice its
  * own history suggests (`refs` is not used here: see `planMerge`). A record on BOTH sides is never
@@ -385,14 +448,21 @@ export function findDeletions(
 ): Map<string, MergeDeletion> {
   const out = new Map<string, MergeDeletion>();
   const now = instant(ctx.now);
+  /** The ones that stand for rows that the device that deleted them didn't know of. */
+  const unknown = new Map<MergeDeletion, string[]>();
+  const off = marksOff(ctx.here, ctx.there);
   const look = (
     list: readonly Deletion[] | undefined,
+    others: readonly Deletion[] | undefined,
     holder: Record<string, readonly Keyed[]>,
     other: Record<string, readonly Keyed[]>,
     deletedOn: MergeDeletion["deletedOn"],
   ): void => {
     if (!list || list.length === 0) return;
     const byKey = new Map(list.map((d) => [deletionKey(d.collection, d.id), d]));
+    // The rows that an import on the other device gave, unknown to the list: no deletion in it meant those.
+    const heard = new Set(list.map((d) => `${d.id}@${d.at}`));
+    const news = new Set((others ?? []).filter((d) => d.collection === ROW_MARK && !d.undone && !heard.has(`${d.id}@${d.at}`)).map((d) => d.id));
     for (const [collection, rows] of Object.entries(holder)) {
       const otherIds = new Set((other[collection] ?? []).map((r) => r.id));
       for (const record of rows) {
@@ -409,7 +479,7 @@ export function findDeletions(
               : deletedOn === "there" && ctx.joining
                 ? "joining"
                 : "deleted";
-        out.set(deletionKey(collection, record.id), {
+        const found: MergeDeletion = {
           collection,
           id: record.id,
           record,
@@ -417,13 +487,27 @@ export function findDeletions(
           at: d.at,
           suggestion: reason === "deleted" ? "delete" : "keep",
           reason,
-        });
+        };
+        out.set(deletionKey(collection, record.id), found);
+        const more = [record.id, ...rowsOf(record)].filter((id) => (id === record.id || d.rows?.includes(id) ? news.has(id) : !off.has(id)));
+        if (more.length > 0) unknown.set(found, more);
       }
     }
   };
   // The other device has it and this one deleted it; then the reverse.
-  look(ctx.here, remote, local, "here");
-  look(ctx.there, local, remote, "there");
+  look(ctx.here, ctx.there, remote, local, "here");
+  look(ctx.there, ctx.here, local, remote, "there");
+  const staying = (): Keyed[] => [local, remote].flatMap((side) => Object.entries(side).flatMap(([c, rows]) => rows.filter((r) => out.get(deletionKey(c, r.id))?.suggestion !== "delete")));
+  // One that a merge kept for its rows, and nobody edited since: not beside the entries that those rows are.
+  const kept = [...out.values()].filter((d) => d.reason === "edited-after" && rowsOf(d.record).length > 0 && !IMPORTED_ROW.test(d.id) && keptForRows(d.record));
+  if (kept.length > 0) {
+    const ids = new Set(staying().map((r) => r.id));
+    for (const d of kept) if (rowsOf(d.record).every((id) => ids.has(id))) Object.assign(d, { suggestion: "delete", reason: "deleted" });
+  }
+  if (unknown.size > 0) {
+    const stand = rowsIn(staying());
+    for (const [d, rows] of unknown) if (rows.some((id) => !stand.has(id))) Object.assign(d, { suggestion: "keep", reason: "in-file" });
+  }
   return out;
 }
 
@@ -441,6 +525,8 @@ export function planMerge(
   ctx: MergeContext = {},
 ): MergePlan {
   const now = ctx.now ?? new Date().toISOString();
+  const off = marksOff(ctx.here, ctx.there);
+  if (off.size > 0) [local, remote] = [local, remote].map((data) => Object.fromEntries(Object.entries(data).map(([c, rows]) => [c, rows.map((r) => withoutMarks(r, off))])));
   const conflicts: MergeConflict[] = [];
   const found = findDeletions(local, remote, { ...ctx, now });
   const deletions = [...found.values()];
@@ -494,8 +580,9 @@ export function planMerge(
     const out: (Keyed | MergeDeletion)[] = [];
 
     // Local order first, so resolving a conflict never reshuffles the user's view.
-    for (const a of mine) {
-      const b = theirsById.get(a.id);
+    for (const ours of mine) {
+      let a = ours;
+      let b = theirsById.get(a.id);
       if (!b) {
         const deleted = found.get(deletionKey(collection, a.id));
         if (deleted) {
@@ -509,14 +596,14 @@ export function planMerge(
         continue;
       }
       theirsById.delete(a.id);
+      if (ctx.align) [a, b] = ctx.align(collection, a, b);
       const worked = ctx.recomputed?.(collection, a, b);
       const differences = differencesBetween(a, b, worked);
       if (differences.length === 0) {
         // Differing in fields the app works out again counts as the same: the newer copy is kept,
         // and the app then writes those fields from the merged data.
         if (worked && worked.size > 0 && differencesBetween(a, b).length > 0) summary.recomputed++;
-        const aAt = updatedAt(a);
-        const bAt = updatedAt(b);
+        const [aAt, bAt] = times(a, b);
         // Same content. Either byte-identical, or differing ONLY in who/when wrote it: asking
         // the user to choose there is a question with no answer. Keep the newer copy so the
         // timestamps converge (the stamped one when only one has a stamp), otherwise ours.
@@ -880,8 +967,8 @@ export function deletionBatches(deletions: readonly MergeDeletion[]): Array<{ ke
  *
  * A record kept although it was deleted and not changed since gets an edit time after the
  * deletion (see `keptCopy`): keeping it is a decision made now, newer than the deletion it
- * overrides, so a device that remembers the deletion loads it without asking again instead of
- * offering to delete it once more.
+ * overrides, so the merge of a device that remembers the deletion doesn't suggest to delete it once
+ * more. That device still asks before it loads it (`rowsBack`).
  */
 export function applyChoices(
   plan: MergePlan,
@@ -922,17 +1009,57 @@ export function applyChoices(
   return out;
 }
 
+/** The deletions that a merge which writes `data` carries out, each with the rows of files that go with its
+ *  record. They were known when delete was chosen here, so the next merge doesn't ask for them again.
+ *  One whose record was written after it, as a merge that keeps one does, is a deletion made now (`now`), or the
+ *  other device would keep the record again. `lists`: both devices' lists. Those of one time keep one time, and
+ *  others don't get one, as that tells what was deleted by hand (`byHand`). A day's value that a refresh wrote
+ *  has no edit time, so it goes by when it was made. */
+export function carriedOut(plan: Pick<MergePlan, "deletions">, data: Record<string, readonly Keyed[]>, lists: readonly unknown[] = [], now: string = new Date().toISOString()): Deletion[] {
+  const written = (r: Keyed): number => updatedAt(r) ?? Date.parse((r as { createdAt?: string }).createdAt ?? "");
+  const later = (d: MergeDeletion): boolean => written(d.record) > Date.parse(d.at);
+  const gone = plan.deletions.filter((d) => rowsOf(d.record).length > 0 || later(d));
+  if (gone.length === 0) return [];
+  const [there, stand] = [presentIn(data), rowsIn(Object.values(data).flat())];
+  const out = gone.filter((d) => !there(d.collection, d.id));
+  const again = out.filter(later);
+  // All of both, or one that the cap leaves out would be missing here, and read as deleted by hand below.
+  const known = again.length > 0 ? combineDeletions(lists, undefined, Infinity) : [];
+  const said = new Map(known.map((d) => [deletionKey(d.collection, d.id), d]));
+  const hand = new Set(byHand(known).map((d) => deletionKey(d.collection, d.id)));
+  const from = again.reduce((t, d) => Math.max(t, written(d.record) + 1), instant(now));
+  const times = new Map([...new Set(again.map((d) => d.at))].sort().map((at, i) => [at, new Date(from + i).toISOString()]));
+  return out.map((d): Deletion => {
+    const { collection, id, at, record } = d;
+    const rows = rowsOf(record);
+    if (!later(d)) return { collection, id, at, rows: rows.filter((x) => !stand.has(x)) };
+    const was = said.get(deletionKey(collection, id));
+    const stoodFor = [...new Set([...rows, ...(was?.rows ?? [])])].filter((x) => !stand.has(x));
+    // One left of a group, or its rows, would read as deleted by hand.
+    const left = again.filter((x) => x.at === at).length === 1 && (IMPORTED_ROW.test(id) || stoodFor.length > 0) && was !== undefined && !hand.has(deletionKey(collection, id));
+    return { collection, id, at: times.get(at)!, ...(left ? { undone: true } : {}), ...(stoodFor.length > 0 ? { rows: stoodFor } : {}) };
+  });
+}
+
 /** The record a merge keeps for a deletion: as it is when it was changed after the deletion (or
  *  the deletion's time can't be compared), else stamped as just edited (see `revived`). */
 function keptCopy(d: MergeDeletion, now: string): Keyed {
-  // "with", "used", "joining" and a kept "deleted" were not changed after the deletion: stamped.
-  return d.reason === "edited-after" || d.reason === "clock" ? d.record : revived(d.record, d.at, now);
+  // "with", "used", "joining", "in-file" and a kept "deleted" were not changed after the deletion: stamped.
+  if (d.reason === "edited-after" || d.reason === "clock") return d.record;
+  const kept = revived(d.record, d.at, now);
+  return d.reason === "in-file" && kept !== d.record ? writtenByApp(kept, new Date(updatedAt(kept)!).toISOString()) : kept;
+}
+
+/** Did `keptCopy` write `r` last, for a row of a file? It then has one time for both the edit and the write. */
+function keptForRows(r: Keyed): boolean {
+  const at = new Date(updatedAt(r)!).toISOString();
+  return (r as { author?: unknown }).author === `app ${at} ${at}`;
 }
 
 /**
  * `rec`, brought back over a deletion made at `deletedAt`, with an edit time after it: the later
  * of `now` and one millisecond past the deletion, so a deleting device whose clock runs ahead
- * still sees the record as changed after it deleted it, and doesn't ask again. Unchanged when it
+ * still sees the record as changed after it deleted it, and doesn't suggest to delete it again. Unchanged when it
  * was already edited after the deletion, or the deletion's time can't be compared (see
  * `trustedTime`). The time goes in the field the record keeps it in: `updatedAt` on a
  * transaction, `editedAt` on the other kinds (see `updatedAt` above).
@@ -942,8 +1069,7 @@ export function revived(rec: Keyed, deletedAt: string, now: string): Keyed {
   const deleted = trustedTime(deletedAt, at);
   const edited = updatedAt(rec);
   if (deleted === undefined || (edited !== undefined && edited > deleted)) return rec;
-  const field = "updatedAt" in (rec as unknown as Record<string, unknown>) ? "updatedAt" : "editedAt";
-  return { ...rec, [field]: new Date(Math.max(at, deleted + 1)).toISOString() } as Keyed;
+  return { ...rec, [timeField(rec)]: new Date(Math.max(at, deleted + 1)).toISOString() } as Keyed;
 }
 
 /** How many records a merge ends with, given the user's choices (a conflict's choice swaps one

@@ -12,7 +12,7 @@ import { tryConvert } from "../../../lib/money/currency";
 import { withAutoPayout } from "../domain/cash-link";
 import { maturityToRecord } from "../domain/fd-settle";
 import { exposureOwners, exposureParts, exposureRows, UNASSIGNED, type ExposureKind } from "../domain/exposure";
-import { balanceChecks, type BalanceCheck } from "../domain/balance-checks";
+import { balanceChecks, sureDoubles, type BalanceCheck } from "../domain/balance-checks";
 import { accountReturnFlows, netWorth, totalReturn, type AccountFlows } from "../domain/networth";
 import { currentHoldingValue, dataQuality, fdMaturityWatch, holdingNativeFlows, holdingXirr, portfolioReturn, settlementCredits, withFdAccrual, type NativeHoldingFlows } from "../domain/holdings";
 import { UI } from "../../../config";
@@ -24,7 +24,7 @@ import { returnsFx, useRateHistory } from "./useRateHistory";
 import type { PortfolioState } from "../state/store";
 import type { AssetClass } from "../model/types";
 import { usePortfolio } from "../state/context";
-import { ApproxRatesNote, Badge, BarTrend, Donut, EmptyState, RevealCard, Select, StatCard } from "./components";
+import { ApproxRatesNote, Badge, BarTrend, Button, Donut, EmptyState, RevealCard, Select, StatCard } from "./components";
 import {
   accountLabel,
   accountLabelById,
@@ -40,6 +40,10 @@ import {
   scanBalances,
 } from "./helpers";
 import { forgetKept, HOLDINGS_LIST_KEYS, useKeptState } from "./screen-memory";
+import { OwedQuestions } from "./OwedQuestion";
+import { usePriceNews } from "./price-news";
+import { useWalletDoubts } from "./wallet-doubts";
+import { WalletQuestionsNote } from "./WalletQuestions";
 import { SettleFdModal } from "./SettleFd";
 import { InfoTip } from "../../../components/retirement/ui";
 
@@ -135,6 +139,8 @@ function computeHeavy(
   // Records that count an account's money twice (interest estimated and also entered, entries
   // before the opening balance's date): said on the cards that show balances.
   const checks = balanceChecks(state.accounts, state.transactions, state.categories, scan.movements);
+  const doubled = new Set(sureDoubles(state.holdingEvents).map((d) => d.second.holdingId));
+  const twice = state.holdings.filter((h) => doubled.has(h.id)).map((h) => h.name);
 
   // Returns convert each cashflow at the real rate of its own day (past rates fetched in the
   // background); balances and net worth above keep the plain lookup, unchanged.
@@ -161,7 +167,7 @@ function computeHeavy(
     scan.movements,
   );
 
-  return { base, nw, flow, holdings, allocation, people, exposure, checks, ret, totalRet };
+  return { base, nw, flow, holdings, allocation, people, exposure, checks, twice, ret, totalRet };
 }
 
 export function Dashboard() {
@@ -185,6 +191,7 @@ export function Dashboard() {
   // Bonds and bills are paid out by a sale, not settled or renewed: the wording follows what is listed.
   const onlyDeposits = fdWatch.due.every((d) => d.holding.fd);
   const navigate = useNavigate();
+  const walletDoubts = useWalletDoubts(state, usePriceNews().checks.missing);
   // "Record maturity": the Settle dialog for one due deposit, opened on the holding as it is now
   // (a sync can change it while the dialog is open). Then a line saying what happened.
   const [opened, setOpened] = useState<{ id: string; name: string } | null>(null);
@@ -314,7 +321,18 @@ export function Dashboard() {
   if (state.accounts.length === 0 && state.holdings.length === 0) {
     return (
       <EmptyState>
-        Add a person and an account (Accounts tab) or a holding (Investments tab) to see your dashboard.
+        <p>Your net worth, spending and investments show here once there is something to show. Start with an account, or bring in what you have from a file of your bank or broker.</p>
+        <div className="mt-3 flex flex-wrap justify-center gap-2">
+          <Button className="min-h-11" onClick={() => navigate("accounts")}>
+            Add an account
+          </Button>
+          <Button variant="ghost" className="min-h-11" onClick={() => navigate("expenses", "import")}>
+            Import a bank or card file
+          </Button>
+          <Button variant="ghost" className="min-h-11" onClick={() => navigate("investments", "import")}>
+            Import a broker or fund file
+          </Button>
+        </div>
       </EmptyState>
     );
   }
@@ -344,7 +362,7 @@ export function Dashboard() {
                 <InfoTip
                   large
                   label={`${onlyDeposits ? "Fixed deposits" : "Investments"} matured or maturing`}
-                  text={`Fixed deposits, and bonds or bills given a maturity date, whose maturity date has passed or falls in the next ${UI.FD_MATURITY_SOON_DAYS} days. A bond or bill stays here until you record its payout in Investments: a sale dated on or after its maturity date. One the app pays into its account by itself (Pay it into ... at maturity, in Edit details) leaves the list on that date. One entered with a quantity also goes once all of it is sold; for one sold early without a quantity, clear its date in Edit details. For a fixed deposit, from the maturity date on, Record maturity opens the Settle dialog with that date, the value on it and the account the money goes to already filled in: the account the deposit is linked to on that date, otherwise the account it is held in if money can be paid into it, otherwise the first such account by name. An account in another currency gets the amount at that day's rate. Change anything that differs, for example tax the bank kept, or choose Renewed. Nothing is recorded until you tap Settle. A deposit with money added after its maturity date has no such button: settle it from Investments.`}
+                  text={`Fixed deposits, and bonds or bills given a maturity date, whose maturity date has passed or falls in the next ${UI.FD_MATURITY_SOON_DAYS} days. A bond or bill stays here until you record its payout in Investments: a sale dated on or after its maturity date. One the app pays into its account by itself (Pay it into ... at maturity, in Edit details) leaves the list on that date. It also goes once all of it is sold: for one entered without a quantity, that is a sale marked Everything. For a fixed deposit, from the maturity date on, Record maturity opens the Settle dialog with that date, the value on it and the account the money goes to already filled in: the account the deposit is linked to on that date, otherwise the account it is held in if money can be paid into it, otherwise the first such account by name. An account in another currency gets the amount at that day's rate. Change anything that differs, for example tax the bank kept, or choose Renewed. Nothing is recorded until you tap Settle. A deposit with money added after its maturity date has no such button: settle it from Investments.`}
                 />
               </div>
               <ul className="mt-2 divide-y divide-amber-100">
@@ -408,6 +426,15 @@ export function Dashboard() {
         />
       )}
 
+      <OwedQuestions />
+      <WalletQuestionsNote
+        doubts={walletDoubts}
+        onOpen={() => {
+          forgetKept(Object.values(HOLDINGS_LIST_KEYS));
+          navigate("investments");
+        }}
+      />
+
       <RevealCard
         title="Net worth"
         subtitle={isOpen("networth") ? undefined : `Tap the eye to show your balances (${base})`}
@@ -417,7 +444,7 @@ export function Dashboard() {
       >
         {heavy && (
           <div className="space-y-4">
-            <BalanceChecksNote checks={heavy.checks} />
+            <BalanceChecksNote checks={heavy.checks} twice={heavy.twice} />
             <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
               <StatCard label={`Net worth (${base})`} value={formatCompactMoney(heavy.nw.total, base)} />
               <StatCard label="Assets" value={formatCompactMoney(heavy.nw.assets, base)} />
@@ -568,7 +595,7 @@ export function Dashboard() {
         {heavy && exposureView && (
           <>
             <div className="mb-4">
-              <BalanceChecksNote checks={heavy.checks} />
+              <BalanceChecksNote checks={heavy.checks} twice={heavy.twice} />
             </div>
             <div className="mb-4 grid grid-cols-1 gap-2 sm:grid-cols-2">
               <Select
@@ -715,9 +742,13 @@ export function Dashboard() {
 // default dashboard load.
 /** Records that make an account's balance count the same money twice (domain/balance-checks),
  *  with what to do about each. Nothing is changed for the user. */
-function BalanceChecksNote({ checks }: { checks: readonly BalanceCheck[] }) {
+function BalanceChecksNote({ checks, twice }: {
+  checks: readonly BalanceCheck[];
+  /** Holdings with an entry that is there twice (`sureDoubles`). */
+  twice: readonly string[];
+}) {
   const { state } = usePortfolio();
-  if (checks.length === 0) return null;
+  if (checks.length + twice.length === 0) return null;
   const entries = (n: number): string => (n === 1 ? "1 entry" : `${n} entries`);
   const early = (c: BalanceCheck): string =>
     [c.count > 0 ? entries(c.count) : "", (c.trades ?? 0) > 0 ? ((c.trades ?? 0) === 1 ? "1 investment trade" : `${c.trades} investment trades`) : ""]
@@ -740,6 +771,12 @@ function BalanceChecksNote({ checks }: { checks: readonly BalanceCheck[] }) {
                   ({formatMoney(c.amount, a.currency)}) {c.count === 1 ? "is" : "are"} also recorded since the estimate starts. If the
                   bank paid that interest, it is counted twice: turn off "Earns interest" on the account (Manage), or mark{" "}
                   {c.count === 1 ? "that entry" : "those entries"} "For reporting only".
+                </>
+              ) : c.kind === "file-rows" ? (
+                <>
+                  <span className="font-medium">{name}</span> has {c.count === 1 ? "an entry that is" : `${c.count} entries that are`} there twice, changing the balance by{" "}
+                  {formatMoney(c.amount, a.currency)}: one device imported {c.count === 1 ? "the row" : "the rows"} of a file, and another took {c.count === 1 ? "it" : "them"} for{" "}
+                  {c.count === 1 ? "an entry" : "entries"} you already had. In Settings, Doubles from imports, delete one of {c.count === 1 ? "the two" : "each pair"}, or say that both are right.
                 </>
               ) : c.kind === "trade-entries" ? (
                 <>
@@ -775,6 +812,13 @@ function BalanceChecksNote({ checks }: { checks: readonly BalanceCheck[] }) {
             </li>
           );
         })}
+        {twice.length > 0 && (
+          <li>
+            <span className="font-medium">{twice.slice(0, 5).join(", ")}</span>
+            {twice.length > 5 ? ` and ${twice.length - 5} more` : ""} in Investments: a trade or dividend is there twice, as two devices imported the same file with different answers.
+            In Settings, Doubles from imports, delete one of the two, or say that both are right.
+          </li>
+        )}
       </ul>
     </div>
   );

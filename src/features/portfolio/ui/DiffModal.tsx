@@ -10,7 +10,7 @@ import { useMemo, useState } from "react";
 import type { CollectionDiff, DatasetDiff, Keyed, Modified } from "../../../lib/sync/diff";
 import { clockUnclear, clockUnclearIn, newerHere, newerHereIn, type MergeDeletion } from "../../../lib/sync/merge";
 import { recomputedFields } from "../state/store";
-import { DELETION_CAP } from "../../../lib/sync/deletions";
+import { DELETION_CAP, deletionKey } from "../../../lib/sync/deletions";
 import { formatDate } from "../../../lib/util/format";
 import { forgottenAddition } from "../state/sync-controller";
 import { UI } from "../../../config";
@@ -22,6 +22,7 @@ import {
   humanField,
   latestDeletionDay,
   money_,
+  rowsBackText,
   savedAtText,
   sectionCounts,
   showValue,
@@ -76,6 +77,7 @@ function CollectionSection({
   display,
   markNewer,
   mayBeDeleted,
+  rowsBack,
 }: {
   name: string;
   d: CollectionDiff<Keyed>;
@@ -86,13 +88,16 @@ function CollectionSection({
   /** Mark, and list first, the added records that may be ones this device deleted and no longer
    *  lists (see `forgottenAddition`). */
   mayBeDeleted?: (collection: string, record: Keyed) => boolean;
+  /** Mark, and list first, the added records that were deleted before. */
+  rowsBack?: ReadonlySet<string>;
 }) {
   const [open, setOpen] = useState(false);
   const added = useMemo(() => {
-    if (!open || !mayBeDeleted) return d.added.map((r) => ({ r, flagged: false }));
-    const rows = d.added.map((r) => ({ r, flagged: mayBeDeleted(name, r) }));
+    const mark = (r: Keyed): string | undefined =>
+      rowsBack?.has(deletionKey(name, r.id)) ? "deleted before" : mayBeDeleted?.(name, r) ? "may have been deleted" : undefined;
+    const rows = d.added.map((r) => ({ r, flagged: open ? mark(r) : undefined }));
     return [...rows.filter((x) => x.flagged), ...rows.filter((x) => !x.flagged)];
-  }, [open, mayBeDeleted, name, d.added]);
+  }, [open, mayBeDeleted, rowsBack, name, d.added]);
   // Worked out only once the section is opened: a closed section renders no rows.
   const modified = useMemo(() => {
     // A field auto-pay writes again (a card payment's amount) gets a note: it isn't a change to keep.
@@ -126,7 +131,7 @@ function CollectionSection({
               <li key={`a-${r.id}`} className="text-green-700">
                 <span className="font-medium">New:</span> {summarize(r, display)}
                 {flagged && (
-                  <span className="ml-1 rounded bg-amber-100 px-1 font-semibold text-amber-900">may have been deleted</span>
+                  <span className="ml-1 rounded bg-amber-100 px-1 font-semibold text-amber-900">{flagged}</span>
                 )}
               </li>
             ))}
@@ -185,6 +190,7 @@ export function DiffModal({
   isRestore,
   outstandingOthers,
   deletions = [],
+  rowsBack,
   forgotten,
   savedAt,
 }: {
@@ -216,6 +222,8 @@ export function DiffModal({
   /** Records one device deleted (BUG-03, BUG-04), from the review check: "here" ones this
    *  snapshot would bring back, "there" ones among those it removes. */
   deletions?: MergeDeletion[];
+  /** The records it adds that were deleted before (`RemoteCheck.rowsBack`). */
+  rowsBack?: ReadonlySet<string>;
   /** This device's deletion list was cut at the cap: up to when, and how many records this snapshot
    *  adds may be ones deleted here (`RemoteCheck.forgotten`). */
   forgotten?: { before: string; added: number };
@@ -223,6 +231,7 @@ export function DiffModal({
   // What loading would bring back that this device deleted and nobody changed since: the
   // start-up check stops for these instead of loading them, so this is where it is said.
   const comingBack = deletions.filter((d) => d.deletedOn === "here" && d.suggestion === "delete");
+  const rowsBackCount = rowsBack?.size ?? 0;
   // Additions that may be deletions this device no longer lists. Not for a restore: what it adds
   // back is what the person chose to restore.
   const forgottenCount = !isRestore && forgotten ? forgotten.added : 0;
@@ -231,6 +240,7 @@ export function DiffModal({
     [isRestore, forgotten, deletions],
   );
   const deletedThere = deletions.filter((d) => d.deletedOn === "there");
+  const inFile = deletedThere.filter((d) => d.reason === "in-file").length;
   // "keep both" is only true while the merge's suggestions keep everything. The same words as the
   // merge dialog's own button.
   const mergeLabel = deletions.some((d) => d.suggestion === "delete") ? "Merge" : "Merge and keep both";
@@ -331,8 +341,8 @@ export function DiffModal({
                 ? isRestore
                   ? "Restoring this backup replaces your local data. Tap a section to see exactly what changes:"
                   : "This will replace your local data. Tap a section to see exactly what changes:"
-                : comingBack.length > 0 && !isRestore
-                  ? "This snapshot brings back records you deleted on this device. Tap a section to see what changes:"
+                : (comingBack.length > 0 || rowsBackCount > 0) && !isRestore
+                  ? "This snapshot brings back records that were deleted. Tap a section to see what changes:"
                   : hasLocalChanges
                   ? // Dirty, yet nothing shows as modified/removed — the classic case is a local
                     // DELETE, which appears as an "added" record coming back. Never tell this
@@ -378,6 +388,9 @@ export function DiffModal({
                             : "All of them were"
                           : `${deletedThere.length} of them ${deletedThere.length === 1 ? "was" : "were"}`}{" "}
                         deleted on the other device (the latest on {latest(deletedThere)}).
+                        {inFile > 0 &&
+                          onMerge &&
+                          ` A file imported here has ${inFile === deletedThere.length ? (inFile === 1 ? "it" : "them") : `${inFile} of those`} too, and that import wasn't known there: “${mergeLabel}” suggests keeping ${inFile === 1 ? "it" : "them"}.`}
                       </>
                     )}
                   </>
@@ -472,6 +485,11 @@ export function DiffModal({
                     : " “Merge” suggests keeping them deleted, and lets you choose for each.")}
               </p>
             )}
+            {rowsBackCount > 0 && (
+              <p className="rounded-lg bg-amber-50 p-3 text-xs text-amber-800">
+                <b>{rowsBackText(rowsBackCount)[0]}</b> {rowsBackText(rowsBackCount, mergeOffered ? mergeLabel : undefined)[1]}
+              </p>
+            )}
             {forgottenCount > 0 && forgotten && (
               <p className="rounded-lg bg-amber-50 p-3 text-xs text-amber-800">
                 This device remembers only its latest {DELETION_CAP.toLocaleString()} deletions, and no longer lists
@@ -501,6 +519,7 @@ export function DiffModal({
                   display={display}
                   markNewer={!isRestore}
                   mayBeDeleted={mayBeDeleted}
+                  rowsBack={rowsBack}
                 />
               ))}
             </ul>
@@ -556,7 +575,7 @@ export function DiffModal({
                 ? replaceLabel
                 : isRestore
                   ? "Restore this backup"
-                  : moreToReconcile || comingBack.length > 0
+                  : moreToReconcile || comingBack.length > 0 || rowsBackCount > 0
                     ? "Load this snapshot"
                     : "Bring this device up to date"}
           </Button>

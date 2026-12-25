@@ -5,6 +5,7 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { formatMoneyExact, todayIso } from "../../../lib/util/format";
 import { addTenureIso, daysBetweenIso, isoToDdmmyyyy, type TenureUnit } from "../../../lib/util/date";
+import { readNumber } from "../../../lib/util/number";
 import { roundCents } from "../../../lib/money/currency";
 import { InfoTip } from "../../../components/retirement/ui";
 import { usePortfolio } from "../state/context";
@@ -30,11 +31,12 @@ import {
 } from "../domain/fd-settle";
 import { linkedAccountOn } from "../domain/cash-link";
 import { firstOwnAccount } from "../domain/lent";
-import { Button, Field, Modal, NumberInput, Select, TextInput } from "./components";
+import { Button, Field, Modal, NumberInput, SaveError, Select, TextInput, UnreadableNote } from "./components";
+import { useSaving } from "./use-saving";
 import { accountLabel, canHoldHoldings, displayFx, INTEREST_FREQUENCY_OPTIONS, makeFxAt } from "./helpers";
 
 /** A typed number, NaN when empty or not a number (the domain checks reject NaN). */
-const num = (s: string): number => (s.trim() === "" ? Number.NaN : Number(s));
+const num = (s: string): number => readNumber(s) ?? Number.NaN;
 /** A suggested money figure as the text a field starts with. */
 const cents = (n: number | null): string => (n === null || !Number.isFinite(n) ? "" : String(roundCents(n)));
 /** A suggested exchange rate as field text: six decimals is finer than any bank quotes. */
@@ -88,7 +90,7 @@ interface DepositDraft {
   maturity: string;
 }
 
-const tenureOk = (t: string): boolean => t.trim() === "" || (Number.isInteger(Number(t)) && Number(t) > 0);
+const tenureOk = (t: string): boolean => t.trim() === "" || (Number.isInteger(num(t)) && num(t) > 0);
 
 /** Settle a fixed deposit: record its closing sale on the settle date and archive it, then
  *  either credit an account (withdrew) or open new deposits with the payout (renewed). */
@@ -109,8 +111,7 @@ export function SettleFdModal({ holding, onClose, onSettled }: { holding: Holdin
   const [mode, setMode] = useState<"withdraw" | "renew">("withdraw");
   const [date, setDate] = useState(() => defaultSettleDate(holding, events, today));
   const [tried, setTried] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const { saving: busy, failed: error, save } = useSaving();
 
   // Withdrew.
   const [accountId, setAccountId] = useState(defaultAccount);
@@ -178,7 +179,7 @@ export function SettleFdModal({ holding, onClose, onSettled }: { holding: Holdin
   const maturityOf = (d: DepositDraft): string => {
     if (d.tenure.trim() === "") return d.maturity;
     if (!tenureOk(d.tenure) || !isValidIsoDate(startOf(d))) return "";
-    return addTenureIso(startOf(d), Number(d.tenure), d.unit) ?? "";
+    return addTenureIso(startOf(d), num(d.tenure), d.unit) ?? "";
   };
   const amountOf = (d: DepositDraft): string => d.amount ?? (deposits.length === 1 ? shownPayout : "");
   const renewDeposits = deposits.map((d, i) => ({
@@ -235,18 +236,9 @@ export function SettleFdModal({ holding, onClose, onSettled }: { holding: Holdin
     ]);
   const removeDeposit = (i: number): void => setDeposits((list) => list.filter((_, j) => j !== i));
 
-  const confirm = async (): Promise<void> => {
+  const confirm = (): void => {
     setTried(true);
-    setError(null);
-    if (!valid) return;
-    setBusy(true);
-    try {
-      await store.settleFd(holding.id, req);
-      onSettled();
-    } catch (e) {
-      setBusy(false);
-      setError(e instanceof Error ? e.message : "Could not settle this deposit.");
-    }
+    if (valid) save(() => store.settleFd(holding.id, req), onSettled, "Not settled");
   };
 
   const ccy = holding.currency;
@@ -275,7 +267,7 @@ export function SettleFdModal({ holding, onClose, onSettled }: { holding: Holdin
   })();
 
   return (
-    <Modal title={`Settle ${holding.name}`} onClose={onClose} wide>
+    <Modal title={`Settle ${holding.name}`} onClose={onClose} leave={busy ? "busy" : undefined} ownNote wide>
       <div className="space-y-4">
         <p className="text-sm text-slate-500">
           Settling records the deposit as sold on the day the money came out, so the interest it earned stays in your returns.
@@ -579,17 +571,20 @@ export function SettleFdModal({ holding, onClose, onSettled }: { holding: Holdin
         )}
 
         {shown.form && <p className="text-sm text-red-600">{shown.form}</p>}
-        {error && <p className="text-sm text-red-600">{error}</p>}
         {outcome && <p className="rounded-lg bg-blue-50 p-3 text-sm text-blue-900">{outcome}</p>}
 
         {/* Kept in view at the bottom of a long dialog, so the main button is always reachable. */}
-        <div className="sticky -bottom-5 -mx-5 flex justify-end gap-2 border-t border-slate-100 bg-white px-5 py-3">
-          <Button variant="ghost" className="min-h-11" onClick={onClose}>
-            Cancel
-          </Button>
-          <Button className="min-h-11" onClick={() => void confirm()} disabled={busy || (mode === "withdraw" && accounts.length === 0 && !cashLink)}>
-            Settle
-          </Button>
+        <div className="sticky -bottom-5 -mx-5 space-y-2 border-t border-slate-100 bg-white px-5 py-3">
+          <UnreadableNote />
+          <SaveError text={error} />
+          <div className="flex justify-end gap-2">
+            <Button variant="ghost" className="min-h-11" onClick={onClose} disabled={busy}>
+              Cancel
+            </Button>
+            <Button className="min-h-11" onClick={confirm} disabled={busy || (mode === "withdraw" && accounts.length === 0 && !cashLink)}>
+              {busy ? "Settling…" : "Settle"}
+            </Button>
+          </div>
         </div>
       </div>
     </Modal>
@@ -676,8 +671,7 @@ function MarkSaleModal({
   const { state, store } = usePortfolio();
   const { holding } = candidate;
   const ccy = holding.currency;
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const { saving: busy, failed: error, save } = useSaving();
   // The deposit's figures if this sale is marked as the settlement.
   const marked = useMemo(() => {
     const events = state.holdingEvents.filter((e) => e.holdingId === holding.id).map((e) => (e.id === sale.id ? { ...e, closes: true } : e));
@@ -689,19 +683,9 @@ function MarkSaleModal({
   const linked = markSaleLinkedAccount(holding, state.holdingEvents.filter((e) => e.holdingId === holding.id), sale.id, state.accounts);
   const [cashElsewhere, setCashElsewhere] = useState(sale.cashElsewhere === true);
   const saleCash = (sale.amount ?? 0) - (sale.fee ?? 0);
-  const confirm = async (): Promise<void> => {
-    setError(null);
-    setBusy(true);
-    try {
-      await store.markFdSale(holding.id, sale.id, linked ? cashElsewhere : undefined);
-      onClose();
-    } catch (e) {
-      setBusy(false);
-      setError(e instanceof Error ? e.message : "Could not mark the sale.");
-    }
-  };
+  const confirm = (): void => save(() => store.markFdSale(holding.id, sale.id, linked ? cashElsewhere : undefined), onClose);
   return (
-    <Modal title={`Sale of ${holding.name}`} onClose={onClose}>
+    <Modal title={`Sale of ${holding.name}`} onClose={onClose} leave={busy ? "busy" : undefined}>
       <div className="space-y-4">
         <p className="text-sm text-slate-500">
           This deposit's last sale, on {dmy(sale.date)}
@@ -771,16 +755,16 @@ function MarkSaleModal({
           <p className="font-medium">It was a part withdrawal</p>
           <p className="text-slate-600">The settlement itself was never recorded. Add it after this sale, which stays as it is.</p>
         </div>
-        {error && <p className="text-sm text-red-600">{error}</p>}
+        <SaveError text={error} />
         <div className="flex flex-wrap justify-end gap-2 pt-2">
-          <Button variant="ghost" className="min-h-11" onClick={onClose}>
+          <Button variant="ghost" className="min-h-11" onClick={onClose} disabled={busy}>
             Cancel
           </Button>
           {/* The likelier choice is the filled one: a loss points to a part withdrawal. */}
           <Button variant={loss ? "primary" : "ghost"} className="min-h-11" onClick={onAddInstead} disabled={busy}>
             Add the settlement
           </Button>
-          <Button variant={loss ? "ghost" : "primary"} className="min-h-11" onClick={() => void confirm()} disabled={busy}>
+          <Button variant={loss ? "ghost" : "primary"} className="min-h-11" onClick={confirm} disabled={busy}>
             Mark as settlement
           </Button>
         </div>
@@ -807,8 +791,7 @@ function RepairSaleModal({ candidate, onClose }: { candidate: RepairCandidate; o
   // the sale moves nothing. A new deposit linked to the same account took its money from there.
   const [cashElsewhere, setCashElsewhere] = useState(true);
   const [tried, setTried] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const { saving: busy, failed: error, save } = useSaving();
   const ccy = holding.currency;
   const sameCcy = entryAccount?.currency === ccy;
 
@@ -825,22 +808,13 @@ function RepairSaleModal({ candidate, onClose }: { candidate: RepairCandidate; o
   // Shown under the Rate field when that is the problem; any other problem shows below the form.
   const rateProblem = useEntry && txn && !sameCcy && problem !== undefined && problem === rateError(num(rateStr), false);
 
-  const confirm = async (): Promise<void> => {
+  const confirm = (): void => {
     setTried(true);
-    setError(null);
-    if (problem) return;
-    setBusy(true);
-    try {
-      await store.recordFdSale(holding.id, req);
-      onClose();
-    } catch (e) {
-      setBusy(false);
-      setError(e instanceof Error ? e.message : "Could not add the sale.");
-    }
+    if (!problem) save(() => store.recordFdSale(holding.id, req), onClose);
   };
 
   return (
-    <Modal title={`Sale of ${holding.name}`} onClose={onClose}>
+    <Modal title={`Sale of ${holding.name}`} onClose={onClose} leave={busy ? "busy" : undefined}>
       <div className="space-y-4">
         <p className="text-sm text-slate-500">
           {candidate.sale
@@ -947,7 +921,7 @@ function RepairSaleModal({ candidate, onClose }: { candidate: RepairCandidate; o
             {problem}
           </p>
         )}
-        {error && <p className="text-sm text-red-600">{error}</p>}
+        <SaveError text={error} />
         {!problem && saleAmount !== null && Number.isFinite(saleAmount) && (
           <p className="rounded-lg bg-blue-50 p-3 text-sm text-blue-900">
             Adds a sale of {money2(saleAmount, ccy)} on {dmy(useEntry && txn ? entryDate : date)} to {holding.name}. Its gain then counts in your returns.
@@ -956,11 +930,11 @@ function RepairSaleModal({ candidate, onClose }: { candidate: RepairCandidate; o
         )}
 
         <div className="flex justify-end gap-2 pt-2">
-          <Button variant="ghost" className="min-h-11" onClick={onClose}>
+          <Button variant="ghost" className="min-h-11" onClick={onClose} disabled={busy}>
             Cancel
           </Button>
-          <Button className="min-h-11" onClick={() => void confirm()} disabled={busy}>
-            Add sale
+          <Button className="min-h-11" onClick={confirm} disabled={busy}>
+            {busy ? "Adding…" : "Add sale"}
           </Button>
         </div>
       </div>

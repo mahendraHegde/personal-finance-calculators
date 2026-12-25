@@ -4,8 +4,10 @@
 // transactions" — and so the component files export only components (fast refresh).
 
 import type { Keyed, Modified } from "../../../lib/sync/diff";
-import { updatedAt, type MergeDeletion } from "../../../lib/sync/merge";
+import { editTime, updatedAt, type MergeDeletion } from "../../../lib/sync/merge";
 import { formatDate, formatDateTime, formatMoneyExact, parseStoredDate } from "../../../lib/util/format";
+import type { Account } from "../model/types";
+import { shownBalance } from "./helpers";
 
 /** Human names for the storage collections — "transactions", not "txn rows". */
 const COLLECTION_LABEL: Record<string, { one: string; many: string }> = {
@@ -53,6 +55,18 @@ export function latestDeletionDay(list: readonly { at: string }[]): string {
   return formatDate(list.reduce((m, d) => (d.at > m ? d.at : m), ""));
 }
 
+/** What the review says of the records that a snapshot adds and that were deleted before (`rowsBack`): what
+ *  they are, and what becomes of them. Right for one that the other device never heard was deleted, for one that
+ *  it kept, brought back or edited, and for one that it imported anew: the snapshot doesn't say which. `merge`: the
+ *  name of that button, when the review has it. */
+export function rowsBackText(n: number, merge?: string): [what: string, then: string] {
+  const one = n === 1;
+  return [
+    one ? "1 record it adds was deleted before, or is the same entry as one that was." : `${n.toLocaleString()} records it adds were deleted before, or are the same entries as ones that were.`,
+    `Another device still has ${one ? "it" : "them"}, or added ${one ? "it" : "them"} again (marked “deleted before” in the list below). Loading this snapshot brings ${one ? "it" : "them"} back${merge ? `, and so does “${merge}” if you change nothing there` : ""}. To keep ${one ? "it" : "any of them"} out, delete it again afterwards.`,
+  ];
+}
+
 /** When a snapshot was saved to the shared folder, as shown under the review screen's title, or
  *  undefined when it can't be trusted. `savedAt` is a file property anyone with the folder can edit,
  *  and the browser's date reader turns text like "Snapshot 7" into a date in 2001, so only a time
@@ -78,15 +92,22 @@ export function aheadOfClock(rec: Keyed, now: number = Date.now()): boolean {
   return t !== undefined && t > now + AHEAD_OF_CLOCK_MS;
 }
 
+/** What the two times of a conflict that say which copy is the newer are of: an edit, or, when that is the
+ *  same on both, only of the last write, as by an undo (`suggestFor`). */
+export const newerBy = (c: { mine: Keyed; theirs: Keyed }): "edited" | "saved" => (editTime(c.mine) === editTime(c.theirs) ? "saved" : "edited");
+
 /** When one copy of a record was last edited, for one side of a merge conflict: the edit time the
  *  merge's own suggestion goes by (`updatedAt`: never a creation time), so the person can see why a
- *  copy is suggested. An older version of the app saves no edit time on most kinds of record. A
- *  time far past this device's clock is said to be (`aheadOfClock`). */
+ *  copy is suggested. An older version of the app saves no edit time on most kinds of record. What
+ *  the app wrote by itself, as an import does, says so (`writtenByApp`). A time far past this device's clock is said to be (`aheadOfClock`). */
 export function editedLabel(rec: Keyed, opts: { precise?: boolean; now?: number } = {}): string {
   const t = updatedAt(rec);
   if (t === undefined) return "No edit time recorded";
   const note = aheadOfClock(rec, opts.now) ? " (later than this device's clock: a clock may be set wrong)" : "";
-  return `Edited ${formatDateTime(t, opts.precise)}${note}`;
+  const at = `${formatDateTime(t, opts.precise)}${note}`;
+  const edited = editTime(rec);
+  if (edited === undefined) return `Saved by the app ${at}, no edit time recorded`;
+  return edited === t ? `Edited ${at}` : `Edited ${formatDateTime(edited)}, changed by the app ${at}`;
 }
 
 /** Both sides' labels for one conflict. Two different edit times that read the same to the minute
@@ -110,6 +131,7 @@ export function deletionNote(d: Pick<MergeDeletion, "deletedOn" | "reason">, use
   if (comesBackWhole) return "Suggested: keep it. It was deleted together with its investment, which stays, so the investment comes back whole.";
   if (d.reason === "edited-after") return `Suggested: keep it. It was changed on ${other} after it was deleted.`;
   if (d.reason === "clock") return "Suggested: keep it. The deletion is dated ahead of this device's clock, so which came last can't be told.";
+  if (d.reason === "in-file") return `Suggested: keep it. A file imported on ${other} has it too, and that import wasn't known where it was deleted.`;
   if (d.reason === "joining") return "Suggested: keep it. This is this device's first sync with this folder, so its rows may never have been in it.";
   return "Suggested: delete it, as it was deleted and not changed since.";
 }
@@ -197,8 +219,11 @@ export function money_(amount: number, rec: Keyed, ctx: DisplayContext): string 
 /** Plain-language field names. Anything not listed is humanised generically rather than
  *  leaking camelCase at the user ("openingBalance" → "opening balance"). */
 const FIELD_LABEL: Record<string, string> = {
+  importedAs: "file rows it stands for",
+  importSymbols: "names used in files",
   openingBalance: "opening balance",
   openingBalanceDate: "opening balance date",
+  openingInFavour: '"in your favour" answer',
   assetClass: "type",
   incomeMode: "dividend handling",
   priceSource: "price source",
@@ -212,6 +237,9 @@ const FIELD_LABEL: Record<string, string> = {
   fd: "deposit terms",
   wallet: "wallet address",
   onchain: "wallet position",
+  stoppedCountingOn: "day it stopped counting, as its wallet wasn't read",
+  readFrom: "mark of the wallet it was read from",
+  keptWith: "holdings it was kept beside",
   cashAccountId: "cash account",
   cashLinkFrom: "cash link start",
   autoPayout: "pay out at maturity",
@@ -281,7 +309,7 @@ const REF_COLLECTION: Record<string, string> = {
 const TIMESTAMP_FIELDS = new Set(["updatedAt", "createdAt", "savedAt"]);
 
 /** Fields stored as an explicit boolean, so an ABSENT value means "no" rather than "missing". */
-const BOOLEAN_FIELDS = new Set(["archived", "closes", "cashElsewhere", "excludeFromBalance", "excludeFromReports", "lentCash", "dueNextMonth", "lentRecordOnly"]);
+const BOOLEAN_FIELDS = new Set(["archived", "closes", "cashElsewhere", "excludeFromBalance", "excludeFromReports", "lentCash", "dueNextMonth", "lentRecordOnly", "openingInFavour"]);
 
 /** The shared-owner sentinel. It is a VALUE, not a `people` row, so looking it up in the
  *  records would report "(no longer exists)" — false, and it would push the user to adopt the
@@ -382,7 +410,10 @@ export function showValue(
     if (field === "amount" || field === "openingBalance") {
       // EXACT, not display-rounded: this number is being chosen, not read. And in the record's
       // OWN currency, resolved through the parent holding when the record carries none.
-      return money_(value, rec, ctx);
+      const money = money_(value, rec, ctx);
+      // Two copies of a loan can differ only in the sign (BUG-01): "owed" or "in your favour"
+      // says which is which, as the Accounts list does.
+      return field === "openingBalance" ? money + shownBalance(rec as unknown as Account, value).word : money;
     }
     if (field === "originalAmount") {
       // In the PAID currency, which is not the record's (that is the account's).
@@ -420,6 +451,20 @@ export function showValue(
     // People ids → names, as everywhere else on this screen.
     return value.map((id) => ctx.name("people", String(id)) ?? "(no longer exists)").join(", ");
   }
+  if (Array.isArray(value) && field === "keptWith") {
+    return value.map((id) => ctx.name("holdings", String(id)) ?? "(no longer exists)").join(", ");
+  }
+  if (Array.isArray(value) && field === "importSymbols") {
+    // One kept for the files of another account has that account's id in front: "<id>/ABC".
+    return value
+      .map((s: unknown) => {
+        const [, id, name] = /^([^/]*)\/(.+)$/.exec(String(s)) ?? [];
+        const account = id ? ctx.name("accounts", id) : undefined;
+        return account ? `${name} (in files of ${account})` : String(s);
+      })
+      .join(", ");
+  }
+  if (Array.isArray(value) && field === "importedAs") return `${value.length} row${value.length === 1 ? "" : "s"}`;
   if (Array.isArray(value) && field === "interestHistory") {
     // Each dated rate as "from <date>: 3%" (bands as a count), oldest first.
     const parts = value.map((p) => {
@@ -453,7 +498,7 @@ export function showValue(
  *  states what the code does; change it in the same change as the behaviour. */
 export const SYNC_HELP = {
   card:
-    "Each device keeps its own full copy of your data. A few seconds after something changes, this device saves an encrypted copy of it, a snapshot, to your Google Drive folder by itself. Sync needs the backup password: snapshots are encrypted with it before they leave this device. Your other devices look at the folder when they open, when you come back to them after 10 minutes or more away, and after you unlock or tap Reconnect Google. Google signs the app out after about an hour: until you tap Reconnect Google, a device can't look. A snapshot that only adds new records, on a device with nothing unsent, is loaded by itself if it downloads within 8 seconds. Anything else is shown to you first, to load or to merge: when the app opens, straight away; when you come back to it, through the notice and its Review now. Sync now sends this device's changes straight away. Neither it nor the automatic save sends while your other devices have saved changes this one hasn't loaded: tap Pull latest first. Pull latest shows what the newest snapshot would change here before anything is loaded.",
+    "Each device keeps its own full copy of your data. A few seconds after something changes, this device saves an encrypted copy of it, a snapshot, to your Google Drive folder by itself. Sync needs the backup password: snapshots are encrypted with it before they leave this device. Your other devices look at the folder when they open, when you come back to them after 10 minutes or more away, and after you unlock or tap Reconnect Google. Google signs the app out after about an hour: until you tap Reconnect Google, a device can't look. A snapshot that only adds new records, none of them known here as deleted, on a device with nothing unsent, is loaded by itself if it downloads within 8 seconds. Anything else is shown to you first, to load or to merge: when the app opens, straight away; when you come back to it, through the notice and its Review now. Sync now sends this device's changes straight away. Neither it nor the automatic save sends while your other devices have saved changes this one hasn't loaded: tap Pull latest first. Pull latest shows what the newest snapshot would change here before anything is loaded.",
   status:
     "Synced, with a time: when this device last checked the folder and found nothing new. Not checked yet: it hasn't managed to look at the folder since it opened. Behind: snapshots from your other devices that this device hasn't loaded or merged yet; tap Pull latest. Syncing: sending or checking now. Offline: the folder couldn't be reached; changes made here stay here and are sent later. Not connected: Google signed the app out; tap Reconnect Google. Check failed or Sync error: something went wrong reaching or reading the folder, and this device's data is kept as it is; the message says why. Locked: unlock above to sync. No password: set the backup password above. Local only: no folder is connected.",
   clientId:
@@ -470,7 +515,7 @@ export const SYNC_HELP = {
   undo:
     "Puts this device's data back exactly as it was just before its last merge, on this device only: your other devices keep what they have, and nothing is recorded as deleted. Offered until anything here changes, an automatic card payment included. The copy it uses stays on this device, never in Drive or a backup.",
   deleted:
-    "One device deleted these records and the other still has them. Delete it removes the record from both. Keep it keeps it, and the device that deleted it gets it back when it syncs. The suggestion: delete a record that wasn't changed after it was deleted. Keep one that was, one whose deletion can't be compared by time, a trade that belongs to an investment that stays, and, on this device's first sync with the folder, everything the other device deleted. Each row says which. A record still used by another record that stays in the merge is kept, whatever is chosen for it, so nothing is left pointing at a missing record. Records deleted together, such as one import undone, share one card with its own Delete these and Keep these. Delete all and Keep all set every row, shown or not; a row you tap afterwards counts over them.",
+    "One device deleted these records and the other still has them. Delete it removes the record from both. Keep it keeps it, and the device that deleted it can have it back: when it syncs it asks first, unless it has an older version of the app. The suggestion: delete a record that wasn't changed after it was deleted. Keep one that was, one whose deletion can't be compared by time, a trade that belongs to an investment that stays, and, on this device's first sync with the folder, everything the other device deleted. Each row says which. A record still used by another record that stays in the merge is kept, whatever is chosen for it, so nothing is left pointing at a missing record. Records deleted together, such as one import undone, share one card with its own Delete these and Keep these. Delete all and Keep all set every row, shown or not; a row you tap afterwards counts over them.",
   differ:
     "These records are not the same on the two devices. For each, pick the copy to keep: This device or Other device. The suggestion is the copy edited later, going by the edit times the devices saved. When only one copy has an edit time, that one is suggested; when neither has, or both have the same, this device's copy is, and the row says so. An edit time more than a day ahead of this device's clock is flagged, as a clock may be set wrong; when both copies have an edit time and one is that far ahead, the times don't decide, and this device's copy is suggested. All mine and All theirs set every row, shown or not.",
 } as const;

@@ -24,6 +24,7 @@ import { createMemoryStorage } from "../src/lib/storage/memory-adapter";
 import { SCHEMA } from "../src/features/portfolio/model/schema";
 import { createPortfolioStore } from "../src/features/portfolio/state/store";
 import type { Account, Category, Person, Transaction } from "../src/features/portfolio/model/types";
+import { NO_ANSWERS, reviewedPlan } from "../src/features/portfolio/domain/import/review";
 import { done, eq, ok, section } from "./_harness";
 
 const table = (csv: string) => parseCsvTable(csv);
@@ -92,6 +93,21 @@ section("[import-txn] `typeColumn` mode: mapped values, incl. ignore");
   eq(r.rows[1]!.kind, "income", "CR → income");
   ok(r.skipped.some((s) => /set to ignore/.test(s.reason)), "an 'ignore' type is skipped with a reason");
   ok(r.skipped.some((s) => /Unmapped type "WAT"/.test(s.reason)), "an unmapped type is skipped, never guessed");
+}
+
+section("[import-txn] `typeColumn` mode: which sign takes a row back");
+{
+  // Purchases have no minus, so -12 is one that came back. The word Swap was answered by hand: all of its
+  // rows have a minus, so there it is how they are written.
+  const csv = "Date,Type,Amount\n2026-01-01,Purchase,40\n2026-01-02,Purchase,-12\n2026-01-03,Purchase,-13\n2026-01-04,Swap,-7\n";
+  const typeMap = { Purchase: "expense", Swap: "expense" } as const;
+  const kinds = (extra: object): string => parse(csv, { type: "Type" }, "typeColumn", { typeMap, ...extra }).rows.map((r) => `${r.kind[0]}${r.amount}`).join(" ");
+  eq(kinds({ takesBack: { sign: "-", values: ["Purchase"] } }), "e40 i12 i13 e7", "a minus takes a Purchase back, and says nothing about a Swap");
+  eq(kinds({ takesBack: { sign: "+", values: ["Purchase"] } }), "i40 e12 e13 e7", "the other way round");
+  eq(kinds({}), "i40 e12 e13 e7", "not said: the sign most of a word's rows have is its usual one");
+  // Two pending rows without a minus beside one with it: left out, so the usual one has a minus.
+  const pending = "Date,Type,Amount,State\n2026-01-01,Swap,-7,Done\n2026-01-02,Swap,8,Pending\n2026-01-03,Swap,9,Pending\n";
+  eq(parse(pending, { type: "Type", status: "State" }, "typeColumn", { typeMap, skipStatus: new Set(["Pending"]) }).rows.map((r) => `${r.kind[0]}${r.amount}`).join(" "), "e7", "rows that are left out don't say what is usual");
 }
 
 section("[import-txn] nothing is silently dropped: every unusable row has a reason");
@@ -425,9 +441,9 @@ section("[store] a transaction import skips rows whose account vanished mid-prev
 section("[import-txn] reporting-only marks every row excludeFromBalance (reports yes, balances no)");
 {
   const { rows } = parse("Date,Amount\n2026-01-05,250\n2026-01-06,100\n");
-  const on = planTransactionImport(rows, ctx({ reportingOnly: true }));
+  const on = reviewedPlan(planTransactionImport(rows, ctx()), { ...NO_ANSWERS, count: "no" });
   ok(on.transactions.every((t) => t.excludeFromBalance === true), "reporting-only → flagged, so balances/net worth are untouched");
-  const off = planTransactionImport(rows, ctx({ reportingOnly: false }));
+  const off = reviewedPlan(planTransactionImport(rows, ctx()), { ...NO_ANSWERS, count: "yes" });
   ok(off.transactions.every((t) => t.excludeFromBalance === undefined), "opted out → normal transactions that move balances");
 }
 
@@ -637,7 +653,6 @@ section("[import-txn] BUG-13: a column negative throughout is read without the s
     "debitCredit",
   );
   eq(card.rows.map((r) => `${r.kind}:${r.amount}`).join(" | "), "expense:1200 | income:800 | income:4200", "credits negative throughout stay income; a zero doesn't count as a sign");
-  eq(card.rows.map((r) => String(r.fromMinus === true)).join(","), "false,true,true", "the rows read from a minus sign say so");
 }
 
 section("[import-txn] BUG-13: a row imported earlier the other way round isn't imported again");
@@ -646,12 +661,13 @@ section("[import-txn] BUG-13: a row imported earlier the other way round isn't i
   const rows = parse(csv, { amount: "Withdrawal", credit: "Deposit" }, "debitCredit").rows;
   // Imported before the fix: the minus rows read as income. The owner then corrected their type by hand.
   const flip = (k: string): "income" | "expense" => (k === "expense" ? "income" : "expense");
-  const before = planTransactionImport(rows.map((r) => (r.fromMinus ? { ...r, kind: flip(r.kind) } : r)), ctx());
+  const before = planTransactionImport(rows.map((r) => (r.amount === 150000 ? r : { ...r, kind: flip(r.kind) })), ctx());
   eq(before.transactions.map((t) => t.type).join(","), "income,income,income", "the old reading: all three as income");
-  const corrected = before.transactions.map((t) => (t.note === "Salary" ? t : { ...t, type: "expense" as const }));
+  const corrected = before.transactions.map((t) => (t.amount === 150000 ? t : { ...t, type: "expense" as const }));
   const again = planTransactionImport(rows, ctx({ transactions: corrected }));
-  eq(`${again.transactions.length}|${again.duplicates}|${again.turned}`, "0|3|2", "importing the statement again adds nothing; 2 of the 3 matched the other way round");
-  eq(again.totals.turned, 2, "and the preview can say so");
+  eq(`${again.transactions.length}|${again.duplicates}|${again.turnedRows.length}`, "0|3|0", "importing the statement again adds nothing, and the two corrected by hand are right already");
+  const uncorrected = planTransactionImport(rows, ctx({ transactions: before.transactions }));
+  eq(`${uncorrected.transactions.length}|${uncorrected.duplicates}|${uncorrected.turnedRows.map((t) => `${t.stored.type}>${t.row.type}:${t.row.amount}`).join(",")}`, "0|3|income>expense:25000,income>expense:3200.5", "not corrected: the two are found the other way round");
 
   // After the fix, two files of the same month: A's debits are all negative (expenses), B adds a
   // positive debit, so its minus debits read as reversals. A's rows aren't imported again inverted.
@@ -661,7 +677,7 @@ section("[import-txn] BUG-13: a row imported earlier the other way round isn't i
   const b = parse("Date,Debit,Credit\n2026-02-01,-250,\n2026-02-02,-300,\n2026-02-03,50,\n2026-02-04,-80,\n", { amount: "Debit", credit: "Credit" }, "debitCredit").rows;
   const planB = planTransactionImport(b, ctx({ transactions: storedA }));
   eq(planB.transactions.map((t) => `${t.type}:${t.amount}`).join(" | "), "expense:50 | income:80", "file B adds only its new rows");
-  eq(`${planB.duplicates}|${planB.turned}`, "2|2", "the two from A are skipped, matched the other way round");
+  eq(`${planB.duplicates}|${planB.turnedRows.length}`, "2|2", "the two from A are skipped, matched the other way round");
 
   // A charge and its reversal with the same date, amount and note, both new: both are imported.
   const pair = parse("Date,Debit,Credit,Note\n2026-03-01,500,,Shop\n2026-03-01,-500,,Shop\n", { amount: "Debit", credit: "Credit", note: "Note" }, "debitCredit").rows;
@@ -679,14 +695,14 @@ section("[import-txn] BUG-13: a row imported earlier the other way round isn't i
     ["reversal first", "Date,Debit,Credit,Note\n2026-03-01,-500,,Shop\n2026-03-01,500,,Shop\n2026-03-01,40,,Tea\n"],
   ]) {
     const evening = planTransactionImport(parse(csv, dc, "debitCredit").rows, ctx({ transactions: morning }));
-    eq(`${evening.transactions.map((t) => `${t.type}:${t.amount}`).join(" | ")}|${evening.duplicates}|${evening.turned}`, "income:500|2|0", `a same-day reversal is imported (${label})`);
+    eq(`${evening.transactions.map((t) => `${t.type}:${t.amount}`).join(" | ")}|${evening.duplicates}|${evening.turnedRows.length}`, "income:500|2|0", `a same-day reversal is imported (${label})`);
   }
   // Money in and the same amount out on one day, in a debit column negative throughout.
   const c1 = parse("Date,Debit,Credit,Note\n2026-04-01,,5000,\n2026-04-01,-20,,\n", dc, "debitCredit").rows;
   const first = planTransactionImport(c1, ctx()).transactions;
   const c2 = parse("Date,Debit,Credit,Note\n2026-04-01,,5000,\n2026-04-01,-20,,\n2026-04-01,-5000,,\n", dc, "debitCredit").rows;
   const second = planTransactionImport(c2, ctx({ transactions: first }));
-  eq(`${second.transactions.map((t) => `${t.type}:${t.amount}`).join(" | ")}|${second.turned}`, "expense:5000|0", "a payment out of the same amount as a receipt that day is imported");
+  eq(`${second.transactions.map((t) => `${t.type}:${t.amount}`).join(" | ")}|${second.turnedRows.length}`, "expense:5000|0", "a payment out of the same amount as a receipt that day is imported");
 }
 
 section("[import-txn] ids ignore mapping choices, so re-mapping cannot double-import");
@@ -749,15 +765,13 @@ section("[store] undoing import #1 KEEPS the categories that import #2's transac
     store.getState().categories.every((c) => !c.parentId || ids.has(c.parentId)),
     "every surviving subcategory still has its parent (no orphans)",
   );
-  // File 2 then undoes independently. Categories batch 1 created but batch 1's undo had to
-  // keep are now unreferenced — they simply remain as empty categories (batch 1's undo
-  // record is already gone, so nothing owns their removal). Leftover clutter the user can
-  // delete is the right trade against deleting something another import still needs.
+  // File 2 then undoes independently, and takes out the categories file 1 had created and its undo
+  // kept for file 2 (BUG-106).
   const rev2 = await store.undoImportBatch(f2.batch!.id);
   eq(rev2?.transactions, 3, "file 2 undoes independently");
   eq(store.getState().transactions.length, 0, "no transactions remain");
   const after = store.getState().categories.map((c) => c.name).sort().join(",");
-  eq(after, "Dining,Food,Travel", "file 1's kept-for-file-2 categories linger as empty ones (documented)");
+  eq(after, "", "and no empty category of either file is left");
   const ids2 = new Set(store.getState().categories.map((c) => c.id));
   ok(store.getState().categories.every((c) => !c.parentId || ids2.has(c.parentId)), "still no orphans");
 }
@@ -846,7 +860,6 @@ section("[import] same-named records resolve to the FIRST one, so re-import stay
       personMap: {},
       categoryMap: {},
       subcategoryMap: {},
-      reportingOnly: true,
       parseSkipped: [],
     } as never);
 
@@ -877,7 +890,6 @@ section("[import] same-named records resolve to the FIRST one, so re-import stay
     personMap: {},
     categoryMap: {},
     subcategoryMap: {},
-    reportingOnly: true,
     parseSkipped: [],
   } as never);
   eq(second.transactions.length, 0, "a re-import adds nothing");

@@ -4,6 +4,7 @@
 import { useMemo, useState } from "react";
 import { formatMoney, todayIso } from "../../../lib/util/format";
 import { effectiveRatePct } from "../../../lib/money/interest";
+import { readNumber } from "../../../lib/util/number";
 import {
   bandsSaveRate,
   changeDateError,
@@ -75,17 +76,18 @@ export function useInterestTerms(initial: Account | undefined, currency: string,
   // The balance bands are judged on: this account's balance today, or a new account's opening
   // balance.
   const balance = useMemo(() => {
-    if (!initial) return Number(openingBalance) > 0 ? Number(openingBalance) : 0;
+    if (!initial) return Math.max(0, readNumber(openingBalance) ?? 0);
     const { fx, base } = displayFx(state);
     const moved = cashMovements(state.holdings, state.holdingEvents, state.accounts, today);
     return accountBalances(state.accounts, state.transactions, makeFxAt(state.fxRates, base, fx), today, moved).get(initial.id) ?? 0;
   }, [initial, openingBalance, state, today]);
 
   const parsed = kind === "tiers" ? parseBands(rows) : undefined;
+  const single = readNumber(rate) ?? 0;
   const setting: InterestSetting | undefined =
     kind === "single"
-      ? Number(rate) > 0
-        ? { ratePct: Number(rate) }
+      ? single > 0
+        ? { ratePct: single }
         : undefined
       : parsed?.bands
         ? { ratePct: bandsSaveRate(parsed.bands, method, balance), bands: parsed.bands, tierMethod: method }
@@ -139,7 +141,7 @@ export function useInterestTerms(initial: Account | undefined, currency: string,
             const isLast = i === rows.length - 1;
             const lower = i === 0 ? "0" : rows[i - 1].upTo || "…";
             return (
-              <div key={i} className="grid grid-cols-[1fr_1fr_auto] items-end gap-2">
+              <div key={i} className="grid grid-cols-[1fr_1fr_auto] items-start gap-2">
                 {isLast ? (
                   <Field label={`Band ${i + 1}`}>
                     <p className="py-2 text-sm text-slate-600">Above {lower}</p>
@@ -162,6 +164,7 @@ export function useInterestTerms(initial: Account | undefined, currency: string,
                 </Field>
                 <Button
                   variant="ghost"
+                  className="mt-5" // level with the boxes, under their names
                   disabled={rows.length <= 2}
                   onClick={() => {
                     // Removing the last band makes the one before it open-ended.

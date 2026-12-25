@@ -4,13 +4,17 @@
 
 import { createMemoryStorage } from "../src/lib/storage/memory-adapter";
 import { SCHEMA } from "../src/features/portfolio/model/schema";
-import { createPortfolioStore, deletionsAfter } from "../src/features/portfolio/state/store";
+import { createPortfolioStore, deletionsAfter, deletionsAfterCut, deletionsFor, madeAgain, marksMoved } from "../src/features/portfolio/state/store";
 import type { HoldingEvent, SnapshotDoc, Transaction } from "../src/features/portfolio/model/types";
-import { combineDeletions, combineDeletionsCut, DELETION_CAP, laterForgotten, presentIn, type Deletion } from "../src/lib/sync/deletions";
-import { applyChoices, conflictKey, deleteAllChoices, deleteTheseChoices, deletionBatches, dialogDeletionChoices, forgottenInstant, mayBeForgotten, mergedCount, NO_DELETION_PICKS, pickDeletions, planMerge, revived, settleDeletions, stayAnyway, type ConflictChoice, type DeletionChoice, type DeletionPicks, type MergeDeletion } from "../src/lib/sync/merge";
+import { beforeForgotten, combineDeletions, combineDeletionsCut, DELETED_BEFORE, deletedBefore, DELETION_CAP, everDeleted, laterForgotten, MARK_ROOM, marksOff, presentIn, ROW_DELETED, ROW_MARK, rowsByHand, sent, type Deletion } from "../src/lib/sync/deletions";
+import { applyChoices, carriedOut, conflictKey, deleteAllChoices, deleteTheseChoices, deletionBatches, editTime, dialogDeletionChoices, findDeletions, forgottenInstant, mayBeForgotten, mergedCount, rowsBack, NO_DELETION_PICKS, pickDeletions, planMerge, revived, settleDeletions, stayAnyway, writtenByApp, type ConflictChoice, type DeletionChoice, type DeletionPicks, type MergeDeletion } from "../src/lib/sync/merge";
 import { recordRefs, recordWhole } from "../src/features/portfolio/domain/references";
+import { deletedByHand } from "../src/features/portfolio/domain/import/common";
+import { AUTO_VALUATION_NOTE, WALLET_ANSWER_NOTE, WALLET_VALUATION_NOTE } from "../src/features/portfolio/domain/marks";
+import { planImport, type ImportPlan } from "../src/features/portfolio/domain/import/holdings";
+import { figuresOf } from "../src/features/portfolio/ui/merge-figures";
 import { deletionNote } from "../src/features/portfolio/ui/merge-labels";
-import type { Keyed } from "../src/lib/sync/diff";
+import { diffDatasets, type Keyed } from "../src/lib/sync/diff";
 import { netUnits } from "../src/features/portfolio/domain/holdings";
 import { forgottenAddition } from "../src/features/portfolio/state/sync-controller";
 import { done, eq, ok, section } from "./_harness";
@@ -31,6 +35,8 @@ section("[deletions] the list: one entry per record, newest first, never a recor
   const many = Array.from({ length: DELETION_CAP + 5 }, (_, i) => del(`r${i}`, new Date(Date.UTC(2026, 0, 1) + i * 60_000).toISOString()));
   const capped = combineDeletions([many]);
   eq(`${capped.length}|${capped[0].id}|${capped.some((d) => d.id === "r0")}`, `${DELETION_CAP}|r${DELETION_CAP + 4}|false`, "capped at the newest entries");
+  const kinds = ["transactions", ROW_DELETED, DELETED_BEFORE].flatMap((c) => many.map((d) => ({ ...d, collection: c, id: `${c}:${d.id}` })));
+  eq([undefined, Infinity].map((cap) => combineDeletions([kinds], undefined, cap).filter((d) => d.id !== "cut").length).join(), `${3 * DELETION_CAP},${3 * (DELETION_CAP + 5)}`, "each kind to its own, or all of them, to look one up");
   const present = presentIn({ transactions: [{ id: "x" }], accounts: [{ id: "y" }] });
   eq(`${present("transactions", "x")}|${present("accounts", "x")}|${present("accounts", "y")}`, "true|false|true", "presence is per collection");
 }
@@ -136,11 +142,12 @@ section("[deletions] a backup restore remembers what it removes; a pull or merge
   eq(keys((await store.exportForPublish()).deletions), "transactions/gone", "the snapshot to publish carries the list");
   const fresh = await createPortfolioStore(createMemoryStorage(SCHEMA));
   eq("deletions" in (await fresh.exportForPublish()), false, "nothing deleted: the snapshot is as before");
-  eq("deletions" in (await store.exportDocument()), false, "a backup doesn't carry it");
-  // Moving to another folder empties it: the list is about this folder's data.
+  eq("deletions" in (await store.exportDocument()), false, "a backup doesn't carry it: no row of a file is on it");
+  // Moving to another folder takes the deletions off it: the list is about this folder's data. What stays only
+  // makes the device ask (`DELETED_BEFORE`).
   await store.pointSyncAt({ folder: { id: "F1", name: "Family" } });
   await store.pointSyncAt({ folder: { id: "F2", name: "Elsewhere" } });
-  eq(keys((await store.exportWithFingerprint()).deletions), "", "moving to another folder empties the list");
+  eq(keys((await store.exportWithFingerprint()).deletions), "deletedBefore/transactions:gone", "moving to another folder leaves no deletion on the list, only that it was one");
 }
 
 section("[deletions] BUG-03: two devices that each set a holding's first quantity write one record");
@@ -538,6 +545,8 @@ section("[deletions] r17 HIGH-1: a record that stays never points at one that go
   eq(deletionNote({ reason: "edited-after", deletedOn: "there" }, 0, false), "Suggested: keep it. It was changed on this device after it was deleted.", "changed after: deleted on the other device, so changed on this one");
   eq(deletionNote({ reason: "edited-after", deletedOn: "here" }, 0, false), "Suggested: keep it. It was changed on the other device after it was deleted.", "…and the other way round");
   eq(why("clock"), "Suggested: keep it", "a clock running ahead: keep");
+  eq(deletionNote({ reason: "in-file", deletedOn: "there" }, 0, false), "Suggested: keep it. A file imported on this device has it too, and that import wasn't known where it was deleted.", "a file has it: imported here when it was deleted there");
+  eq(deletionNote({ reason: "in-file", deletedOn: "here" }, 0, false), "Suggested: keep it. A file imported on the other device has it too, and that import wasn't known where it was deleted.", "…and the other way round");
   eq(deletionNote({ reason: "joining", deletedOn: "there" }, 0, false).includes("first sync"), true, "joining: says it is this device's first sync");
   eq(deletionNote({ reason: "with", deletedOn: "there" }, 0, false), "Suggested: delete it, as it was deleted and not changed since.", "otherwise: delete");
 
@@ -754,6 +763,8 @@ section("[deletions] MEDIUM-2: the store keeps the time, passes it on, and drops
   await store.pointSyncAt({ folder: { id: "F1", name: "Family" } });
   await store.pointSyncAt({ folder: { id: "F2", name: "Elsewhere" } });
   eq(await forgotten(), undefined, "moving to another folder drops it");
+  const left = (await store.exportWithFingerprint()).deletions;
+  eq(`${beforeForgotten(left) === new Date(kept).toISOString()}|${left.length}`, `true|${DELETION_CAP + 1}`, "but for the question about records deleted before: 3,000 of those and that time");
   eq("deletionsForgottenBefore" in (await store.exportForPublish()), false, "…and the snapshot no longer carries it");
 }
 
@@ -806,6 +817,469 @@ section("[deletions] MEDIUM-2: the pull review flags the same records the merge 
   ];
   eq(cases.map(([c, r]) => flag(c, r)).join(","), cases.map(([, , want]) => want).join(","), "listed here: no; listed there: yes; unstamped or older: yes; newer, auto-pay or never listed: no");
   eq(forgottenAddition(listed, "junk"), undefined, "an unreadable time flags nothing");
+}
+
+section("[deletions] an entry that stands for a row of a file: keep it when the device that deleted it didn't know");
+{
+  // `t` is a typed entry that the file's row X was matched to (`importedAs`). Without it X is in no entry.
+  const X = "imptxn:A1:2026-01-20|expense|500|||SHOP#0";
+  const Y = "imptxn:A2:2026-01-20|income|500|||SHOP#0";
+  const marked = (id: string, ...importedAs: string[]): Keyed => ({ ...txn(id), importedAs }) as Keyed;
+  const gone = (rows?: string[], more: Partial<Deletion> = {}): Deletion => ({ ...del("t", T("01-05")), ...(rows ? { rows } : {}), ...more });
+  /** Both ways round: "suggestion reason: what is there after it". */
+  const asked = (has: Keyed[], deleted: Keyed[], list: Deletion[], own: Deletion[] = [], collection = "transactions"): string => {
+    const [here, there] = [{ [collection]: has }, { [collection]: deleted }];
+    const plans = [planMerge(here, there, { there: list, here: own }), planMerge(there, here, { here: list, there: own })];
+    const said = plans.map((p) => `${p.deletions.map((d) => `${d.suggestion} ${d.reason}`).join()}: ${ids(p.merged[collection])}`);
+    return said[0] === said[1] ? said[0]! : said.join(" / ");
+  };
+  eq(asked([marked("t", X)], [], [gone([X])]), "delete deleted: ", "deleted knowing the row: it goes");
+  eq(asked([marked("t", X)], [], [gone()]), "keep in-file: t", "deleted without knowing it, or by an older version, which doesn't say: it stays");
+  eq(asked([marked("t", X, Y)], [], [gone([X])]), "keep in-file: t", "one of its two rows wasn't known");
+  eq(asked([marked("t", X, Y), txn(X)], [txn(X)], [gone()]), `keep in-file: ${X},t`, "neither was, and only one is an entry too");
+  eq(asked([{ ...marked("t", X), updatedAt: T("01-07") } as Keyed], [], [gone()]), "keep edited-after: t", "an edit since says more");
+  eq(asked([marked("t")], [], [gone()]), "delete deleted: ", "it stands for no row");
+  eq(asked([marked("t", "t")], [], [gone()]), "delete deleted: ", "nor when its own row is all it says");
+  eq(asked([marked("t", X), txn(X)], [txn(X)], [gone()]), `delete deleted: ${X}`, "the row is an entry too: nothing is lost with this one");
+  eq(asked([marked("t", X)], [txn(X)], [gone()]), `delete deleted: ${X}`, "the same when only the other device has that entry");
+  eq(asked([marked("t", X), marked("u", X)], [txn("u")], [gone()]), "delete deleted: u", "another entry stands for it");
+  eq(asked([marked("t", X), marked("u", X)], [], [gone(), del("u", T("01-05"))]), "keep in-file,keep in-file: t,u", "but not one that is to go itself");
+  eq(asked([{ ...marked("e", X), holdingId: "H" } as Keyed], [], [del("e", T("01-05"), "holdingEvents")], [], "holdingEvents"), "keep in-file: e", "the same for an entry of a holding");
+  const off: Deletion = { collection: ROW_MARK, id: X, at: T("01-06"), undone: true };
+  eq(asked([marked("t", X)], [], [gone(), off]), "delete deleted: ", "the row was taken off since: the entry stands for it no more");
+  eq([...findDeletions({ transactions: [marked("t", X)] }, {}, { there: [gone(), off] }).values()].map((d) => d.suggestion).join(), "delete", "the check at the start says the same");
+
+  // An import on the other device that the deletion's own list has never heard of (N2).
+  const given: Deletion = { collection: ROW_MARK, id: X, at: T("01-04") };
+  eq([asked([marked("t", X)], [], [gone([X])], [given]), asked([marked("t", X)], [], [gone([X]), given], [given])].join(" | "), "keep in-file: t | delete deleted: ", "the row was known, but by another import: it stays, whichever came last. Known of this one: it goes");
+  eq([asked([txn(X)], [], [del(X, T("01-05"))], [given]), asked([txn(X)], [], [del(X, T("01-05"))], [{ ...given, undone: true }])].join(" | "), `keep in-file: ${X} | delete deleted: `, "the same for a row that is an entry itself, unless that import was undone");
+
+  // Kept by a merge for its row (N3).
+  const kept = (id: string, ...rows: string[]): Keyed => writtenByApp({ ...marked(id, ...rows), updatedAt: T("01-07") } as Keyed, T("01-07"));
+  const again = planMerge({ transactions: [marked("t", X)] }, { transactions: [] }, { there: [gone()], now: T("01-07") }).merged.transactions![0]!;
+  eq(`${JSON.stringify(again) === JSON.stringify(kept("t", X))} ${editTime(again) === Date.parse(T("01-07"))}`, "true true", "(as a merge writes it: it counts as edited then, so an older copy on a third device doesn't win over it)");
+  eq(asked([kept("t", X), txn(X)], [txn(X)], [gone([X])]), `delete deleted: ${X}`, "its row is an entry now: it goes, once is enough");
+  eq(asked([kept("t", X)], [], [gone([X])]), "keep edited-after: t", "it isn't: it stays");
+  eq(asked([kept("t", X, Y), txn(X)], [txn(X)], [gone([X, Y])]), `keep edited-after: ${X},t`, "nor when one of its two rows isn't");
+  eq(asked([kept("t", X), txn(X)], [], [gone([X]), del(X, T("01-05"))]), "keep edited-after,delete deleted: t", "nor when that entry is to go itself");
+  eq(asked([{ ...marked("t", X), updatedAt: T("01-07") } as Keyed, txn(X)], [txn(X)], [gone([X])]), `keep edited-after: ${X},t`, "nor when a person edited it since");
+  eq(asked([kept(Y, X), txn(X)], [txn(X)], [{ ...del(Y, T("01-05")), rows: [X] }]), `keep edited-after: ${X},${Y}`, "nor when it is a row of a file itself");
+
+  // Delete chosen all the same: the list then has the row, so that no other device asks again.
+  const plan = planMerge({ transactions: [marked("t", X), marked("t2", Y), txn(Y)] }, { transactions: [] }, { there: [gone(), del("t2", T("01-05"))] });
+  const [t, t2] = plan.deletions;
+  const data = applyChoices(plan, {}, { [conflictKey(t!)]: "delete", [conflictKey(t2!)]: "delete" });
+  const out = carriedOut(plan, data);
+  eq(out.map((d) => `${d.id} ${d.at.slice(5, 10)} ${d.rows?.join() || "-"}`).join(), `t 01-05 ${X},t2 01-05 -`, "with the time of the deletion, and only the rows that no entry has now");
+  eq(asked([marked("t", X)], [], combineDeletions([out, [gone()]])), "delete deleted: ", "the next device's merge suggests to delete it");
+  eq(carriedOut(plan, applyChoices(plan, {}, {})).map((d) => d.id).join(), "t2", "one that stays isn't deleted");
+}
+
+section("[deletions] a mark that was taken off stays off, until an import gives it again");
+{
+  const X = "imptxn:A1:2026-01-20|expense|500|||SHOP#0";
+  const Y = "imptxn:A1:2026-01-21|expense|70|||BUS#0";
+  const mark = (at: string, undone = false, id = X): Deletion => ({ collection: ROW_MARK, id, at, ...(undone ? { undone } : {}) });
+  // One entry for each import that gave the row. An undo marks the ones that its device knew of.
+  eq([[mark(T("01-05"), true)], [mark(T("01-05"), true), mark(T("01-06"))], [mark(T("01-05")), mark(T("01-06"), true)], [mark(T("01-05"), true), mark(T("01-06"), true)], [del(X, T("01-05"))]].map((l) => [...marksOff(l)].length).join(), "1,0,0,1,0", "off when every import that gave it was undone, whatever came last, and a deleted row is no mark");
+  eq([[mark(T("01-06"))], [mark(T("01-04"))], [mark(T("01-05"))]].map((l) => [...marksOff([mark(T("01-05"), true)], l)].length).join(), "0,0,1", "going by both lists: another device's import counts, also an earlier one, and the one that was undone doesn't");
+  // Both copies, and one that only one device has.
+  const t = (marks: string[], more: object = {}): Keyed => ({ ...txn("t"), ...more, ...(marks.length > 0 ? { importedAs: marks } : {}) }) as Keyed;
+  const after = (mine: Keyed[], theirs: Keyed[], here: Deletion[], there: Deletion[] = []): string => (planMerge({ transactions: mine }, { transactions: theirs }, { here, there }).merged.transactions as unknown as Transaction[]).map((r) => r.importedAs?.join("+") ?? "none").join();
+  eq([after([t([X])], [t([])], [], [mark(T("01-05"), true)]), after([t([X, Y])], [t([X, Y])], [mark(T("01-05"), true)]), after([t([X])], [], [mark(T("01-05"), true)]), after([], [t([X])], [mark(T("01-05"), true)])].join(" "), `none ${Y} none none`, "gone from each copy that still has it");
+  eq(after([t(["t", X])], [t([])], [mark(T("01-05"), true), { ...mark(T("01-05"), true), id: "t" }]), "t", "what an entry says of its own row isn't such a mark");
+
+  // What a write says of the marks (`marksMoved`).
+  const has = (...rows: Keyed[]) => ({ transactions: rows as unknown as Transaction[], holdingEvents: [] });
+  const moved = (from: Keyed[], to: Keyed[], list: Deletion[] = [], alsoGone = false, gives = alsoGone): string => marksMoved(has(...from), has(...to), list, T("02-01"), alsoGone, gives).map((d) => `${d.id === X ? "X" : "Y"} ${d.undone ? "off" : "on"} ${d.at.slice(5, 23)}`).join();
+  eq(moved([t([X, Y])], [t([Y])]), "X off 02-01T00:00:00.000", "taken off");
+  eq(moved([t([X])], [txn("t"), { ...txn("u"), importedAs: [X] } as Keyed]), "", "another entry stands for it now");
+  eq(`${moved([t([X])], [])}|${moved([t([X])], [], [], true)}`, "|X off 02-01T00:00:00.000", "deleted by hand: that is in the deletion itself. By an undo or a backup: taken off");
+  eq(`${moved([t([])], [t([X])], [], true)}|${moved([t([])], [t([X])])}`, "X on 02-01T00:00:00.000|", "given by an import, an undo or a backup. By another write: only passed on");
+  eq(moved([t([Y])], [t([X, Y])], [], true), "X on 02-01T00:00:00.000", "only the one that none stood for before");
+  eq(moved([t([])], [t([X])], [mark(T("01-05"), true)], true), "X on 02-01T00:00:00.000", "given again");
+  eq(moved([t([])], [t([X])], [mark(T("02-01"), true)], true), "X on 02-01T00:00:00.001", "…in the same moment: at a time of its own, or it would be the one that was undone");
+  eq(moved([t([X])], [t([])], [mark(T("01-05")), mark(T("03-01")), mark(T("01-07"), false, Y)]), "X off 01-05T00:00:00.000,X off 03-01T00:00:00.000", "taken off: every import that gave it is undone");
+
+  // Beside a full list these have room of their own, and cutting them forgets no deletion.
+  const minute = (i: number): string => new Date(Date.UTC(2026, 0, 1) + i * 60_000).toISOString();
+  const marks = (n: number): Deletion[] => Array.from({ length: n }, (_, i) => mark(minute(9000 + i), true, `imptxn:A1:${i}#0`));
+  const many = Array.from({ length: DELETION_CAP }, (_, i): Deletion => ({ ...del(`r${i}`, minute(i)), ...(i < 3 ? { undone: true } : {}) }));
+  const fits = (deletions: number, m: number): string => {
+    const cut = combineDeletionsCut([marks(m), many.slice(0, deletions)]);
+    const left = cut.list.filter((d) => d.collection === ROW_MARK);
+    return `${cut.list.length - left.length} ${left.length}: ${left[0]?.id.slice(10)} to ${left.at(-1)?.id.slice(10)}${cut.cutAt ? " forgot" : ""}`;
+  };
+  eq(
+    [fits(3000, 10), fits(3000, 1003), fits(2996, 1003), fits(1000, 2005), fits(0, 3001)].join(", "),
+    "3000 10: 9#0 to 0#0, 3000 1000: 1002#0 to 3#0, 2996 1000: 1002#0 to 3#0, 1000 2000: 2004#0 to 5#0, 0 3000: 3000#0 to 1#0",
+    "every deletion stays, with the newest 1,000 marks, or as many as there is room for in 3,000",
+  );
+  // Version 1.1.0 keeps the newest 3,000 it reads, whatever they are, so a snapshot has marks in a form it skips.
+  const out = sent([mark(T("01-05"), true), del("a", T("01-05"))]);
+  eq(JSON.stringify(out), JSON.stringify([{ collection: ROW_MARK, id: X, at: 1767571200000, undone: true }, del("a", T("01-05"))]), "the time of a mark is a number there");
+  eq(JSON.stringify(combineDeletions([out])), JSON.stringify([mark(T("01-05"), true), del("a", T("01-05"))]), "and read again it is the same");
+  eq(combineDeletions([[{ ...del("a", ""), at: 1e300 }, { ...del("b", ""), at: null }]]).length, 0, "a number that is no time isn't one");
+  // Cut must never leave only "undone" of a row that another import gave: the entry would lose its mark.
+  {
+    const newer = Array.from({ length: MARK_ROOM - 5 }, (_, i) => mark(minute(20000 + i), false, `imptxn:F${i}`));
+    const full = (own: Deletion[]): Deletion[] => combineDeletionsCut([own, newer, many]).list; // room for 5
+    const row = (i: number, undone = false, id = `imptxn:A1:${i}#0`): Deletion => mark(minute(9000 + i), undone, id);
+    const list = full([row(0, false, X), row(1, true, X), row(2), row(3), row(4), row(5)]);
+    const says = (l: Deletion[]): string => l.filter((d) => d.collection === ROW_MARK && !d.id.startsWith("imptxn:F")).map((d) => `${d.id === X ? "X" : d.id.slice(10) || d.id}${d.undone ? " off" : ""}`).join();
+    eq(says(list), "5#0,4#0,3#0,2#0,cut", "the first import's X doesn't fit: what the undo of the second one says of it goes too, and the list says that some were cut");
+    eq([marksOff(list, [row(1, true, X)]).size, marksOff([row(1, true, X)], list).size, marksOff(combineDeletions([list, [row(1, true, X)]]), [row(1, true, X)]).size].join(), "0,0,0", "so an undo that another device knows of doesn't take the mark, now or after the lists are one");
+    eq([marksOff([row(2, true)], list).size, marksOff(full([row(2, true), row(3), row(4), row(5), row(6), row(7)]), []).size, marksOff([row(8, true)], []).size].join(), "1,0,1", "one that is still listed goes when it was undone; an \"undone\" that is cut takes nothing off; and a list that wasn't cut is believed");
+    eq(says(combineDeletions([list, []])), "5#0,4#0,3#0,2#0,cut", "and the list goes on saying so");
+  }
+  // A mark at the time of a deletion doesn't make it one of a group, which could come in again.
+  const row = del(X, T("01-05"));
+  eq(`${combineDeletions([[row, mark(T("01-05"), false, Y)]]).find((d) => d.collection !== ROW_MARK)!.undone}|${[...deletedByHand([row, mark(T("01-05"), false, Y)], "transactions")].join()}`, `undefined|${X}`, "a row deleted by hand at the same time still counts as that");
+  const [one, two] = [del(X, T("01-05")), del(Y, T("01-05"))];
+  eq(combineDeletions([[one, two, mark(T("01-05"), false, "z")]], (_c, id) => id === Y).find((d) => d.id === X)!.undone, true, "and one of a group, the other of which is there again, as undone");
+  // One deletion in two lists, each with what the other hasn't.
+  const same = combineDeletions([[{ ...row, rows: [X] }], [{ ...row, rows: [Y], undone: true }]])[0]!;
+  eq(`${same.rows?.join()}|${same.undone}`, `${X},${Y}|true`, "the same deletion in two lists: the rows of both");
+}
+
+section("[deletions] BUG-70: which rows of files were deleted by hand, for where the list can't go");
+{
+  const [A, B, C, D] = ["imptxn:a", "imptxn:b", "import:c", "imptxn:d"] as const;
+  const row = (id: string, at: string): Deletion => ({ collection: ROW_DELETED, id, at });
+  const show = (list: readonly Deletion[]): string => list.map((d) => `${d.collection === ROW_DELETED ? "row" : d.collection} ${d.id.slice(-1)}@${d.at.slice(5, 10)}`).join(", ");
+  const mark = (id: string, at: string, undone = false): Deletion => ({ collection: ROW_MARK, id, at, ...(undone ? { undone } : {}) });
+  const list = [
+    del(A, T("01-09")), mark(D, T("01-09")), { ...del("mine", T("01-08")), rows: [B] }, del("typed", T("01-07")),
+    del(D, T("01-06")), del("imptxn:e", T("01-06")), { ...del("imptxn:f", T("01-05")), undone: true as const }, row(C, T("01-04")),
+  ];
+  // By hand: a, and b with the entry that stood for it. Not d and e (one time) or f (an undo).
+  eq(show(rowsByHand(list)), "row a@01-09, row b@01-08, row c@01-04", "the rows alone, and those known before");
+  eq(show(rowsByHand(list, T("02-01"))), "row a@02-01, row b@02-01, row c@02-01", "said again at another time");
+  eq(`${rowsByHand("junk").length}|${rowsByHand(undefined).length}`, "0|0", "what isn't a list has none");
+  // What became of a row later counts.
+  eq(show(rowsByHand([{ ...del("mine", T("01-02")), rows: [A, B] }, { ...del(A, T("01-03")), undone: true }])), "row b@01-02", "brought back since, and that undone");
+  eq(show(rowsByHand([del(A, T("01-02")), mark(A, T("01-03"), true)])), "", "taken as another entry since, and that undone");
+  eq(show(rowsByHand([del(A, T("01-02")), mark(A, T("01-03"))])), "row a@01-02", "a mark alone undoes nothing");
+  eq([...deletedByHand([{ ...del("mine", T("01-02")), rows: [A, B] }, { ...del(B, T("01-03")), undone: true }, row(C, T("01-01"))], "transactions")].join(), `mine,${A},${C}`, "an import goes by the same");
+  // In a list with others.
+  eq(show(combineDeletions([[row(A, T("01-02")), row(B, T("01-02"))], [{ ...del(A, T("01-03")), undone: true }]])), "transactions a@01-03, row b@01-02", "out when something later is known of the row");
+  eq(show(combineDeletions([[row(A, T("01-03"))], [del(A, T("01-03")), del("x", T("01-03"))]])), "transactions a@01-03, transactions x@01-03, row a@01-03", "not at the same time: a restore says both");
+  eq(show(combineDeletions([[row(A, T("01-02")), mark(A, T("01-03"), true)]])), "importedAs a@01-03", "nor beside a mark that was undone later");
+  eq(show(combineDeletions([[row(B, T("01-02"))], [{ ...del("mine", T("01-03")), rows: [B], undone: true }]])), "transactions e@01-03", "of an entry that stood for the row too");
+  eq(show(rowsByHand([row(A, T("01-02")), del(B, T("01-02"))])), "row b@01-02, row a@01-02", "it doesn't make a group of another one");
+  eq([...deletedByHand([del(A, T("01-02")), del(C, T("01-03"), "holdingEvents")], "holdingEvents")].join(), C, "of the records only those of the collection asked for");
+  const there = presentIn({ transactions: [{ id: A }, { id: "mine", importedAs: [B] } as unknown as Keyed] });
+  eq(show(combineDeletions([[row(A, T("01-02")), row(B, T("01-02")), row(C, T("01-02"))]], there)), "row c@01-02", "out when a record is the row, or stands for it");
+  eq(sent([row(A, T("01-05")), del("a", T("01-05"))]).map((d) => typeof d.at).join(), "number,string", "with a number for its time in a snapshot, so that version 1.1.0 skips it");
+  eq(show(combineDeletions([sent([row(A, T("01-05"))])])), "row a@01-05", "which this version reads");
+  // The cap: room of their own, and no deletion is forgotten for them.
+  const minute = (i: number): string => new Date(Date.UTC(2026, 0, 1) + i * 60_000).toISOString();
+  const [real, rows] = [Array.from({ length: DELETION_CAP }, (_, i) => del(`r${i}`, minute(i))), Array.from({ length: DELETION_CAP + 2 }, (_, i) => row(`imptxn:F${i}`, minute(9000 + i)))];
+  const full = combineDeletionsCut([rows, real]);
+  const left = full.list.filter((d) => d.collection === ROW_DELETED);
+  eq(`${full.list.length - left.length}|${full.cutAt}|${left.length}|${left.some((d) => d.id === "imptxn:F1")}`, `${DELETION_CAP}|undefined|${DELETION_CAP}|false`, "a full list keeps every deletion, and the newest of these");
+  // A merge doesn't look at them.
+  const [mine, theirs] = [{ transactions: [txn(A)] }, { transactions: [txn(B)] }];
+  const plan = planMerge(mine, theirs, { here: [row(B, T("06-01"))], there: [row(A, T("06-01"))] });
+  eq(`${plan.deletions.length}|${ids(plan.merged.transactions)}`, `0|${A},${B}`, "both rows stay, and nothing is asked");
+}
+
+section("[deletions] BUG-70: records deleted before a change of folder change nothing else in the list");
+{
+  const [A, B] = ["imptxn:a", "imptxn:b"];
+  const was = (key: string, at = T("02-01"), x: Partial<Deletion> = {}): Deletion => ({ collection: DELETED_BEFORE, id: key, at, ...x });
+  const show = (list: readonly Deletion[]): string => list.map((d) => `${d.id}@${d.at.slice(5, 10)}${d.rows ? `+${d.rows}` : ""}`).join(", ");
+  const mark: Deletion = { collection: ROW_MARK, id: B, at: T("01-05") };
+  const list = [del("t", T("01-03")), { ...del("H", T("01-04"), "holdings"), undone: true as const }, { ...del("mine", T("01-02")), rows: [A] }, mark, { collection: ROW_DELETED, id: B, at: T("01-06") }, was("people:p", T("01-01"))];
+  eq(show(deletedBefore(list)), "holdings:H@01-04, transactions:t@01-03, transactions:mine@01-02+imptxn:a, people:p@01-01", "every deletion, by hand or not, with the rows it stood for, and those of an earlier move; no marks, no rows");
+  eq(show(deletedBefore(list, T("01-02")).slice(-1)), "cut@01-02", "and up to when the list had forgotten some");
+  eq(`${deletedBefore("junk").length}|${deletedBefore(undefined).length}`, "0|0", "what isn't a list has none");
+  // One entry per record, the later time; out when the record is there, whatever stands for its rows.
+  eq(show(combineDeletions([[was("people:p", T("01-02"))], [was("people:p", T("01-03")), was("transactions:t")]])), "transactions:t@02-01, people:p@01-03", "one per record");
+  const there = presentIn({ transactions: [{ id: "t" }, { id: "own", importedAs: [A] } as unknown as Keyed], people: [{ id: "t2" }] });
+  eq(show(combineDeletions([[was("transactions:t"), was("people:t"), was(`transactions:${A}`)]], there)), `people:t@02-01, transactions:${A}@02-01`, "out when just that record is there");
+  eq(sent([was("people:p")]).map((d) => typeof d.at).join(), "number", "with a number for its time in a snapshot, so that version 1.1.0 skips it");
+  // By chance at the time of a real one, and saying something later of its rows: nothing else changes.
+  const real = [{ ...del("mine", T("01-02")), rows: [A] }, del(B, T("01-03")), { collection: ROW_DELETED, id: "imptxn:c", at: T("01-04") }, mark];
+  const more = [was("transactions:x", T("01-02"), { rows: ["imptxn:q"] }), was("transactions:y", T("01-03")), was("transactions:z", T("05-01"), { rows: [A, B, "imptxn:c"] })];
+  const others = (l: readonly Deletion[]): string => JSON.stringify(l.filter((d) => d.collection !== DELETED_BEFORE));
+  eq(others(combineDeletions([real, more])), others(combineDeletions([real])), "the rest of the list is the same with them and without");
+  eq(JSON.stringify(rowsByHand([...real, ...more])), JSON.stringify(rowsByHand(real)), "so is what was deleted by hand");
+  eq([...deletedByHand([...real, ...more], "transactions")].join(), [...deletedByHand(real, "transactions")].join(), "also for an import");
+  // The cap: places of their own, and the newest time cut is remembered among them.
+  const minute = (i: number): string => new Date(Date.UTC(2026, 0, 1) + i * 60_000).toISOString();
+  const full = Array.from({ length: DELETION_CAP }, (_, i) => del(`r${i}`, minute(i)));
+  const marks = Array.from({ length: MARK_ROOM }, (_, i): Deletion => ({ collection: ROW_MARK, id: `imptxn:M${i}`, at: minute(i) }));
+  const many = Array.from({ length: DELETION_CAP + 3 }, (_, i) => was(`people:w${i}`, minute(9000 + i)));
+  const cut = combineDeletionsCut([many, full, marks]);
+  const kept = cut.list.filter((d) => d.collection === DELETED_BEFORE);
+  eq(`${cut.list.length - kept.length}|${cut.cutAt}|${kept.length}|${beforeForgotten(cut.list)}`, `${DELETION_CAP + MARK_ROOM}|undefined|${DELETION_CAP + 1}|${minute(9002)}`, "a full list keeps every deletion and mark, and the newest 3,000 of these with the time of the newest one cut");
+  eq(beforeForgotten(combineDeletions([cut.list])), minute(9002), "which stays");
+  eq(beforeForgotten(combineDeletions([cut.list, [was("cut", minute(9001))]])), minute(9002), "the later of two");
+  eq(beforeForgotten(combineDeletions([many, [was("cut", minute(20000))]])), minute(20000), "also when that is the one it was given");
+  eq(beforeForgotten(combineDeletions([many, [was("cut", minute(5))]])), minute(9002), "or not");
+  eq(combineDeletions([many, [was("cut", minute(20000))]]).filter((d) => d.id === "cut").length, 1, "said once");
+  eq(beforeForgotten(combineDeletions([full, [was("people:p")]])), undefined, "none when none was cut");
+}
+
+section("[deletions] BUG-70, BUG-108: which records a snapshot adds that were deleted before");
+{
+  const row = (id: string, at = T("02-01")): Deletion => ({ collection: ROW_DELETED, id, at });
+  const stands = (id: string, rows: string[], updatedAt = T("01-01")): Keyed => ({ ...txn(id, updatedAt), importedAs: rows }) as unknown as Keyed;
+  const back = (added: Keyed[], here: Deletion[], mine: Keyed[] = []): string => [...rowsBack(diffDatasets({ transactions: mine }, { transactions: [...mine, ...added] }), everDeleted(here))].join();
+  const [A, B] = ["imptxn:a", "imptxn:b"];
+  const [copies, asked] = [[txn(A, T("01-01")), txn(A, T("02-01")), txn(A, T("02-02")), writtenByApp(txn(A), T("02-02")), { id: A }], Array(5).fill(`transactions:${A}`).join()];
+  const undone = (id: string, at = T("02-01")): Deletion => ({ ...del(id, at), undone: true });
+  const was = (key: string, at = T("02-01"), x: Partial<Deletion> = {}): Deletion => ({ collection: DELETED_BEFORE, id: key, at, ...x });
+  const ways: [string, Deletion[]][] = [
+    ["by hand", [del(A, T("02-01"))]],
+    ["by hand, before a move or a restore", [row(A)]],
+    ["with its import", [del(A, T("02-01")), del(B, T("02-01"))]],
+    ["alone in its import", [undone(A)]],
+    ["before a move, whatever it was", [was(`transactions:${A}`)]],
+  ];
+  for (const [how, here] of ways) eq(copies.map((r) => back([r], here)).join(), asked, `deleted ${how}: asked about, whether the copy was written before that, at that moment or after it, by a person or an import, or says no time`);
+  eq(back([txn(A), txn(B), txn("typed")], [row(A)]), `transactions:${A}`, "the row itself, and no other");
+  eq(back([], [row(A)], [stands("mine", [A])]), "", "a record that is here already isn't added");
+  eq(back([txn("t"), txn("u")], [was("transactions:t"), was("people:u")]), "transactions:t", "only one of its own kind");
+  // The same entry, going by the rows of files.
+  eq(ways.map(([, here]) => back([stands("mine", [B.replace("b", "z"), A], T("02-02"))], here)).join(), Array(5).fill("transactions:mine").join(), "an entry that stands for it among others, however it was deleted");
+  eq(back([txn(A), stands("n", [A])], [was("transactions:mine", T("02-01"), { rows: [A] })]), `transactions:${A},transactions:n`, "the row that a deleted entry stood for, and another entry that stands for it");
+  eq(back([txn("t"), stands("n", [A]), txn(A)], [{ collection: ROW_MARK, id: "transactions:t", at: T("02-01") }, { collection: ROW_MARK, id: A, at: T("02-01"), undone: true }]), "", "a mark deletes nothing");
+  eq(`${back([txn("t")], [was("cut")])}${everDeleted([was("cut")]).length}`, "0", "nor does the time up to which some may be missing");
+  const many = Array.from({ length: DELETION_CAP + 500 }, (_, i) => undone(`imptxn:u${i}`, new Date(Date.UTC(2026, 2, 1) + i * 60_000).toISOString()));
+  eq(back([txn(A, T("05-01")), txn("imptxn:u0", T("05-01"))], combineDeletions([[del(A, T("02-01"))], many])), `transactions:${A}`, "in a full list, which lets go of the rows of undone imports first, one deleted by hand is still known");
+  const diff = diffDatasets({ transactions: [] }, { transactions: [txn("t"), txn("u")] });
+  const found = (suggestion: "delete" | "keep"): MergeDeletion => ({ collection: "transactions", id: "t", record: txn("t"), deletedOn: "here", at: T("02-01"), suggestion, reason: "deleted" });
+  eq([found("delete"), found("keep")].map((d) => [...rowsBack(diff, everDeleted([was("transactions:t"), was("transactions:u")]), [d])].join("+")).join("|"), "transactions:u|transactions:t+transactions:u", "one that is asked about as a deletion isn't said twice");
+}
+
+section("[deletions] BUG-108: what the app makes again by itself isn't asked about");
+{
+  const [before, gone, since] = [T("01-20"), T("02-01"), T("02-02")];
+  const asks = (collection: string, r: unknown, ...here: Deletion[]): number => rowsBack(diffDatasets({ [collection]: [] }, { [collection]: [r as Keyed] }), deletionsFor(everDeleted(here), { [collection]: [r as Keyed] }), [], madeAgain).size;
+  const pay = { id: "autopay:card:2026-02-01", type: "transfer", accountId: "bank", transferToAccountId: "card", date: "2026-02-01", updatedAt: before };
+  const paid = { ...pay, importedAs: ["imptxn:bank:1"] };
+  eq([asks("transactions", pay, { ...del(pay.id, gone), undone: true }), asks("transactions", { ...pay, importedAs: ["imptxn:card:1"] }, del("imptxn:card:1", gone))].join(), "0,0", "a card's payment that each device records: never, also when it stands for a row of the card's file that was deleted");
+  eq([asks("transactions", paid, { ...del(pay.id, gone), undone: true }), asks("transactions", paid, { ...del(pay.id, gone), undone: true, rows: ["imptxn:bank:1"] })].join(), "0,1", "one in the payer's file: when its rows were taken out with it");
+  const value = (x: object = {}): object => ({ id: "auto-h-2026-02-02", holdingId: "h", type: "valuation", date: "2026-02-02", note: AUTO_VALUATION_NOTE, createdAt: since, ...x });
+  const of = (r: object, at = gone): number => asks("holdingEvents", r, del((r as Keyed).id, at, "holdingEvents"));
+  eq([of(value()), of(value({ note: `${WALLET_VALUATION_NOTE} of 3 coins` }))].join(), "0,0", "the day's value of a price or wallet refresh that ran again after the deletion: not");
+  eq([of(value({ createdAt: before })), of(value({ createdAt: gone })), of(value({ createdAt: undefined })), of(value(), T("02-03"))].join(), "1,1,1,1", "the deleted value itself: asked about");
+  const twice = [del("auto-h-2026-02-02", T("02-03"), "holdingEvents"), { collection: DELETED_BEFORE, id: "holdingEvents:auto-h-2026-02-02", at: gone }];
+  eq([asks("holdingEvents", value(), ...twice), asks("holdingEvents", value(), ...twice.reverse())].join(), "1,1", "deleted twice, the second time after it was made: asked about");
+  eq(asks("holdingEvents", value({ importedAs: ["import:h:x"] }), del("import:h:x", gone, "holdingEvents")), 1, "nor does it say anything of a deleted row that it stands for");
+  eq(of(value({ note: undefined })), 1, "and one that a person corrected since");
+  eq([of(value({ id: "keep-unread-h-2026-02-02", note: WALLET_ANSWER_NOTE.unread })), of(value({ id: "opening-h", type: "opening", note: undefined })), of(value({ id: "import:h:x", type: "buy", note: undefined }))].join(), "1,1,1", "an answer about a wallet, a first quantity and a trade of a file are a person's: asked about");
+  eq(asks("transactions", { ...value(), updatedAt: since }, del("auto-h-2026-02-02", gone)), 1, "only an investment has such values");
+}
+
+section("[deletions] BUG-108: delete chosen in a merge for a record that was kept or edited since is a deletion made now");
+{
+  const [X, Y] = ["imptxn:x", "imptxn:y"];
+  const now = T("03-01");
+  const edited = (id: string, x: Record<string, unknown> = {}): Keyed => ({ ...txn(id, T("02-01")), ...x }) as Keyed;
+  const go = (theirs: Keyed[], here: Deletion[], at = now, there: Deletion[] = []): Deletion[] => {
+    const plan = planMerge({ transactions: [] }, { transactions: theirs }, { here, there });
+    const data = applyChoices(plan, {}, Object.fromEntries(plan.deletions.map((d) => [conflictKey(d), "delete" as const])));
+    return combineDeletions([here, there, carriedOut(plan, data, [here, there], at)]);
+  };
+  const said = (list: Deletion[]): string => list.map((d) => `${d.id} ${d.at.slice(5, 10)}${d.at.slice(19)}${d.undone ? " undone" : ""}${d.rows ? ` ${d.rows.join("+")}` : ""}`).sort().join();
+  const next = (list: Deletion[], theirs: Keyed[]): string => [...findDeletions({ transactions: theirs }, { transactions: [] }, { there: list }).values()].map((d) => d.suggestion).join();
+  const one = go([edited("a")], [del("a", T("01-05"))]);
+  eq(`${said(one)}|${next(one, [edited("a")])}`, "a 03-01.000Z|delete", "the other device, which has it, is told to delete it");
+  eq(next([del("a", T("01-05"))], [edited("a")]), "keep", "(with the time of the first deletion it would keep it again)");
+  eq(said(go([edited("a")], [del("a", T("01-05"))], T("01-20"))), "a 02-01.001Z", "also when this device's clock is behind the edit");
+  eq(said(go([txn("a"), edited("b")], [del("a", T("01-05")), del("b", T("01-05"))])), "a 01-05.000Z,b 03-01.000Z", "one that nobody wrote since keeps its time");
+  // The day's value has no edit time. The laptop deleted it on Feb 2, the phone fetched it at 10 on Feb 3, and a
+  // merge on Mar 1 deleted that one too. A third device still has the phone's.
+  const value = (createdAt?: string): Keyed => ({ id: "auto-h-2026-02-03", holdingId: "h", type: "valuation", date: "2026-02-03", amount: 78, note: AUTO_VALUATION_NOTE, createdAt }) as Keyed;
+  const gone = (r: Keyed, at = now): Deletion[] => {
+    const here = [del(r.id, T("02-02"), "holdingEvents")];
+    const plan = planMerge({ holdingEvents: [] }, { holdingEvents: [r] }, { here, there: [] });
+    const data = applyChoices(plan, {}, Object.fromEntries(plan.deletions.map((d) => [conflictKey(d), "delete" as const])));
+    return combineDeletions([here, carriedOut(plan, data, [here], at)]);
+  };
+  const asks = (list: Deletion[], r: Keyed): number => rowsBack(diffDatasets({ holdingEvents: [] }, { holdingEvents: [r] }), everDeleted(list), [], madeAgain).size;
+  const fetched = value(T("02-03"));
+  eq([asks([del(fetched.id, T("02-02"), "holdingEvents")], fetched), asks(gone(fetched), fetched), asks(gone(fetched), value(T("03-02")))].join(), "0,1,0", "the day's value: made again after the first deletion it loads, deleted in a merge since then it is asked about, and the one of the next refresh loads");
+  eq([gone(value(T("02-01"))), gone(value()), gone(value("no time")), gone(fetched, T("01-20"))].map(said).join("|"), "auto-h-2026-02-03 02-02.000Z|auto-h-2026-02-03 02-02.000Z|auto-h-2026-02-03 02-02.000Z|auto-h-2026-02-03 02-03.001Z", "the deleted one itself, or one that says no time, keeps the first deletion's time; a clock behind the refresh is made up for");
+  // By hand or not, as the next import of the file asks (BUG-70).
+  const hand = (list: Deletion[]): string => [...deletedByHand(list, "transactions")].sort().join();
+  const group = [del(X, T("01-05")), del(Y, T("01-05"))];
+  eq(`${hand(group)}|${hand(go([edited(X), edited(Y)], group))}|${hand(go([edited(X)], group))}`, "||", "rows of an undone import, two or one of them: the file brings them in again");
+  const alone = [del(X, T("01-05")), del(Y, T("01-06"))];
+  eq(`${hand(alone)}|${hand(go([edited(X), edited(Y)], alone))}`, `${X},${Y}|${X},${Y}`, "each deleted by hand: they stay out");
+  // As many deletions as fit on the other device, all later: both lists as one let go of these.
+  const many = Array.from({ length: DELETION_CAP }, (_, i) => del(`r${i}`, new Date(Date.UTC(2026, 0, 10) + i * 60_000).toISOString()));
+  const inFull = (here: Deletion[]): string => `${here.some((d) => combineDeletions([here, many]).some((x) => x.id === d.id))} ${deletedByHand(go([edited(X)], here, now, many), "transactions").has(X)}`;
+  eq([group, [{ ...del(X, T("01-05")), undone: true as const }], [del(X, T("01-05"))]].map(inFull).join(), "false false,false false,false true", "with full lists the same: of an undone import, one marked so, one by hand");
+  eq(said(go([edited("mine", { importedAs: [X] })], [{ ...del("mine", T("01-05")), rows: [Y] }])), `mine 03-01.000Z ${X}+${Y}`, "with the rows it stood for, then and now");
+  eq(said(go([edited("mine", { importedAs: [X] })], [{ ...del("mine", T("01-05")), rows: [X], undone: true }])), `mine 03-01.000Z undone ${X}`, "and what was said of them stays");
+}
+
+section("[deletions] BUG-70: the last one left of several deleted at one time, with the rows it stood for");
+{
+  const [RENT, SHOP] = ["imptxn:rent", "imptxn:shop"];
+  const rent = (at: string, x: Partial<Deletion> = {}): Deletion => ({ ...del("mine", at), rows: [RENT], ...x });
+  const byHandNow = (list: readonly Deletion[]): string => [...deletedByHand(list, "transactions")].join();
+  const there = (id: string) => (_c: string, x: string): boolean => x === id;
+  // A restore took both out, and a file brought the shop back.
+  const left = combineDeletions([[rent(T("02-01")), del(SHOP, T("02-01"))]], there(SHOP));
+  eq(`${left.map((d) => `${d.id}:${d.undone === true}:${d.rows}`)}|${byHandNow(left)}|${rowsByHand(left).length}`, `mine:true:${RENT}||0`, "nobody deleted the rent by hand: its row can come in again");
+  eq(byHandNow(combineDeletions([left])), "", "and that stays so");
+  eq(byHandNow(combineDeletions([[rent(T("02-01"))]])), `mine,${RENT}`, "alone from the start: deleted by hand");
+  eq(byHandNow(combineDeletions([left, [rent(T("02-05"))]])), `mine,${RENT}`, "as one is that was deleted again, by hand, since");
+  eq(combineDeletions([[del("own", T("02-01")), del(SHOP, T("02-01"))]], there(SHOP)).map((d) => `${d.id}:${d.undone}`).join(), "own:undefined", "one that stood for no row says nothing of rows, so it isn't marked");
+  // With its holding, which came back from another device.
+  const div = { ...del("div", T("02-01"), "holdingEvents"), rows: ["import:H:x"] };
+  eq(rowsByHand(combineDeletions([[del("H", T("02-01"), "holdings"), div]], there("H"))).length, 0, "an entry that went with a holding");
+  // The cap: what a person typed is known nowhere else, so it isn't cut before the rows of an undone import.
+  const minute = (i: number): string => new Date(Date.UTC(2026, 2, 1) + i * 60_000).toISOString();
+  const many = Array.from({ length: DELETION_CAP - 1 }, (_, i) => del(`r${i}`, minute(i)));
+  const undone = [{ ...del("imptxn:u1", minute(5000)), rows: ["imptxn:u3"] }, del("imptxn:u2", minute(5000))];
+  const full = combineDeletions([left, many, undone]);
+  eq(`${full.length}|${full.some((d) => d.id === "mine")}|${full.some((d) => d.id === "imptxn:u1")}`, `${DELETION_CAP}|true|false`, "it keeps its place in a full list");
+}
+
+section("[deletions] BUG-70: a backup that lists very many rows is restored, and as many are known as fit");
+{
+  const store = await createPortfolioStore(createMemoryStorage(SCHEMA));
+  const doc = JSON.parse(JSON.stringify(await store.exportDocument())) as SnapshotDoc;
+  const rows = Array.from({ length: 200_000 }, (_, i) => `imptxn:${i}`);
+  await store.applyDocument({ ...doc, deletions: [{ ...del("mine", T("01-03")), rows }] }, { dirty: true, recordRemoved: true });
+  eq(store.getState().settings.deletions?.filter((d) => d.collection === ROW_DELETED).length, DELETION_CAP, "3,000 of 200,000");
+}
+
+section("[deletions] BUG-70: a move and a backup take the rows deleted by hand along, and nothing else");
+{
+  const store = await createPortfolioStore(createMemoryStorage(SCHEMA));
+  await store.savePerson({ id: "p1", name: "Ravi" });
+  await store.saveAccount({ id: "A1", name: "HDFC", type: "bank", currency: "INR", personId: "p1" });
+  const put = (id: string, over: Partial<Transaction> = {}): Promise<void> => store.saveTransaction({ id, date: "2026-01-01", type: "expense", accountId: "A1", personId: "p1", amount: 100, currency: "INR", updatedAt: "", ...over });
+  const pause = (): Promise<void> => new Promise((r) => setTimeout(r, 3));
+  const listed = (s = store): string => keys(s.getState().settings.deletions?.filter((d) => d.collection !== DELETED_BEFORE));
+  /** The records that the list says were deleted before a move. */
+  const before_ = (s = store): string => (s.getState().settings.deletions ?? []).filter((d) => d.collection === DELETED_BEFORE).map((d) => d.id).sort().join();
+  for (const id of ["imptxn:a", "imptxn:b", "typed"]) await put(id);
+  await put("mine", { importedAs: ["imptxn:c"] });
+  const before = await store.exportDocument();
+  for (const id of ["imptxn:a", "typed", "mine"]) { await pause(); await store.deleteTransaction(id); }
+  eq(listed(), "transactions/imptxn:a,transactions/mine,transactions/typed", "three deleted by hand");
+  const backup = await store.exportDocument();
+  eq(keys(backup.deletions as Deletion[]), "deletedRow/imptxn:a,deletedRow/imptxn:c", "in a backup: the two rows of files");
+  // With its holding: not one by one, so a file may bring it in again, also after a move.
+  await store.saveHolding({ id: "H", name: "INFY", accountId: "A1", personId: "p1", assetClass: "equity", currency: "INR", incomeMode: "payout" });
+  await store.saveHoldingEvent({ id: "import:H:x", holdingId: "H", type: "buy", date: "2026-01-01", units: 1, price: 10 });
+  await pause(); await store.deleteHolding("H");
+  await store.pointSyncAt({ folder: { id: "F1", name: "Family" } });
+  eq(listed(), "deletedRow/imptxn:a,deletedRow/imptxn:c", "in the first folder the same");
+  await store.pointSyncAt({ folder: { id: "F2", name: "Elsewhere" } });
+  eq(listed(), "deletedRow/imptxn:a,deletedRow/imptxn:c", "and in the next");
+  const ALL = "holdingEvents:import:H:x,holdings:H,transactions:imptxn:a,transactions:mine,transactions:typed";
+  eq(before_(), ALL, "after both moves it also knows every record that was deleted, whatever it was");
+  eq(keys((await store.exportForPublish()).deletions as Deletion[]).replaceAll("deletedBefore/", ""), `${ALL},deletedRow/imptxn:a,deletedRow/imptxn:c`, "other devices there hear of both");
+  eq(keys((await store.exportDocument()).deletions as Deletion[]), "deletedRow/imptxn:a,deletedRow/imptxn:c", "a backup has the rows alone");
+  eq([...deletedByHand(store.getState().settings.deletions, "transactions")].sort().join(), "imptxn:a,imptxn:c", "and an import goes by them alone");
+  await put("typed");
+  eq(before_(), ALL.replace(",transactions:typed", ""), "a record that is there again isn't one of them any more");
+  await put("imptxn:a");
+  await put("typed", { importedAs: ["imptxn:c"] });
+  eq(listed(), "", "a record that is the row, or stands for it, takes it out");
+  // A row that stands with another entry by the time of the move isn't taken along.
+  await pause(); await store.deleteTransaction("imptxn:a");
+  await pause(); await put("other", { importedAs: ["imptxn:a"] });
+  await store.saveHolding({ id: "H", name: "INFY", accountId: "A1", personId: "p1", assetClass: "equity", currency: "INR", incomeMode: "payout" });
+  const trade = (id: string, over: Partial<HoldingEvent> = {}): Promise<void> => store.saveHoldingEvent({ id, holdingId: "H", type: "buy", date: "2026-01-01", units: 1, price: 10, ...over });
+  await trade("import:H:y");
+  await pause(); await store.deleteHoldingEvent("import:H:y");
+  await pause(); await trade("own", { importedAs: ["import:H:y"] });
+  await store.pointSyncAt({ folder: { id: "F3", name: "Third" } });
+  eq(listed(), "", "nor are two that entries stand for by then");
+
+  // The backup on a new device, on this one, and one that has nothing to say.
+  const fresh = await createPortfolioStore(createMemoryStorage(SCHEMA));
+  await fresh.applyDocument(JSON.parse(JSON.stringify(backup)) as SnapshotDoc, { dirty: true, recordRemoved: true });
+  eq(listed(fresh), "deletedRow/imptxn:a,deletedRow/imptxn:c", "a new device knows them from the backup");
+  await store.applyDocument(backup, { dirty: true, recordRemoved: true });
+  eq([...deletedByHand(store.getState().settings.deletions, "transactions")].filter((id) => id.startsWith("imptxn:")).sort().join(), "imptxn:a,imptxn:c", "deleted by hand when the backup was made: again so, though both came back since");
+  await fresh.applyDocument(before, { dirty: true, recordRemoved: true });
+  eq(listed(fresh), "importedAs/imptxn:c", "an older backup has all of them: what is left is the mark of the entry that stands for one");
+  // A snapshot restored as a backup: its deletions are of its folder.
+  const other = await createPortfolioStore(createMemoryStorage(SCHEMA));
+  await other.applyDocument({ ...backup, deletions: [del("gone", T("01-03")), del("imptxn:z", T("01-04"))] }, { dirty: true, recordRemoved: true });
+  eq(listed(other), "deletedRow/imptxn:z", "of a list with deletions only the rows count");
+  // The one row that a restore takes out wasn't deleted by hand.
+  const one = await createPortfolioStore(createMemoryStorage(SCHEMA));
+  const empty = await one.exportDocument();
+  await one.applyDocument({ ...empty, data: { transactions: [{ id: "imptxn:q", date: "2026-01-01", type: "expense", accountId: "A1", personId: "p1", amount: 1, currency: "INR", updatedAt: "" } as Transaction] } }, { dirty: true, recordRemoved: true });
+  await one.applyDocument(empty, { dirty: true, recordRemoved: true });
+  eq(`${listed(one)}|${deletedByHand(one.getState().settings.deletions, "transactions").size}`, "transactions/imptxn:q|0", "one row that a restore took out can come in again");
+}
+
+section("[deletions] BUG-70: a sale deleted by hand stays out of the linked bank after a move, here and on the next device");
+{
+  const today = "2026-12-24";
+  const store = await createPortfolioStore(createMemoryStorage(SCHEMA));
+  await store.saveSettings({ displayCurrency: "INR" });
+  await store.savePerson({ id: "p1", name: "Ravi" });
+  await store.saveAccount({ id: "BK", name: "River Bank", type: "bank", currency: "INR", personId: "p1", openingBalance: 1000 });
+  await store.saveAccount({ id: "BR", name: "Broker", type: "brokerage", currency: "INR", personId: "p1" });
+  await store.saveHolding({ id: "G", name: "GOLD", ticker: "GOLD", accountId: "BR", personId: "p1", assetClass: "gold", currency: "INR", incomeMode: "payout", cashAccountId: "BK", cashLinkFrom: "2026-01-01" });
+  type Store = typeof store;
+  const plan = (s: Store): ImportPlan => {
+    const x = s.getState();
+    return planImport([{ action: "buy", date: "2026-02-03", symbol: "GOLD", amount: 100 }, { action: "sell", date: "2026-04-04", symbol: "GOLD", amount: 300 }], {
+      targetAccountId: "BR", targetPersonId: "p1", defaultAssetClass: "gold", defaultCurrency: "INR", holdings: x.holdings, events: x.holdingEvents, accounts: x.accounts, deletions: x.settings.deletions, asOf: today,
+    });
+  };
+  const bank = (s: Store): number | undefined => figuresOf(s.getState(), today).balances.get("BK");
+  const file = async (s: Store): Promise<string> => {
+    const p = plan(s);
+    await s.applyImport(p, { label: "f.csv" });
+    return `new ${p.holdings.flatMap((h) => h.newEvents).length}, deleted ${p.holdings.flatMap((h) => h.left ?? []).filter((l) => l.why === "deleted").length}, bank ${bank(s)}`;
+  };
+  eq(await file(store), "new 2, deleted 0, bank 1200", "1,000 - 100 + 300");
+  await new Promise((r) => setTimeout(r, 3));
+  await store.deleteHoldingEvent(store.getState().holdingEvents.find((e) => e.type === "sell")!.id);
+  eq(bank(store), 900, "without the sale");
+  await store.pointSyncAt({ folder: { id: "F1", name: "Family" } });
+  eq(await file(store), "new 0, deleted 1, bank 900", "the same file after the first connection");
+  const doc = JSON.parse(JSON.stringify(await store.exportForPublish())) as SnapshotDoc;
+  const next = await createPortfolioStore(createMemoryStorage(SCHEMA));
+  await next.saveSettings({ displayCurrency: "INR" });
+  await next.applyDocument(doc, { learnDeletions: doc.deletions });
+  eq(await file(next), "new 0, deleted 1, bank 900", "and on a device that joins that folder");
+}
+
+section("[deletions] a sale and the values typed for what it left are one deletion");
+{
+  const SALE = "import:H:h:2026-06-10|sell|||300#0";
+  const rest = (n: number, sale = SALE): string => `rest-00000000-0000-4000-8000-00000000000${n}:${sale}`;
+  const e = (id: string, at: string, x: Partial<Deletion> = {}): Deletion => ({ ...del(id, at, "holdingEvents"), ...x });
+  const byHand = (list: readonly Deletion[] | undefined): string => [...deletedByHand(list, "holdingEvents")].filter((id) => !id.startsWith("rest-")).join();
+  const BUY = "import:H:h:2026-02-01|buy|||1000#0";
+  eq(byHand([e(SALE, T("01-05")), e(rest(1), T("01-05")), e(rest(2), T("01-05"))]), SALE, "the sale with two of them: deleted by hand");
+  eq(byHand([e(SALE, T("01-05"), { rows: ["r"] }), e(rest(1), T("01-05"))]), `${SALE},r`, "with the rows that it stood for");
+  eq(byHand([e(SALE, T("01-05")), e(rest(1), T("01-05")), e(BUY, T("01-05"))]), "", "with another entry at that time: an import undone");
+  eq(byHand([e(SALE, T("01-05")), e(rest(1, BUY), T("01-05"))]), "", "nor with the rest of another one");
+  // What a write puts in the list.
+  const gone = [SALE, rest(1)].map((id) => ({ collection: "holdingEvents", op: "delete" as const, id }));
+  eq(byHand(deletionsAfterCut([], gone, T("01-05"))!.list), SALE, "deleted in one write: by hand");
+  const undone = deletionsAfterCut([], gone, T("01-05"), "listed")!.list;
+  eq(`${undone.map((d) => d.undone).join()}|${byHand(undone)}`, "true,true|", "by the undo of an import with that one sale: marked, so its row can come in again");
+  // One of an undone import's three is there again: the sale that is left is still an undone one.
+  const three = [e(BUY, T("01-05")), e(SALE, T("01-05")), e(rest(1), T("01-05"))];
+  eq(byHand(combineDeletions([three], (_c, id) => id === BUY)), "", "an undone sale, alone with its rest");
+  // At the cap: what was deleted by hand stays, the rows of an undone import give way.
+  const later = Array.from({ length: DELETION_CAP - 2 }, (_, i) => e(`x${i}`, new Date(Date.UTC(2026, 1, 1) + i * 60_000).toISOString()));
+  const cutTo = (extra: Deletion[], own: Deletion[]): Deletion[] => combineDeletionsCut([own, later, extra]).list;
+  const one = [e(SALE, T("01-05")), e(rest(1), T("01-05"))];
+  const newerUndone = Array.from({ length: 5 }, (_, i) => e(`import:H:h:u${i}#0`, T("01-20")));
+  eq(byHand(cutTo(newerUndone, one)).includes(SALE), true, "a full list: the sale stays in it before the rows of a newer undone import");
+  const half = cutTo([e("y", T("02-20"))], one);
+  eq(`${half.filter((d) => d.at === T("01-05")).length}|${half.find((d) => d.id === SALE)?.undone}|${byHand(half).includes(SALE)}`, "1|undefined|true", "only one of the two fits: the sale, still deleted by hand");
+  eq(cutTo([e("y", T("02-20"))], three).filter((d) => d.at === T("01-05")).map((d) => `${d.id === rest(1)}`).join(), "true", "of an undone import its rows go first");
 }
 
 done();

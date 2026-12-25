@@ -20,19 +20,43 @@ import type {
 } from "./types";
 import { compareKeys } from "./keys";
 
+/** The first error there is. A browser can end a write without giving any (BUG-33): the reason is
+ *  still said in words then, never "null". */
+const reason = (...errors: Array<DOMException | null | undefined>): Error =>
+  errors.find((e) => e) ?? new Error("Your browser didn't write it and gave no reason. The disk may be full. Free some space, then try again.");
+
 function promisify<T>(req: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
     req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onerror = () => reject(reason(req.error));
   });
 }
 
+/** Done when everything asked in `tx` is written; fails when nothing of it is. A request that fails
+ *  ends the transaction, and only then does the transaction have an error of its own (BUG-33): so
+ *  the end is waited for, with the request's error kept as the reason. */
 function txDone(tx: IDBTransaction): Promise<void> {
   return new Promise((resolve, reject) => {
+    let first: DOMException | null | undefined;
     tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-    tx.onabort = () => reject(tx.error);
+    tx.onerror = (e) => {
+      first ??= (e.target as IDBRequest | null)?.error;
+    };
+    tx.onabort = () => reject(reason(tx.error, first));
   });
+}
+
+/** Run `write` in `tx`, all of it or nothing. A put the browser refuses (a record without an id)
+ *  throws right there, in ordinary code, and a transaction left alone then commits what was asked
+ *  before it: for a restore, the clearing of every collection (BUG-19). */
+async function writeAll(tx: IDBTransaction, write: () => void): Promise<void> {
+  try {
+    write();
+  } catch (e) {
+    tx.abort();
+    throw e;
+  }
+  await txDone(tx);
 }
 
 /** Build an IDBKeyRange from a QueryRange's bounds. Keyset continuation is
@@ -81,8 +105,9 @@ class IdbCollection<T extends Entity> implements Collection<T> {
 
   async putMany(records: T[]): Promise<void> {
     const store = this.store("readwrite");
-    for (const r of records) store.put(r);
-    await txDone(store.transaction);
+    await writeAll(store.transaction, () => {
+      for (const r of records) store.put(r);
+    });
   }
 
   async delete(id: string): Promise<void> {
@@ -121,7 +146,7 @@ class IdbCollection<T extends Entity> implements Collection<T> {
     await new Promise<void>((resolve, reject) => {
       const req = src.openCursor(kr ?? undefined, dir);
       let positioned = !after; // when paginating, jump to the cursor first
-      req.onerror = () => reject(req.error);
+      req.onerror = () => reject(reason(req.error));
       req.onsuccess = () => {
         const cursor = req.result;
         if (!cursor || items.length >= query.limit) {
@@ -172,12 +197,13 @@ class IdbStorage implements StorageAdapter {
     if (ops.length === 0) return;
     const stores = [...new Set(ops.map((o) => o.collection))];
     const tx = this.db.transaction(stores, "readwrite");
-    for (const op of ops) {
-      const store = tx.objectStore(op.collection);
-      if (op.op === "put") store.put(op.value);
-      else store.delete(op.id);
-    }
-    await txDone(tx);
+    await writeAll(tx, () => {
+      for (const op of ops) {
+        const store = tx.objectStore(op.collection);
+        if (op.op === "put") store.put(op.value);
+        else store.delete(op.id);
+      }
+    });
   }
 
   async exportAll(): Promise<Record<string, Entity[]>> {
@@ -196,27 +222,28 @@ class IdbStorage implements StorageAdapter {
     const names = this.schema.collections.map((c) => c.name);
     const preserve = new Set(opts.preserve ?? []);
     const tx = this.db.transaction(names, "readwrite");
-    // Replace clears EVERY non-preserved collection first (so a collection
-    // absent from `data` is emptied, not left stale). One transaction = atomic.
-    if (mode === "replace") {
-      for (const name of names) {
-        if (!preserve.has(name)) tx.objectStore(name).clear();
+    await writeAll(tx, () => {
+      // Replace clears EVERY non-preserved collection first (so a collection
+      // absent from `data` is emptied, not left stale). One transaction = atomic.
+      if (mode === "replace") {
+        for (const name of names) {
+          if (!preserve.has(name)) tx.objectStore(name).clear();
+        }
       }
-    }
-    for (const [name, rows] of Object.entries(data)) {
-      if (!names.includes(name) || preserve.has(name)) continue;
-      const store = tx.objectStore(name);
-      for (const r of rows) store.put(r);
-    }
-    // Extra writes in the SAME transaction (e.g. version bookkeeping), after the
-    // clear + data puts, so they're atomic with the replace.
-    for (const op of opts.alsoPut ?? []) {
-      if (!names.includes(op.collection)) continue;
-      const store = tx.objectStore(op.collection);
-      if (op.op === "put") store.put(op.value);
-      else store.delete(op.id);
-    }
-    await txDone(tx);
+      for (const [name, rows] of Object.entries(data)) {
+        if (!names.includes(name) || preserve.has(name)) continue;
+        const store = tx.objectStore(name);
+        for (const r of rows) store.put(r);
+      }
+      // Extra writes in the SAME transaction (e.g. version bookkeeping), after the
+      // clear + data puts, so they're atomic with the replace.
+      for (const op of opts.alsoPut ?? []) {
+        if (!names.includes(op.collection)) continue;
+        const store = tx.objectStore(op.collection);
+        if (op.op === "put") store.put(op.value);
+        else store.delete(op.id);
+      }
+    });
   }
 
   async close(): Promise<void> {
@@ -259,6 +286,6 @@ export function openIndexedDB(dbName: string, schema: StorageSchema): Promise<St
     // Fail loudly with an actionable message instead of hanging on "Loading…" forever.
     req.onblocked = () =>
       reject(new Error("This app is open in another tab on an older version. Close the other tabs and reload."));
-    req.onerror = () => reject(req.error);
+    req.onerror = () => reject(reason(req.error));
   });
 }

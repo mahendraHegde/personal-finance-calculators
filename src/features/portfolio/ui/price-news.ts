@@ -6,8 +6,10 @@
 
 import { useSyncExternalStore } from "react";
 import { PRICES } from "../../../config";
+import { walletAnswerOf } from "../domain/marks";
 import { isAutoMark } from "../domain/prices";
-import type { RefreshFailure } from "../domain/holding-figures";
+import { localDay, type RefreshFailure } from "../domain/holding-figures";
+import type { Missing } from "../domain/wallet-watch";
 import type { HoldingEvent } from "../model/types";
 import type { WalletLine } from "./wallet-refresh";
 
@@ -28,6 +30,9 @@ export interface PriceChecks {
   /** Per holding, why the last refresh here that tried it didn't read it, and when; dropped once
    *  a refresh reads it. */
   failed?: Record<string, RefreshFailure>;
+  /** Per wallet holding its wallet was read without (BUG-34): since which day, and when last. The
+   *  screens ask about it (`unlistedHoldings`); dropped once a refresh reads it. */
+  missing?: Record<string, Missing>;
   /** What the last automatic refresh did, kept until it is dismissed (a note about the wallets
    *  is said once, so it must not be lost to a reload before the Investments screen is opened). */
   news?: AutoNews;
@@ -39,6 +44,7 @@ const isText = (v: unknown): v is string => typeof v === "string";
 const isLine = (v: unknown): v is WalletLine => typeof v === "object" && v !== null && isText((v as WalletLine).name) && isText((v as WalletLine).reason);
 const isCount = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0;
 const isFailure = (v: unknown): v is RefreshFailure => typeof v === "object" && v !== null && isTime((v as RefreshFailure).at) && isText((v as RefreshFailure).reason);
+const isMissing = (v: unknown): v is Missing => typeof v === "object" && v !== null && isTime((v as Missing).at) && isDay((v as Missing).since);
 /** A reason is kept to this length: an error's text can be long, and the record stays small. */
 const REASON_CHARS = 300;
 
@@ -63,12 +69,15 @@ export function loadPriceChecks(storage?: Pick<Storage, "getItem"> | null): Pric
     if (v.checked && typeof v.checked === "object") for (const [id, at] of Object.entries(v.checked)) if (isTime(at)) checked[id] = at;
     const failed: Record<string, RefreshFailure> = {};
     if (v.failed && typeof v.failed === "object") for (const [id, f] of Object.entries(v.failed)) if (isFailure(f)) failed[id] = { at: f.at, reason: f.reason };
+    const missing: Record<string, Missing> = {};
+    if (v.missing && typeof v.missing === "object") for (const [id, m] of Object.entries(v.missing)) if (isMissing(m)) missing[id] = { since: m.since, at: m.at };
     const news = readNews(v.news);
     return {
       ...(isTime(v.lastRun) ? { lastRun: v.lastRun } : {}),
       ...(isDay(v.lastTry) ? { lastTry: v.lastTry } : {}),
       checked,
       ...(Object.keys(failed).length > 0 ? { failed } : {}),
+      ...(Object.keys(missing).length > 0 ? { missing } : {}),
       ...(news ? { news } : {}),
     };
   } catch {
@@ -85,11 +94,11 @@ export function savePriceChecks(c: PriceChecks, storage?: Pick<Storage, "setItem
 }
 
 /** When each holding was last read by a refresh, from the shared data: the time its newest
- *  refresh value was written, on any device. */
+ *  refresh value was written, on any device. The owner's answer about a wallet holding isn't a read. */
 export function lastReads(events: readonly HoldingEvent[]): Map<string, string> {
   const last = new Map<string, string>();
   for (const e of events) {
-    if (!e.createdAt || !isAutoMark(e)) continue;
+    if (!e.createdAt || !isAutoMark(e) || walletAnswerOf(e) !== undefined) continue;
     const seen = last.get(e.holdingId);
     if (seen === undefined || e.createdAt > seen) last.set(e.holdingId, e.createdAt);
   }
@@ -127,13 +136,17 @@ export interface RunOutcome {
   checked: string[];
   /** Not refreshed, and why. */
   failed: Array<{ id: string; reason: string }>;
+  /** Wallet holdings whose wallet was read and didn't list them: the last value stays, and the
+   *  screens ask about it. */
+  unlisted?: string[];
   /** The wallets answered in full (`runOutcome`): with nothing tracked to read there, a refresh
    *  of every holding still counts as this device's last one. */
   walletsRead?: boolean;
 }
 
 /** The record after a refresh at `nowIso`: each holding read is checked then and its failure
- *  dropped, each one not read gets its reason; a refresh of every holding (`full`) counts as the
+ *  dropped, each one not read gets its reason, and each one its wallet didn't list the first day that
+ *  was so; a refresh of every holding (`full`) counts as the
  *  last run when it read anything. Holdings that are gone are dropped, so the record stays small. */
 export function afterRun(checks: PriceChecks, run: RunOutcome, holdingIds: ReadonlySet<string>, nowIso: string, full: boolean): PriceChecks {
   const checked: Record<string, string> = {};
@@ -143,9 +156,18 @@ export function afterRun(checks: PriceChecks, run: RunOutcome, holdingIds: Reado
   for (const [id, f] of Object.entries(checks.failed ?? {})) if (holdingIds.has(id)) failed[id] = f;
   for (const id of run.checked) delete failed[id];
   for (const f of run.failed) if (holdingIds.has(f.id)) failed[f.id] = { at: nowIso, reason: f.reason.slice(0, REASON_CHARS) };
+  const missing: Record<string, Missing> = {};
+  for (const [id, m] of Object.entries(checks.missing ?? {})) if (holdingIds.has(id)) missing[id] = m;
+  for (const id of run.checked) delete missing[id];
+  for (const id of run.unlisted ?? []) {
+    if (!holdingIds.has(id)) continue;
+    delete failed[id]; // its wallet was read: an older reason no longer applies
+    missing[id] = { since: missing[id]?.since ?? localDay(nowIso), at: nowIso };
+  }
   const rest: PriceChecks = { ...checks };
   delete rest.failed;
-  return { ...rest, ...(full && (run.checked.length > 0 || run.walletsRead) ? { lastRun: nowIso } : {}), checked, ...(Object.keys(failed).length > 0 ? { failed } : {}) };
+  delete rest.missing;
+  return { ...rest, ...(full && (run.checked.length > 0 || run.walletsRead) ? { lastRun: nowIso } : {}), checked, ...(Object.keys(failed).length > 0 ? { failed } : {}), ...(Object.keys(missing).length > 0 ? { missing } : {}) };
 }
 
 /** What the last automatic refresh did, for a line on the Investments screen. */

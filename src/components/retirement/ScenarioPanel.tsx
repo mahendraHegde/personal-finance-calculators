@@ -1,5 +1,6 @@
 import { Columns3 } from "lucide-react";
-import { useState } from "react";
+import { useContext, useState } from "react";
+import { UnreadableFields, unreadableText } from "../../features/portfolio/ui/number-fields";
 import type { CompareRow } from "../../utils/retirementJobs";
 import {
   listScenarios,
@@ -32,21 +33,25 @@ export function ScenarioPanel({
   const [running, setRunning] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
 
-  const persist = (next: RetirementScenario[]) => {
-    setScenarios(next);
-    if (!saveScenarios(next)) setMessage("Couldn't save in this browser (storage full or blocked).");
+  // A number above that can't be read isn't in the inputs, so a plan saved now would miss it.
+  const unread = useContext(UnreadableFields);
+  // The list shows what is stored: a save that failed leaves it, and says so.
+  const persist = (next: RetirementScenario[], what: string): boolean => {
+    const saved = saveScenarios(next);
+    if (saved) setScenarios(next);
+    else setMessage(`${what}: this browser's storage is full or blocked.`);
+    return saved;
   };
   const save = () => {
     const trimmed = name.trim() || `Plan ${scenarios.length + 1}`;
-    persist([
-      ...scenarios,
-      { id: newScenarioId(), name: trimmed, savedAt: new Date().toISOString(), config },
-    ]);
+    const plan = { id: newScenarioId(), name: trimmed, savedAt: new Date().toISOString(), config };
+    if (!persist([...scenarios, plan], `"${trimmed}" wasn't saved`)) return;
     setName("");
     setMessage(`Saved "${trimmed}".`);
   };
   const remove = (id: string) => {
-    persist(scenarios.filter((s) => s.id !== id));
+    if (!persist(scenarios.filter((s) => s.id !== id), "That plan wasn't deleted")) return;
+    setMessage(null);
     setSelected((sel) => {
       const next = new Set(sel);
       next.delete(id);
@@ -111,11 +116,13 @@ export function ScenarioPanel({
         <button
           type="button"
           onClick={save}
-          className="rounded-md bg-violet-600 px-4 py-2 text-sm font-medium text-white hover:bg-violet-700"
+          disabled={unread.size > 0}
+          className="rounded-md bg-violet-600 px-4 py-2 text-sm font-medium text-white hover:bg-violet-700 disabled:opacity-50"
         >
           Save plan
         </button>
       </div>
+      {unread.size > 0 && <p className="mt-2 text-xs text-red-700">{unreadableText([...unread.values()])}</p>}
       {message && <p className="mt-2 text-xs text-gray-600">{message}</p>}
       {scenarios.length > 0 && (
         <ul className="mt-3 space-y-2">

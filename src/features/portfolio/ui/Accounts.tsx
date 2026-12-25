@@ -4,25 +4,43 @@
 
 import { useMemo, useState } from "react";
 import { newId } from "../../../lib/util/id";
-import { formatDate, formatMoney, todayIso, withoutResidue } from "../../../lib/util/format";
+import { readNumber } from "../../../lib/util/number";
+import { formatDate, formatMoney, formatMoneyExact, todayIso, withoutResidue } from "../../../lib/util/format";
 import { Eye, EyeOff } from "lucide-react";
 import { InfoTip } from "../../../components/retirement/ui";
 import { accountSummaries, type AccountSummary } from "../domain/account-view";
 import { EVM_CHAINS_TEXT } from "../domain/evm";
 import { accountsWithWallet, readerOf, walletChainOf, walletKey } from "../domain/wallets";
+import { readAgainBy, unreadBy, type UnreadAnswer, type UnreadHolding } from "../domain/wallet-watch";
 import { usePortfolio } from "../state/context";
 import { cashMovements, movementCounts } from "../domain/cash-link";
 import { useInterestTerms } from "./InterestTerms";
 import { CorrectBalanceModal } from "./CorrectBalance";
 import { LentDialog } from "./MoneyLent";
+import { effectLines, openingEffect } from "./opening-effect";
+import { useSettled } from "./use-settled";
+import { OwedQuestions } from "./OwedQuestion";
 import { isLentAccount, isRecordOnly, lastRepayments, lentToSave, recordOnlyToSave } from "../domain/lent";
 import { isAssetAccount } from "../domain/networth";
+import {
+  needsSide,
+  openingAfterTypeChange,
+  openingSide,
+  openingText,
+  openingToSave,
+  openingUnreadable,
+  signTurns,
+  type OpeningSide,
+} from "../domain/owed";
 import type { Account, AccountType, Category, InterestFrequency, Person } from "../model/types";
 import { SHARED } from "../model/types";
-import { Badge, Button, Card, EmptyState, Field, Modal, NumberInput, Select, SectionTitle, TextInput } from "./components";
+import type { PortfolioState } from "../state/store";
+import { isFailedWrite, reportFailedWrite } from "../state/failed-writes";
+import { Badge, Button, Card, EmptyState, Field, Modal, NumberInput, SaveError, Select, SectionTitle, TextInput } from "./components";
 import {
   composeAccountExtras,
   CURRENCY_CHOICES,
+  eventsByHolding,
   holdingAccountOptions,
   holdingValuesToday,
   INTEREST_FREQUENCY_OPTIONS,
@@ -33,6 +51,12 @@ import {
   shownBalance,
 } from "./helpers";
 import { useKeptState } from "./screen-memory";
+import { loadPriceChecks } from "./price-news";
+import { comeBackText, walletMoney } from "./wallet-doubts";
+import { UnreadQuestion } from "./WalletQuestions";
+import { answerUnread } from "./wallet-refresh";
+import { humanError } from "./sync-readings";
+import { useSaving } from "./use-saving";
 
 type EntityKind = "person" | "account" | "category";
 type Entity = Person | Account | Category;
@@ -61,8 +85,9 @@ const ACCOUNT_TYPE_LABELS: Record<AccountType, string> = {
 };
 
 /** One account's balance on the Accounts list (`accountSummaries`): the balance in its own
- *  currency (and the display one), red with "overdrawn" or "owed" below 0, the interest estimate
- *  inside it, and for an account with investments filed under it, cash, holdings and the total. */
+ *  currency (and the display one), red with "overdrawn" or "owed" below 0, "in your favour" on a
+ *  card or loan above it, the interest estimate inside it, and for an account with investments
+ *  filed under it, cash, holdings and the total. */
 function BalanceLine({ account: a, summary: s, base }: { account: Account; summary: AccountSummary; base: string }) {
   const shown = shownBalance(a, s.cash);
   const cashText =
@@ -149,6 +174,7 @@ export function Accounts() {
   }, [showBalances, state]);
   const [form, setForm] = useState<FormState>(null);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null); // what an unarchived account's wallet holdings wait for
   // Money lent to someone (B27), by their name. An archived one is listed too while it still has
   // a balance, which is known only once balances are shown.
   const lent = useMemo(
@@ -161,10 +187,16 @@ export function Accounts() {
   const lastRepaid = useMemo(() => lastRepayments(lent.map((a) => a.id), state.transactions), [lent, state.transactions]);
   const [del, setDel] = useState<{ kind: EntityKind; rec: Entity } | null>(null);
   const [merge, setMerge] = useState<Category | null>(null); // category to merge INTO another
+  const [archiving, setArchiving] = useState<Account | null>(null); // its wallet holdings need an answer first
 
   const remove = (fn: Promise<void>): void => {
     setError(null);
-    void fn.catch((e: unknown) => setError(String(e)));
+    setNotice(null);
+    fn.catch((e: unknown) => {
+      // The row may be far below this screen's top: a save that failed is told in the notice above everything.
+      if (isFailedWrite(e)) reportFailedWrite(e, "Nothing was changed");
+      else setError(humanError(e));
+    });
   };
 
   const setArchived = (kind: EntityKind, rec: Entity, archived: boolean): Promise<void> => {
@@ -178,7 +210,14 @@ export function Accounts() {
           new Error(`"${rec.name}" has the same wallet address as "${twin.name}". Remove the address from "${twin.name}" first, so the wallet isn't counted twice.`),
         );
       }
-      return store.saveAccount({ ...(rec as Account), archived });
+      const next = { ...(rec as Account), archived };
+      // Archiving an account whose wallet holdings count: ask what happens to them first (BUG-21).
+      if (archived && leftUnread(state, next).length > 0) {
+        setArchiving(next);
+        return Promise.resolve();
+      }
+      const back = archived ? [] : readAgainBy(next, state.accounts, state.holdings);
+      return store.saveAccount(next).then(() => (back.length > 0 ? setNotice(`${next.name} is back. ${comeBackText(back)}`) : undefined));
     }
     return store.saveCategory({ ...(rec as Category), archived });
   };
@@ -189,7 +228,8 @@ export function Accounts() {
     className: "flex cursor-pointer items-center justify-between gap-2 py-2 hover:bg-slate-50",
   });
 
-  // Per-row actions: archive/unarchive (reversible, no confirm) + delete (opens a
+  // Per-row actions: archive/unarchive (reversible, no confirm, but an account whose wallet holdings
+  // would no longer be read asks about them) + delete (opens a
   // dialog that hard-deletes only when nothing references it, else offers Archive).
   const actions = (kind: EntityKind, rec: Entity) => (
     <span className="flex shrink-0 items-center gap-3" onClick={(e) => e.stopPropagation()}>
@@ -230,6 +270,11 @@ export function Accounts() {
   return (
     <div className="space-y-6">
       {error && <div className="rounded-lg bg-amber-50 p-3 text-sm text-amber-800">{error}</div>}
+      {notice && (
+        <p className="rounded-lg bg-amber-50 p-3 text-sm text-amber-800 [overflow-wrap:anywhere]" role="status">
+          {notice}
+        </p>
+      )}
       <Card>
         <div className="mb-3 flex items-center justify-between">
           <SectionTitle>Family members</SectionTitle>
@@ -250,6 +295,8 @@ export function Accounts() {
           </ul>
         )}
       </Card>
+
+      <OwedQuestions />
 
       <Card>
         <div className="mb-3 flex items-center justify-between gap-2">
@@ -279,7 +326,7 @@ export function Accounts() {
             <InfoTip
               label="Balances"
               large
-              text={`An account's balance is its opening balance, its entries (not those ticked "For reporting only"), the money its linked investments moved and, if it earns interest, the app's estimate of that interest up to today, in the account's own currency (and in ${summaries.base} when that differs, at today's rate). Entries dated after today count too, as in net worth. One marked "not in net worth" (money lent, kept as a record only) shows its balance here, but net worth leaves it out. A minus means overdrawn, or owed on a card or loan. An account with investments filed under it that are still held (not sold out, settled or archived) also shows their value today in ${summaries.base}, and the total with its cash. A dash means a figure can't be worked out, with the reason.`}
+              text={`An account's balance is its opening balance, its entries (not those ticked "For reporting only"), the money its linked investments moved and, if it earns interest, the app's estimate of that interest up to today, in the account's own currency (and in ${summaries.base} when that differs, at today's rate). Entries dated after today count too, as in net worth. One marked "not in net worth" (money lent, kept as a record only) shows its balance here, but net worth leaves it out. A minus means overdrawn, or owed on a card or loan. A card or loan "in your favour" counts as money you have: you paid too much, or got a refund. If that isn't so, tap the account and check the amount you owed at the start. An account with investments filed under it that are still held (not sold out, settled or archived) also shows their value today in ${summaries.base}, and the total with its cash. A dash means a figure can't be worked out, with the reason.`}
             />
           </p>
         )}
@@ -403,7 +450,8 @@ export function Accounts() {
       {form?.kind === "lent" && <LentDialog key={form.rec.id} account={form.rec} onClose={() => setForm(null)} />}
       {form?.kind === "category" && <CategoryForm initial={form.rec} onClose={() => setForm(null)} />}
       {merge && <MergeCategoryDialog source={merge} onClose={() => setMerge(null)} />}
-      {del && <DeleteDialog kind={del.kind} rec={del.rec} onClose={() => setDel(null)} />}
+      {del && <DeleteDialog kind={del.kind} rec={del.rec} onClose={() => setDel(null)} archive={() => setArchived(del.kind, del.rec, true)} />}
+      {archiving && <ArchiveWalletDialog account={archiving} onClose={() => setArchiving(null)} />}
     </div>
   );
 }
@@ -415,24 +463,18 @@ function DeleteDialog({
   kind,
   rec,
   onClose,
+  archive,
 }: {
   kind: EntityKind;
   rec: Entity;
   onClose: () => void;
+  /** As the row's own archive button does it, asking first when that needs an answer. */
+  archive: () => Promise<void>;
 }) {
   const { state, store } = usePortfolio();
-  const [err, setErr] = useState<string | null>(null);
+  const { saving, failed, save } = useSaving();
   const { total, summary } = referenceSummary(state, kind, rec.id);
   const label = kind === "person" ? "family member" : kind;
-  const run = (p: Promise<void>): void => {
-    setErr(null);
-    p.then(onClose).catch((e: unknown) => setErr(e instanceof Error ? e.message : String(e)));
-  };
-  const archive = (): Promise<void> => {
-    if (kind === "person") return store.savePerson({ ...(rec as Person), archived: true });
-    if (kind === "account") return store.saveAccount({ ...(rec as Account), archived: true });
-    return store.saveCategory({ ...(rec as Category), archived: true });
-  };
   const hardDelete = (): Promise<void> => {
     if (kind === "person") return store.deletePerson(rec.id);
     if (kind === "account") return store.deleteAccount(rec.id);
@@ -440,9 +482,9 @@ function DeleteDialog({
   };
 
   return (
-    <Modal title={`Delete ${label}?`} onClose={onClose}>
+    <Modal title={`Delete ${label}?`} onClose={onClose} leave={saving ? "busy" : undefined}>
       <div className="space-y-3 text-sm">
-        {err && <p className="text-red-600">{err}</p>}
+        <SaveError text={failed} />
         {total === 0 ? (
           <>
             <p className="text-slate-600">
@@ -450,10 +492,10 @@ function DeleteDialog({
               undone.
             </p>
             <div className="flex justify-end gap-2">
-              <Button variant="ghost" onClick={onClose}>
+              <Button variant="ghost" className="min-h-11" onClick={onClose} disabled={saving}>
                 Cancel
               </Button>
-              <Button variant="danger" onClick={() => run(hardDelete())}>
+              <Button variant="danger" className="min-h-11" onClick={() => save(hardDelete, onClose, "Not deleted")} disabled={saving}>
                 Delete
               </Button>
             </div>
@@ -469,10 +511,12 @@ function DeleteDialog({
               history and totals stay intact. You can unarchive it anytime.
             </p>
             <div className="flex justify-end gap-2">
-              <Button variant="ghost" onClick={onClose}>
+              <Button variant="ghost" className="min-h-11" onClick={onClose} disabled={saving}>
                 Cancel
               </Button>
-              <Button onClick={() => run(archive())}>Archive</Button>
+              <Button className="min-h-11" onClick={() => save(archive, onClose, "Not archived")} disabled={saving}>
+                Archive
+              </Button>
             </div>
           </>
         ) : (
@@ -493,27 +537,42 @@ function DeleteDialog({
   );
 }
 
-function PersonForm({ initial, onClose }: { initial?: Person; onClose: () => void }) {
-  const { store } = usePortfolio();
-  const [name, setName] = useState(initial?.name ?? "");
+/** The wallet holdings nothing would read any more once `next` is saved: the owner says first what
+ *  happens to their money (BUG-21). */
+const leftUnread = (state: PortfolioState, next: Account): UnreadHolding[] =>
+  state.holdings.some((h) => h.onchain && !h.archived) ? unreadBy(next, state.accounts, state.holdings, eventsByHolding(state), loadPriceChecks().missing) : [];
+
+/** Archiving an account whose wallet holdings count: which, how much, and what to do with them. The
+ *  account and the answer are saved together. */
+function ArchiveWalletDialog({ account, onClose }: { account: Account; onClose: () => void }) {
+  const { state, store } = usePortfolio();
+  // As they are when it opens: what is asked about must not change under the answer.
+  const [unread] = useState(() => leftUnread(state, account));
+  const [answer, setAnswer] = useState<UnreadAnswer | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const save = (): void => {
+    setSaving(true);
+    setErr(null);
+    answerUnread(store, unread, answer!, account).then(onClose, (e: unknown) => {
+      setErr(`Nothing was saved: ${humanError(e)}`);
+      setSaving(false);
+    });
+  };
   return (
-    <Modal title={initial ? "Edit person" : "Add person"} onClose={onClose}>
-      <div className="space-y-3">
-        <Field label="Name">
-          <TextInput value={name} onChange={setName} placeholder="e.g. Priya" />
-        </Field>
+    <Modal title={`Archive ${account.name}?`} onClose={onClose} leave={saving ? "busy" : undefined}>
+      <div className="space-y-3 text-sm text-slate-600 [overflow-wrap:anywhere]">
+        <p>
+          The wallet of an archived account isn't read, so {unread.length === 1 ? "this wallet holding stops" : "these wallet holdings stop"} updating. Money in the account itself, and holdings that aren't from the wallet, keep counting as for any archived account.
+        </p>
+        <UnreadQuestion list={unread} title={`What should happen to ${unread.length === 1 ? "it" : "them"}?`} value={answer} onAnswer={setAnswer} />
+        {err && <p className="text-red-600">{err}</p>}
         <div className="flex justify-end gap-2">
-          <Button variant="ghost" onClick={onClose}>
+          <Button variant="ghost" className="min-h-11" onClick={onClose} disabled={saving}>
             Cancel
           </Button>
-          <Button
-            disabled={!name.trim()}
-            onClick={() => {
-              void store.savePerson({ ...initial, id: initial?.id ?? newId(), name: name.trim() });
-              onClose();
-            }}
-          >
-            Save
+          <Button className="min-h-11" onClick={save} disabled={answer === null || saving}>
+            {saving ? "Saving…" : "Archive"}
           </Button>
         </div>
       </div>
@@ -521,19 +580,125 @@ function PersonForm({ initial, onClose }: { initial?: Person; onClose: () => voi
   );
 }
 
-function AccountForm({
+function PersonForm({ initial, onClose }: { initial?: Person; onClose: () => void }) {
+  const { store } = usePortfolio();
+  const { saving, failed, save } = useSaving();
+  const [id] = useState(() => initial?.id ?? newId()); // one while the form is open, so a second try adds nobody twice
+  const [name, setName] = useState(initial?.name ?? "");
+  return (
+    <Modal title={initial ? "Edit person" : "Add person"} onClose={onClose} leave={saving ? "busy" : undefined}>
+      <div className="space-y-3">
+        <Field label="Name">
+          <TextInput value={name} onChange={setName} placeholder="e.g. Priya" />
+        </Field>
+        <SaveError text={failed} />
+        <div className="flex justify-end gap-2">
+          <Button variant="ghost" className="min-h-11" onClick={onClose} disabled={saving}>
+            Cancel
+          </Button>
+          <Button className="min-h-11" disabled={!name.trim() || saving} onClick={() => save(() => store.savePerson({ ...initial, id, name: name.trim() }), onClose)}>
+            {saving ? "Saving…" : "Save"}
+          </Button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+/** The label of a card's or loan's opening amount, by which way it goes. */
+const OPENING_LABEL: Record<OpeningSide, string> = {
+  owe: "Amount you owe (optional)",
+  favour: "Amount in your favour (optional)",
+  unsaid: "Opening amount (optional)",
+};
+const OPENING_SIDES: Array<{ value: OpeningSide; label: string }> = [
+  { value: "owe", label: "I owe this" },
+  { value: "favour", label: "It's in my favour" },
+];
+
+/** What Save will store as a card's or loan's opening balance, in words. */
+function OpeningLine({
+  opening,
+  currency,
+  side,
+  unreadable,
+  mustPick,
+}: {
+  opening: number | undefined;
+  currency: string;
+  side: OpeningSide;
+  unreadable: boolean;
+  mustPick: boolean;
+}) {
+  if (unreadable) return null; // the field says so itself
+  const n = opening ?? 0;
+  const money = formatMoneyExact(Math.abs(n), currency);
+  if (mustPick) return <p className="-mt-1 text-xs text-amber-700">Do you owe this {money}, or is it in your favour? Pick one to save.</p>;
+  if (n > 0 && side === "unsaid") {
+    return (
+      <p className="-mt-1 text-xs text-amber-700">
+        Saved as {money} in your favour, so the app counts it as money you have. If you owe it, tap I owe this.
+      </p>
+    );
+  }
+  return (
+    <p className="-mt-1 text-xs text-slate-500">
+      {n < 0
+        ? `Saves as ${money} owed. It counts as a debt in net worth, and isn't recorded as an expense.`
+        : n > 0
+          ? `Saves as ${money} in your favour: they owe it to you. It counts as money you have in net worth, and isn't recorded as income.`
+          : "Nothing owed before your first tracked entry. If you already owed something, type the amount."}
+    </p>
+  );
+}
+
+/** What a save changes when it turns a stored debt into money you have, or the other way round.
+ *  `next` is the whole account as Save would store it. */
+function SignTurns({ next }: { next: Account }) {
+  const { state } = usePortfolio();
+  const today = todayIso();
+  // It adds up every entry, so it waits for a pause in the typing, the first time too, and shows
+  // nothing meanwhile: the figures on hand are for another amount.
+  const wanted = JSON.stringify(next);
+  const settled = useSettled(wanted);
+  const lines = useMemo(() => (settled === null ? [] : effectLines(openingEffect(state, JSON.parse(settled) as Account, today))), [state, settled, today]);
+  return (
+    <div className="rounded-lg bg-amber-50 p-3 text-xs text-amber-800 [overflow-wrap:anywhere]">
+      <p className="font-medium">What saving this changes</p>
+      {settled !== wanted ? (
+        <p className="mt-1">Working it out…</p>
+      ) : (
+        <ul className="mt-1 list-disc space-y-1 pl-4">
+          {lines.map((l) => (
+            <li key={l}>{l}</li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+export function AccountForm({
   initial,
   onClose,
   onCorrect,
+  onSaved,
 }: {
   initial?: Account;
   onClose: () => void;
+  /** Told the account just saved, before `onClose`. */
+  onSaved?: (account: Account) => void;
   /** Open "Correct the balance" for this (saved) account instead of the form. */
   onCorrect?: (account: Account) => void;
 }) {
   const { state, store } = usePortfolio();
+  const { saving, failed, save } = useSaving();
+  const [id] = useState(() => initial?.id ?? newId()); // one while the form is open, so a second try adds no second account
   const [name, setName] = useState(initial?.name ?? "");
   const [type, setType] = useState<AccountType>(initial?.type ?? "bank");
+  // A card or loan: the amount is typed as a size, and `side` says which way it goes (BUG-01).
+  const isDebt = !isAssetAccount({ type });
+  const [side, setSide] = useState<OpeningSide>(openingSide(initial));
   const [currency, setCurrency] = useState(initial?.currency ?? state.settings.displayCurrency);
   const [personId, setPersonId] = useState(initial?.personId ?? state.people[0]?.id ?? SHARED);
   const [lentTo, setLentTo] = useState(typeof initial?.lentTo === "string" ? initial.lentTo : "");
@@ -542,9 +707,20 @@ function AccountForm({
   const lentName = lentToSave(type, lentTo, lentToKept);
   const [recordOnly, setRecordOnly] = useState(initial?.lentRecordOnly === true);
   const leftOut = isRecordOnly({ type, lentTo: lentName, lentRecordOnly: recordOnly });
-  const [openingBalance, setOpeningBalance] = useState(
-    initial?.openingBalance !== undefined ? String(initial.openingBalance) : "",
-  );
+  const [openingBalance, setOpeningBalance] = useState(openingText(initial));
+  const opening = openingToSave(openingBalance, isDebt ? side : undefined);
+  const openingError = isDebt && openingUnreadable(openingBalance);
+  const mustPick = isDebt && needsSide(side, opening, initial);
+  const [openingTyped, setOpeningTyped] = useState(false);
+  const changeType = (next: AccountType): void => {
+    const toDebt = !isAssetAccount({ type: next });
+    if (initial && toDebt !== isDebt) {
+      const kept = openingAfterTypeChange(openingBalance, side, toDebt, openingTyped ? undefined : initial);
+      setOpeningBalance(kept.text);
+      setSide(kept.side);
+    }
+    setType(next);
+  };
   const [openingDate, setOpeningDate] = useState(initial?.openingBalanceDate ?? "");
   const [earnsInterest, setEarnsInterest] = useState(!!initial?.interest);
   const terms = useInterestTerms(initial, currency, openingBalance);
@@ -585,9 +761,22 @@ function AccountForm({
     ? undefined
     : readHere
       ? `"${twins.map((a) => a.name).join('", "')}" ${twins.length === 1 ? "has" : "have"} this address too, but this account is the one read. Remove the address there.`
-      : `"${otherReader?.name}" is the account that reads this wallet; this one isn't read. Remove the address here, or there.`;
+      : `"${otherReader?.name}" is the account that reads this wallet; this one isn't read. Remove the address here.`;
   const walletMoved = !!initial?.wallet && typedKey !== null && typedKey !== savedKey;
   const chainSwitched = walletMoved && walletChain !== initial?.wallet?.chain;
+  const movedMoney = walletMoved && !chainSwitched ? walletMoney(state, initial!.id) : undefined;
+  // Wallet holdings that nothing would read once this is saved (the address removed, or changed to
+  // one of the other kind): Save waits for the owner's answer about them. One answer per question: a
+  // choice made for an address typed before doesn't stand for the next one.
+  const unread = useMemo(
+    () => (initial && walletError === undefined && walletTrim !== (initial.wallet?.address ?? "").trim() ? leftUnread(state, { ...initial, wallet }) : []),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- `wallet` is made anew on each render, from walletTrim
+    [state, initial, walletTrim, walletError],
+  );
+  const readAgain = initial && walletError === undefined ? readAgainBy({ ...initial, wallet }, state.accounts, state.holdings) : [];
+  const unreadKey = unread.map((u) => `${u.holding.id}:${u.why}:${u.twins.map((t) => t.holding.id).join()}`).join("|");
+  const [unreadPick, setUnreadPick] = useState<{ key: string; answer: UnreadAnswer } | null>(null);
+  const unreadAnswer = unreadPick?.key === unreadKey ? unreadPick.answer : null;
   // Transactions/holdings post amounts in the account's currency (we don't store a
   // bank-converted amount). Changing the currency of an account that already has
   // history would silently REINTERPRET every past amount in the new currency and
@@ -618,12 +807,56 @@ function AccountForm({
   // Otherwise changing the card's currency (or a since-deleted payer) could leave a
   // stranded `fromAccountId` that saves "enabled" but silently never pays.
   const payerValid = payerOptions.some((o) => o.value === payFrom);
-  const autopayReady =
-    payerValid && Number(statementDay) >= 1 && Number(statementDay) <= 31 && Number(dueDay) >= 1 && Number(dueDay) <= 31;
-  const interestReady = terms.kind === "tiers" || Number(terms.rateText) > 0;
+  const dayOk = (text: string): boolean => {
+    const n = readNumber(text);
+    return n !== null && n >= 1 && n <= 31;
+  };
+  const autopayReady = payerValid && dayOk(statementDay) && dayOk(dueDay);
+  /** The account as Save stores it. "What saving this changes" is worked out from the same record,
+   *  so it counts every other edit in the form too (the date, the currency, auto-pay). */
+  const toSave = (): Account => {
+    // The interest terms decide the rate saved in `interest` (for older copies) and
+    // the dated history that goes with it.
+    const composed = showInterest && earnsInterest ? terms.compose() : undefined;
+    // All the fiddly form→record mapping (number parsing, drop-stray-date, `since`
+    // preservation) lives in this pure, unit-tested helper.
+    const extras = composeAccountExtras({
+      type,
+      openingBalance,
+      openingSide: side,
+      openingDate,
+      interestEnabled: composed !== undefined,
+      interestRate: composed?.rate ?? "",
+      interestFreq,
+      autopayEnabled: showAutopay && autopayOn && autopayReady,
+      fromAccountId: payFrom,
+      statementDay,
+      dueDay,
+      dueNextMonth,
+      existingSince: initial?.autopay?.since,
+      today: todayIso(),
+    });
+    return {
+      ...initial,
+      id,
+      name: name.trim(),
+      type,
+      currency,
+      personId,
+      ...extras,
+      // Switching interest off keeps the history: switching it back on resumes it.
+      interestHistory: composed ? composed.history : initial?.interestHistory,
+      wallet: showWallet && wallet ? wallet : undefined,
+      // On a cash account, or kept as it was where the field was shown for an existing
+      // name; a name typed on a cash account and the type then changed is dropped.
+      lentTo: lentName,
+      lentRecordOnly: recordOnlyToSave(lentName, recordOnly),
+    };
+  };
+  const interestReady = terms.kind === "tiers" || (readNumber(terms.rateText) ?? 0) > 0;
   const interestError = showInterest && earnsInterest ? terms.error : undefined;
   return (
-    <Modal title={initial ? "Edit account" : "Add account"} onClose={onClose}>
+    <Modal title={initial ? "Edit account" : "Add account"} onClose={onClose} leave={saving ? "busy" : undefined}>
       <div className="space-y-3">
         <Field label="Name">
           <TextInput value={name} onChange={setName} placeholder="e.g. HDFC Savings" />
@@ -632,7 +865,7 @@ function AccountForm({
           <Field label="Type">
             <Select
               value={type}
-              onChange={(v) => setType(v as AccountType)}
+              onChange={(v) => changeType(v as AccountType)}
               options={ACCOUNT_TYPES.map((t) => ({ value: t, label: ACCOUNT_TYPE_LABELS[t] }))}
             />
           </Field>
@@ -677,18 +910,56 @@ function AccountForm({
           </Field>
         )}
         <div className="grid grid-cols-2 gap-3">
-          <Field label="Opening balance (optional)">
-            <NumberInput value={openingBalance} onChange={setOpeningBalance} placeholder="e.g. 50000" />
+          <Field
+            label={isDebt ? OPENING_LABEL[side] : "Opening balance (optional)"}
+            info={
+              isDebt
+                ? "What you owed on this card or loan before the first entry you record here. Type it as a plain number: no minus is needed. The app keeps it as a debt and takes it off net worth. What you buy with the card, and interest the loan charges, add to it as expenses on this account; a payment is a transfer from your bank account to this one. Choose \"It's in my favour\" only if they owed you: you had paid too much, or got a refund."
+                : undefined
+            }
+          >
+            <NumberInput
+              value={openingBalance}
+              onChange={(v) => {
+                setOpeningTyped(true);
+                setOpeningBalance(v);
+              }}
+              placeholder="e.g. 50000"
+            />
           </Field>
           <Field label="As of (optional)">
             <TextInput value={openingDate} onChange={setOpeningDate} type="date" />
           </Field>
         </div>
-        <p className="-mt-1 text-xs text-slate-400">
-          {leftOut
-            ? "Already owed to you before your first tracked entry. It counts toward the balance, but not net worth, and isn't recorded as income."
-            : "Money already in the account before your first tracked entry. It counts toward the balance and net worth, but isn't recorded as income."}
-        </p>
+        {isDebt ? (
+          <>
+            <div className="grid grid-cols-2 gap-2" role="group" aria-label="Do you owe it?">
+              {OPENING_SIDES.map((o) => (
+                <button
+                  key={o.value}
+                  type="button"
+                  aria-pressed={side === o.value}
+                  onClick={() => setSide(o.value)}
+                  className={`min-h-11 rounded-lg border px-2 text-sm ${
+                    side === o.value ? "border-blue-600 bg-blue-50 font-medium text-blue-700" : "border-slate-200 text-slate-600 hover:bg-slate-50"
+                  }`}
+                >
+                  {o.label}
+                </button>
+              ))}
+            </div>
+            <OpeningLine opening={opening} currency={currency} side={side} unreadable={openingError} mustPick={mustPick} />
+          </>
+        ) : (
+          <p className="-mt-1 text-xs text-slate-400">
+            {leftOut
+              ? "Already owed to you before your first tracked entry. It counts toward the balance, but not net worth, and isn't recorded as income."
+              : opening !== undefined && opening < 0
+                ? `Saves as ${formatMoneyExact(-opening, currency)} overdrawn: the account starts below zero. If it had money in it, take the minus off.`
+                : "Money already in the account before your first tracked entry. It counts toward the balance and net worth, but isn't recorded as income."}
+          </p>
+        )}
+        {initial && !mustPick && interestError === undefined && signTurns(initial.openingBalance, opening) && <SignTurns next={toSave()} />}
         {initial && onCorrect && isAssetAccount(initial) && (
           <div className="flex flex-wrap items-center gap-2 rounded-md bg-slate-50 px-3 py-2 text-xs text-slate-500">
             <span className="min-w-0 flex-1">
@@ -724,9 +995,24 @@ function AccountForm({
             {walletMoved && !walletError && (
               <p className="mt-1 text-xs text-amber-700" role="note">
                 {chainSwitched
-                  ? "This is a different kind of address: the wallet holdings from the old one can't be read by it, so they stop updating and keep their last value. Stop tracking them, or give the new address its own account to keep both."
-                  : "Changing the address moves this account's wallet holdings to the new wallet: on the next Refresh prices, anything the new wallet doesn't hold drops to 0. To keep both wallets, give the new one its own account."}
+                  ? "This is a different kind of address, so the wallet holdings from the old one can't be read by it. To keep both, give the new address its own account."
+                  : `Changing the address moves this account's wallet holdings${movedMoney ? ` (${movedMoney})` : ""} to the new wallet: the next Refresh prices puts in what the new wallet holds. One it holds none of goes to 0, and one it doesn't list is asked about. To keep both wallets, give the new one its own account.`}
               </p>
+            )}
+            {readAgain.length > 0 && (
+              <p className="mt-1 text-xs text-amber-700" role="note">
+                {comeBackText(readAgain)}
+              </p>
+            )}
+            {unread.length > 0 && (
+              <div className="mt-2">
+                <UnreadQuestion
+                  list={unread}
+                  title="Saving this leaves wallet holdings that nothing reads. What should happen to them?"
+                  value={unreadAnswer}
+                  onAnswer={(a) => setUnreadPick({ key: unreadKey, answer: a })}
+                />
+              </div>
             )}
           </div>
         )}
@@ -814,9 +1100,11 @@ function AccountForm({
                   15th next month). These payments are managed automatically. A payment once made stays
                   as it is: a change here (another account, other days, auto-pay off, the card archived)
                   applies only to statements not paid yet. A payment's amount still follows its statement
-                  if you add or remove a charge from before it. To move a payment made from the wrong
-                  account, pay that statement by hand from the right one, dated on or before its closing
-                  date: the automatic payment then owes nothing and goes.
+                  if you add or remove a charge from before it, and an older statement that had nothing to
+                  pay gets a payment on its own due date. A payment that an imported file of the paying account
+                  has too keeps the file's amount, and stays. To move a payment made from the wrong account, pay
+                  that statement by hand from the right one, dated on or before its closing date: the
+                  automatic payment then owes nothing and goes.
                 </p>
                 {payerOptions.length === 0 ? (
                   <p className="mt-1 text-xs text-amber-700">
@@ -834,52 +1122,27 @@ function AccountForm({
           </div>
         )}
 
+        <SaveError text={failed} />
         <div className="flex justify-end gap-2">
-          <Button variant="ghost" onClick={onClose}>
+          <Button variant="ghost" className="min-h-11" onClick={onClose} disabled={saving}>
             Cancel
           </Button>
           <Button
-            disabled={!name.trim() || walletError !== undefined || interestError !== undefined}
+            className="min-h-11"
+            disabled={saving || !name.trim() || walletError !== undefined || interestError !== undefined || openingError || mustPick || (unread.length > 0 && unreadAnswer === null)}
             onClick={() => {
-              // The interest terms decide the rate saved in `interest` (for older copies) and
-              // the dated history that goes with it.
-              const composed = showInterest && earnsInterest ? terms.compose() : undefined;
-              // All the fiddly form→record mapping (number parsing, drop-stray-date,
-              // `since` preservation) lives in this pure, unit-tested helper.
-              const extras = composeAccountExtras({
-                openingBalance,
-                openingDate,
-                interestEnabled: composed !== undefined,
-                interestRate: composed?.rate ?? "",
-                interestFreq,
-                autopayEnabled: showAutopay && autopayOn && autopayReady,
-                fromAccountId: payFrom,
-                statementDay,
-                dueDay,
-                dueNextMonth,
-                existingSince: initial?.autopay?.since,
-                today: todayIso(),
-              });
-              void store.saveAccount({
-                ...initial,
-                id: initial?.id ?? newId(),
-                name: name.trim(),
-                type,
-                currency,
-                personId,
-                ...extras,
-                // Switching interest off keeps the history: switching it back on resumes it.
-                interestHistory: composed ? composed.history : initial?.interestHistory,
-                wallet: showWallet && wallet ? wallet : undefined,
-                // On a cash account, or kept as it was where the field was shown for an existing
-                // name; a name typed on a cash account and the type then changed is dropped.
-                lentTo: lentName,
-                lentRecordOnly: recordOnlyToSave(lentName, recordOnly),
-              });
-              onClose();
+              const account = toSave();
+              // The answer goes in with the account, for exactly the holdings that were shown.
+              save(
+                () => (unread.length > 0 ? answerUnread(store, unread, unreadAnswer!, account) : store.saveAccount(account)),
+                () => {
+                  onSaved?.(account);
+                  onClose();
+                },
+              );
             }}
           >
-            Save
+            {saving ? "Saving…" : "Save"}
           </Button>
         </div>
       </div>
@@ -889,6 +1152,8 @@ function AccountForm({
 
 function CategoryForm({ initial, onClose }: { initial?: Category; onClose: () => void }) {
   const { state, store } = usePortfolio();
+  const { saving, failed, save: write } = useSaving();
+  const [id] = useState(() => initial?.id ?? newId()); // one while the form is open, so a second try adds no second category
   const [name, setName] = useState(initial?.name ?? "");
   const [parentId, setParentId] = useState(initial?.parentId ?? ""); // "" = top-level
 
@@ -901,28 +1166,23 @@ function CategoryForm({ initial, onClose }: { initial?: Category; onClose: () =>
     .filter((c) => !c.parentId && c.id !== initial?.id && (!c.archived || c.id === parentId))
     .sort(byName);
 
-  const [err, setErr] = useState<string | null>(null);
-
-  const save = async (): Promise<void> => {
+  const save = (): void => {
     if (!name.trim()) return;
-    setErr(null);
-    try {
-      await store.saveCategory({
-        id: initial?.id ?? newId(),
-        name: name.trim(),
-        parentId: parentId || undefined,
-        archived: initial?.archived, // preserve archived state across an edit
-      });
-      onClose();
-    } catch (e) {
-      setErr(String(e)); // keep the modal open so the edit isn't lost
-    }
+    write(
+      () =>
+        store.saveCategory({
+          id,
+          name: name.trim(),
+          parentId: parentId || undefined,
+          archived: initial?.archived, // preserve archived state across an edit
+        }),
+      onClose,
+    );
   };
 
   return (
-    <Modal title={initial ? "Edit category" : "Add category"} onClose={onClose}>
+    <Modal title={initial ? "Edit category" : "Add category"} onClose={onClose} leave={saving ? "busy" : undefined}>
       <div className="space-y-3">
-        {err && <p className="text-sm text-red-600">{err}</p>}
         <Field label="Name">
           <TextInput value={name} onChange={setName} placeholder="e.g. Groceries" />
         </Field>
@@ -940,12 +1200,13 @@ function CategoryForm({ initial, onClose }: { initial?: Category; onClose: () =>
             />
           </Field>
         )}
+        <SaveError text={failed} />
         <div className="flex justify-end gap-2">
-          <Button variant="ghost" onClick={onClose}>
+          <Button variant="ghost" className="min-h-11" onClick={onClose} disabled={saving}>
             Cancel
           </Button>
-          <Button disabled={!name.trim()} onClick={() => void save()}>
-            Save
+          <Button className="min-h-11" disabled={!name.trim() || saving} onClick={save}>
+            {saving ? "Saving…" : "Save"}
           </Button>
         </div>
       </div>
@@ -959,8 +1220,7 @@ function CategoryForm({ initial, onClose }: { initial?: Category; onClose: () =>
 function MergeCategoryDialog({ source, onClose }: { source: Category; onClose: () => void }) {
   const { state, store } = usePortfolio();
   const [targetId, setTargetId] = useState("");
-  const [err, setErr] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const { saving: busy, failed: err, save } = useSaving();
 
   const childCount = state.categories.filter((c) => c.parentId === source.id).length;
   const txnCount = state.transactions.filter((t) => t.categoryId === source.id).length;
@@ -975,26 +1235,10 @@ function MergeCategoryDialog({ source, onClose }: { source: Category; onClose: (
     return parent ? `${parent.name} › ${c.name}` : c.name;
   };
 
-  const confirm = async (): Promise<void> => {
-    if (!targetId) {
-      setErr("Choose a category to merge into.");
-      return;
-    }
-    setErr(null);
-    setBusy(true);
-    try {
-      await store.mergeCategories(source.id, targetId);
-      onClose();
-    } catch (e) {
-      setBusy(false);
-      setErr(e instanceof Error ? e.message : String(e));
-    }
-  };
-
   return (
-    <Modal title={`Merge “${source.name}”`} onClose={onClose}>
+    <Modal title={`Merge “${source.name}”`} onClose={onClose} leave={busy ? "busy" : undefined}>
       <div className="space-y-3 text-sm">
-        {err && <p className="text-red-600">{err}</p>}
+        <SaveError text={err} />
         {targets.length === 0 ? (
           <p className="text-slate-600">No eligible category to merge into.</p>
         ) : (
@@ -1019,13 +1263,14 @@ function MergeCategoryDialog({ source, onClose }: { source: Category; onClose: (
           </>
         )}
         <div className="flex justify-end gap-2">
-          <Button variant="ghost" onClick={onClose}>
+          <Button variant="ghost" className="min-h-11" onClick={onClose} disabled={busy}>
             Cancel
           </Button>
           <Button
             variant="danger"
+            className="min-h-11"
             disabled={busy || !targetId || targets.length === 0}
-            onClick={() => void confirm()}
+            onClick={() => save(() => store.mergeCategories(source.id, targetId), onClose, "Not merged")}
           >
             Merge
           </Button>

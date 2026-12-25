@@ -1,5 +1,7 @@
 // Formatting and input-parsing helpers shared by the retirement UI.
 
+import { readNumber } from "../../lib/util/number";
+
 export const formatCurrency = (amount: number): string => {
   if (!Number.isFinite(amount)) return "n/a";
   const sign = amount < 0 ? "-" : "";
@@ -12,10 +14,17 @@ export const formatCurrency = (amount: number): string => {
 export const formatPct = (fraction: number, digits = 1): string =>
   Number.isFinite(fraction) ? `${(fraction * 100).toFixed(digits)}%` : "n/a";
 
-// Empty input → 0 for required numbers, → undefined for optional ones.
-export const num = (v: string): number => (v === "" ? 0 : Number(v));
+// The value of a choice from a list, → undefined for "none".
 export const optNum = (v: string): number | undefined =>
   v === "" ? undefined : Number(v);
+
+// The number in a box one arrow key press on (`by`: the step, negative for down), kept between min and
+// max, without the tail that adding decimals leaves (0.1 + 0.2).
+export const stepped = (text: string, by: number, min = -Infinity, max = Infinity): string => {
+  const from = readNumber(text) ?? 0;
+  const next = Math.min(max, Math.max(min, Number((from + by).toPrecision(12))));
+  return String(next);
+};
 
 export const patchById = <T extends { id: number }>(
   list: T[],

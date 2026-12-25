@@ -387,7 +387,7 @@ section("[P3] Import: account balances as the Portfolio computes them, by accoun
       acct("Plot", "realestate", "shared", { openingBalance: 3_000_000 }),
       acct("Card", "creditcard", "p1", { openingBalance: 0 }),
       acct("Overpaid card", "creditcard", "p1", { openingBalance: 5_000 }),
-      acct("Home loan", "liability", "p2", { openingBalance: 500_000 }),
+      acct("Home loan", "liability", "p2", { openingBalance: -500_000 }),
     ],
     transactions: [
       txn("t1", "income", "Joint savings", "p1", 50_000), // Asha's salary into the joint account

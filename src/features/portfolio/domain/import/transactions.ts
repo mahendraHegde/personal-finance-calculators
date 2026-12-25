@@ -21,28 +21,33 @@
 
 import type { CsvTable } from "../../../../lib/util/csv";
 import type { CurrencyCode } from "../../../../lib/money/currency";
-import { newId } from "../../../../lib/util/id";
-import type { Account, AccountType, Category, Owner, Person, Transaction } from "../../model/types";
+import type { Deletion } from "../../../../lib/sync/deletions";
+import type { Account, AccountType, AppSettings, Category, ID, Owner, Person, Transaction } from "../../model/types";
 import { SHARED } from "../../model/types";
 import {
+  aliasKey,
+  currenciesIn,
+  deletedByHand,
   IGNORE_VALUE,
   isCreate,
+  madeId,
   namedFrom,
   NEW_ENTITY,
   norm,
   parseImportDate,
   parseImportNumber,
+  pick,
   newNamed,
   SKIP_ROWS,
   type SkippedImportRow,
 } from "./common";
+import { cardPayments, IMPORTED_TXN, importTxnIdPrefix, sameEntries, transferPairs, type LookAlike, type TransferPair } from "./matches";
 
+export { importTxnIdPrefix };
 export { IGNORE_VALUE, NEW_ENTITY, newNamed, SKIP_ROWS };
 
-/** The transaction kinds an import can produce. Transfers are deliberately excluded:
- *  they need a second (destination) account and a paired amount, which a single
- *  statement row can't express unambiguously — map those values to "ignore" and enter
- *  the few transfers by hand. */
+/** What a row of the file says by itself: money out or money in. A transfer needs a second account,
+ *  which one row doesn't name: the review offers it when the other side is found (import/matches.ts). */
 export type ImportedTxnKind = "expense" | "income";
 
 // --- Column & value mapping ------------------------------------------------
@@ -63,9 +68,14 @@ export interface TxnColumnMap {
   /** Optional per-row entity columns; when absent the import's defaults apply. */
   person?: string;
   account?: string;
+  /** The account's balance after each row. Never imported: it proves which way the rows went
+   *  (import/direction.ts). */
+  balance?: string;
   /** Optional currency column — only used to VALIDATE against the account (and to set a
    *  newly-created account's currency), never to override it. */
   currency?: string;
+  /** Optional: whether the row is final. Rows with a status in `skipStatus` are left out. */
+  status?: string;
 }
 
 /** How to read each row's direction (expense vs income) and magnitude:
@@ -73,8 +83,11 @@ export interface TxnColumnMap {
  *    sheet). A sign, if present, is respected as an inversion.
  *  - `sign`: one signed amount column; the sign decides (see `expenseIsNegative`).
  *  - `debitCredit`: two columns — `amount` is money out, `credit` money in.
- *  - `typeColumn`: magnitude in `amount`, direction from the mapped `type` column. */
-export type TxnAmountMode = "single" | "sign" | "debitCredit" | "typeColumn";
+ *  - `typeColumn`: magnitude in `amount`, direction from the mapped `type` column. A row whose sign
+ *    isn't the usual one of its type is a reversal, and went the other way (`takesBack`).
+ *  - `balance`: as `sign`, on a table that got its signs from the running balance (`signByBalance`
+ *    in import/direction.ts). */
+export type TxnAmountMode = "single" | "sign" | "debitCredit" | "typeColumn" | "balance";
 
 /** Raw value of the type column → the kind it means (or "ignore" to skip those rows,
  *  e.g. a statement's TRANSFER / REVERSAL rows). */
@@ -84,17 +97,28 @@ export interface TxnParseOptions {
   mode: TxnAmountMode;
   /** `single` mode: the kind every row gets. */
   singleKind?: ImportedTxnKind;
-  /** `sign` mode: is a NEGATIVE amount an expense? (Bank statements: usually yes.
+  /** `sign` and `balance` mode: is a NEGATIVE amount an expense? (Bank statements: usually yes.
    *  Some card exports list charges as positive — then set this false.) */
   expenseIsNegative?: boolean;
-  /** `typeColumn` mode: the value → kind mapping. */
+  /** `debitCredit` mode: the two columns are the other way round, as in a ledger kept from the bank
+   *  account's side, where a debit is money that came in. */
+  columnsTurned?: true;
+  /** `debitCredit` mode: read a minus as a reversal also in a column that has a minus on every
+   *  amount, which is otherwise read without the sign. */
+  minusIsReversal?: boolean;
+  /** `typeColumn` mode: the value → kind mapping. "" is a row with nothing in that column. */
   typeMap?: TxnTypeMap;
+  /** `typeColumn` mode: for these values, a row with this sign is a reversal and went the other way.
+   *  For the others it is the sign that fewer of their rows have. */
+  takesBack?: { sign: "+" | "-"; values: readonly string[] };
   /** Numeric dd/mm vs mm/dd disambiguation (see detectDayFirst). */
   dayFirst: boolean;
   /** Latest plausible date (ISO). A row dated after this is REPORTED as a skip rather than
    *  imported, because it's almost always a typo in the source ("2205" for "2025") — and a
    *  transaction 180 years out silently skews every all-time chart. Omit to accept any date. */
   maxDate?: string;
+  /** Statuses whose rows are left out, as written in the file ("Pending"). */
+  skipStatus?: ReadonlySet<string>;
 }
 
 // --- Canonical row ---------------------------------------------------------
@@ -115,10 +139,9 @@ export interface TxnCanonicalRow {
   personRaw?: string;
   accountRaw?: string;
   currencyRaw?: string;
-  /** Its direction came from a minus sign in a debit or credit column. How that sign reads
-   *  depends on the rest of the column (BUG-13), and read differently before that fix, so the
-   *  plan also matches it against a row imported earlier the other way round. */
-  fromMinus?: true;
+  /** The currencies the row can be in, going by its currency cell, a sign on the amount or the
+   *  amount's heading: several for "$". Missing when nothing says it. */
+  currencies?: readonly string[];
 }
 
 const cell = (rec: Record<string, string>, col: string | undefined): string =>
@@ -185,8 +208,24 @@ export function toCanonicalTxnRows(
     }
     return any;
   };
-  const unsignedDebit = opts.mode === "debitCredit" && allNegative(map.amount);
-  const unsignedCredit = opts.mode === "debitCredit" && allNegative(map.credit);
+  const unsign = opts.mode === "debitCredit" && !opts.minusIsReversal;
+  const unsignedDebit = unsign && allNegative(map.amount);
+  const unsignedCredit = unsign && allNegative(map.credit);
+
+  /** `typeColumn` mode: how many more rows of a type have a minus than not. */
+  const minuses = new Map<string, number>();
+  if (opts.mode === "typeColumn") {
+    for (const rec of table.rows) {
+      const n = opts.skipStatus?.has(cell(rec, map.status)) ? null : parseImportNumber(cell(rec, map.amount));
+      if (n) minuses.set(cell(rec, map.type), (minuses.get(cell(rec, map.type)) ?? 0) + (n < 0 ? 1 : -1));
+    }
+  }
+  const usual = (rawType: string, n: number): boolean => {
+    const back = opts.takesBack?.values.includes(rawType) ? opts.takesBack.sign : (minuses.get(rawType) ?? 0) > 0 ? "+" : "-";
+    return back !== (n < 0 ? "-" : "+");
+  };
+
+  const heading = [currenciesIn(map.amount), currenciesIn(map.credit ?? "")];
 
   table.rows.forEach((rec, i) => {
     const row = i + 1;
@@ -206,6 +245,16 @@ export function toCanonicalTxnRows(
     const anyMapped = [map.date, map.amount, map.credit, map.type, map.note, map.category, map.subcategory, map.account, map.person, map.currency]
       .some((c) => cell(rec, c) !== "");
     if (!anyMapped) return;
+    const bad = table.bad?.get(row);
+    if (bad) {
+      skip(bad);
+      return;
+    }
+    const status = cell(rec, map.status);
+    if (opts.skipStatus?.has(status)) {
+      skip(`Its status is "${status}"`);
+      return;
+    }
 
     const date = parseImportDate(rawDate, opts.dayFirst);
     if (!date) {
@@ -220,7 +269,6 @@ export function toCanonicalTxnRows(
     // Direction + magnitude, per mode.
     let kind: ImportedTxnKind;
     let magnitude: number;
-    let fromMinus = false;
     if (opts.mode === "debitCredit") {
       const debit = rawAmount === "" ? null : parseImportNumber(rawAmount);
       const credit = rawCredit === "" ? null : parseImportNumber(rawCredit);
@@ -248,9 +296,8 @@ export function toCanonicalTxnRows(
       // (money back IN), and a negative credit is money OUT. Taking |value| would book a refund
       // as a charge. A column that is negative throughout was made unsigned above.
       const signed = d !== 0 ? d : -c; // >0 = money out, <0 = money in
-      kind = signed > 0 ? "expense" : "income";
+      kind = signed > 0 === !opts.columnsTurned ? "expense" : "income";
       magnitude = Math.abs(signed);
-      fromMinus = (d !== 0 ? (debit ?? 0) : (credit ?? 0)) < 0;
     } else {
       const n = parseImportNumber(rawAmount);
       if (n === null) {
@@ -263,7 +310,7 @@ export function toCanonicalTxnRows(
       }
       magnitude = Math.abs(n);
       if (opts.mode === "typeColumn") {
-        const mapped = opts.typeMap?.[rawType];
+        const mapped = pick(opts.typeMap, rawType);
         if (!mapped) {
           skip(rawType === "" ? "No transaction type" : `Unmapped type "${rawType}"`);
           return;
@@ -272,8 +319,8 @@ export function toCanonicalTxnRows(
           skip(`Type "${rawType}" is set to ignore`);
           return;
         }
-        kind = mapped;
-      } else if (opts.mode === "sign") {
+        kind = usual(rawType, n) ? mapped : mapped === "expense" ? "income" : "expense";
+      } else if (opts.mode === "sign" || opts.mode === "balance") {
         const negIsExpense = opts.expenseIsNegative !== false;
         const isNegative = n < 0;
         kind = isNegative === negIsExpense ? "expense" : "income";
@@ -286,6 +333,8 @@ export function toCanonicalTxnRows(
       }
     }
 
+    const fromCredit = opts.mode === "debitCredit" && (parseImportNumber(rawAmount) ?? 0) === 0;
+    const currencies = [cell(rec, map.currency), fromCredit ? rawCredit : rawAmount].map(currenciesIn).concat([heading[fromCredit ? 1 : 0]!]).find((c) => c.length > 0);
     rows.push({
       row,
       date,
@@ -297,7 +346,7 @@ export function toCanonicalTxnRows(
       personRaw: cell(rec, map.person) || undefined,
       accountRaw: cell(rec, map.account) || undefined,
       currencyRaw: cell(rec, map.currency) || undefined,
-      ...(fromMinus ? { fromMinus: true as const } : {}),
+      ...(currencies ? { currencies } : {}),
     });
   });
 
@@ -335,14 +384,39 @@ export interface TxnImportContext {
    *  per-row currency: validated against the row's account, and used for accounts this
    *  import creates. */
   fileCurrency?: CurrencyCode;
-  /** Mark every imported transaction "reporting only" (`excludeFromBalance`): it counts in
-   *  income/expense reports but does NOT move account balances or net worth. This is the
-   *  right default for back-filling history that your CURRENT balances already reflect —
-   *  otherwise importing years of rent would re-deduct it all from today's net worth. */
-  reportingOnly?: boolean;
+  /** What was deleted here (`AppSettings.deletions`): a row deleted by hand isn't added again unless
+   *  the person asks for it. */
+  deletions?: readonly Deletion[];
+  /** Rows whose direction the file doesn't show (`turnable`): one that is stored, or was deleted here,
+   *  the other way round is that same row, and is read like it. */
+  unsure?: ReadonlySet<number>;
+  /** Is a stored entry a balance correction? Those made after the first of the rows may stand for
+   *  the very same money (BUG-89). */
+  isCorrection?: (t: Transaction) => boolean;
   /** Skips from the PARSE stage (toCanonicalTxnRows), carried through so the plan's
    *  `skippedRows` / `totals.skipped` describe the whole file, not just this stage. */
   parseSkipped?: SkippedImportRow[];
+}
+
+/** A row found stored from an earlier import with the other direction. */
+export interface TurnedRow {
+  stored: Transaction;
+  /** The transaction the row would be, as this file is read. */
+  row: Transaction;
+}
+
+/** A row left out because it is stored already, or because it was deleted here by hand. */
+export interface LeftOutRow {
+  /** The transaction it becomes when the person brings it in anyway. */
+  row: Transaction;
+  /** The entry that stands for it; missing for one that was deleted. */
+  stored?: Transaction;
+}
+
+/** A change to a stored entry. */
+export interface EntryChange {
+  stored: Transaction;
+  fields: Partial<Transaction>;
 }
 
 export interface TxnImportPlan {
@@ -352,18 +426,44 @@ export interface TxnImportPlan {
   newCategories: Category[];
   /** Transactions to insert, with deterministic ids. */
   transactions: Transaction[];
+  /** The file's row (from 1) behind each transaction, `turnedRows` included. */
+  rowOf: ReadonlyMap<ID, number>;
+  /** The rows of `unsure` read the other way than the file was, as they are stored or were deleted. */
+  readAs: ReadonlyMap<number, ImportedTxnKind>;
+  /** The created accounts whose currency nothing in the file says: it has to be asked. */
+  assumedCurrency: ReadonlySet<ID>;
   /** Rows whose transaction id already exists (a previous import of the same file). */
   duplicates: number;
-  /** Of `duplicates`, the rows found imported earlier the other way round (money in rather
-   *  than out, or the reverse): see TxnCanonicalRow.fromMinus. Skipped like any duplicate. */
-  turned: number;
+  /** The stored transactions that the file's rows already are, and the rows that one of them stands for,
+   *  for undo (`ImportBatch.alreadyThere`). */
+  duplicateIds: ID[];
+  /** Of `duplicates`, the rows stored by an earlier import the other way round (money in rather
+   *  than out, or the reverse), and still stored so. The review asks what to do with them. */
+  turnedRows: TurnedRow[];
+  /** The rows left out, `turnedRows` aside. */
+  leftOut: LeftOutRow[];
+  /** New rows that look like an entry already there. */
+  same: LookAlike[];
+  /** New rows that look like one side of a transfer between two of the person's accounts. */
+  pairs: TransferPair[];
+  /** The other new rows that look like a payment into a card or loan. */
+  payments: Transaction[];
+  /** The balance corrections made on or after the day of an account's first new row. */
+  corrections: Transaction[];
+  /** Which record each name in the file went to, by `aliasKey`, when it was one record. */
+  filed: NonNullable<AppSettings["importAliases"]>;
+  /** What the review's answers change in stored entries, and take out (`reviewedPlan`). */
+  changes?: EntryChange[];
+  remove?: Transaction[];
+  /** Entries left out or taken out because auto-pay records that payment, each with the rows of files it
+   *  is or stands for: the payment stands for those then (`Transaction.importedAs`). */
+  paid?: { entry: ID; payment: ID; rows: ID[] }[];
   /** Rows that could not be imported, each with a reason. */
   skippedRows: SkippedImportRow[];
   totals: {
     rows: number;
     imported: number;
     duplicates: number;
-    turned: number;
     skipped: number;
     expense: number;
     income: number;
@@ -373,14 +473,8 @@ export interface TxnImportPlan {
   };
 }
 
-/** Prefix marking a transaction as owned by an import of `accountId`. Keyed on the
- *  ACCOUNT (not the file) so re-importing the same statement dedups even if the file is
- *  renamed, and so a row's id is stable as long as it lands in the same account. */
-export function importTxnIdPrefix(accountId: string): string {
-  return `imptxn:${accountId}:`;
-}
 export function isImportedTransaction(t: Pick<Transaction, "id">): boolean {
-  return t.id.startsWith("imptxn:");
+  return t.id.startsWith(IMPORTED_TXN);
 }
 /** Mapping key for a (category, subcategory) pair from the file. JSON-encoded so the two
  *  parts can never run together ambiguously — ("Food Out","Dining") and ("Food","Out
@@ -395,8 +489,8 @@ export function subMapKey(categoryRaw: string | undefined, subcategoryRaw: strin
  *  re-importing the same file dedups even if the user has since remapped a category or
  *  renamed one. Embedded verbatim (not hashed) so two distinct rows can NEVER collide
  *  into one id (a hash collision would silently drop a real transaction as a duplicate);
- *  the key is never decomposed (only compared), so a `|` inside a note or category is
- *  harmless; two rows only share a key if EVERY listed field matches, and the per-account
+ *  of the key only the kind and amount in front are ever read back (`saysRow`), so a `|` inside a
+ *  note or category is harmless; two rows only share a key if EVERY listed field matches, and the per-account
  *  counter then separates them. */
 function rowContentKey(r: TxnCanonicalRow): string {
   const clean = (s: string | undefined): string => (s ?? "").replace(/\s+/g, " ").trim();
@@ -432,7 +526,7 @@ type Resolution =
   | { kind: "fallback" };
 function resolve(raw: string | undefined, map: ValueMap | undefined, key = raw): Resolution {
   if (!raw) return { kind: "fallback" };
-  const choice = key === undefined ? undefined : map?.[key];
+  const choice = key === undefined ? undefined : pick(map, key);
   if (choice === SKIP_ROWS) return { kind: "skip" };
   if (choice === IGNORE_VALUE) return { kind: "ignore" };
   // BOTH create forms before the id branch: a malformed or blank-named create
@@ -450,26 +544,53 @@ function resolve(raw: string | undefined, map: ValueMap | undefined, key = raw):
  */
 export function planTransactionImport(rows: TxnCanonicalRow[], ctx: TxnImportContext): TxnImportPlan {
   const newAccounts: Account[] = [];
+  const assumedCurrency = new Set<ID>();
   const newPeople: Person[] = [];
   const newCategories: Category[] = [];
   const transactions: Transaction[] = [];
   const skippedRows: SkippedImportRow[] = [...(ctx.parseSkipped ?? [])];
   let duplicates = 0;
-  let turned = 0;
+  const duplicateIds: ID[] = [];
 
   // Live sets, extended as the plan creates entities — so two rows naming the same new
   // bank share ONE created account instead of making a duplicate per row.
   const accounts = [...ctx.accounts];
   const people = [...ctx.people];
   const categories = [...ctx.categories];
-  const existingTxnIds = new Set(ctx.transactions.map((t) => t.id));
+  // A stored entry also stands for the rows the person said are the same (`importedAs`).
+  const existingTxns = new Map<ID, Transaction>();
+  for (const t of ctx.transactions) for (const id of t.importedAs ?? []) existingTxns.set(id, t);
+  for (const t of ctx.transactions) existingTxns.set(t.id, t);
+  const deleted = deletedByHand(ctx.deletions, "transactions");
   // Per-account counter over identical content keys: disambiguates genuinely identical
   // rows within one file (two ₹200 coffees on the same day) while keeping re-import
   // idempotent (the same file yields the same counters in the same order).
   const counters = new Map<string, Map<string, number>>();
   const usedIds = new Set<string>();
-  /** New rows read from a minus sign, with what their id would be the other way round. */
-  const maybeTurned: { id: string; accountId: string; prefix: string; otherKey: string; n: number }[] = [];
+  /** For each new row, what its id would be the other way round. */
+  const maybeTurned = new Map<string, { accountId: string; prefix: string; otherKey: string; n: number }>();
+  const rowOf = new Map<ID, number>();
+  const leftOut: LeftOutRow[] = [];
+  /** The stored entries that are a row of this file, with the account the row is for. */
+  const here = new Set<string>();
+  /** Rows to number once the whole file is counted: each needs an id that is free. */
+  const again: { row: Transaction; stored: Transaction; key: string }[] = [];
+  const filed = new Map<string, NonNullable<AppSettings["importAliases"]>[string] | null>();
+  /** Remember where a name of the file went. Null once it went to two records. */
+  const file = (kind: Parameters<typeof aliasKey>[0], raw: string | undefined, rec: { id: ID; name: string } | undefined, parent?: string): void => {
+    if (!raw || !rec) return;
+    const key = aliasKey(kind, raw);
+    const had = filed.get(key);
+    if (had === undefined) filed.set(key, { id: rec.id, name: rec.name, ...(parent ? { parent } : {}) });
+    else if (had !== null && had.id !== rec.id) filed.set(key, null);
+  };
+  /** An id from the record's content that no record has yet: one is taken when the record made from
+   *  it was renamed, and the person now asks for another of the first name. */
+  const freeId = (kind: "acc" | "cat" | "per", parts: string[], taken: ReadonlyMap<string, unknown>): ID => {
+    let n = 0;
+    while (taken.has(madeId(kind, parts, n))) n++;
+    return madeId(kind, parts, n);
+  };
 
   const skip = (r: TxnCanonicalRow, reason: string): void => {
     skippedRows.push({
@@ -537,7 +658,11 @@ export function planTransactionImport(rows: TxnCanonicalRow[], ctx: TxnImportCon
     if (!categoriesByKey.has(catKey(c.name, c.parentId))) categoriesByKey.set(catKey(c.name, c.parentId), c);
   };
 
-  for (const r of rows) {
+  // The ones that aren't sure come last, so that a twin going the other way keeps its own number.
+  const unsure = ctx.unsure ?? new Set<number>();
+  const inTurn = unsure.size === 0 ? rows : [...rows.filter((r) => !unsure.has(r.row)), ...rows.filter((r) => unsure.has(r.row))];
+  const readAs = new Map<number, ImportedTxnKind>();
+  for (const r of inTurn) {
     // --- owner (resolved FIRST: a created account is owned by whoever its rows name) ---
     const perRes = resolve(r.personRaw, ctx.personMap);
     let personId: Owner;
@@ -554,7 +679,7 @@ export function planTransactionImport(rows: TxnCanonicalRow[], ctx: TxnImportCon
       if (existing) {
         personId = existing.id;
       } else {
-        const person: Person = { id: newId(), name: wantName.trim() };
+        const person: Person = { id: freeId("per", [norm(wantName)], peopleById), name: wantName.trim() };
         addPerson(person);
         newPeople.push(person);
         personId = person.id;
@@ -564,6 +689,8 @@ export function planTransactionImport(rows: TxnCanonicalRow[], ctx: TxnImportCon
       // the wizard defaults to SHARED when the file has no owner column at all).
       personId = (r.personRaw ? peopleByName.get(norm(r.personRaw))?.id : undefined) ?? ctx.defaultPersonId;
     }
+
+    file("person", r.personRaw, perRes.kind === "ignore" ? undefined : peopleById.get(personId));
 
     // --- account (the row must land somewhere: no account, no transaction) ---
     const accRes = resolve(r.accountRaw, ctx.accountMap);
@@ -580,7 +707,10 @@ export function planTransactionImport(rows: TxnCanonicalRow[], ctx: TxnImportCon
       continue;
     }
     // Currency the row itself claims: its own cell, else the whole file's currency.
-    const rowCcy = validCurrency(r.currencyRaw) ?? ctx.fileCurrency;
+    // "$" on an amount can be several currencies: any of them will do.
+    const named = validCurrency(r.currencyRaw);
+    const claims = named ? [named] : (r.currencies ?? (ctx.fileCurrency ? [ctx.fileCurrency] : []));
+    const rowCcy = claims.length === 1 ? claims[0] : ctx.fileCurrency && claims.includes(ctx.fileCurrency) ? ctx.fileCurrency : undefined;
     let account: Account | undefined;
     if (accRes.kind === "id") {
       account = accountsById.get(accRes.id);
@@ -593,12 +723,12 @@ export function planTransactionImport(rows: TxnCanonicalRow[], ctx: TxnImportCon
       // same name, currency and owner — which keeps a repeated bank name (and a whole re-import)
       // from yielding duplicates, while a same-named account belonging to someone else, or held in
       // another currency, no longer swallows the choice.
-      const wantCurrency = rowCcy ?? ctx.defaultCurrency;
+      const wantCurrency = rowCcy ?? (claims.length === 0 || claims.includes(ctx.defaultCurrency) ? ctx.defaultCurrency : claims[0]!);
       const wantName = accRes.name ?? r.accountRaw;
       account = accountsByTriple.get(acctTriple(wantName, wantCurrency, personId));
       if (!account) {
         account = {
-          id: newId(),
+          id: freeId("acc", [norm(wantName), wantCurrency, personId], accountsById),
           name: wantName.trim(),
           type: ctx.newAccountType,
           currency: wantCurrency,
@@ -606,6 +736,7 @@ export function planTransactionImport(rows: TxnCanonicalRow[], ctx: TxnImportCon
         };
         addAccount(account);
         newAccounts.push(account);
+        if (!rowCcy) assumedCurrency.add(account.id);
       }
     } else if (r.accountRaw) {
       // The file names a bank but nothing maps it: exact name match, else skip —
@@ -624,10 +755,13 @@ export function planTransactionImport(rows: TxnCanonicalRow[], ctx: TxnImportCon
     }
 
     // --- currency guard: a transaction posts in its ACCOUNT's currency ---
-    if (rowCcy && rowCcy !== account.currency) {
-      skip(r, `Row is in ${rowCcy} but "${account.name}" is ${account.currency} — import it into a ${rowCcy} account`);
+    if (claims.length > 0 && !claims.includes(account.currency)) {
+      const says = claims.length === 1 ? claims[0]! : "dollars";
+      skip(r, `The row is in ${says} but "${account.name}" is in ${account.currency}. Amounts are never converted: import it into an account in ${says}`);
       continue;
     }
+
+    file("account", r.accountRaw, account);
 
     // --- category (+ subcategory) — optional: an unresolved one just stays uncategorised ---
     let categoryId: string | undefined;
@@ -652,6 +786,11 @@ export function planTransactionImport(rows: TxnCanonicalRow[], ctx: TxnImportCon
       const match = categoriesByKey.get(catKey(r.categoryRaw, undefined));
       categoryId = match ? match.id : ensureCategory(r.categoryRaw, undefined);
     }
+    const fileCategory = (kind: "category" | "sub", raw: string): void => {
+      const c = categoryId === undefined ? undefined : categoriesById.get(categoryId);
+      file(kind, raw, c, c?.parentId === undefined ? undefined : categoriesById.get(c.parentId)?.name);
+    };
+    if (r.categoryRaw) fileCategory("category", r.categoryRaw);
     // A subcategory becomes the stored LEAF. It's mapped per (category, subcategory) pair
     // because the same sub name can live under several parents.
     if (r.subcategoryRaw) {
@@ -682,78 +821,138 @@ export function planTransactionImport(rows: TxnCanonicalRow[], ctx: TxnImportCon
         const match = categoriesByKey.get(catKey(wantSub, undefined));
         categoryId = match ? match.id : ensureCategory(wantSub, undefined);
       }
+      if (subRes.kind !== "ignore") fileCategory("sub", subMapKey(r.categoryRaw, r.subcategoryRaw));
     }
 
     // --- deterministic id + duplicate detection ---
     const prefix = importTxnIdPrefix(account.id);
-    const key = rowContentKey(r);
-    let perAccount = counters.get(account.id);
-    if (!perAccount) {
-      perAccount = new Map<string, number>();
-      counters.set(account.id, perAccount);
+    const counted = counters.get(account.id) ?? new Map<string, number>();
+    counters.set(account.id, counted);
+    let kind = r.kind;
+    let otherKind: ImportedTxnKind = kind === "expense" ? "income" : "expense";
+    let key = rowContentKey(r);
+    let otherKey = rowContentKey({ ...r, kind: otherKind });
+    if (unsure.has(r.row)) {
+      const known = (k: string): boolean => {
+        const id = `${prefix}${k}#${counted.get(k) ?? 0}`;
+        return existingTxns.has(id) || deleted.has(id);
+      };
+      if (!known(key) && known(otherKey)) {
+        [kind, otherKind, key, otherKey] = [otherKind, kind, otherKey, key];
+        readAs.set(r.row, kind);
+      }
     }
-    const n = perAccount.get(key) ?? 0;
-    perAccount.set(key, n + 1);
+    const n = counted.get(key) ?? 0;
+    counted.set(key, n + 1);
     const id = `${prefix}${key}#${n}`;
-    if (existingTxnIds.has(id) || usedIds.has(id)) {
-      duplicates++;
-      continue;
-    }
-    usedIds.add(id);
-    // Checked once the whole file is counted (below): was this row imported earlier the other way round?
-    if (r.fromMinus) {
-      const otherKind: ImportedTxnKind = r.kind === "expense" ? "income" : "expense";
-      maybeTurned.push({ id, accountId: account.id, prefix, otherKey: rowContentKey({ ...r, kind: otherKind }), n });
-    }
-
-    transactions.push({
+    const txn: Transaction = {
       id,
       date: r.date,
-      type: r.kind,
+      type: kind,
       accountId: account.id,
       personId,
       amount: r.amount,
       currency: account.currency, // ALWAYS the account's — never the file's
       categoryId,
       note: r.note,
-      // Reporting-only: counts in income/expense reports but doesn't move balances or net
-      // worth — the right shape for history your current balances already include.
-      excludeFromBalance: ctx.reportingOnly ? true : undefined,
       updatedAt: "", // stamped by the store on write
-    });
+    };
+    const stored = existingTxns.get(id);
+    if (stored) {
+      duplicates++;
+      duplicateIds.push(stored.id, ...(id === stored.id ? [] : [id]));
+      here.add(`${stored.id}|${account.id}`);
+      rowOf.set(id, r.row);
+      again.push({ row: txn, stored, key });
+      continue;
+    }
+    usedIds.add(id);
+    rowOf.set(id, r.row);
+    if (deleted.has(id)) {
+      leftOut.push({ row: txn });
+      continue;
+    }
+    // Checked once the whole file is counted (below): was this row imported earlier the other way round?
+    maybeTurned.set(id, { accountId: account.id, prefix, otherKey, n });
+    transactions.push(txn);
+  }
+  if (unsure.size > 0) transactions.sort((a, b) => rowOf.get(a.id)! - rowOf.get(b.id)!);
+
+  // Brought in anyway, a row that is stored already takes the next free number of its content.
+  for (const { row, stored, key } of again) {
+    let n = counters.get(row.accountId)!.get(key)!;
+    const id = (): ID => `${importTxnIdPrefix(row.accountId)}${key}#${n}`;
+    while (existingTxns.has(id()) || usedIds.has(id())) n++;
+    usedIds.add(id());
+    rowOf.set(id(), rowOf.get(row.id)!);
+    leftOut.push({ row: { ...row, id: id() }, stored });
   }
 
-  // A row read from a minus sign that was stored earlier with the other direction (before BUG-13's
-  // fix, or from a file whose column read the sign the other way) would count twice. Its stored id
-  // is the other-direction key, numbered after the rows of THIS file that have that key themselves:
-  // a genuine same-day reversal next to its charge owns its own number and is still imported.
-  const turnedIds = new Set<string>();
-  for (const c of maybeTurned) {
+  // A row stored earlier with the other direction (the file was read the wrong way round then, or
+  // before BUG-13's fix) would count twice, or cancel itself out. Its stored id is the
+  // other-direction key, numbered after the rows of THIS file that have that key themselves: a
+  // genuine same-day reversal next to its charge owns its own number and is still imported. One
+  // whose type was corrected by hand since is simply there already.
+  const turnedRows: TurnedRow[] = [];
+  const isNew: Transaction[] = [];
+  for (const t of transactions) {
+    const c = maybeTurned.get(t.id)!;
     const k = counters.get(c.accountId)?.get(c.otherKey) ?? 0;
-    if (existingTxnIds.has(`${c.prefix}${c.otherKey}#${k + c.n}`)) turnedIds.add(c.id);
+    const id = `${c.prefix}${c.otherKey}#${k + c.n}`;
+    const stored = existingTxns.get(id);
+    if (!stored) {
+      isNew.push(t);
+      continue;
+    }
+    duplicates++;
+    here.add(`${stored.id}|${t.accountId}`);
+    duplicateIds.push(stored.id, ...(id === stored.id ? [] : [id]));
+    if (stored.type !== t.type && (stored.type === "expense" || stored.type === "income")) turnedRows.push({ stored, row: t });
+    else leftOut.push({ row: t, stored });
   }
-  if (turnedIds.size > 0) {
-    turned = turnedIds.size;
-    duplicates += turned;
-    for (let i = transactions.length - 1; i >= 0; i--) if (turnedIds.has(transactions[i]!.id)) transactions.splice(i, 1);
+
+  const same = sameEntries(isNew, ctx.transactions, accounts, (id, accountId) => here.has(`${id}|${accountId}`));
+  const matched = new Set(same.flatMap((m) => [m.row.id, m.stored.id]));
+  const rest = isNew.filter((t) => !matched.has(t.id));
+  const pairs = transferPairs(rest, ctx.transactions.filter((t) => !matched.has(t.id)), accounts);
+  for (const p of pairs) matched.add(p.row.id).add(p.other.id);
+  const payments = cardPayments(rest.filter((t) => !matched.has(t.id)), accounts);
+  /** The day of each account's first new row. */
+  const first = new Map<ID, string>();
+  for (const t of isNew) {
+    const f = first.get(t.accountId);
+    if (f === undefined || t.date < f) first.set(t.accountId, t.date);
   }
+  const corrections = ctx.transactions.filter((t) => {
+    const f = first.get(t.accountId);
+    return f !== undefined && t.date >= f && ctx.isCorrection?.(t) === true;
+  });
 
   return {
     newAccounts,
+    assumedCurrency,
     newPeople,
     newCategories,
-    transactions,
+    transactions: isNew,
+    rowOf,
+    readAs,
     duplicates,
-    turned,
+    duplicateIds,
+    turnedRows,
+    leftOut,
+    same,
+    pairs,
+    payments,
+    corrections,
+    filed: Object.fromEntries([...filed].filter((e): e is [string, NonNullable<(typeof e)[1]>] => e[1] !== null)),
     skippedRows,
     totals: {
       rows: rows.length,
-      imported: transactions.length,
+      imported: isNew.length,
       duplicates,
-      turned,
       skipped: skippedRows.length,
-      expense: transactions.filter((t) => t.type === "expense").length,
-      income: transactions.filter((t) => t.type === "income").length,
+      expense: isNew.filter((t) => t.type === "expense").length,
+      income: isNew.filter((t) => t.type === "income").length,
       newAccounts: newAccounts.length,
       newCategories: newCategories.length,
       newPeople: newPeople.length,
@@ -767,7 +966,7 @@ export function planTransactionImport(rows: TxnCanonicalRow[], ctx: TxnImportCon
     const name = rawName.trim();
     const existing = categoriesByKey.get(catKey(name, parentId));
     if (existing) return existing.id;
-    const created: Category = { id: newId(), name, parentId };
+    const created: Category = { id: freeId("cat", [parentId ?? "", norm(name)], categoriesById), name, parentId };
     addCategory(created);
     newCategories.push(created);
     return created.id;

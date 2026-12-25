@@ -12,6 +12,7 @@
 // that every device syncing the data runs a version that reads it. Until then the ledger still
 // finds the old ones by their shape (`isOldCorrection`).
 
+import { writtenByApp } from "../../../lib/sync/merge";
 import type { SnapshotMeta } from "../../../lib/sync/types";
 import type { Account, HoldingEvent, ID, Transaction, TxnType } from "../model/types";
 import { CORRECTION_NOTE } from "./balance-correction";
@@ -82,17 +83,17 @@ export function oldCorrections(transactions: readonly Transaction[], ctx: Correc
   return transactions.filter((t) => isOldCorrection(t, ctx));
 }
 
-/** `transactions` with every old correction converted and stamped with `stamp`, when the list is
+/** `transactions` with every old correction converted at `stamp`'s time, when the list is
  *  converted (`correctionsConverted`); the same array when there is nothing to convert. A merge
  *  writes this (`mergeResult`): converted in a write of their own afterwards, they would end the
  *  offer to undo the merge. */
 export function withCorrectionsConverted(
   transactions: Transaction[],
   ctx: CorrectionContext,
-  stamp: { updatedAt: string; author?: string },
+  stamp: { updatedAt: string },
 ): Transaction[] {
   if (!correctionsConverted(transactions) || !transactions.some((t) => isOldCorrection(t, ctx))) return transactions;
-  return transactions.map((t) => (isOldCorrection(t, ctx) ? { ...asCorrection(t), ...stamp } : t));
+  return transactions.map((t) => (isOldCorrection(t, ctx) ? writtenByApp(asCorrection(t), stamp.updatedAt) : t));
 }
 
 /** +1 when a correction raises its account's balance, -1 when it lowers it. */
@@ -103,12 +104,17 @@ export function correctionSign(t: Pick<Transaction, "lowersBalance">): 1 | -1 {
 /** The first release that reads corrections of their own type. */
 export const CORRECTIONS_FROM = "1.1.0";
 
-/** Whether a sync file's `appVersion` is `CORRECTIONS_FROM` or later. A file without one (written
- *  before v1.0.0) or from a development copy ("dev") isn't known to be. */
-export function readsCorrections(appVersion: string | undefined): boolean {
+/** The first release whose card auto-pay keeps a payment that stands for a row of the paying
+ *  account's imported file (`Transaction.importedAs`). An older one works it out from the charges
+ *  again, and so changes or deletes it, on every device. */
+export const FILE_PAYMENTS_FROM = "1.2.0";
+
+/** Whether a sync file's `appVersion` is `from` or later. A file without one (written before
+ *  v1.0.0) or from a development copy ("dev") isn't known to be. */
+export function isFrom(appVersion: string | undefined, from: string): boolean {
   const parts = /^(\d+)\.(\d+)\.(\d+)$/.exec(appVersion ?? "");
   if (!parts) return false;
-  const want = CORRECTIONS_FROM.split(".").map(Number);
+  const want = from.split(".").map(Number);
   for (let i = 0; i < 3; i++) {
     const have = Number(parts[i + 1]);
     if (have !== want[i]) return have > want[i];
@@ -116,7 +122,7 @@ export function readsCorrections(appVersion: string | undefined): boolean {
   return true;
 }
 
-/** A device whose latest sync file was written by a copy that may not read corrections. */
+/** A device whose latest sync file was written by a copy older than the version asked for. */
 export interface DeviceBehind {
   /** Who the device syncs as (the name set under Google Drive sync). */
   author: string;
@@ -126,13 +132,15 @@ export interface DeviceBehind {
   appVersion?: string;
 }
 
-/** The devices in the sync folder, other than this one (`ownId`), whose LATEST file was written
- *  by a copy that doesn't read corrections (`readsCorrections`): converting before they update
- *  would have them count every correction as money leaving. Each device's latest file is its
- *  highest version. Files from copies too old to record a device are one entry. Oldest first. */
+/** The devices in the sync folder, other than this one (`ownId`), whose LATEST file wasn't written
+ *  by version `from` or later (`isFrom`). Converting corrections before they read them
+ *  (`CORRECTIONS_FROM`) would have them count every correction as money leaving. Each device's latest
+ *  file is its highest version. Files from copies too old to record a device are one entry. Oldest
+ *  first. */
 export function devicesBehind(
   files: readonly Pick<SnapshotMeta, "deviceId" | "author" | "savedAt" | "version" | "appVersion">[],
   ownId: string,
+  from: string,
 ): DeviceBehind[] {
   const latest = new Map<string, (typeof files)[number]>();
   for (const f of files) {
@@ -142,7 +150,7 @@ export function devicesBehind(
     if (!had || f.version > had.version || (f.version === had.version && f.savedAt > had.savedAt)) latest.set(key, f);
   }
   return [...latest.values()]
-    .filter((f) => !readsCorrections(f.appVersion))
+    .filter((f) => !isFrom(f.appVersion, from))
     .sort((a, b) => (a.savedAt < b.savedAt ? -1 : a.savedAt > b.savedAt ? 1 : 0))
     .map((f) => ({ author: f.author, savedAt: f.savedAt, ...(f.appVersion !== undefined ? { appVersion: f.appVersion } : {}) }));
 }

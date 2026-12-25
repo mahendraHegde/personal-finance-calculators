@@ -4,6 +4,7 @@
 // have written, and builds what the account form saves.
 import type { Account, InterestBand, InterestPeriod, InterestTierMethod } from "../model/types";
 import { effectiveRatePct } from "../../../lib/money/interest";
+import { readNumber } from "../../../lib/util/number";
 
 /** The terms the form edits: one rate, or bands applied by a method. */
 export interface InterestSetting {
@@ -103,8 +104,8 @@ export function bandsError(bands: readonly InterestBand[]): string | undefined {
 export function parseBands(rows: readonly { upTo: string; ratePct: string }[]): { bands?: InterestBand[]; error?: string } {
   const used = rows.filter((r, i) => i === rows.length - 1 || r.upTo.trim() !== "" || r.ratePct.trim() !== "");
   const bands: InterestBand[] = used.map((r, i) => {
-    const upTo = r.upTo.trim() === "" ? undefined : Number(r.upTo);
-    const ratePct = r.ratePct.trim() === "" ? NaN : Number(r.ratePct);
+    const upTo = r.upTo.trim() === "" ? undefined : (readNumber(r.upTo) ?? NaN);
+    const ratePct = readNumber(r.ratePct) ?? NaN;
     return i === used.length - 1 && upTo === undefined ? { ratePct } : { upTo: upTo ?? NaN, ratePct };
   });
   const error = bandsError(bands);

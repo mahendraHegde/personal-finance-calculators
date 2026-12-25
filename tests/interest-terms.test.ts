@@ -226,6 +226,8 @@ section("[items 11, 12] Older copies of the app");
     ...rec,
     name: "Renamed",
     ...composeAccountExtras({
+      type: rec.type,
+      openingSide: "owe",
       openingBalance: String(rec.openingBalance ?? ""),
       openingDate: rec.openingBalanceDate ?? "",
       interestEnabled: true,

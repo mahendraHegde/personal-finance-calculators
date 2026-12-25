@@ -8,9 +8,10 @@ import type { BatchOp, Entity, StorageAdapter } from "../../../lib/storage/types
 import type { CurrencyCode, FxTable } from "../../../lib/money/currency";
 import { withOverrides } from "../../../lib/fx/fx-service";
 import { newId } from "../../../lib/util/id";
-import { combineDeletions, combineDeletionsCut, deletionKey, laterForgotten, presentIn, type Deletion } from "../../../lib/sync/deletions";
-import { revived } from "../../../lib/sync/merge";
-import type { Keyed } from "../../../lib/sync/diff";
+import { beforeForgotten, combineDeletions, combineDeletionsCut, DELETED_BEFORE, deletedAt, deletedBefore, deletionKey, goneBy, IMPORTED_ROW, keysOf, laterForgotten, marksOff, presentIn, ROW_DELETED, ROW_MARK, rowsByHand, rowsIn, rowsOf, sent, type Deletion } from "../../../lib/sync/deletions";
+import { revived, updatedAt, withoutMarks, writtenByApp, type MergeContext } from "../../../lib/sync/merge";
+import { countable } from "../../../lib/sync/types";
+import { diffCollections, type Keyed } from "../../../lib/sync/diff";
 import { todayIso } from "../../../lib/util/format";
 import { DAY_MS } from "../../../lib/util/date";
 import { Collections, docSchemaVersion } from "../model/schema";
@@ -22,6 +23,7 @@ import type {
   Holding,
   HoldingEvent,
   ImportBatch,
+  ImportChange,
   Owner,
   Person,
   SnapshotDoc,
@@ -29,18 +31,28 @@ import type {
   Transaction,
 } from "../model/types";
 import { createPortfolioRepo, type PortfolioRepo } from "../repo/portfolio-repo";
-import { eventsInOrder, isValidIsoDate, netUnits, unitsIncomplete } from "../domain/holdings";
+import { alignMarks, sharedRows } from "../domain/balance-checks";
+import { cantGo, rowsPassedOn } from "../domain/import/doubles";
+import { isValidIsoDate, netUnits, unitsIncomplete } from "../domain/holdings";
+import { isUnsaid, withAnswer } from "../domain/owed";
 import { buySource, cashLinkError, cashMovements, isAutoPayout } from "../domain/cash-link";
 import { asCorrection, correctionContext, oldCorrections } from "../domain/corrections";
+import { entriesSaved, movedRestId, restsOf } from "../domain/sale";
 import { planMarkSale, planRepairSale, planSettle, type RepairRequest, type SettleContext, type SettleRequest } from "../domain/fd-settle";
+import { walletAnswerOf } from "../domain/marks";
 import { isAutoMark, refreshTarget } from "../domain/prices";
-import type { WalletPlan } from "../domain/wallets";
-import { AUTOPAY_WORKED_OUT, desiredAutopayTransfers, isAutopayTransaction, isWorkedOutPayment, planAutopayReconcile } from "../domain/autopay";
-import { importEventIdPrefix, type ImportPlan } from "../domain/import/holdings";
+import { alignWalletMarks, countAgain, foundAgain, withoutPairs, type WalletWrites } from "../domain/wallet-watch";
+import { stoppedUnread, type WalletPlan } from "../domain/wallets";
+import { AUTOPAY_WORKED_OUT, desiredAutopayTransfers, inPayersFile, isAutopayTransaction, isWorkedOutPayment, planAutopayReconcile } from "../domain/autopay";
+import type { ImportPlan } from "../domain/import/holdings";
+import { quantitySet, type TypedQuantity } from "../domain/set-quantity";
+import { changeRecord, joinChange, same } from "../domain/import/change";
+import { fromStored, planUndo, toStored, UNDO_DAYS, UNDO_IMPORTS, type StoredImport, type UndoResult } from "../domain/import/undo";
 import { importTxnIdPrefix, type TxnImportPlan } from "../domain/import/transactions";
 import { SHARED } from "../model/types";
 import type { GoogleAccount } from "../../../lib/google/drive-identity";
 import type { MergeUndoPoint } from "./merge-undo";
+import { failedWrite } from "./failed-writes";
 
 export interface PortfolioState {
   ready: boolean;
@@ -110,21 +122,22 @@ export interface VersionFingerprint {
   dataSeq: number;
 }
 
-/** What an undo reverted. `holdings`/`events` are always present (0 for a transaction
- *  import) so existing callers keep working; the rest are set by a transaction undo. */
-export interface UndoResult {
-  holdings: number;
-  events: number;
-  transactions?: number;
-  accounts?: number;
-  categories?: number;
-  people?: number;
+/** What a commit's thunk works out: the writes, the change to the state in memory, and any device
+ *  settings that must be saved with them, from the stored ones. */
+interface Built {
+  ops: BatchOp[];
+  patch: Partial<PortfolioState>;
+  settings?: (stored: AppSettings) => Partial<AppSettings>;
+  /** An import, or one undone: a person didn't delete these records one by one, and a row of a file
+   *  among them can come in again (`Deletion.undone`). "unshared": nothing it deletes has ever left the
+   *  device, so the deletions aren't listed, as no other device can bring those records back (BUG-100). */
+  byImport?: "unshared" | "listed";
+  /** For a write that may make an entry stand for a row of a file: the entries as it read them. Another
+   *  one only passes on the marks that it finds, which may be old in a tab that is behind (`marksMoved`). */
+  read?: Marks;
+  /** See `stampEdits`. */
+  noted?: ReadonlySet<string> | true;
 }
-
-// Import-undo log retention — undo is a short-term convenience, so the local record is
-// bounded by BOTH age and count and never kept forever.
-const IMPORT_BATCH_TTL_DAYS = 30;
-const IMPORT_BATCH_KEEP = 25;
 
 /** Keep the seen-snapshot log small and truthful: drop what the watermark strictly supersedes,
  *  add the newly incorporated file, and cap it so a long-lived device can't grow it without
@@ -152,16 +165,19 @@ const EDIT_STAMPED: ReadonlySet<string> = new Set([
  *  merge can pre-select the newer copy and memory matches storage. Records the write doesn't
  *  put are left as they are, and so is a value a price or wallet refresh wrote (`isAutoMark`):
  *  it is no one's edit, and a stamp would pre-select it over a value corrected by hand on
- *  another device. A hand edit of such a value drops its note, so it is stamped. */
+ *  another device. A hand edit of such a value drops its note, so it is stamped. `noted`: more
+ *  records that no one edited (true: all of them), which only got or lost a mark of a file, or carry
+ *  the time of the write themselves (`writtenByApp`). */
 export function stampEdits(
   ops: BatchOp[],
   patch: Partial<PortfolioState>,
   now: string,
+  noted?: ReadonlySet<string> | true,
 ): { ops: BatchOp[]; patch: Partial<PortfolioState> } {
   const stamped = new Map<string, Map<string, Entity>>();
   const outOps = ops.map((op): BatchOp => {
-    if (op.op !== "put" || !EDIT_STAMPED.has(op.collection)) return op;
-    if (op.collection === Collections.holdingEvents && isAutoMark(op.value as HoldingEvent)) return op;
+    if (noted === true || op.op !== "put" || !EDIT_STAMPED.has(op.collection)) return op;
+    if (noted?.has(op.value.id) || (op.collection === Collections.holdingEvents && isAutoMark(op.value as HoldingEvent))) return op;
     const value: Entity = { ...op.value, editedAt: now } as Entity;
     let byId = stamped.get(op.collection);
     if (!byId) stamped.set(op.collection, (byId = new Map()));
@@ -190,14 +206,42 @@ const REMEMBERED = new Set<string>([
   Collections.transactions,
   Collections.holdings,
   Collections.holdingEvents,
+  ROW_MARK,
+  ROW_DELETED,
+  DELETED_BEFORE,
 ]);
 
+const isAutopay = (collection: string, id: string): boolean => collection === Collections.transactions && isAutopayTransaction({ id });
+
 /** Is a deletion of this record worth remembering (BUG-03, BUG-04)? Only in a collection that
- *  travels, and not a card's automatic payment, which each device's reconcile adds and removes by
- *  itself from the same data. */
-export function remembered(collection: string, id: string): boolean {
-  if (!REMEMBERED.has(collection)) return false;
-  return !(collection === Collections.transactions && isAutopayTransaction({ id }));
+ *  travels. A card's automatic payment only when undoing an import took it out: any other one each
+ *  device's reconcile adds and removes by itself from the same data. */
+export function remembered(collection: string, id: string, undone = false): boolean {
+  return REMEMBERED.has(collection) && (undone || !isAutopay(collection, id));
+}
+
+/** The deletions of `list` that go for the copies in `data`, the other side of a merge. That of a card's
+ *  automatic payment only for a copy the reconcile leaves alone (`inPayersFile`), and only when every row
+ *  it stands for was undone too: any other is of a file that was imported there, and was really paid. */
+export function deletionsFor(list: readonly Deletion[], data: Record<string, readonly Keyed[]>): Deletion[] {
+  if (!list.some((d) => isAutopay(d.collection, d.id))) return [...list];
+  const payments = new Map((data[Collections.transactions] ?? []).filter((t) => isAutopay(Collections.transactions, t.id)).map((t) => [t.id, t as unknown as Transaction]));
+  const gone = new Set([...marksOff(list), ...list.filter((d) => d.collection === Collections.transactions).map((d) => d.id)]);
+  return list.filter((d) => {
+    if (!isAutopay(d.collection, d.id)) return true;
+    const copy = payments.get(d.id);
+    return copy !== undefined && inPayersFile(copy) && copy.importedAs!.every((id) => gone.has(id) || d.rows?.includes(id));
+  });
+}
+
+/** Did the app make `record` again by itself, with nobody asking for it, since a deletion at `deleted`? Then a
+ *  device that knows of the deletion loads it without a question (`rowsBack` in lib/sync/merge): a card's payment
+ *  that each device records (one in the payer's file is a record like others), and the day's value that the next
+ *  refresh of that day writes under the same id. An answer about a wallet is a person's. */
+export function madeAgain(collection: string, record: Keyed, deleted: number): boolean {
+  if (isAutopay(collection, record.id)) return !inPayersFile(record as Transaction);
+  const e = record as HoldingEvent;
+  return collection === Collections.holdingEvents && isAutoMark(e) && walletAnswerOf(e) === undefined && Date.parse(e.createdAt ?? "") > deleted;
 }
 
 /** The fields of a record the app works out again by itself once a merge or a load is written
@@ -206,7 +250,36 @@ export function remembered(collection: string, id: string): boolean {
  *  Only when both copies are payments it manages. */
 export function recomputedFields(collection: string, mine: Keyed, theirs: Keyed): ReadonlySet<string> | undefined {
   if (collection !== Collections.transactions) return undefined;
-  return isWorkedOutPayment(mine as unknown as Transaction) && isWorkedOutPayment(theirs as unknown as Transaction) ? AUTOPAY_WORKED_OUT : undefined;
+  const both = [mine, theirs] as unknown as Transaction[];
+  return both.every((t) => isWorkedOutPayment(t) && !inPayersFile(t)) ? AUTOPAY_WORKED_OUT : undefined;
+}
+
+/** What a merge keeps of both copies of a record (`MergeContext.align`): the rows of files that it stands
+ *  for, the names that files use for a holding, and when an entry of a holding was first recorded. */
+export function alignFor(local: Record<string, Keyed[]>, remote: Record<string, Keyed[]>): NonNullable<MergeContext["align"]> {
+  const by = new Map([Collections.transactions, Collections.holdingEvents].map((c) => [c as string, alignMarks(local[c] ?? [], remote[c] ?? [], isAutopayTransaction)]));
+  return (collection, mine, theirs) => {
+    if (collection === Collections.holdings) {
+      const importSymbols = [...new Set([mine, theirs].flatMap((h) => (h as Holding).importSymbols ?? []))].sort();
+      return importSymbols.length > 0 ? [{ ...mine, importSymbols }, { ...theirs, importSymbols }] : [mine, theirs];
+    }
+    const [a, b] = by.get(collection)?.(mine, theirs) ?? [mine, theirs];
+    if (collection === Collections.holdingEvents) return withFirstTime(...alignWalletMarks(a as HoldingEvent, b as HoldingEvent));
+    // A payment that only one device knows from the bank's file was for the amount it has there (`inPayersFile`).
+    const inFile = ([mine, theirs] as Transaction[]).filter((t) => inPayersFile(t) && isAutopayTransaction(t));
+    if (inFile.length !== 1 || !inPayersFile(a as Transaction)) return [a, b];
+    const { amount, currency } = inFile[0]!;
+    return [{ ...a, amount, currency } as Keyed, { ...b, amount, currency } as Keyed];
+  };
+}
+
+/** Two copies of one entry of a holding that say the same: both with the earlier `createdAt`, as a value
+ *  typed after that one took the entry into account (`tradeRecordedAfter`, BUG-86). Not of a value that a
+ *  refresh wrote: it writes the same one again, and then it is about what is there by that time. */
+export function withFirstTime(a: HoldingEvent, b: HoldingEvent): [HoldingEvent, HoldingEvent] {
+  if (a.createdAt === b.createdAt || !a.createdAt || !b.createdAt || diffCollections([a], [b]).modified.length > 0) return [a, b];
+  const createdAt = a.createdAt < b.createdAt !== isAutoMark(a) ? a.createdAt : b.createdAt;
+  return [a, b].map((e) => (e.createdAt === createdAt ? e : { ...e, createdAt })) as [HoldingEvent, HoldingEvent];
 }
 
 /** The deletion list after a local write: what the write deletes is added at `now`, what it puts
@@ -221,28 +294,91 @@ export function deletionsAfter(
   return deletionsAfterCut(stored, ops, now)?.list;
 }
 
-/** `deletionsAfter`, and the newest time the cap cut off (`cutAt`), when it cut anything. */
+/** `deletionsAfter`, and the newest time the cap cut off (`cutAt`), when it cut anything. `byImport`:
+ *  an import or its undo deletes, which one entry alone doesn't show (`Deletion.undone`). `rowsOf`: the rows
+ *  of files an entry stood for (`Deletion.rows`). `marks`: see `marksMoved`. */
 export function deletionsAfterCut(
   stored: readonly Deletion[] | undefined,
   ops: readonly BatchOp[],
   now: string,
+  byImport?: Built["byImport"],
+  rowsOf?: (collection: string, id: string) => string[] | undefined,
+  marks: readonly Deletion[] = [],
 ): { list: Deletion[]; cutAt?: string } | undefined {
   // The LAST op on a record decides: a delete then a put of one id leaves it existing.
-  const last = new Map<string, { collection: string; id: string; put: boolean }>();
+  const last = new Map<string, { collection: string; id: string; put?: Entity }>();
   for (const op of ops) {
     if (DEVICE_LOCAL.has(op.collection)) continue;
     const id = op.op === "put" ? op.value.id : op.id;
-    last.set(deletionKey(op.collection, id), { collection: op.collection, id, put: op.op === "put" });
+    last.set(deletionKey(op.collection, id), { collection: op.collection, id, ...(op.op === "put" ? { put: op.value } : {}) });
   }
   const added: Deletion[] = [];
   const put = new Set<string>();
-  for (const [key, e] of last) {
-    if (e.put) put.add(key);
-    else if (remembered(e.collection, e.id)) added.push({ collection: e.collection, id: e.id, at: now });
+  for (const e of last.values()) {
+    if (e.put) {
+      for (const key of keysOf(e.collection, e.put)) put.add(key);
+      continue;
+    }
+    if (!remembered(e.collection, e.id, byImport !== undefined)) continue;
+    const rows = rowsOf?.(e.collection, e.id);
+    added.push({ collection: e.collection, id: e.id, at: now, ...(isAutopay(e.collection, e.id) ? { undone: true } : {}), ...(rows?.length ? { rows } : {}) });
   }
+  if (byImport && deletedAt(added).get(now)?.size === 1) for (const d of added) d.undone = true;
   const list = stored ?? [];
-  if (added.length === 0 && !list.some((d) => put.has(deletionKey(d.collection, d.id)))) return undefined;
-  return combineDeletionsCut([added, list], (collection, id) => put.has(deletionKey(collection, id)));
+  // Of an import that no other device has heard of, nobody has the marks either: nothing to say of them.
+  const told = marks.filter((d) => byImport !== "unshared" || !d.undone);
+  if (told.length < marks.length) for (const d of marks) if (d.undone) put.add(deletionKey(ROW_MARK, d.id));
+  if (added.length + marks.length === 0 && !list.some((d) => put.has(goneBy(d.collection, d.id)))) return undefined;
+  return combineDeletionsCut([added, told, list], (collection, id) => put.has(goneBy(collection, id)));
+}
+
+/** The rows of a file that entries stand for by an import's changes. */
+const rowsGiven = (changes: readonly ImportChange[]): string[] => changes.flatMap((c) => (c.to.importedAs as string[] | undefined) ?? []);
+
+type Marks = { transactions: readonly Transaction[]; holdingEvents: readonly HoldingEvent[] };
+/** For each record that a write deletes, the rows of files that go with it. One that another entry is or
+ *  stands for `after` it, as when a double goes, doesn't. All of them for a card's payment by auto-pay
+ *  (`deletionsFor`). */
+const goneWith = (after: Marks): ((record: Entity) => string[]) => {
+  let stand: Set<string> | undefined;
+  return (record) => {
+    const rows = rowsOf(record);
+    if (rows.length === 0 || isAutopay(Collections.transactions, record.id)) return rows;
+    stand ??= rowsIn([...after.transactions, ...after.holdingEvents]);
+    return rows.filter((id) => !stand!.has(id));
+  };
+};
+
+/** `before` after `ops`. */
+const written = (before: Marks, ops: readonly BatchOp[]): Marks => {
+  const list = <T extends Entity>(collection: string, was: readonly T[]): readonly T[] => {
+    const own = new Map(ops.filter((o) => o.collection === collection).map((o) => [o.op === "put" ? o.value.id : o.id, o]));
+    return own.size === 0 ? was : [...was.filter((r) => !own.has(r.id)), ...[...own.values()].flatMap((o) => (o.op === "put" ? [o.value as T] : []))];
+  };
+  return { transactions: list(Collections.transactions, before.transactions), holdingEvents: list(Collections.holdingEvents, before.holdingEvents) };
+};
+
+/** For the deletion list (`ROW_MARK`), what a write does to the marks of entries: the rows that no entry
+ *  stands for any more, which undoes every import in the list that gave one, and with `gives` those that one
+ *  stands for now and didn't `before`. A row that goes with an entry deleted by hand is in `Deletion.rows`,
+ *  unless `alsoGone`. */
+export function marksMoved(before: Marks, after: Marks, stored: readonly Deletion[] | undefined, now: string, alsoGone: boolean, gives: boolean): Deletion[] {
+  if (before.transactions === after.transactions && before.holdingEvents === after.holdingEvents) return [];
+  const has = new Set([...after.transactions, ...after.holdingEvents].flatMap(rowsOf));
+  let gone = [...before.transactions, ...before.holdingEvents].filter((r) => rowsOf(r).some((id) => !has.has(id)));
+  if (gone.length > 0 && !alsoGone) {
+    const there = new Set([...after.transactions, ...after.holdingEvents].map((r) => r.id));
+    gone = gone.filter((r) => there.has(r.id));
+  }
+  const had = gives ? new Set([...before.transactions, ...before.holdingEvents].flatMap(rowsOf)) : has;
+  const off = [...new Set(gone.flatMap(rowsOf))].filter((id) => !has.has(id));
+  const given = [...has].filter((id) => !had.has(id));
+  if (off.length + given.length === 0) return [];
+  const listed = new Map<string, Deletion[]>();
+  for (const d of stored ?? []) if (d.collection === ROW_MARK) listed.set(d.id, [...(listed.get(d.id) ?? []), d]);
+  // A time that no other one of the row has.
+  const mark = (id: string): Deletion => ({ collection: ROW_MARK, id, at: new Date(Math.max(Date.parse(now), ...(listed.get(id) ?? []).map((d) => Date.parse(d.at) + 1))).toISOString() });
+  return [...off.flatMap((id) => (listed.get(id) ?? [mark(id)]).map((d): Deletion => ({ ...d, undone: true }))), ...given.map(mark)];
 }
 
 /** Spread into a snapshot: the deletion list, left out when empty so a device with nothing
@@ -251,9 +387,9 @@ export function deletionsAfterCut(
 function withDeletions(
   list: Deletion[],
   forgottenBefore?: string,
-): { deletions?: Deletion[]; deletionsForgottenBefore?: string } {
+): Pick<SnapshotDoc, "deletions" | "deletionsForgottenBefore"> {
   return {
-    ...(list.length > 0 ? { deletions: list } : {}),
+    ...(list.length > 0 ? { deletions: sent(list) } : {}),
     ...(forgottenBefore !== undefined ? { deletionsForgottenBefore: forgottenBefore } : {}),
   };
 }
@@ -266,7 +402,9 @@ export function pruneSeen(
 ): string[] {
   const version = (k: string): number => Number(k.slice(k.lastIndexOf("@") + 1));
   const fileId = (k: string): string => k.slice(0, k.lastIndexOf("@"));
-  const relevant = (k: string): boolean => Number.isFinite(version(k)) && version(k) >= watermark;
+  // A key as v1.1.0 wrote it for a version that can't be counted from ("...@8.5", "...@1e+300") names
+  // no file as it is listed now, and as the highest of its file it would push out the key that does.
+  const relevant = (k: string): boolean => countable(version(k)) === version(k) && version(k) >= watermark;
   const kept = [...new Set(seen ?? [])].filter((k) => relevant(k) && (!present || present.has(k)));
   const added = (typeof add === "string" ? [add] : (add ?? [])).filter(relevant);
   // One key per FILE, highest version. A peer's session file is updated IN PLACE, so a
@@ -312,16 +450,31 @@ function defaultSettings(): AppSettings {
   };
 }
 
-/** Re-point an imported event to `toHoldingId`, stamping createdAt. Identity when
- *  from === to (the common case); only the M1 re-match (a draft merged into a live
- *  holding a concurrent preview created) changes the holding, and then the event's
- *  `import:<fromId>:...` id must be rewritten to `import:<toId>:...` so it dedups
- *  against that holding's existing imported events instead of double-counting. */
-function retargetImportEvent(e: HoldingEvent, fromHoldingId: string, toHoldingId: string, now: string): HoldingEvent {
-  if (fromHoldingId === toHoldingId) return { ...e, createdAt: e.createdAt ?? now };
-  const oldPrefix = importEventIdPrefix(fromHoldingId);
-  const id = e.id.startsWith(oldPrefix) ? `${importEventIdPrefix(toHoldingId)}${e.id.slice(oldPrefix.length)}` : e.id;
-  return { ...e, id, holdingId: toHoldingId, createdAt: e.createdAt ?? now };
+/** Where a device that lost its version counts on from (BUG-29). Its real number may be gone from the
+ *  folder too, while another device remembers reading it: whatever this one sent below that number
+ *  would count as read there, and be lost at that device's next sync. So it starts above any number
+ *  a family gets to by editing. No screen shows it. */
+const RECOUNT_FROM = 1e15;
+
+/** The settings row as stored, its versions ones the app can count from. A restore on v1.1.0 or older
+ *  could leave any number there, or none (BUG-29): the device then said "synced" whatever it held.
+ *  So a row that had to be repaired always has something to send (`localVersion` the higher one)
+ *  until a real sync, and nothing it can't be sure of counts as read. With a version lost, no file
+ *  of its own from before can be told from one of a copied profile, so it starts another stay
+ *  (`joinedAtVersion`) and asks about them. Worked out from the row alone, so every tab and every
+ *  start gets the same until the next settings write stores it. `sharedVersion` is left alone: an
+ *  import then counts as shared, which is the safe answer. */
+function withReadableVersions(row: AppSettings): AppSettings {
+  const { localVersion, lastSyncedVersion, joinedAtVersion = 0 } = row;
+  const [local, synced, joined] = [localVersion, lastSyncedVersion, joinedAtVersion].map(countable);
+  if (local === localVersion && synced === lastSyncedVersion && joined === joinedAtVersion) return row;
+  const lost = local === undefined || synced === undefined || joined === undefined;
+  return {
+    ...row,
+    localVersion: Math.max(local ?? 0, synced ?? 0, lost ? RECOUNT_FROM : 0) + 1,
+    lastSyncedVersion: synced ?? 0,
+    joinedAtVersion: lost ? RECOUNT_FROM : joined,
+  };
 }
 
 /** A write that went through, after which reloading the data failed (`isWrittenButNotReloaded`). */
@@ -399,7 +552,15 @@ export class PortfolioStore {
 
   private emit(next: Partial<PortfolioState>): void {
     this.state = { ...this.state, ...next };
-    for (const cb of this.listeners) cb();
+    // What was written is written: a screen that fails to take it in mustn't make the save read as
+    // failed, or the owner saves it again (BUG-33).
+    for (const cb of this.listeners) {
+      try {
+        cb();
+      } catch (e) {
+        console.error(e);
+      }
+    }
   }
 
   // Serialises every settings/version read-modify-write so they can't interleave
@@ -417,7 +578,10 @@ export class PortfolioStore {
   private heldDataSeq = 0;
 
   private exclusive<T>(fn: () => Promise<T>): Promise<T> {
-    const guarded = (): Promise<T> => withCrossTabLock(fn);
+    const guarded = (): Promise<T> =>
+      withCrossTabLock(fn).catch((e: unknown) => {
+        throw failedWrite(e); // so one nobody deals with is told about (state/failed-writes)
+      });
     const run = this.writeChain.then(guarded, guarded);
     this.writeChain = run.then(
       () => {},
@@ -440,7 +604,7 @@ export class PortfolioStore {
         this.adapter.collection<AppSettings>(Collections.settings).getAll(),
       ]);
 
-    let settings = settingsRows[0];
+    let settings = settingsRows[0] && withReadableVersions(settingsRows[0]);
     if (!settings) {
       settings = defaultSettings();
       await this.adapter.collection<AppSettings>(Collections.settings).put(settings);
@@ -465,7 +629,7 @@ export class PortfolioStore {
       dirty: version > settings.lastSyncedVersion,
     });
     // Sweep expired/over-cap import-undo records on open (device-local, best-effort).
-    void this.pruneImportBatches();
+    void this.pruneImportBatches().catch(() => undefined);
   }
 
   /** Tabs of the app share the database but not memory: after another tab writes (an edit, a
@@ -524,9 +688,7 @@ export class PortfolioStore {
    * inside the thunk, never close over a pre-read snapshot.
    */
   private commit(
-    build: () =>
-      | { ops: BatchOp[]; patch: Partial<PortfolioState> }
-      | Promise<{ ops: BatchOp[]; patch: Partial<PortfolioState> }>,
+    build: () => Built | Promise<Built>,
   ): Promise<void> {
     return this.exclusive(async () => {
       // `await` so a thunk MAY read storage inside the lock. Sync thunks (all the small writes)
@@ -541,7 +703,7 @@ export class PortfolioStore {
       const now = new Date().toISOString();
       // Every record this write puts carries the time of the edit, in storage and in memory alike
       // (BUG-05). Only here: a merge, pull or restore writes records exactly as they arrived.
-      const { ops, patch } = stampEdits(built.ops, built.patch, now);
+      let { ops, patch } = stampEdits(built.ops, built.patch, now, built.noted);
       // A build that resolves to NO data ops (e.g. a price refresh whose target
       // holdings were all deleted/closed during the fetch await-gap) must not bump
       // the version or mark the document dirty — there is nothing to persist or
@@ -552,11 +714,25 @@ export class PortfolioStore {
       const version = this.versionFloorFrom(stored) + 1;
       // What this write deletes is remembered, in the same row as the write itself (BUG-03, BUG-04).
       const base = stored ?? this.state.settings;
-      const cut = deletionsAfterCut(base.deletions, ops, now);
+      if (!built.read && ops.some((o) => o.op === "put" && rowsOf(o.value).length > 0)) {
+        // An edit of a tab that is behind doesn't put back a mark that was taken off meanwhile.
+        const off = marksOff(base.deletions);
+        ops = ops.map((o) => (o.op === "put" ? { ...o, value: withoutMarks(o.value, off) } : o));
+        for (const c of ["transactions", "holdingEvents"] as const) if (off.size > 0 && patch[c]) patch = { ...patch, [c]: (patch[c] as Entity[]).map((r) => withoutMarks(r, off)) };
+      }
+      const before: Marks = built.read ?? this.state;
+      const after = written(before, ops);
+      const rowsGone = goneWith(after);
+      const marks = marksMoved(before, after, base.deletions, now, built.byImport !== undefined, built.read !== undefined);
+      const cut = deletionsAfterCut(base.deletions, built.byImport === "unshared" ? ops.filter((o) => o.op === "put") : ops, now, built.byImport, (collection, id) => {
+        const was = collection === Collections.transactions || collection === Collections.holdingEvents ? before[collection].find((r) => r.id === id) : undefined;
+        return was && rowsGone(was);
+      }, marks);
       // What the cap cut off is forgotten: remember up to when (see `deletionsForgottenBefore`).
       const forgotten = cut?.cutAt !== undefined ? laterForgotten(base.deletionsForgottenBefore, cut.cutAt) : undefined;
       const settings = await this.nextSettings(
         {
+          ...built.settings?.(base),
           localVersion: version,
           ...(cut ? { deletions: cut.list } : {}),
           ...(forgotten !== undefined ? { deletionsForgottenBefore: forgotten } : {}),
@@ -571,6 +747,39 @@ export class PortfolioStore {
       // tab wrote in between, and its write is still missing here (`reloadIfChangedElsewhere`).
       if ((base.dataSeq ?? 0) === this.heldDataSeq) this.heldDataSeq = settings.dataSeq ?? 0;
       this.emit({ ...patch, settings, version, dirty: true });
+    });
+  }
+
+  /** Everything one press of a form's Save writes, all of it or nothing (BUG-33). In several saves a
+   *  failure in the middle leaves half of it, and pressing Save again then writes the first half
+   *  twice. Each record is stamped as its own save does (`saveTransaction`, `saveHoldingEvent`). */
+  async saveTogether(w: {
+    accounts?: readonly Account[];
+    transactions?: readonly Transaction[];
+    holdings?: readonly Holding[];
+    holdingEvents?: readonly HoldingEvent[];
+  }): Promise<void> {
+    await this.commit(() => {
+      const now = new Date().toISOString();
+      const transactions = (w.transactions ?? []).map((t) => ({ ...t, updatedAt: now, author: this.state.settings.author }));
+      const entries = entriesSaved(this.state.holdingEvents, w.holdingEvents ?? [], now);
+      const put = (collection: string, rows: readonly Entity[]): BatchOp[] => rows.map((value) => ({ collection, op: "put", value }));
+      const merged = <T extends Entity>(list: T[], rows: readonly T[]): T[] => rows.reduce((l, r) => this.replace(l, r), list);
+      return {
+        ops: [
+          ...put(Collections.accounts, w.accounts ?? []),
+          ...put(Collections.transactions, transactions),
+          ...put(Collections.holdings, w.holdings ?? []),
+          ...put(Collections.holdingEvents, entries.put),
+          ...entries.gone.map((e): BatchOp => ({ collection: Collections.holdingEvents, op: "delete", id: e.id })),
+        ],
+        patch: {
+          accounts: merged(this.state.accounts, w.accounts ?? []),
+          transactions: merged(this.state.transactions, transactions),
+          holdings: merged(this.state.holdings, w.holdings ?? []),
+          holdingEvents: entries.after,
+        },
+      };
     });
   }
 
@@ -617,6 +826,25 @@ export class PortfolioStore {
       ops: [{ collection: Collections.accounts, op: "put", value: a }],
       patch: { accounts: this.replace(this.state.accounts, a) },
     }));
+  }
+  /** The owner's answer to "do you owe this?", asked about a card or loan whose opening balance is
+   *  above 0 (BUG-01): the amount turned into a debt, or marked as really in their favour. `amount`
+   *  is the one they were asked about. It is checked against what is stored now, not this tab's
+   *  memory: another tab may have answered already, or changed the amount. Then nothing is written,
+   *  and this returns false. */
+  async answerOpening(id: string, amount: number, owed: boolean): Promise<boolean> {
+    let answered = false;
+    await this.commit(async () => {
+      const a = await this.repo.accounts.get(id);
+      answered = a !== undefined && isUnsaid(a) && a.openingBalance === amount;
+      if (!a || !answered) return { ops: [], patch: {} };
+      const rec = withAnswer(a, owed);
+      return {
+        ops: [{ collection: Collections.accounts, op: "put", value: rec }],
+        patch: { accounts: this.replace(this.state.accounts, rec) },
+      };
+    });
+    return answered;
   }
   async deleteAccount(id: string): Promise<void> {
     // Refuse to orphan history: deleting an account with transactions/holdings
@@ -762,14 +990,75 @@ export class PortfolioStore {
       count = old.length;
       if (old.length === 0) return { ops: [], patch: {} };
       const now = new Date().toISOString();
-      const author = this.state.settings.author;
-      const next = new Map(old.map((t) => [t.id, { ...asCorrection(t), updatedAt: now, author }]));
+      const next = new Map(old.map((t) => [t.id, writtenByApp(asCorrection(t), now)]));
       return {
         ops: [...next.values()].map((value): BatchOp => ({ collection: Collections.transactions, op: "put", value })),
         patch: { transactions: this.state.transactions.map((t) => next.get(t.id) ?? t) },
       };
     });
     return count;
+  }
+  /** One of two entries that were the same (`domain/import/doubles`) goes. The other then stands for
+   *  its file row too, so importing that file again brings nothing back. False when one of them is
+   *  gone by now. */
+  async dropDouble(kind: "transactions" | "holdingEvents", goes: string, stays: string): Promise<boolean> {
+    let done = false;
+    await this.commit(() => {
+      const list: readonly (Transaction | HoldingEvent)[] = this.state[kind];
+      const [out, kept] = [list.find((x) => x.id === goes), list.find((x) => x.id === stays)];
+      done = out !== undefined && kept !== undefined && goes !== stays && (kind === "holdingEvents" || cantGo(out as Transaction, kept as Transaction) === null);
+      if (!done) return { ops: [], patch: {} };
+      const rows = rowsPassedOn(out!, kept!, list);
+      const next = { ...kept!, ...(rows.length > 0 ? { importedAs: [...new Set([...(kept!.importedAs ?? []), ...rows])] } : {}) };
+      const ops: BatchOp[] = [
+        { collection: Collections[kind], op: "delete", id: goes },
+        { collection: Collections[kind], op: "put", value: next },
+      ];
+      if (kind === "holdingEvents") {
+        // The value typed for what the sale left is of the sale that stays from now on.
+        const rests = kept!.type === "sell" ? restsOf(this.state.holdingEvents, out as HoldingEvent) : [];
+        const moved = rests.map((e): HoldingEvent => ({ ...e, id: movedRestId(e, stays) }));
+        ops.push(...rests.map((e): BatchOp => ({ collection: kind, op: "delete", id: e.id })), ...moved.map((value): BatchOp => ({ collection: kind, op: "put", value })));
+        const left = this.replace(this.state.holdingEvents, next as HoldingEvent).filter((e) => e.id !== goes && !rests.includes(e));
+        return { ops, noted: true, read: this.state, patch: { holdingEvents: [...left, ...moved] } };
+      }
+      // A deposit's closing sale that named the entry as its money names the one that stays.
+      const now = new Date().toISOString();
+      const named = this.state.holdingEvents.filter((e) => e.txnId === goes).map((e) => writtenByApp({ ...e, txnId: stays }, now));
+      ops.push(...named.map((value): BatchOp => ({ collection: Collections.holdingEvents, op: "put", value })));
+      return {
+        ops,
+        noted: true,
+        read: this.state,
+        patch: {
+          transactions: this.replace(this.state.transactions, next as Transaction).filter((x) => x.id !== goes),
+          ...(named.length > 0 ? { holdingEvents: this.state.holdingEvents.map((e) => named.find((n) => n.id === e.id) ?? e) } : {}),
+        },
+      };
+    });
+    return done;
+  }
+  /** Two entries marked as one row of a file (`sureDoubles`) are two payments after all: `first` stops
+   *  standing for that row, so nothing says they are one any more. */
+  async keepDoubles(kind: "transactions" | "holdingEvents", first: string, second: string): Promise<void> {
+    await this.commit(() => {
+      const list: readonly (Transaction | HoldingEvent)[] = this.state[kind];
+      const [a, b] = [list.find((x) => x.id === first), list.find((x) => x.id === second)];
+      if (!a || !b) return { ops: [], patch: {} };
+      const shared = new Set(sharedRows(a, b));
+      // Two transfers can each stand for the other: then `second` stops too.
+      const back = b.importedAs?.includes(a.id) === true;
+      if (shared.size === 0 && !back) return { ops: [], patch: {} };
+      const marked = (x: Transaction | HoldingEvent, not: (id: string) => boolean, itself: boolean): Transaction | HoldingEvent => {
+        const rows = [...new Set([...(x.importedAs ?? []).filter((id) => !not(id)), ...(itself ? [x.id] : [])])];
+        return { ...x, importedAs: rows.length > 0 ? rows : undefined };
+      };
+      // The row's own entry says so, for a merge with a device that still has the mark (`alignMarks`).
+      const next = [marked(a, (id) => shared.has(id), back)];
+      if (back || shared.has(b.id)) next.push(marked(b, (id) => id === a.id, shared.has(b.id)));
+      const byId = new Map(next.map((x) => [x.id, x]));
+      return { ops: next.map((value): BatchOp => ({ collection: Collections[kind], op: "put", value })), noted: true, patch: { [kind]: list.map((x) => byId.get(x.id) ?? x) } };
+    });
   }
   async deleteTransaction(id: string): Promise<void> {
     await this.commit(() => ({
@@ -948,35 +1237,35 @@ export class PortfolioStore {
       const problem = cashLinkError(holding, this.state.accounts.find((a) => a.id === link.accountId));
       if (problem) throw new Error(problem);
       if (!isValidIsoDate(link.from)) throw new Error("Enter the buy's date (dd/mm/yyyy)");
-      const rec: HoldingEvent = { ...e, createdAt: e.createdAt ?? new Date().toISOString() };
+      const entries = entriesSaved(this.state.holdingEvents, [e], new Date().toISOString());
       const linked: Holding = { ...holding, cashAccountId: link.accountId, cashLinkFrom: link.from };
       return {
         ops: [
-          { collection: Collections.holdingEvents, op: "put", value: rec },
+          ...entries.put.map((value): BatchOp => ({ collection: Collections.holdingEvents, op: "put", value })),
           { collection: Collections.holdings, op: "put", value: linked },
+          ...entries.gone.map((r): BatchOp => ({ collection: Collections.holdingEvents, op: "delete", id: r.id })),
         ],
         patch: {
-          holdingEvents: this.replace(this.state.holdingEvents, rec),
+          holdingEvents: entries.after,
           holdings: this.replace(this.state.holdings, linked),
         },
       };
     });
   }
+  /** Stamped with its creation time (once), so same-date valuations have a tiebreak. */
   async saveHoldingEvent(e: HoldingEvent): Promise<void> {
+    await this.saveTogether({ holdingEvents: [e] });
+  }
+  /** One entry; with a sale go the values typed for what it left (`restsOf`), in the same write. */
+  async deleteHoldingEvent(id: string): Promise<void> {
     await this.commit(() => {
-      // Stamp creation time (once) so same-date valuations have a tiebreak.
-      const rec: HoldingEvent = { ...e, createdAt: e.createdAt ?? new Date().toISOString() };
+      const entry = this.state.holdingEvents.find((e) => e.id === id);
+      const gone = new Set([id, ...(entry ? restsOf(this.state.holdingEvents, entry) : []).map((e) => e.id)]);
       return {
-        ops: [{ collection: Collections.holdingEvents, op: "put", value: rec }],
-        patch: { holdingEvents: this.replace(this.state.holdingEvents, rec) },
+        ops: [...gone].map((x): BatchOp => ({ collection: Collections.holdingEvents, op: "delete", id: x })),
+        patch: { holdingEvents: this.state.holdingEvents.filter((e) => !gone.has(e.id)) },
       };
     });
-  }
-  async deleteHoldingEvent(id: string): Promise<void> {
-    await this.commit(() => ({
-      ops: [{ collection: Collections.holdingEvents, op: "delete", id }],
-      patch: { holdingEvents: this.state.holdingEvents.filter((x) => x.id !== id) },
-    }));
   }
   /** Append many events in ONE atomic commit (one version bump for the whole
    *  batch). Used by the live-price refresh to save auto-valuations together so
@@ -1041,12 +1330,13 @@ export class PortfolioStore {
    *  doesn't see until a reload) may meanwhile have created the same holding, stopped tracking
    *  one, removed the account, or entered or edited today's value. A holding that already exists
    *  is reused, never rewritten; a value for a holding that is archived or gone, or whose account
-   *  is, is dropped; a day the user entered or edited a value for by hand is left alone. Returns
-   *  the names of the holdings actually created, how many existing ones got a value, and the ids
-   *  of every holding that got one. */
-  async applyWalletRefresh(plan: Pick<WalletPlan, "date" | "create" | "valuations">): Promise<{ created: string[]; updated: number; written: string[] }> {
-    let result: { created: string[]; updated: number; written: string[] } = { created: [], updated: 0, written: [] };
-    if (plan.create.length === 0 && plan.valuations.length === 0) return result;
+   *  is, is dropped; a day the user entered or edited a value for by hand is left alone. A holding
+   *  the plan found again (`resume`) counts again only if it still is the kind that comes back.
+   *  Returns the names of the holdings actually created, how many existing ones got a value, and
+   *  the ids of every holding that got one, and of every one that counts again. */
+  async applyWalletRefresh(plan: Pick<WalletPlan, "date" | "create" | "valuations" | "resume">): Promise<{ created: string[]; updated: number; written: string[]; resumed: string[] }> {
+    let result: { created: string[]; updated: number; written: string[]; resumed: string[] } = { created: [], updated: 0, written: [], resumed: [] };
+    if (plan.create.length === 0 && plan.valuations.length === 0 && !plan.resume?.length) return result;
     await this.commit(async () => {
       const [storedHoldings, storedAccounts, storedEvents] = await Promise.all([
         this.repo.holdings.getAll(),
@@ -1062,6 +1352,7 @@ export class PortfolioStore {
       }
       const liveAccounts = new Set(storedAccounts.filter((a) => !a.archived).map((a) => a.id));
       const byId = new Map(storedHoldings.map((h) => [h.id, h]));
+      const now = new Date().toISOString();
       const remap = new Map<string, string | null>(); // planned id → the holding to use, or null to drop
       const create: Holding[] = [];
       for (const h of plan.create) {
@@ -1074,8 +1365,17 @@ export class PortfolioStore {
           remap.set(h.id, same.id); // usable() below drops it if it is archived
           continue;
         }
-        byId.set(h.id, h);
-        create.push(h);
+        const made = writtenByApp(h, now);
+        byId.set(h.id, made);
+        create.push(made);
+      }
+      const resumed: Holding[] = [];
+      for (const { id } of plan.resume ?? []) {
+        const h = byId.get(id);
+        if (!h || !stoppedUnread(h) || h.accountId === undefined || !liveAccounts.has(h.accountId)) continue;
+        const back = writtenByApp(countAgain(h), now);
+        byId.set(id, back);
+        resumed.push(back);
       }
       const usable = (id: string): Holding | undefined => {
         const h = byId.get(id);
@@ -1088,29 +1388,50 @@ export class PortfolioStore {
         const h = target ? usable(target) : undefined;
         if (!h) continue;
         // Entered or edited by hand that day, or hidden by a value or trade dated after it.
-        const slot = refreshTarget(storedByHolding.get(h.id) ?? [], h.id, plan.date);
+        const slot = refreshTarget(storedByHolding.get(h.id) ?? [], h.id, plan.date, true);
         if ("reason" in slot) continue;
         recs.push({ ...v, id: slot.id, date: slot.date, holdingId: h.id });
         touched.set(h.id, h);
       }
       const createdIds = new Set(create.map((h) => h.id));
-      result = { created: create.map((h) => h.name), updated: recs.filter((e) => !createdIds.has(e.holdingId)).length, written: recs.map((e) => e.holdingId) };
+      const unpaired = withoutPairs(storedEvents, new Set([...[...create, ...resumed].map((h) => h.id), ...foundAgain(recs, storedByHolding)]));
+      result = { created: create.map((h) => h.name), updated: recs.filter((e) => !createdIds.has(e.holdingId)).length, written: recs.map((e) => e.holdingId), resumed: resumed.map((h) => h.id) };
       // This tab's view: the new holdings, plus any holding another tab created that now gets a
       // value here (so the value is never shown against a holding this tab doesn't know).
       const known = new Set(this.state.holdings.map((h) => h.id));
-      const toView = [...create, ...[...touched.values()].filter((h) => !known.has(h.id) && !createdIds.has(h.id))];
+      const toView = [...create, ...resumed, ...[...touched.values()].filter((h) => !known.has(h.id) && !createdIds.has(h.id))];
       return {
         ops: [
-          ...create.map((h): BatchOp => ({ collection: Collections.holdings, op: "put", value: h })),
-          ...recs.map((e): BatchOp => ({ collection: Collections.holdingEvents, op: "put", value: e })),
+          ...[...create, ...resumed].map((h): BatchOp => ({ collection: Collections.holdings, op: "put", value: h })),
+          ...[...unpaired, ...recs].map((e): BatchOp => ({ collection: Collections.holdingEvents, op: "put", value: e })),
         ],
+        noted: true,
         patch: {
           holdings: toView.reduce((list, h) => this.replace(list, h), this.state.holdings),
-          holdingEvents: recs.reduce((list, e) => this.replace(list, e), this.state.holdingEvents),
+          holdingEvents: [...unpaired, ...recs].reduce((list, e) => this.replace(list, e), this.state.holdingEvents),
         },
       };
     });
     return result;
+  }
+
+  /** Save the owner's answer about wallet holdings (domain/wallet-watch), with the change of the
+   *  account it goes with, in one commit. `build` works it out from what is stored now, as another
+   *  tab may have read the wallet or answered meanwhile. */
+  async answerWallet(build: (s: Pick<PortfolioState, "accounts" | "holdings" | "holdingEvents">) => WalletWrites): Promise<void> {
+    await this.commit(async () => {
+      const [accounts, holdings, holdingEvents] = await Promise.all([this.repo.accounts.getAll(), this.repo.holdings.getAll(), this.repo.holdingEvents.getAll()]);
+      const w = build({ accounts, holdings, holdingEvents });
+      const put = (collection: string, list: readonly Entity[] | undefined): BatchOp[] => (list ?? []).map((value) => ({ collection, op: "put", value }));
+      return {
+        ops: [...put(Collections.accounts, w.accounts), ...put(Collections.holdings, w.holdings), ...put(Collections.holdingEvents, w.holdingEvents)],
+        patch: {
+          accounts: (w.accounts ?? []).reduce((list, a) => this.replace(list, a), this.state.accounts),
+          holdings: (w.holdings ?? []).reduce((list, h) => this.replace(list, h), this.state.holdings),
+          holdingEvents: (w.holdingEvents ?? []).reduce((list, e) => this.replace(list, e), this.state.holdingEvents),
+        },
+      };
+    });
   }
 
   /** Reconcile a holding to a known QUANTITY: replace its `opening` event(s) with
@@ -1118,179 +1439,168 @@ export class PortfolioStore {
    *  price). Leaves buys/sells/dividends/valuations intact. One atomic commit.
    *  The earliest opening is rewritten under its own id, not deleted and added anew: a merge
    *  never deletes, so a new id made a device that still had the old opening count both, with
-   *  no conflict to review (BUG-03). Under the same id the two versions are one conflict. */
+   *  no conflict to review (BUG-03). Under the same id the two versions are one conflict.
+   *  What the entry keeps of the old ones: see `quantitySet`. Nothing is written when nothing changes.
+   *  `seen`: the openings that the figures were typed for. Refused when they are others by now, as
+   *  this would take those out unseen. */
   async setOpeningPosition(
     holdingId: string,
-    opts: { units: number; cost?: number; date: string },
+    typed: TypedQuantity,
+    seen?: readonly HoldingEvent[],
   ): Promise<void> {
-    await this.commit(() => {
+    await this.commit(async () => {
       const isOldOpening = (e: HoldingEvent): boolean => e.holdingId === holdingId && e.type === "opening";
-      const kept = eventsInOrder(this.state.holdingEvents.filter(isOldOpening), false)[0];
+      // As stored, not as this tab has them: another tab may have changed one.
+      const stored = await this.adapter.collection<HoldingEvent>(Collections.holdingEvents).getAll();
+      const old = stored.filter(isOldOpening);
+      const figures = (list: readonly HoldingEvent[]): string => list.map((e) => [e.id, e.date, e.units, e.price, e.amount, e.fee].join("|")).sort().join("\n");
+      if (seen && figures(seen) !== figures(old)) throw new Error("The starting position was changed while this window was open. Close it and open it again to see what is there now.");
+      const set = quantitySet(stored, holdingId, typed, new Date().toISOString());
+      if (!set) return { ops: [], patch: {} };
       // A holding's first opening gets an id made from the holding's (BUG-03): two devices that
       // each set the quantity of a holding with none then write ONE record in two versions, a
       // conflict to choose from, instead of two openings that a merge keeps and adds up. Taken
       // by another record already (one edited into another kind): a fresh id, as before.
       const fixed = `opening-${holdingId}`;
-      const rec: HoldingEvent = {
-        id: kept?.id ?? (this.state.holdingEvents.some((e) => e.id === fixed) ? newId() : fixed),
-        holdingId,
-        date: opts.date,
-        type: "opening",
-        units: opts.units,
-        amount: opts.cost,
-        createdAt: new Date().toISOString(),
-      };
+      const rec: HoldingEvent = { ...set.entry, id: set.entry.id ?? (stored.some((e) => e.id === fixed) ? newId() : fixed) };
       return {
         ops: [
-          ...this.state.holdingEvents
-            .filter((e) => isOldOpening(e) && e.id !== rec.id)
+          ...old
+            .filter((e) => e.id !== rec.id)
             .map((e): BatchOp => ({ collection: Collections.holdingEvents, op: "delete", id: e.id })),
           { collection: Collections.holdingEvents, op: "put", value: rec },
         ],
         patch: {
           holdingEvents: this.replace(this.state.holdingEvents.filter((e) => !isOldOpening(e)), rec),
         },
+        // Rows that it stands for from now on, as when a double goes (`dropDouble`).
+        ...(old.length > 1 ? { read: { transactions: this.state.transactions, holdingEvents: stored } } : {}),
       };
     });
   }
 
   /** Apply a reviewed holdings-import plan in ONE atomic commit: create new
-   *  holdings, delete the opening estimates the import supersedes, and insert the
-   *  new events (deterministic ids → re-applying is a no-op). Re-validated against
-   *  post-serialization state inside the lock: a planned merge INTO an existing
-   *  holding that was deleted while the preview was open is skipped rather than
-   *  writing orphan events. Returns how many holdings/events were actually written. */
+   *  holdings, take out the entries the person let the file replace (and what an earlier
+   *  import stored for rows this file shows as cancelled), insert the new events
+   *  (deterministic ids → re-applying is a no-op), and keep what the person answered: the
+   *  entries that stand for a row of the file, and the names files use for a holding.
+   *  Checked against storage inside the lock, not this tab's memory, as another tab may have
+   *  written meanwhile (BUG-86): a holding, entry or row that is there by now isn't written
+   *  again, and a planned merge INTO a holding that was deleted is skipped rather than
+   *  writing orphan events. Refuses a plan with an unanswered question. Returns how many
+   *  holdings/events were actually written, how many entries were taken out, and how many
+   *  stored entries now stand for a row too. */
   async applyImport(
     plan: ImportPlan,
     opts: { label?: string } = {},
-  ): Promise<{ holdings: number; events: number; batch: ImportBatch | null }> {
+  ): Promise<{ holdings: number; events: number; removed: number; linked: number; batch: ImportBatch | null }> {
+    if (plan.holdings.some((p) => p.open.length > 0) || plan.ambiguous.some((a) => a.choice === null)) {
+      throw new Error("Answer the questions on the review first. Nothing was imported.");
+    }
     let written = { holdings: 0, events: 0 };
+    let removed = 0;
+    let linked = 0;
     let batch: ImportBatch | null = null;
-    await this.commit(() => {
+    await this.commit(async () => {
       const now = new Date().toISOString();
-      const addedEventIds: string[] = []; // events this import inserts (for undo)
-      const replacedOpenings: HoldingEvent[] = []; // full events it deletes (to restore on undo)
-      const liveHoldingIds = new Set(this.state.holdings.map((h) => h.id));
-      const liveAccountIds = new Set(this.state.accounts.map((a) => a.id));
-      const livePersonIds = new Set(this.state.people.map((pp) => pp.id));
-      // Every event id already in the DB — so a re-import (or a concurrent second
-      // preview) never re-inserts or overwrites an existing event.
-      const existingEventIds = new Set(this.state.holdingEvents.map((e) => e.id));
-      // Live holdings indexed by (account, normalised ticker) so a NEW draft can be
-      // re-matched to a holding that a concurrent tab/preview already created since the
-      // plan was built — merging into it instead of creating a duplicate (M1). ONLY
-      // holdings that did NOT exist when the plan was built are eligible: re-matching
-      // into a holding the user SAW at plan time would silently defeat an explicit
-      // "create new" choice (N1) or hijack an unrelated same-ticker holding (N4).
-      const knownAtPlan = new Set(plan.knownHoldingIds);
-      const norm = (s: string): string => s.trim().toLowerCase();
-      const acctTickerKey = (accountId: string | undefined, ticker: string): string => `${accountId ?? ""}|${norm(ticker)}`;
-      const liveByAcctTicker = new Map<string, string>(); // key -> holdingId (holdings created since the plan was built)
-      for (const h of this.state.holdings) {
-        if (h.archived || !h.ticker || knownAtPlan.has(h.id)) continue;
-        const k = acctTickerKey(h.accountId, h.ticker);
-        if (!liveByAcctTicker.has(k)) liveByAcctTicker.set(k, h.id);
-      }
+      const [storedHoldings, storedEvents, storedAccounts, storedPeople] = await Promise.all([
+        this.repo.holdings.getAll(),
+        this.repo.holdingEvents.getAll(),
+        this.repo.accounts.getAll(),
+        this.repo.people.getAll(),
+      ]);
+      // As they are after this import; what isn't in `ops` stays as stored.
+      const holdings = new Map(storedHoldings.map((h) => [h.id, h]));
+      const events = new Map(storedEvents.map((e) => [e.id, e]));
+      /** Rows of a file that an entry stands for, with that entry. */
+      const standsFor = new Map(storedEvents.flatMap((e) => (e.importedAs ?? []).map((id) => [id, e.id] as const)));
       const ops: BatchOp[] = [];
-      const newHoldings: Holding[] = [];
-      const putEvents = new Map<string, HoldingEvent>();
-      const deleteIds = new Set<string>();
+      const createdHoldingIds: string[] = [];
+      const addedEventIds: string[] = []; // events this import inserts (for undo)
+      const alreadyThere: string[] = []; // rows of the file that are here already (for undo)
+      const replacedOpenings: HoldingEvent[] = []; // full events it deletes (to restore on undo)
+      const changedHoldings: ImportChange[] = [];
+      const changedEvents: ImportChange[] = [];
       for (const p of plan.holdings) {
-        // Resolve which live holding this plan entry writes into (creating it if new).
-        let targetHoldingId: string;
-        let fromHoldingId: string; // the id the plan's events were built under
-        if (p.draft) {
-          if (liveHoldingIds.has(p.draft.id)) continue; // this exact draft already applied
-          fromHoldingId = p.draft.id;
-          // Account deleted while the preview was open → keep the holding but unassign it.
-          const accountId = p.draft.accountId && liveAccountIds.has(p.draft.accountId) ? p.draft.accountId : undefined;
-          // M1: a concurrent preview may have created this (account, ticker) already.
-          // Skip the re-match if F6 changed the account (accountId !== the draft's
-          // original), else the fallback key could hijack a bystander holding (N4).
-          const matchId =
-            p.draft.ticker && accountId === p.draft.accountId
-              ? liveByAcctTicker.get(acctTickerKey(accountId, p.draft.ticker))
-              : undefined;
-          if (matchId) {
-            targetHoldingId = matchId; // merge into the existing holding, don't duplicate
-          } else {
-            // Create it, dropping a dangling account (F6) and a deleted owner (M3).
-            const draft: Holding = {
-              ...p.draft,
-              accountId,
-              personId: livePersonIds.has(p.draft.personId) ? p.draft.personId : "shared",
-            };
-            newHoldings.push(draft);
-            ops.push({ collection: Collections.holdings, op: "put", value: draft });
-            liveHoldingIds.add(draft.id);
-            if (draft.ticker) liveByAcctTicker.set(acctTickerKey(draft.accountId, draft.ticker), draft.id);
-            targetHoldingId = draft.id;
-          }
-        } else if (p.existingHoldingId && liveHoldingIds.has(p.existingHoldingId)) {
-          targetHoldingId = p.existingHoldingId;
-          fromHoldingId = p.existingHoldingId;
-        } else {
-          continue; // merge target vanished during the preview → skip (no orphans)
+        const id = p.draft?.id ?? p.existingHoldingId!;
+        let holding = holdings.get(id);
+        if (!holding && p.draft && p.newEvents.length > 0) {
+          // Create it, dropping an account (F6) or owner (M3) deleted while the preview was open.
+          const draft: Holding = {
+            ...p.draft,
+            accountId: storedAccounts.some((a) => a.id === p.draft!.accountId) ? p.draft.accountId : undefined,
+            personId: storedPeople.some((x) => x.id === p.draft!.personId) ? p.draft.personId : SHARED,
+          };
+          holding = writtenByApp(draft, now);
+          createdHoldingIds.push(id);
+          holdings.set(id, holding);
+          ops.push({ collection: Collections.holdings, op: "put", value: holding });
         }
+        if (!holding) continue; // merge target vanished during the preview → skip (no orphans)
 
-        for (const id of p.replacedOpeningIds) {
-          if (deleteIds.has(id)) continue;
-          const ev = this.state.holdingEvents.find((e) => e.id === id);
+        alreadyThere.push(...p.duplicateIds);
+        for (const eventId of p.removedEventIds) {
+          const ev = events.get(eventId);
           if (!ev) continue; // already gone (stale re-apply) → don't emit a no-op delete
           replacedOpenings.push(ev); // capture the FULL event so undo can restore it
-          deleteIds.add(id);
-          ops.push({ collection: Collections.holdingEvents, op: "delete", id });
+          events.delete(eventId);
+          ops.push({ collection: Collections.holdingEvents, op: "delete", id: eventId });
         }
         for (const e of p.newEvents) {
-          // Retarget the event to the resolved holding (identity unless M1 re-matched a
-          // draft into a different live holding), then skip it if that id already exists
-          // (idempotent re-import / concurrent-preview race) or repeats within this plan.
-          const rec = retargetImportEvent(e, fromHoldingId, targetHoldingId, now);
-          if (existingEventIds.has(rec.id) || putEvents.has(rec.id) || deleteIds.has(rec.id)) continue;
-          putEvents.set(rec.id, rec);
+          const there = events.has(e.id) ? e.id : standsFor.get(e.id);
+          if (there !== undefined) {
+            alreadyThere.push(there, ...(there === e.id ? [] : [e.id])); // stored meanwhile
+            continue;
+          }
+          const rec: HoldingEvent = writtenByApp({ ...e, createdAt: now }, now);
+          events.set(rec.id, rec);
           addedEventIds.push(rec.id);
           ops.push({ collection: Collections.holdingEvents, op: "put", value: rec });
         }
-      }
-      if (ops.length === 0) return { ops, patch: {} };
-      // Rebuild the events list in ONE pass (O(E + changes)), not replace/filter per
-      // event (O(changes × E)) — an import can carry thousands of events.
-      const holdingEvents: HoldingEvent[] = [];
-      for (const e of this.state.holdingEvents) {
-        if (deleteIds.has(e.id)) continue;
-        const upd = putEvents.get(e.id);
-        if (upd) {
-          holdingEvents.push(upd);
-          putEvents.delete(e.id);
-        } else {
-          holdingEvents.push(e);
+        for (const { eventId, rowId } of p.links) {
+          const ev = events.get(eventId);
+          if (!ev || events.has(rowId) || standsFor.has(rowId)) continue;
+          const { record, change } = changeRecord(ev, { importedAs: [...(ev.importedAs ?? []), rowId] });
+          events.set(eventId, record);
+          changedEvents.push(change);
+          ops.push({ collection: Collections.holdingEvents, op: "put", value: record });
+        }
+        const names = p.remember.filter((s) => !holding.importSymbols?.includes(s));
+        if (names.length > 0) {
+          const { record, change } = changeRecord(holding, { importSymbols: [...(holding.importSymbols ?? []), ...names] });
+          holdings.set(id, record);
+          changedHoldings.push(change);
+          ops.push({ collection: Collections.holdings, op: "put", value: record });
         }
       }
-      for (const rec of putEvents.values()) holdingEvents.push(rec);
-      written = {
-        holdings: newHoldings.length,
-        events: ops.filter((o) => o.collection === Collections.holdingEvents && o.op === "put").length,
-      };
+      if (ops.length === 0) return { ops, patch: {} };
+      written = { holdings: createdHoldingIds.length, events: addedEventIds.length };
+      removed = replacedOpenings.length;
+      linked = changedEvents.length;
       // Record an undo batch (device-local, stripped from backup/sync) IN THE SAME atomic
-      // write, so the record can never desync from the data it describes.
-      if (written.holdings + written.events > 0) {
-        batch = {
-          id: newId(),
-          createdAt: this.nextBatchAt(),
-          label: opts.label?.trim() || "CSV import",
-          kind: "holdings",
-          createdHoldingIds: newHoldings.map((h) => h.id),
-          addedEventIds,
-          replacedOpenings,
-          counts: { ...written },
-        };
-        ops.push({ collection: Collections.importBatches, op: "put", value: batch });
-      }
-      return { ops, patch: { holdings: [...this.state.holdings, ...newHoldings], holdingEvents } };
+      // write, so the record can never desync from the data it describes. Also when it only took
+      // entries out or kept an answer: those can be undone too.
+      batch = {
+        id: newId(),
+        createdAt: this.nextBatchAt(),
+        label: opts.label?.trim() || "CSV import",
+        kind: "holdings",
+        createdHoldingIds,
+        addedEventIds,
+        replacedOpenings,
+        ...(changedEvents.length > 0 ? { changedEvents } : {}),
+        ...(changedHoldings.length > 0 ? { changedHoldings } : {}),
+        ...(await this.undoFacts([...addedEventIds, ...rowsGiven(changedEvents)], createdHoldingIds.map((id) => holdings.get(id)!), alreadyThere.filter((id) => events.has(standsFor.get(id) ?? id)))),
+        counts: { ...written },
+      };
+      ops.push({ collection: Collections.importBatches, op: "put", value: toStored(batch) });
+      // An entry or a holding that the file only names isn't edited by that.
+      return { ops, noted: true, read: { transactions: this.state.transactions, holdingEvents: storedEvents }, patch: { holdings: [...holdings.values()], holdingEvents: [...events.values()] } };
     });
     // Best-effort retention: keep the undo log small (local-only, no long-term value).
-    if (batch) await this.pruneImportBatches();
-    return { ...written, batch };
+    // Never the reason to call the import failed: it is written. The next start sweeps again.
+    if (batch) await this.pruneImportBatches().catch(() => undefined);
+    return { ...written, removed, linked, batch };
   }
 
   /** Apply a reviewed TRANSACTION-import plan in ONE atomic commit: create the accounts /
@@ -1298,13 +1608,19 @@ export class PortfolioStore {
    *  insert the transactions (deterministic ids → re-applying the same file is a no-op).
    *  Re-validated against post-serialization state inside the lock: a row whose account
    *  was deleted while the preview was open is skipped rather than orphaned, and a
-   *  transaction id that already exists is never overwritten. Returns what was written
-   *  plus the undo batch. */
+   *  transaction id that already exists is never overwritten. Stored entries in
+   *  `plan.changes` are changed and those in `plan.remove` taken out, except one that is no longer
+   *  as the review showed it. Where the file's names went (`plan.filed`) is remembered in the same
+   *  write. Returns what was written plus
+   *  the undo batch. */
   async applyTransactionImport(
     plan: TxnImportPlan,
     opts: { label?: string } = {},
   ): Promise<{
     transactions: number;
+    /** Stored entries changed, and taken out. */
+    changed: number;
+    removed: number;
     accounts: number;
     categories: number;
     people: number;
@@ -1313,7 +1629,7 @@ export class PortfolioStore {
     dropped: string[];
     batch: ImportBatch | null;
   }> {
-    let written = { transactions: 0, accounts: 0, categories: 0, people: 0 };
+    let written = { transactions: 0, changed: 0, removed: 0, accounts: 0, categories: 0, people: 0 };
     let batch: ImportBatch | null = null;
     let dropped: string[] = [];
     await this.commit(async () => {
@@ -1363,8 +1679,9 @@ export class PortfolioStore {
       // PEOPLE FIRST: a created account can be owned by a person this same import creates,
       // so that person must already be resolvable when the account is validated below
       // (checking only `state.people` downgraded every such account to SHARED).
-      for (const p of plan.newPeople) {
-        const existing = livePeopleByName.get(p.name.trim().toLowerCase());
+      for (const planned of plan.newPeople) {
+        const p = writtenByApp(planned, now);
+        const existing = storedPeople.find((x) => x.id === p.id) ?? livePeopleByName.get(p.name.trim().toLowerCase());
         if (existing) {
           personIdMap.set(p.id, existing.id);
           continue;
@@ -1381,13 +1698,13 @@ export class PortfolioStore {
         // same-named person created by a concurrent tab is the SAME owner), or an account would
         // look different from an identical one purely because the person row is new.
         const owner = personIdMap.get(a.personId) ?? a.personId;
-        const existing = liveAccountsByKey.get(accountKey({ ...a, personId: owner }));
+        const existing = storedAccounts.find((x) => x.id === a.id) ?? liveAccountsByKey.get(accountKey({ ...a, personId: owner }));
         if (existing) {
           accountIdMap.set(a.id, existing.id); // converge on the account that already exists
           continue;
         }
         // Fall back to SHARED only if that owner genuinely won't exist after this commit.
-        const rec: Account = { ...a, personId: ownerExists(owner) ? owner : SHARED };
+        const rec: Account = writtenByApp({ ...a, personId: ownerExists(owner) ? owner : SHARED }, now);
         newAccounts.push(rec);
         // Keyed the same way, and first-wins, so two planned accounts differing only by owner both
         // get created instead of the second silently folding into the first.
@@ -1400,16 +1717,17 @@ export class PortfolioStore {
       for (const c of plan.newCategories) {
         if (liveCategoryIds.has(c.id)) continue; // already applied
         const parentOk = !c.parentId || liveCategoryIds.has(c.parentId) || plannedCategoryIds.has(c.parentId);
-        const rec: Category = parentOk ? c : { ...c, parentId: undefined };
+        const rec: Category = writtenByApp(parentOk ? c : { ...c, parentId: undefined }, now);
         newCategories.push(rec);
         ops.push({ collection: Collections.categories, op: "put", value: rec });
       }
 
       // --- transactions ---
-      const liveAccountIds = new Set([...storedAccounts.map((a) => a.id), ...newAccounts.map((a) => a.id)]);
       const livePersonIds = new Set([...storedPeople.map((p) => p.id), ...newPeople.map((p) => p.id)]);
       const validCategoryIds = new Set([...liveCategoryIds, ...newCategories.map((c) => c.id)]);
-      const existingTxnIds = new Set(storedTxns.map((t) => t.id));
+      /** Every row that is here, by its own id or as one an entry stands for: the entry's id. */
+      const existingTxnIds = new Map(storedTxns.flatMap((t) => [t.id, ...(t.importedAs ?? [])].map((id) => [id, t.id] as const)));
+      const alreadyThere = [...plan.duplicateIds]; // rows of the file that are here already (for undo)
       // Every account the rows can land in, by id — the currency check below runs per ROW, and a
       // linear scan there made a large import quadratic inside the write lock.
       const accountsForWrite = new Map<string, Account>();
@@ -1421,100 +1739,239 @@ export class PortfolioStore {
       // preview was open). Counted and returned so the UI can report them instead of
       // silently writing fewer transactions than the review promised.
       const droppedAtWrite: string[] = [];
-      for (const t of plan.transactions) {
-        // Re-point to the converged account/person (an existing same-named entity).
-        const accountId = accountIdMap.get(t.accountId) ?? t.accountId;
-        if (!liveAccountIds.has(accountId)) {
-          droppedAtWrite.push(`${t.date}: its account was deleted while the import was open`);
-          continue; // don't orphan the row onto a dead account
+      /** A row's id names the account it is for: the one it really lands in (importTxnIdPrefix). */
+      const landed = (id: string): string => {
+        for (const [from, to] of accountIdMap) {
+          if (id.startsWith(importTxnIdPrefix(from))) return importTxnIdPrefix(to) + id.slice(importTxnIdPrefix(from).length);
         }
-        const account = accountsForWrite.get(accountId);
-        // A transaction posts in its ACCOUNT's currency. If convergence landed this row in
-        // an account of a DIFFERENT currency than the plan assumed, the amount is no longer
-        // meaningful (INR 50,000 must never be written as USD 50,000) — skip it, exactly as
-        // the plan's own currency guard would have.
-        if (account && account.currency !== t.currency) {
-          droppedAtWrite.push(
-            `${t.date}: "${account.name}" is ${account.currency}, but the row is ${t.currency}`,
-          );
+        return id;
+      };
+      /** The entry with its accounts re-pointed to the ones that exist (an existing same-named one). */
+      const repointed = <T extends Partial<Transaction>>(t: T): T => ({
+        ...t,
+        ...(t.accountId !== undefined ? { accountId: accountIdMap.get(t.accountId) ?? t.accountId } : {}),
+        ...(t.transferToAccountId !== undefined ? { transferToAccountId: accountIdMap.get(t.transferToAccountId) ?? t.transferToAccountId } : {}),
+        ...(t.importedAs !== undefined ? { importedAs: t.importedAs.map(landed) } : {}),
+      });
+      /** Why an entry can't be written: an account it moves is gone (don't orphan the row), or is in
+       *  another currency than the plan assumed, so the amount is no longer meaningful (INR 50,000
+       *  must never be written as USD 50,000). Exactly as the plan's own currency guard. */
+      const cannot = (t: Transaction): string | undefined => {
+        for (const id of [t.accountId, ...(t.transferToAccountId !== undefined ? [t.transferToAccountId] : [])]) {
+          const account = accountsForWrite.get(id);
+          if (!account) return `${t.date}: its account was deleted while the import was open`;
+          if (account.currency !== t.currency && t.transferToAmount === undefined) return `${t.date}: "${account.name}" is ${account.currency}, but the row is ${t.currency}`;
+        }
+        return undefined;
+      };
+      for (const row of plan.transactions) {
+        const t = repointed(row);
+        const why = cannot(t);
+        if (why !== undefined) {
+          droppedAtWrite.push(why);
           continue;
         }
         const personId = personIdMap.get(t.personId) ?? t.personId;
-        // The id encodes the ORIGINAL account; re-point it too so dedup keys off the
-        // account the row actually lands in (matching importTxnIdPrefix).
-        const id =
-          accountId === t.accountId
-            ? t.id
-            : t.id.replace(importTxnIdPrefix(t.accountId), importTxnIdPrefix(accountId));
-        if (existingTxnIds.has(id)) continue; // idempotent: a previous import already wrote this row
-        existingTxnIds.add(id);
-        const rec: Transaction = {
-          ...t,
-          id,
-          accountId,
-          personId: personId === SHARED || livePersonIds.has(personId) ? personId : SHARED,
-          currency: account?.currency ?? t.currency,
-          categoryId: t.categoryId && validCategoryIds.has(t.categoryId) ? t.categoryId : undefined,
-          updatedAt: now,
-          author,
-        };
+        const id = landed(row.id);
+        const here = existingTxnIds.get(id);
+        if (here !== undefined) {
+          alreadyThere.push(here, ...(here === id ? [] : [id]));
+          continue; // idempotent: a previous import already wrote this row
+        }
+        existingTxnIds.set(id, id);
+        const rec: Transaction = writtenByApp(
+          {
+            ...t,
+            id,
+            personId: personId === SHARED || livePersonIds.has(personId) ? personId : SHARED,
+            categoryId: t.categoryId && validCategoryIds.has(t.categoryId) ? t.categoryId : undefined,
+            updatedAt: "",
+          },
+          now,
+        );
         records.push(rec);
         addedTransactionIds.push(rec.id);
         ops.push({ collection: Collections.transactions, op: "put", value: rec });
       }
       dropped = droppedAtWrite;
 
-      // No transaction survived (everything was already imported, or dropped above)? Then
-      // the accounts/categories/people existed only to host those rows — writing them would
-      // leave empty records behind while the UI truthfully reports "nothing new". Make the
-      // whole thing a real no-op instead: no writes, no batch, no version bump.
-      if (records.length === 0) {
-        dropped = droppedAtWrite;
-        return { ops: [], patch: {} };
+      // Stored entries to change or take out: only one whose money, and what is to change, is still
+      // as the review showed it. A note or category edited meanwhile stays.
+      const storedById = new Map(storedTxns.map((t) => [t.id, t]));
+      const asReviewed = (seen: Transaction, fields: Partial<Transaction>): Transaction | undefined => {
+        const live = storedById.get(seen.id);
+        const keys = [...new Set(["date", "type", "accountId", "amount", "currency", ...Object.keys(fields)])] as (keyof Transaction)[];
+        if (live && keys.every((k) => same(live[k], seen[k]))) return live;
+        droppedAtWrite.push(`${seen.date}: "${seen.note ?? "No note"}", an entry the import would have changed, was changed or deleted while the import was open`);
+        return undefined;
+      };
+      const changed: Transaction[] = [];
+      const payments: Transaction[] = [];
+      const changedTransactions: ImportChange[] = [];
+      for (const { stored, fields } of plan.changes ?? []) {
+        const live = asReviewed(stored, fields);
+        if (!live) continue;
+        const { record, change } = changeRecord(live, repointed(fields));
+        if (Object.keys(change.to).length === 0) continue;
+        const why = fields.type === "transfer" ? cannot(record) : undefined;
+        if (why !== undefined) {
+          droppedAtWrite.push(why);
+          continue;
+        }
+        // That it is a row of the file too is no edit of the entry (BUG-05).
+        const onlyMarked = Object.keys(change.to).every((k) => k === "importedAs");
+        changed.push(onlyMarked ? record : { ...record, updatedAt: now, author });
+        changedTransactions.push(onlyMarked ? change : { ...change, edited: { from: { updatedAt: live.updatedAt, author: live.author }, at: now } });
       }
+      const removedTransactions = (plan.remove ?? []).flatMap((t) => asReviewed(t, {}) ?? []);
+      // The payments auto-pay records in place of rows left out or taken out: each stands for its rows
+      // from now on, so the next file that has them, and an undo, know them (BUG-93).
+      const out = new Set(removedTransactions.map((t) => t.id));
+      const rowsOf = new Map<string, string[]>();
+      const createdAt = this.nextBatchAt();
+      const paidBy: NonNullable<ImportBatch["paidBy"]> = {};
+      for (const { entry, payment, rows } of plan.paid ?? []) {
+        if (out.has(entry)) paidBy[entry] = { payment, since: createdAt };
+        if (out.has(entry) || !storedById.has(landed(entry))) rowsOf.set(payment, [...(rowsOf.get(payment) ?? []), ...rows.map(landed)]);
+      }
+      const unpaid = new Set(rowsOf.keys());
+      if (rowsOf.size > 0) {
+        const changedNow = new Map(changed.map((t) => [t.id, t]));
+        const after = [...storedTxns.filter((t) => !out.has(t.id)).map((t) => changedNow.get(t.id) ?? t), ...records];
+        for (const t of desiredAutopayTransfers([...storedAccounts, ...newAccounts], after, todayIso(), this.state.fx)) {
+          unpaid.delete(t.id);
+          const rows = rowsOf.get(t.id);
+          if (!rows?.length) continue;
+          const { record, change } = changeRecord(t, { importedAs: [...new Set([...(t.importedAs ?? []), ...rows])] });
+          payments.push(record.updatedAt ? record : { ...record, updatedAt: now, author });
+          const at = changedTransactions.findIndex((c) => c.id === t.id);
+          if (at < 0) changedTransactions.push(change);
+          else changedTransactions[at] = { id: t.id, ...joinChange(changedTransactions[at]!, change) };
+        }
+      }
+      // An entry must not go for a payment that nobody records.
+      if (unpaid.size > 0) throw new Error("a card's auto-pay was changed while this import was open, and it would no longer record one of these payments. Close the import and start it again.");
+
+      // No transaction survived (everything was already imported, or dropped above)? Then
+      // the accounts/categories/people existed only to host those rows: writing them would
+      // leave empty records behind while the UI truthfully reports "nothing new". An account that a
+      // changed entry now pays into, and its owner, stay: the entry would point at nothing.
+      if (records.length === 0) {
+        const paidInto = newAccounts.filter((a) => changed.some((t) => t.accountId === a.id || t.transferToAccountId === a.id));
+        const owners = newPeople.filter((p) => paidInto.some((a) => a.personId === p.id));
+        newAccounts.splice(0, newAccounts.length, ...paidInto);
+        newPeople.splice(0, newPeople.length, ...owners);
+        ops.length = newCategories.length = 0;
+        for (const value of owners) ops.push({ collection: Collections.people, op: "put", value });
+        for (const value of paidInto) ops.push({ collection: Collections.accounts, op: "put", value });
+        // Nothing to change either: a real no-op, no writes, no batch, no version bump.
+        if (changed.length + removedTransactions.length + payments.length === 0) return { ops: [], patch: {} };
+      }
+      for (const t of [...changed, ...payments]) ops.push({ collection: Collections.transactions, op: "put", value: t });
+      for (const t of removedTransactions) ops.push({ collection: Collections.transactions, op: "delete", id: t.id });
       written = {
         transactions: records.length,
+        changed: changed.length,
+        removed: removedTransactions.length,
         accounts: newAccounts.length,
         categories: newCategories.length,
         people: newPeople.length,
       };
+      // Where each name of the file went, for the next import: the records that are there now.
+      const there = new Set([storedAccounts, newAccounts, storedPeople, newPeople, storedCategories, newCategories].flatMap((l) => l.map((x) => x.id)));
+      const aliases = Object.fromEntries(
+        Object.entries(plan.filed ?? {}).flatMap(([key, to]) => {
+          const id = accountIdMap.get(to.id!) ?? personIdMap.get(to.id!) ?? to.id!;
+          return there.has(id) ? [[key, { ...to, id }]] : [];
+        }),
+      );
+      const earlier = await this.importBatches();
+      const unpaidBefore = earlier.flatMap((b) =>
+        (b.removedTransactions ?? []).flatMap((t) => {
+          const id = b.paidBy?.[t.id]?.payment;
+          return id && !storedById.has(id) ? [id] : [];
+        }),
+      );
       // Record the undo batch in the SAME atomic write, so it can never desync from the
       // data it describes. Device-local: stripped from backup/sync.
       batch = {
         id: newId(),
-        createdAt: this.nextBatchAt(),
+        createdAt,
         label: opts.label?.trim() || "CSV import",
         kind: "transactions",
         createdHoldingIds: [],
         addedEventIds: [],
         replacedOpenings: [],
         addedTransactionIds,
+        ...(changedTransactions.length > 0 ? { changedTransactions } : {}),
+        ...(removedTransactions.length > 0 ? { removedTransactions } : {}),
+        ...(Object.keys(paidBy).length > 0 ? { paidBy } : {}),
+        ...(unpaidBefore.length > 0 ? { unpaidBefore } : {}),
         createdAccountIds: newAccounts.map((a) => a.id),
         createdCategoryIds: newCategories.map((c) => c.id),
         createdPersonIds: newPeople.map((p) => p.id),
+        ...(await this.undoFacts([...addedTransactionIds, ...rowsGiven(changedTransactions)], [...newAccounts, ...newCategories, ...newPeople], alreadyThere, aliases)),
         counts: {
           holdings: 0,
           events: 0,
           transactions: written.transactions,
+          ...(written.changed > 0 ? { changed: written.changed } : {}),
+          ...(written.removed > 0 ? { removed: written.removed } : {}),
           accounts: written.accounts,
           categories: written.categories,
           people: written.people,
         },
       };
-      ops.push({ collection: Collections.importBatches, op: "put", value: batch });
+      ops.push({ collection: Collections.importBatches, op: "put", value: toStored(batch) });
 
+      const changedById = new Map([...changed, ...payments].map((t) => [t.id, t]));
       return {
         ops,
+        noted: true,
+        byImport: "listed",
+        read: { transactions: storedTxns, holdingEvents: this.state.holdingEvents },
+        settings: (stored) => ({ importAliases: { ...stored.importAliases, ...aliases } }),
         patch: {
           accounts: [...this.state.accounts, ...newAccounts],
           people: [...this.state.people, ...newPeople],
           categories: [...this.state.categories, ...newCategories],
-          transactions: [...this.state.transactions, ...records],
+          transactions: [
+            ...this.state.transactions.filter((t) => !out.has(t.id)).map((t) => changedById.get(t.id) ?? t),
+            ...records,
+            ...payments.filter((t) => !storedById.has(t.id)),
+          ],
         },
       };
     });
-    if (batch) await this.pruneImportBatches();
+    // Never the reason to call the import failed: it is written. The next start sweeps again.
+    if (batch) await this.pruneImportBatches().catch(() => undefined);
     return { ...written, dropped, batch };
+  }
+
+  /** What an import's undo record holds besides what it wrote (see `ImportBatch`). Read inside the
+   *  write lock, so the version is the one the import is written at. */
+  private async undoFacts(
+    /** Of the entries it adds, and of the rows that others stand for from now on. */
+    addedIds: readonly string[],
+    created: Entity[],
+    alreadyThere: string[],
+    aliases: AppSettings["importAliases"] = {},
+  ): Promise<Pick<ImportBatch, "createdRecords" | "alreadyThere" | "previousAliases" | "version">> {
+    const stored = (await this.settingsRow()) ?? this.state.settings;
+    // An import undone and made again has the same ids, so a snapshot can hold them from the first
+    // time: then they are on the deletion list, unless they were cut from it, also since a change of folder.
+    const ids = new Set([...addedIds, ...created.map((r) => r.id)]);
+    const listed = stored.deletions ?? [];
+    const known = stored.deletionsForgottenBefore !== undefined || beforeForgotten(listed) !== undefined || listed.some((d) => ids.has(d.collection === DELETED_BEFORE ? d.id.replace(/^[^:]*:/, "") : d.id));
+    const names = Object.keys(aliases);
+    return {
+      ...(created.length > 0 ? { createdRecords: created } : {}),
+      ...(alreadyThere.length > 0 ? { alreadyThere } : {}),
+      ...(names.length > 0
+        ? { previousAliases: { from: Object.fromEntries(names.map((k) => [k, stored.importAliases?.[k] ?? null])), to: aliases } }
+        : {}),
+      ...(known ? {} : { version: this.versionFloorFrom(stored) + 1 }),
+    };
   }
 
   /** A strictly-increasing `createdAt` for a new import batch: real time, unless a batch
@@ -1535,16 +1992,31 @@ export class PortfolioStore {
     return at;
   }
 
+  /** Every undo record on this device. */
+  private async importBatches(): Promise<ImportBatch[]> {
+    return (await this.adapter.collection<StoredImport | ImportBatch>(Collections.importBatches).getAll()).map(fromStored);
+  }
+
   /** Recent, still-valid CSV imports, newest first (device-local; never synced/backed
    *  up). Expired ones (past the TTL) are filtered from the result and swept by
-   *  pruneImportBatches on init / next import — undo is a short-term convenience. */
+   *  pruneImportBatches on init / next import: undo is a short-term convenience. Of what each added,
+   *  only what is still here: an undo takes out no more than that. */
   async listImportBatches(): Promise<ImportBatch[]> {
-    const cutoff = new Date(Date.now() - IMPORT_BATCH_TTL_DAYS * DAY_MS).toISOString();
-    const all = await this.adapter.collection<ImportBatch>(Collections.importBatches).getAll();
+    const cutoff = new Date(Date.now() - UNDO_DAYS * DAY_MS).toISOString();
+    const all = await this.importBatches();
+    const here = new Set([...this.state.transactions, ...this.state.holdingEvents].map((r) => r.id));
+    const left = (ids: string[]): string[] => ids.filter((id) => here.has(id));
     return all
       .filter((b) => b.createdAt >= cutoff)
       .sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0))
-      .slice(0, IMPORT_BATCH_KEEP);
+      .slice(0, UNDO_IMPORTS)
+      .map((b) => ({
+        ...b,
+        addedEventIds: left(b.addedEventIds),
+        ...(b.addedTransactionIds ? { addedTransactionIds: left(b.addedTransactionIds) } : {}),
+        // A row of its own file that is out goes with it.
+        ...(b.removedTransactions ? { removedTransactions: b.removedTransactions.filter((t) => !b.addedTransactionIds?.includes(t.id)) } : {}),
+      }));
   }
 
   /** Delete import-undo records that are expired (older than the TTL) OR beyond the keep
@@ -1552,204 +2024,60 @@ export class PortfolioStore {
    *  on init and after each import; writes DIRECTLY (not via commit) so sweeping this
    *  local-only, stripped collection never bumps the sync version. */
   private async pruneImportBatches(): Promise<void> {
-    const cutoff = new Date(Date.now() - IMPORT_BATCH_TTL_DAYS * DAY_MS).toISOString();
-    const all = (await this.adapter.collection<ImportBatch>(Collections.importBatches).getAll()).sort((a, b) =>
+    const cutoff = new Date(Date.now() - UNDO_DAYS * DAY_MS).toISOString();
+    const all = (await this.importBatches()).sort((a, b) =>
       a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : 0,
     ); // newest first
     // Seed the monotonic stamp from persistence (this runs on init) so a batch created
     // right after a reload still sorts after the ones already stored.
     if (all[0] && all[0].createdAt > this.lastBatchAt) this.lastBatchAt = all[0].createdAt;
-    const stale = all.filter((b, i) => b.createdAt < cutoff || i >= IMPORT_BATCH_KEEP);
+    const stale = all.filter((b, i) => b.createdAt < cutoff || i >= UNDO_IMPORTS);
     if (stale.length > 0) {
       await this.adapter.batch(stale.map((b) => ({ collection: Collections.importBatches, op: "delete", id: b.id })));
     }
   }
 
-  /** Undo one import: remove the transactions it added, delete only the holdings it
-   *  CREATED that have no other events left (a holding you've since added your own
-   *  transactions to is kept — just its imported rows go), and restore any opening
-   *  estimate it replaced. Atomic. Returns what was reverted, or null if the batch is gone. */
+  /** Undo one import in ONE atomic commit (see `planUndo` for what goes and what stays). Worked out
+   *  from what is stored, read inside the lock: another tab may have edited or undone something this
+   *  one doesn't show yet. Returns what was done, or null when nothing was left to undo. */
   async undoImportBatch(batchId: string): Promise<UndoResult | null> {
-    const batch = await this.adapter.collection<ImportBatch>(Collections.importBatches).get(batchId);
-    if (!batch) return null;
-    // A transaction import reverts different collections — same contract (null = nothing
-    // left to revert), same atomicity, so it gets its own focused path.
-    if (batch.kind === "transactions") return this.undoTransactionBatch(batch);
-    let reverted: { holdings: number; events: number } | null = null;
-    await this.commit(() => {
-      const addedSet = new Set(batch.addedEventIds);
-      const existingEventIds = new Set(this.state.holdingEvents.map((e) => e.id));
-      const liveHoldingIds = new Set(this.state.holdings.map((h) => h.id));
-      // An auto price-refresh valuation isn't the user's own data — it's derived from the
-      // (now-being-removed) position. It must NOT keep an import-created holding alive, and
-      // it must be cleaned up WITH that holding (a user-edited valuation drops this note, so
-      // it counts as real data and is preserved).
-      // A created holding is deleted unless a GENUINE user event survives (not the import's
-      // rows, not an auto valuation) — so a holding that only got auto-priced still reverts.
-      const userRemaining = new Map<string, number>();
-      for (const e of this.state.holdingEvents) {
-        if (addedSet.has(e.id) || isAutoMark(e)) continue;
-        userRemaining.set(e.holdingId, (userRemaining.get(e.holdingId) ?? 0) + 1);
-      }
-      const holdingsToDelete = new Set(
-        batch.createdHoldingIds.filter((hid) => liveHoldingIds.has(hid) && (userRemaining.get(hid) ?? 0) === 0),
-      );
-      // Remove the import's transactions AND every event of a holding being deleted
-      // (including its auto-valuations) — otherwise those valuations orphan a dead holding.
-      const delEventIds = new Set<string>();
-      for (const id of batch.addedEventIds) if (existingEventIds.has(id)) delEventIds.add(id);
-      for (const e of this.state.holdingEvents) if (holdingsToDelete.has(e.holdingId)) delEventIds.add(e.id);
-      const removedImportEvents = batch.addedEventIds.filter((id) => existingEventIds.has(id)).length;
-      const reinsert = batch.replacedOpenings.filter(
-        (ev) => !existingEventIds.has(ev.id) && liveHoldingIds.has(ev.holdingId) && !holdingsToDelete.has(ev.holdingId),
-      );
-
-      // Nothing left to revert (already undone, e.g. a concurrent double-undo) → do a
-      // true no-op: don't bump the sync version. The stale batch record is swept below
-      // via a direct write (like prune), so it doesn't dirty the synced document.
-      if (delEventIds.size === 0 && holdingsToDelete.size === 0 && reinsert.length === 0) {
-        return { ops: [], patch: {} };
-      }
-
-      const ops: BatchOp[] = [];
-      for (const id of delEventIds) ops.push({ collection: Collections.holdingEvents, op: "delete", id });
-      for (const hid of holdingsToDelete) ops.push({ collection: Collections.holdings, op: "delete", id: hid });
-      for (const ev of reinsert) ops.push({ collection: Collections.holdingEvents, op: "put", value: ev });
-      ops.push({ collection: Collections.importBatches, op: "delete", id: batchId });
-
-      const holdingEvents = this.state.holdingEvents.filter((e) => !delEventIds.has(e.id)).concat(reinsert);
-      const holdings = this.state.holdings.filter((h) => !holdingsToDelete.has(h.id));
-      reverted = { holdings: holdingsToDelete.size, events: removedImportEvents };
-      return { ops, patch: { holdings, holdingEvents } };
-    });
-    // If there was nothing to revert, the batch record may still linger (e.g. it was
-    // read before a concurrent undo consumed it) → sweep it locally without a version bump.
-    if (reverted === null) {
-      await this.adapter.batch([{ collection: Collections.importBatches, op: "delete", id: batchId }]);
-    }
-    return reverted;
-  }
-
-  /** Undo one TRANSACTION import: remove the transactions it added, then delete the
-   *  accounts / categories / people it created — but ONLY those nothing else references
-   *  any more (an account you've since recorded your own transactions in, or a category
-   *  you've reused, is KEPT; just the imported rows go). Atomic; returns null when
-   *  there's nothing left to revert (e.g. a concurrent double-undo). */
-  private async undoTransactionBatch(batch: ImportBatch): Promise<UndoResult | null> {
-    let reverted: UndoResult | null = null;
-    await this.commit(() => {
-      const addedIds = new Set(batch.addedTransactionIds ?? []);
-      const liveTxnIds = new Set(this.state.transactions.map((t) => t.id));
-      const removeTxnIds = new Set([...addedIds].filter((id) => liveTxnIds.has(id)));
-      // What SURVIVES the undo decides whether a created entity can go.
-      const remaining = this.state.transactions.filter((t) => !removeTxnIds.has(t.id));
-
-      // Reference sets built in ONE pass over the survivors, not one scan per created id: an
-      // import that creates 20 accounts against 50k transactions was ~1M comparisons inside the
-      // write lock, all of it re-deriving the same answer.
-      const referencedAccountIds = new Set<string>();
-      const referencedPersonIds = new Set<string>();
-      const referencedCategoryIds = new Set<string>();
-      for (const t of remaining) {
-        referencedAccountIds.add(t.accountId);
-        if (t.transferToAccountId) referencedAccountIds.add(t.transferToAccountId);
-        referencedPersonIds.add(t.personId);
-        for (const id of t.sharedWith ?? []) referencedPersonIds.add(id); // a split member is referenced too
-        if (t.categoryId) referencedCategoryIds.add(t.categoryId);
-      }
-      for (const h of this.state.holdings) {
-        if (h.accountId) referencedAccountIds.add(h.accountId);
-        // A holding's cash link counts its trades in that account: removing it would drop them.
-        if (h.cashAccountId) referencedAccountIds.add(h.cashAccountId);
-        referencedPersonIds.add(h.personId);
-      }
-      for (const a of this.state.accounts) {
-        if (a.autopay?.fromAccountId) referencedAccountIds.add(a.autopay.fromAccountId);
-      }
-      const liveAccountIdSet = new Set(this.state.accounts.map((a) => a.id));
-      const accountsToDelete = new Set(
-        (batch.createdAccountIds ?? []).filter(
-          (id) => liveAccountIdSet.has(id) && !referencedAccountIds.has(id),
-        ),
-      );
-      // A created category goes only if NOTHING surviving needs it:
-      //  (a) no surviving transaction is tagged with it, and
-      //  (b) no child of it survives — otherwise that child would be left with a dangling
-      //      parentId (it happens when another import's rows use a SUBcategory of a parent
-      //      this batch created: the sub is referenced, the parent isn't, but the parent
-      //      must stay). Resolved to a fixpoint so a whole surviving branch is protected.
-      const liveCategoryIdSet = new Set(this.state.categories.map((c) => c.id));
-      const createdCats = (batch.createdCategoryIds ?? []).filter((id) => liveCategoryIdSet.has(id));
-      const categoriesToDelete = new Set(createdCats.filter((id) => !referencedCategoryIds.has(id)));
-      const childrenByParent = new Map<string, string[]>();
-      for (const c of this.state.categories) {
-        if (!c.parentId) continue;
-        const kids = childrenByParent.get(c.parentId);
-        if (kids) kids.push(c.id);
-        else childrenByParent.set(c.parentId, [c.id]);
-      }
-      for (let changed = true; changed; ) {
-        changed = false;
-        for (const id of [...categoriesToDelete]) {
-          const survivingChild = (childrenByParent.get(id) ?? []).some((kid) => !categoriesToDelete.has(kid));
-          if (survivingChild) {
-            categoriesToDelete.delete(id); // keep the parent so its child never dangles
-            changed = true;
-          }
-        }
-      }
-      // Owners of accounts that SURVIVE this undo still count as referenced (an owner of an
-      // account we're about to delete does not) — so this one narrowing needs the delete set.
-      for (const a of this.state.accounts) {
-        if (!accountsToDelete.has(a.id)) referencedPersonIds.add(a.personId);
-      }
-      const livePersonIdSet = new Set(this.state.people.map((p) => p.id));
-      const peopleToDelete = new Set(
-        (batch.createdPersonIds ?? []).filter(
-          (id) => livePersonIdSet.has(id) && !referencedPersonIds.has(id),
-        ),
-      );
-
-      // Nothing left to revert → true no-op (no version bump). The stale batch record is
-      // swept by the caller with a direct write, so it doesn't dirty the synced document.
-      if (
-        removeTxnIds.size === 0 &&
-        accountsToDelete.size === 0 &&
-        categoriesToDelete.size === 0 &&
-        peopleToDelete.size === 0
-      ) {
-        return { ops: [], patch: {} };
-      }
-
-      const ops: BatchOp[] = [];
-      for (const id of removeTxnIds) ops.push({ collection: Collections.transactions, op: "delete", id });
-      for (const id of accountsToDelete) ops.push({ collection: Collections.accounts, op: "delete", id });
-      for (const id of categoriesToDelete) ops.push({ collection: Collections.categories, op: "delete", id });
-      for (const id of peopleToDelete) ops.push({ collection: Collections.people, op: "delete", id });
-      ops.push({ collection: Collections.importBatches, op: "delete", id: batch.id });
-
-      reverted = {
-        holdings: 0,
-        events: 0,
-        transactions: removeTxnIds.size,
-        accounts: accountsToDelete.size,
-        categories: categoriesToDelete.size,
-        people: peopleToDelete.size,
-      };
+    let result: UndoResult | null = null;
+    await this.commit(async () => {
+      const [batches, people, accounts, categories, transactions, holdings, holdingEvents, row] = await Promise.all([
+        this.importBatches(),
+        this.repo.people.getAll(),
+        this.repo.accounts.getAll(),
+        this.repo.categories.getAll(),
+        this.repo.transactions.getAll(),
+        this.repo.holdings.getAll(),
+        this.repo.holdingEvents.getAll(),
+        this.settingsRow(),
+      ]);
+      const settings = row ?? this.state.settings;
+      const batch = batches.find((b) => b.id === batchId);
+      const unshared = batch?.version !== undefined && batch.version > Math.max(settings.sharedVersion ?? 0, settings.lastSyncedVersion);
+      const plan =
+        batch &&
+        planUndo(batch, batches, { people, accounts, categories, transactions, holdings, holdingEvents }, settings.importAliases, {
+          now: new Date().toISOString(),
+          today: todayIso(),
+          fx: this.state.fx,
+          unshared,
+        });
+      if (!plan) return { ops: [], patch: {} };
+      result = plan.result;
       return {
-        ops,
-        patch: {
-          transactions: remaining,
-          accounts: this.state.accounts.filter((a) => !accountsToDelete.has(a.id)),
-          categories: this.state.categories.filter((c) => !categoriesToDelete.has(c.id)),
-          people: this.state.people.filter((p) => !peopleToDelete.has(p.id)),
-        },
+        ops: plan.ops,
+        patch: plan.after,
+        noted: true,
+        settings: () => ("aliases" in plan ? { importAliases: plan.aliases } : {}),
+        byImport: unshared ? "unshared" : "listed",
+        read: { transactions, holdingEvents },
       };
     });
-    if (reverted === null) {
-      await this.adapter.batch([{ collection: Collections.importBatches, op: "delete", id: batch.id }]);
-    }
-    return reverted;
+    // Nothing to undo: the record goes by a direct write, so the synced data keeps its version.
+    if (result === null) await this.adapter.batch([{ collection: Collections.importBatches, op: "delete", id: batchId }]);
+    return result;
   }
 
   // -- settings & FX -------------------------------------------------------
@@ -1789,13 +2117,15 @@ export class PortfolioStore {
 
   /** Set or clear a single FX override, reading the LATEST persisted overrides
    *  (not a stale UI closure) so rapid edits to different currencies don't drop
-   *  each other. `rate <= 0`/null clears the override (back to the live rate). */
+   *  each other. null clears the override (back to the live rate). */
   async setFxOverride(code: CurrencyCode, rate: number | null): Promise<void> {
     return this.exclusive(async () => {
       const stored = await this.settingsRow();
       const fxOverrides = { ...(stored?.fxOverrides ?? this.state.settings.fxOverrides) };
-      if (rate === null || !Number.isFinite(rate) || rate <= 0) delete fxOverrides[code];
-      else fxOverrides[code] = rate;
+      // Only null takes the owner's rate away: a figure that isn't one must not (BUG-27).
+      if (rate === null) delete fxOverrides[code];
+      else if (Number.isFinite(rate) && rate > 0) fxOverrides[code] = rate;
+      else throw new Error("An exchange rate must be a number above 0. Your rate stays as it was.");
       const next = await this.nextSettings({ fxOverrides }, { stored });
       await this.adapter.collection<AppSettings>(Collections.settings).put(next);
       this.emit({ settings: next, fx: this.computeFx(this.state.fxRates, next) });
@@ -1846,8 +2176,31 @@ export class PortfolioStore {
       const data = this.stripLocal(await this.adapter.exportAll());
       // Version from STORAGE, not just memory: a second tab may have written since, and a
       // snapshot labelled below the database's version could collide on the next push.
-      return { schemaVersion: docSchemaVersion(data), version: await this.versionFloor(), data };
+      const row = await this.settingsRow();
+      const version = this.versionFloorFrom(row);
+      await this.noteShared(row, version);
+      // Not the list of deletions, only what the next import of a file has to know (BUG-70).
+      return { schemaVersion: docSchemaVersion(data), version, data, ...withDeletions(this.rowsLeft(row, data)) };
     });
+  }
+
+  /** What goes where this device's list of deletions doesn't: which rows of files were deleted by hand. */
+  private rowsLeft(row: AppSettings | undefined, data: Record<string, readonly Keyed[]>): Deletion[] {
+    return combineDeletions([rowsByHand((row ?? this.state.settings).deletions)], presentIn(data));
+  }
+
+  /** Remember that data of this version is about to leave the device (`AppSettings.sharedVersion`),
+   *  before it does. A backup is made without the note when it can't be written: on a full disk it is
+   *  the only way out. An upload isn't, while an import's undo goes by it (`undoImportBatch`): the
+   *  import would count as never shared, and its undo would tell no other device. */
+  private async noteShared(row: AppSettings | undefined, version: number, upload = false): Promise<void> {
+    if (!row || (row.sharedVersion ?? 0) >= version) return;
+    try {
+      await this.adapter.collection<AppSettings>(Collections.settings).put(await this.nextSettings({ sharedVersion: version }, { stored: row }));
+    } catch (e) {
+      const known = Math.max(row.sharedVersion ?? 0, row.lastSyncedVersion);
+      if (upload && (await this.importBatches()).some((b) => (b.version ?? 0) > known)) throw e;
+    }
   }
 
   /** The document to PUBLISH: `exportDocument` plus what that data already incorporates.
@@ -1867,9 +2220,11 @@ export class PortfolioStore {
       const row = await this.settingsRow();
       this.assertSyncsWith(row, stay);
       const data = this.stripLocal(await this.adapter.exportAll());
+      const version = this.versionFloorFrom(row);
+      await this.noteShared(row, version, true);
       return {
         schemaVersion: docSchemaVersion(data),
-        version: this.versionFloorFrom(row),
+        version,
         data,
         incorporated: {
           watermark: row?.lastSyncedVersion ?? this.state.settings.lastSyncedVersion,
@@ -1951,7 +2306,8 @@ export class PortfolioStore {
        *  device's merge suggests removing it too and this device asks before taking it back
        *  (BUG-04). Not for a pull or merge: what those remove is already on a deletion list, and
        *  a pull that replaces a device's data with an unrelated folder's would otherwise tell
-       *  that folder to delete all of it. */
+       *  that folder to delete all of it. Also takes from the backup which rows of files had been
+       *  deleted by hand (BUG-70), and nothing else of a list in it. */
       recordRemoved?: boolean;
       /** PULL or MERGE: the incoming snapshot's deletion list (`doc.deletions`, untrusted), added
        *  to this device's so its next snapshot passes it on. */
@@ -1990,7 +2346,7 @@ export class PortfolioStore {
       }
       // The floor is read from STORAGE, so a stale tab can't write a version BELOW what the
       // database already holds (which would let a later write reproduce an earlier
-      // fingerprint — see versionFloor).
+      // fingerprint — see versionFloorFrom).
       const priorVersion = this.versionFloorFrom(storedRow);
       // From the ROW, not memory: a second tab may have advanced the watermark or recorded a
       // merge since this tab loaded, and rewriting either from a stale copy loses it.
@@ -2021,22 +2377,61 @@ export class PortfolioStore {
       const now = new Date().toISOString();
       const ownList = (storedRow ?? this.state.settings).deletions ?? [];
       const incoming = this.revivedOver(this.stripLocal(doc.data), ownList, now);
+      if (!opts.dirty) {
+        // Loading keeps this device's time of an entry that is the same, when it is the earlier one, as a
+        // merge does. It then has something to send, so that the other device gets that time too. The same for
+        // a row that a file brought here later: an undo over there that comes before it isn't of this one.
+        const own = new Map([...(await this.repo.transactions.getAll()), ...(await this.repo.holdingEvents.getAll())].map((r) => [r.id, r as Entity]));
+        const later = (mine: Entity, r: Entity): Entity => (IMPORTED_ROW.test(r.id) && (updatedAt(mine) ?? 0) > (updatedAt(r) ?? 0) && diffCollections([mine], [r]).modified.length === 0 ? mine : r);
+        for (const c of [Collections.transactions, Collections.holdingEvents]) {
+          const loaded = incoming[c] ?? [];
+          const kept = loaded.map((r) => {
+            const mine = own.get(r.id);
+            if (!mine) return r;
+            const last = later(mine, r);
+            return c === Collections.holdingEvents ? withFirstTime((last === r ? mine : r) as HoldingEvent, last as HoldingEvent)[1] : last;
+          });
+          if (kept.every((r, i) => r === loaded[i])) continue;
+          incoming[c] = kept;
+          version = Math.max(version, lastSyncedVersion + 1);
+        }
+      }
       const present = presentIn(incoming);
       const removed: Deletion[] = [];
       if (opts.recordRemoved) {
         const at = now;
         const before = this.stripLocal(await this.adapter.exportAll());
+        const marksIn = (d: Record<string, Entity[]>): Marks => ({ transactions: (d[Collections.transactions] ?? []) as Transaction[], holdingEvents: (d[Collections.holdingEvents] ?? []) as HoldingEvent[] });
+        const after = marksIn(incoming);
+        const rowsGone = goneWith(after);
         for (const [collection, rows] of Object.entries(before)) {
           for (const r of rows) {
-            if (!present(collection, r.id) && remembered(collection, r.id)) removed.push({ collection, id: r.id, at });
+            if (present(collection, r.id) || !remembered(collection, r.id)) continue;
+            const stoodFor = rowsGone(r);
+            removed.push({ collection, id: r.id, at, ...(stoodFor.length > 0 ? { rows: stoodFor } : {}) });
           }
         }
+        // One row alone wasn't deleted by hand either: the next import of its file may bring it in again.
+        if (deletedAt(removed).get(at)?.size === 1) for (const d of removed) if (IMPORTED_ROW.test(d.id) || d.rows) d.undone = true;
+        // The rows that were deleted by hand when the backup was made are again, whatever became of them since.
+        // One by one: a file can hold more of them than a call takes.
+        for (const d of rowsByHand(doc.deletions, at)) removed.push(d);
+        removed.push(...marksMoved(marksIn(before), after, ownList, at, true, true));
       }
       // Another device's list is taken only for what this device would remember itself.
       const { list: deletions, cutAt } = combineDeletionsCut(
         [removed, ownList, opts.learnDeletions],
-        (collection, id) => present(collection, id) || !remembered(collection, id),
+        (collection, id, undone) => present(collection, id) || !remembered(collection, id, undone),
       );
+      if (!opts.dirty && priorVersion > priorLastSynced) {
+        // The same file imported on both sides is no difference to merge, so it is loaded. The import here is
+        // then still to be sent: an undo over there that hasn't heard of it would take its marks too. One that was
+        // sent is not again, or beside version 1.1.0, whose snapshots leave marks out, every load would send one.
+        const given = (list: unknown): string[] => combineDeletions([list]).flatMap((d) => (d.collection === ROW_MARK && !d.undone && stand.has(d.id) ? [`${d.id}@${d.at}`] : []));
+        const stand = rowsIn([...(incoming[Collections.transactions] ?? []), ...(incoming[Collections.holdingEvents] ?? [])]);
+        const there = new Set(given(opts.learnDeletions));
+        if (given(deletions).some((x) => !there.has(x))) version = Math.max(version, lastSyncedVersion + 1);
+      }
       const forgotten = laterForgotten(
         (storedRow ?? this.state.settings).deletionsForgottenBefore,
         cutAt,
@@ -2046,6 +2441,7 @@ export class PortfolioStore {
         {
           lastSyncedVersion,
           localVersion: version,
+          sharedVersion: version, // the other side holds these records
           deletions,
           ...(forgotten !== undefined ? { deletionsForgottenBefore: forgotten } : {}),
           // Remember the exact file this snapshot came from, so several merges in a row can add
@@ -2071,10 +2467,18 @@ export class PortfolioStore {
       // bookkeeping (settings) — so a crash can't leave new data with stale
       // version info. `init()` then reloads the consistent state and derives the
       // same version/dirty (version = max(localVersion, lastSyncedVersion)).
-      await this.adapter.importAll(incoming, "replace", {
-        preserve: [Collections.settings, Collections.fxRates, Collections.importBatches],
-        alsoPut: [{ collection: Collections.settings, op: "put", value: settings }],
-      });
+      try {
+        await this.adapter.importAll(incoming, "replace", {
+          preserve: [Collections.settings, Collections.fxRates, Collections.importBatches],
+          alsoPut: [{ collection: Collections.settings, op: "put", value: settings }],
+        });
+      } catch (cause) {
+        // The browser's own words ("Failed to execute 'put' on 'IDBObjectStore'...") help nobody.
+        throw Object.assign(
+          new Error("This device couldn't save the data, so nothing on it was changed: free up some space on the device or reopen the app, then try again."),
+          { cause },
+        );
+      }
       try {
         await this.init();
       } catch (e) {
@@ -2215,7 +2619,8 @@ export class PortfolioStore {
   /** The settings row AS STORED. Tabs share this row but each keeps its own in-memory copy,
    *  so anything that persists settings must start from here. */
   private async settingsRow(): Promise<AppSettings | undefined> {
-    return (await this.adapter.collection<AppSettings>(Collections.settings).getAll())[0];
+    const row = (await this.adapter.collection<AppSettings>(Collections.settings).getAll())[0];
+    return row && withReadableVersions(row);
   }
 
   /** The next settings row to persist: the STORED row plus this call's patch, with the write
@@ -2249,13 +2654,9 @@ export class PortfolioStore {
    *  next version from its own stale `state.version`, its writes would walk back up to the
    *  value a merge recorded and the K-th one would REPRODUCE it exactly. The check would then
    *  pass and the merge's full-replace write would delete that tab's rows silently.
-   *  Monotonic-per-database means any write from any tab always moves the fingerprint. */
-  private async versionFloor(): Promise<number> {
-    return this.versionFloorFrom(await this.settingsRow());
-  }
-
-  /** Same rule, from a row the caller has already read — settings reads are on the write path of
-   *  every edit, so each lock body reads the row ONCE and threads it through. */
+   *  Monotonic-per-database means any write from any tab always moves the fingerprint.
+   *
+   *  `row` is the settings row as stored, which each lock body reads once and passes on. */
   private versionFloorFrom(row: AppSettings | undefined): number {
     return Math.max(this.state.version, row?.localVersion ?? 0, row?.lastSyncedVersion ?? 0);
   }
@@ -2434,14 +2835,22 @@ export class PortfolioStore {
       delete drive.moveNoticeSeen;
       const settings = await this.nextSettings(
         // The deletion list goes too: it describes this folder's data, and carried to another it
-        // would have that folder's merges suggest deleting rows that were never deleted there.
+        // would have that folder's merges suggest deleting rows that were never deleted there. What
+        // stays is which rows of files were deleted by hand, as the next import would add them again, and
+        // that all of these were deleted: another device can bring them there, and this one then asks.
         {
           drive,
           joinedAtVersion: reached + 1,
           localVersion: version,
           lastSyncedVersion: 0,
           seenSnapshots: [],
-          deletions: [],
+          deletions: combineDeletions([
+            this.rowsLeft(base, {
+              [Collections.transactions]: await this.repo.transactions.getAll(),
+              [Collections.holdingEvents]: await this.repo.holdingEvents.getAll(),
+            }),
+            deletedBefore(base.deletions, laterForgotten(base.deletionsForgottenBefore)),
+          ]),
           deletionsForgottenBefore: undefined,
         },
         { stored },

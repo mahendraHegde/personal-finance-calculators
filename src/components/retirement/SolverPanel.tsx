@@ -2,7 +2,8 @@ import { Target } from "lucide-react";
 import { useState } from "react";
 import type { MonteCarloParams } from "../../types/retirement";
 import type { GapSolution, LeverResult } from "../../utils/retirementSolver";
-import { formatCurrency, formatPct } from "./format";
+import { numberProblem, readNumber } from "../../lib/util/number";
+import { formatCurrency, formatPct, stepped } from "./format";
 import { HELP } from "./help";
 import type { RetirementWorkerClient } from "./workerClient";
 import { Field, Section } from "./ui";
@@ -38,14 +39,15 @@ export function SolverPanel({
   // it or press Enter (clamping on every keystroke made "95" impossible to
   // type).
   const [targetText, setTargetText] = useState<string | null>(null);
+  const problem = targetText === null ? undefined : numberProblem(targetText);
   // The target as typed (clamped), or the saved one if nothing is pending.
   const effectiveTarget = (): number => {
-    if (targetText === null || targetText.trim() === "") return target;
-    const v = Number(targetText);
-    return Number.isFinite(v) ? Math.min(0.99, Math.max(0.5, v / 100)) : target;
+    const v = targetText === null ? null : readNumber(targetText);
+    return v === null ? target : Math.min(0.99, Math.max(0.5, v / 100));
   };
   const commitTarget = () => {
-    if (targetText === null) return;
+    // Text that can't be read stays, with its message, and the button is off until it can.
+    if (targetText === null || problem) return;
     onTarget(effectiveTarget());
     setTargetText(null);
   };
@@ -92,29 +94,37 @@ export function SolverPanel({
           {(id) => (
             <input
               id={id}
-              type="number"
-              min={50}
-              max={99}
-              step={1}
+              type="text"
+              inputMode={problem ? "text" : "decimal"}
+              aria-invalid={problem ? true : undefined}
               value={targetText ?? String(Math.round(target * 100))}
               onChange={(e) => setTargetText(e.target.value)}
               onBlur={commitTarget}
               onKeyDown={(e) => {
                 if (e.key === "Enter") commitTarget();
+                if ((e.key === "ArrowUp" || e.key === "ArrowDown") && !problem) {
+                  e.preventDefault();
+                  setTargetText(stepped(targetText ?? String(Math.round(target * 100)), e.key === "ArrowUp" ? 1 : -1, 50, 99));
+                }
               }}
-              className="w-24 rounded border border-gray-300 bg-white p-2 text-sm"
+              className={`w-24 rounded border bg-white p-2 text-sm ${problem ? "border-red-500" : "border-gray-300"}`}
             />
           )}
         </Field>
         <button
           type="button"
           onClick={run}
-          disabled={!client || running}
+          disabled={!client || running || problem !== undefined}
           className="rounded-md bg-cyan-700 px-4 py-2 text-sm font-medium text-white hover:bg-cyan-800 disabled:opacity-50"
         >
           {running ? "Working it out…" : result ? "Recalculate" : "Work it out"}
         </button>
       </div>
+      {problem && (
+        <p role="alert" className="mt-1 text-xs text-red-700">
+          {problem}. Correct the target and you can work it out.
+        </p>
+      )}
       {error && <p className="mt-3 text-sm text-red-700">Couldn't finish: {error}</p>}
       {s && (
         <div className={`mt-4 space-y-3 text-sm ${stale ? "opacity-50" : ""}`}>

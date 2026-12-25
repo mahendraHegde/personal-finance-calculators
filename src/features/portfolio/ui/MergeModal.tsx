@@ -41,6 +41,7 @@ import {
   humanField,
   label,
   makeNameResolver,
+  newerBy,
   showValue,
   SYNC_HELP,
   type DisplayContext,
@@ -187,7 +188,10 @@ export function MergeModal({
   // (`suggestionFromTimestamps`, the newer copy), an edit time on only one copy
   // (`suggestionFromOneTimestamp`, that copy), two identical edit times, and none at all (the last
   // two fall back to this device's copy).
-  const pickedByRecency = plan.conflicts.filter((c) => c.suggestionFromTimestamps).length;
+  const recent = plan.conflicts.filter((c) => c.suggestionFromTimestamps);
+  const pickedByRecency = recent.length;
+  const pickedBySave = recent.filter((c) => newerBy(c) === "saved").length;
+  const pickedByEdit = pickedByRecency - pickedBySave;
   const pickedByOneStamp = plan.conflicts.filter((c) => c.suggestionFromOneTimestamp).length;
   // Ties DID carry edit times; they just don't establish a newer copy (an older version of the
   // app changed one copy and kept the time), and their own row note says so. They therefore get
@@ -204,22 +208,32 @@ export function MergeModal({
   const subject = (n: number): string =>
     n === s.conflicts ? (n === 1 ? "It" : "All of them") : `${n} of them`;
   const startedClauses: React.ReactNode[] = [];
-  if (pickedByRecency > 0) {
+  if (pickedByEdit > 0) {
     startedClauses.push(
       <>
-        {subject(pickedByRecency)} carried {pickedByRecency === 1 ? "an edit time" : "edit times"} on both
+        {subject(pickedByEdit)} carried {pickedByEdit === 1 ? "an edit time" : "edit times"} on both
         sides, so the more recently edited copy was pre-selected
       </>,
     );
   }
+  if (pickedBySave > 0) {
+    startedClauses.push(
+      <>
+        {subject(pickedBySave)} {pickedBySave === 1 ? "has" : "have"} the same last edit on both sides, or none, so the
+        copy that the app saved more recently was pre-selected
+      </>,
+    );
+  }
   if (pickedByOneStamp > 0) {
-    // The copy without an edit time was last saved before edit times were recorded, or on a device
-    // still running an older version of the app, which records none. The first is the usual case
-    // and makes the stamped copy the newer one; the second can't be told from it, so ask for a check.
+    // The copy without an edit time was only written by the app (an import), was last saved before edit
+    // times were recorded, or on a device still running an older version of the app, which records none.
+    // The first two make the stamped copy the one a person changed; the last can't be told from the
+    // second, so ask for a check.
     startedClauses.push(
       <>
         {subject(pickedByOneStamp)} had an edit time on only one device, so that copy was pre-selected (the
-        other was last changed before edit times were recorded, or with an older version of the app):{" "}
+        other was only added by the app, as an import does, or was last changed before edit times were recorded,
+        or with an older version of the app):{" "}
         <b>
           check {pickedByOneStamp === 1 ? "it" : "them"} if you changed {pickedByOneStamp === 1 ? "it" : "them"} with
           an older version of the app, even on a device you have updated since
@@ -1041,7 +1055,7 @@ const DeletionRow = memo(function DeletionRow({
                     : "It goes from this device too, as on the other."
                   : d.deletedOn === "here"
                     ? "It comes back here, from the other device."
-                    : "It stays here and goes back to the other device when you sync."}
+                    : "It stays here, and can come back on the other device."}
               </div>
             </button>
           );
@@ -1151,7 +1165,7 @@ const ConflictRow = memo(function ConflictRow({
       </div>
       {c.suggestionFromTimestamps && (
         <p className="mt-1 text-xs text-slate-400">
-          Suggested: the {c.suggestion === "mine" ? "copy on this device" : "other device's copy"} was edited
+          Suggested: the {c.suggestion === "mine" ? "copy on this device" : "other device's copy"} was {newerBy(c)}{" "}
           more recently.{checkAhead}
         </p>
       )}

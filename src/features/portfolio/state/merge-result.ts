@@ -26,7 +26,7 @@ export interface MergeResult {
  * in a write of their own after the merge they would end the offer to undo it. For the same
  * reason, when the merged data is converted (B28), the balance corrections still in the old form
  * in it are converted here rather than by `CorrectionConverter` afterwards. `stamp` is the edit
- * time and author both get.
+ * time and author the payments get.
  */
 export function mergeResult(
   plan: MergePlan,

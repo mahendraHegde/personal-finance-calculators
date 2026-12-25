@@ -11,7 +11,7 @@ import {
   planWalletRefresh,
   walletAccounts,
   walletHoldingId,
-  walletReaders,
+  walletReaders, walletTag,
   type WalletRead,
 } from "../src/features/portfolio/domain/wallets";
 import { AUTO_VALUATION_NOTE, isAutoMark, refreshBlockedOn, WALLET_VALUATION_NOTE } from "../src/features/portfolio/domain/prices";
@@ -27,7 +27,9 @@ import {
   RPC_BATCH,
   SOLANA_RPC,
 } from "../src/features/portfolio/services/solana-service";
+import { unreadHoldings } from "../src/features/portfolio/domain/wallet-watch";
 import { planWallets } from "../src/features/portfolio/services/wallet-service";
+import { editTime } from "../src/lib/sync/merge";
 import { createPacer, nextSlot } from "../src/lib/util/pacer";
 import { createMemoryStorage } from "../src/lib/storage/memory-adapter";
 import { SCHEMA } from "../src/features/portfolio/model/schema";
@@ -237,7 +239,7 @@ section("[solana] reading a wallet: balances in batches of 10, prices only for w
   // 2.5 SOL of its own + 0.5 wrapped = 3 SOL × $56.90 = $170.70.
   near(pos("SOL")!.valueUsd!, 170.7, 1e-12, "SOL = the wallet's own balance plus wrapped SOL, at the SOL price");
   near(pos("USDC")!.valueUsd!, 1233.819264, 1e-12, "a token = its balance (in its own decimals) × its price");
-  eq(pos("BONK")!.valueUsd, 0, "a token the wallet never held reads as 0 (no account = none held)");
+  ok(pos("BONK") === undefined && !r!.empty.has(`token:${DEFAULT_SOLANA_TOKENS.find((t) => t.symbol === "BONK")!.mint}`), "a token the node has no account for isn't listed: neither a balance nor a 0 (BUG-34)");
   eq(net.log.rpc.length, Math.ceil((1 + DEFAULT_SOLANA_TOKENS.length) / RPC_BATCH), `the wallet and its ${DEFAULT_SOLANA_TOKENS.length} token accounts take 2 balance calls`);
   ok(net.log.rpc.every((c) => c.length <= RPC_BATCH), "no call asks for more than the node's 10 accounts");
   const priceUrl = net.log.urls.find((u) => u.includes("/price/v3"))!;
@@ -341,7 +343,7 @@ section("[solana] token list: built in, the user's additions, and tokens that al
 
 const acct = (over: Partial<Account> = {}): Account => ({ id: "a1", name: "Phantom", type: "crypto", currency: "USD", personId: "p1", wallet: { chain: "solana", address: W1 }, ...over });
 // Complete unless said otherwise: a source that answered with everything readable.
-const read = (over: Partial<WalletRead>): WalletRead => ({ accountId: "a1", positions: [], answered: new Set(), problems: [], ...over, complete: over.complete ?? new Set(over.answered ?? []) });
+const read = (over: Partial<WalletRead>): WalletRead => ({ accountId: "a1", positions: [], answered: new Set(), empty: new Set(), problems: [], ...over, complete: over.complete ?? new Set(over.answered ?? []) });
 const tok = (symbol: string, mint: string) => ({ kind: "token" as const, mint, symbol });
 const DATE = "2026-12-05";
 const NOW = "2026-12-05T10:00:00.000Z";
@@ -465,7 +467,7 @@ section("[solana] the refresh plan: new holdings, today's values, gone positions
   const derived = { ...mk(walletHoldingId("a1", sol), sol), name: "SOL · Phantom" };
   const pD = planWalletRefresh([read({ positions: [{ link: sol, name: "SOL", valueUsd: 60, detail: "" }], answered: solAnswered })], [acct()], [mk("dupA", sol), derived], new Map(), DATE, NOW);
   ok(pD.valuations.length === 1 && pD.valuations[0]!.holdingId === derived.id, "only one of two holdings for the same position is valued");
-  ok(pD.skipped.some((x) => x.name === "dupA" && x.reason.includes("archive one")), "and the other is pointed out so it doesn't sit there counting an old value");
+  ok(pD.skipped.some((x) => x.name === "dupA" && x.reason.includes("stop tracking one")), "and the other is pointed out so it doesn't sit there counting an old value");
 
   // The same address on two accounts is read once, by the same account everywhere.
   eq(walletAccounts([acct(), acct({ id: "a2", name: "Copy" }), acct({ id: "a3", wallet: { chain: "solana", address: `  ${W1} ` } })], []).map((a) => a.id).join(","), "a1", "one account per address (spaces ignored)");
@@ -494,6 +496,7 @@ section("[solana] store: one atomic apply that never duplicates and respects edi
   ok(res.created.length === 2 && s.holdings.length === 2 && s.holdingEvents.length === 2, "both holdings and their values are written");
   eq(res.created.sort().join(","), "SOL · Phantom,USDC · Phantom", "and the names of the ones created are returned");
   eq(s.version, before + 1, "in one commit (one version)");
+  eq(s.holdings.map((h) => String(editTime(h))).join(), "undefined,undefined", "no person edited them, so a rename on another device that found them too is suggested in a merge");
 
   // A second refresh planned BEFORE the first landed (stale state) must not duplicate.
   const stale = planWalletRefresh([read({ positions: [{ link: sol, name: "SOL", valueUsd: 101, detail: "2 SOL" }], answered })], [acct()], [], new Map(), DATE, NOW);
@@ -591,7 +594,7 @@ section("[solana] adding a token: its program from the chain");
 }
 
 const hold = (id: string, link: Holding["onchain"], over: Partial<Holding> = {}): Holding => ({ id, name: id, personId: "p1", accountId: "a1", assetClass: "crypto", currency: "USD", incomeMode: "accumulating", onchain: link, ...over });
-const valued = (id: string, amount: number): [string, HoldingEvent[]] => [id, [{ id: `v-${id}`, holdingId: id, date: "2026-12-01", type: "valuation", amount, note: WALLET_VALUATION_NOTE }]];
+const valued = (id: string, amount: number): [string, HoldingEvent[]] => [id, [{ id: `v-${id}`, holdingId: id, date: "2026-12-01", type: "valuation", amount, note: WALLET_VALUATION_NOTE, readFrom: walletTag(acct().wallet) }]];
 
 section("[solana] an unreadable row never sets anything to 0");
 {
@@ -599,7 +602,7 @@ section("[solana] an unreadable row never sets anything to 0");
   const events = new Map([valued("hOB1", 10000)]);
   const kaminoRead = (json: unknown): WalletRead => {
     const k = parseKamino(json);
-    return { accountId: "a1", positions: k.positions, answered: new Set(k.answered), complete: new Set(k.complete), problems: [] };
+    return { accountId: "a1", positions: k.positions, answered: new Set(k.answered), complete: new Set(k.complete), empty: new Set(), problems: [] };
   };
   // (A) still listed, but its net value can't be read.
   const pA = planWalletRefresh([kaminoRead({ sections: { lending: { indexed: true, errors: [] } }, lending: [{ obligation: "OB1", netValue: null }] })], [acct()], [ob1], events, DATE, NOW);
@@ -677,13 +680,18 @@ section("[solana] which account reads a wallet, and what a full refresh points o
   // Both have wallet holdings (two devices each linked it): one note for the set-aside account, with the real reason.
   const hb = hold("hb", sol, { accountId: "bX" });
   const both = planWalletRefresh([], [later, earlier], [hz, hb], new Map([valued("hz", 10), valued("hb", 10)]), DATE, NOW).notes;
-  ok(both.length === 1 && both[0]!.name === "Later" && both[0]!.reason.includes("same wallet address as Earlier"), "two accounts that both have wallet holdings: the smallest id reads, and the other gets one note, about the shared address");
-  // Wallet holdings whose account isn't read any more still count: said, with why.
+  const events = new Map([valued("hz", 10), valued("hb", 10)]);
+  const twice = unreadHoldings([later, earlier], [hz, hb], events);
+  ok(both.length === 0 && twice.length === 1 && twice[0]!.holding.id === "hz" && twice[0]!.why === "other-account" && twice[0]!.reader!.name === "Earlier" && twice[0]!.twins.map((t) => t.holding.id).join() === "hb", "two accounts that both have wallet holdings: the smallest id reads, and the other's holdings are asked about on the screens instead of noted by a refresh (BUG-21)");
+  // Wallet holdings whose account isn't read any more still count: said by the screens, with why.
   const old = hold("hOld", sol, { accountId: "o1" });
-  const stale = (account: Account) => planWalletRefresh([], [account], [old], new Map([valued("hOld", 500)]), DATE, NOW).notes;
-  ok(stale(acct({ id: "o1", name: "Old wallet", archived: true })).some((n) => n.name === "Old wallet" && n.reason.startsWith("1 wallet holding isn't read any more (the account is archived)")), "an archived account's wallet holding, still counting, is pointed out");
-  ok(stale(acct({ id: "o1", name: "Old wallet", wallet: undefined })).some((n) => n.reason.includes("the account has no wallet address now")), "so is one whose account lost its address");
-  eq(planWalletRefresh([], [acct({ id: "o1", wallet: undefined })], [old], new Map([valued("hOld", 0)]), DATE, NOW).notes.length, 0, "one already at 0 counts nothing and isn't mentioned");
+  const stale = (account: Account, value = 500) => {
+    eq(planWalletRefresh([], [account], [old], new Map([valued("hOld", value)]), DATE, NOW).notes.length, 0, "a refresh doesn't say it too");
+    return unreadHoldings([account], [old], new Map([valued("hOld", value)])).map((u) => `${u.account!.name}|${u.why}|${u.value}`).join();
+  };
+  eq(stale(acct({ id: "o1", name: "Old wallet", archived: true })), "Old wallet|archived|500", "an archived account's wallet holding, still counting, is pointed out");
+  eq(stale(acct({ id: "o1", name: "Old wallet", wallet: undefined })), "Old wallet|no-address|500", "so is one whose account lost its address");
+  eq(stale(acct({ id: "o1", wallet: undefined }), 0), "", "one already at 0 counts nothing and isn't mentioned");
   // A wallet value the holding can't show because its own records net to nothing.
   const hC = hold("hC", sol);
   const pCl = planWalletRefresh([read({ positions: [{ link: sol, name: "SOL", valueUsd: 569, detail: "10 SOL" }], answered: new Set([`token:${SOL_MINT}`]) })], [acct()], [hC], new Map([["hC", [
@@ -779,8 +787,8 @@ section("[solana] a Jupiter share added by hand waits while Jupiter can't be rea
   const waiting = planWalletRefresh([read({ positions: [pos], answered: new Set([`token:${SHARE}`]) })], [acct()], [earnH], new Map([valued("hEarn", 100)]), DATE, NOW);
   ok(waiting.create.length === 0 && waiting.skipped.some((x) => x.name === "jlUSDC · Phantom" && x.reason.includes("not added yet: hEarn couldn't be read")),
     "Jupiter unreadable: a token that may be its share isn't added, and the reason names the Earn holding");
-  // Jupiter answered completely (and doesn't list it as a share): a plain token, added.
-  const fine = planWalletRefresh([read({ positions: [pos], answered: new Set([`token:${SHARE}`, "jupiter-earn"]) })], [acct()], [earnH], new Map([valued("hEarn", 100)]), DATE, NOW);
+  // Jupiter answered completely and lists the deposit as withdrawn: a plain token, added.
+  const fine = planWalletRefresh([read({ positions: [pos], answered: new Set([`token:${SHARE}`, "jupiter-earn"]), empty: new Set([`jupiter-earn:${SHARE}`]) })], [acct()], [earnH], new Map([valued("hEarn", 100)]), DATE, NOW);
   ok(fine.create.some((h) => h.name === "jlUSDC · Phantom"), "Jupiter read in full: the token is added");
   // Built-in tokens are never held back.
   const usdc = DEFAULT_SOLANA_TOKENS.find((t) => t.symbol === "USDC")!;
@@ -813,28 +821,32 @@ section("[solana] a share token isn't valued while a position that may count it 
   const earnH = hold("hE", { kind: "jupiter-earn", mint: RCPT });
   const kamH = hold("hK", { kind: "kamino", section: "lending", key: "OB1" });
   const shareH = hold("hR", share);
-  const tokenOnly = (extra: string[] = [], complete?: string[]) =>
-    read({ positions: [{ link: share, name: "jlX", valueUsd: 99, detail: "" }], answered: new Set([`token:${RCPT}`, ...extra]), complete: complete ? new Set(complete) : undefined });
+  const withdrawn = new Set([`jupiter-earn:${RCPT}`]);
+  const tokenOnly = (extra: string[] = [], complete?: string[], empty = new Set<string>()) =>
+    read({ empty, positions: [{ link: share, name: "jlX", valueUsd: 99, detail: "" }], answered: new Set([`token:${RCPT}`, ...extra]), complete: complete ? new Set(complete) : undefined });
   const p1 = planWalletRefresh([tokenOnly()], [acct()], [earnH, shareH], new Map([valued("hE", 100), valued("hR", 0)]), DATE, NOW);
   ok(!p1.valuations.some((e) => e.holdingId === "hR") && p1.skipped.some((x) => x.name === "hR" && x.reason.includes("hE couldn't be read")),
     "Jupiter Earn unread: the share token's holding isn't valued next to the Earn holding, and the user is told");
   const p2 = planWalletRefresh([tokenOnly(["kamino:lending"], [`token:${RCPT}`])], [acct()], [kamH, shareH], new Map([valued("hK", 100), valued("hR", 0)]), DATE, NOW);
   ok(!p2.valuations.some((e) => e.holdingId === "hR") && p2.skipped.some((x) => x.name === "hR" && x.reason.includes("hK couldn't be read")),
     "a Kamino section that answered with an unreadable row holds it back the same way");
-  const p3 = planWalletRefresh([tokenOnly(["jupiter-earn"])], [acct()], [earnH, shareH], new Map([valued("hE", 100), valued("hR", 0)]), DATE, NOW);
-  eq(p3.valuations.find((e) => e.holdingId === "hR")?.amount, 99, "Earn read in full without counting it: the token is a plain balance and is valued");
+  const p3 = planWalletRefresh([tokenOnly(["jupiter-earn"], undefined, withdrawn)], [acct()], [earnH, shareH], new Map([valued("hE", 100), valued("hR", 0)]), DATE, NOW);
+  eq(p3.valuations.find((e) => e.holdingId === "hR")?.amount, 99, "Earn read in full, the deposit withdrawn: the token is a plain balance and is valued");
+  const p3b = planWalletRefresh([tokenOnly(["jupiter-earn"])], [acct()], [earnH, shareH], new Map([valued("hE", 100), valued("hR", 0)]), DATE, NOW);
+  ok(p3b.valuations.length === 0 && p3b.skipped.some((x) => x.name === "hR" && x.reason.includes("hE wasn't found in the wallet and still counts")) && p3b.skipped.some((x) => x.id === "hE" && x.unlisted),
+    "Earn doesn't list it at all: Earn's $100 stays until the owner answers, and the token isn't added to it (BUG-34)");
   const p4 = planWalletRefresh([tokenOnly()], [acct()], [{ ...earnH, archived: true }, shareH], new Map([valued("hE", 100), valued("hR", 0)]), DATE, NOW);
   eq(p4.valuations.find((e) => e.holdingId === "hR")?.amount, 99, "an Earn holding the user stopped tracking holds nothing back");
   const sol = tok("SOL", SOL_MINT);
   const p5 = planWalletRefresh([read({ positions: [{ link: sol, name: "SOL", valueUsd: 50, detail: "" }], answered: new Set([`token:${SOL_MINT}`]) })], [acct()], [earnH, hold("hSol", sol)], new Map([valued("hE", 100), valued("hSol", 40)]), DATE, NOW);
   eq(p5.valuations.find((e) => e.holdingId === "hSol")?.amount, 50, "a built-in token is valued whatever else couldn't be read");
   // Refreshing only the share token's holding reads Jupiter Earn too (not Borrow or Kamino).
-  const net = await stubNet({ lamports: { [W1]: 0 }, earn: [], borrow: [], kamino: { [W1]: KAMINO_EMPTY } });
+  const net = await stubNet({ lamports: { [W1]: 0 }, earn: [{ token: { address: RCPT }, ownerAddress: W1, shares: "0" }], borrow: [], kamino: { [W1]: KAMINO_EMPTY } });
   const one = await planWallets({ accounts: [acct()], holdings: [earnH, shareH], eventsByHolding: new Map([valued("hE", 100), valued("hR", 0)]), date: DATE, nowIso: NOW, holdingIds: ["hR"] }, net);
   ok(net.log.urls.filter((u) => u.includes("/lend/v1/earn/")).length === 1 && !net.log.urls.some((u) => u.includes("/borrow/") || u.includes(KAMINO_API)),
     "refreshing the share token's holding also reads Jupiter Earn, and nothing else besides its balance");
   ok(one!.plan.valuations.length === 1 && one!.plan.valuations[0]!.holdingId === "hE" && one!.plan.valuations[0]!.amount === 0 && !one!.plan.skipped.some((x) => x.name === "hR"),
-    "Earn answered in full without its position, so the Earn holding is settled at 0 in the same refresh; the token (0, already shown) needs nothing");
+    "Earn lists the deposit with no shares left, so the Earn holding is settled at 0 in the same refresh; the token (0, already shown) needs nothing");
   // Tokens of holdings the user stopped tracking aren't read; a malformed token is never read.
   const DEF = base58Encode(new Uint8Array(32).fill(4));
   ok(!trackedSolanaTokens([], [{ onchain: tok("DEF", DEF), archived: true }]).some((t) => t.mint === DEF) && trackedSolanaTokens([], [{ onchain: tok("DEF", DEF) }]).some((t) => t.mint === DEF),
@@ -850,8 +862,9 @@ section("[solana] which positions can hold a token back, and refreshing one toke
   const OTHER = base58Encode(new Uint8Array(32).fill(12));
   const share = tok("jlX", RCPT);
   const shareH = hold("hR", share);
+  const withdrawn = new Set([`jupiter-earn:${RCPT}`]);
   const tokenRead = (answered: string[], complete: string[], accountId = "a1") =>
-    read({ accountId, positions: [{ link: share, name: "jlX", valueUsd: 99, detail: "" }], answered: new Set([`token:${RCPT}`, ...answered]), complete: new Set([`token:${RCPT}`, ...complete]) });
+    read({ accountId, empty: complete.includes("jupiter-earn") ? withdrawn : new Set(), positions: [{ link: share, name: "jlX", valueUsd: 99, detail: "" }], answered: new Set([`token:${RCPT}`, ...answered]), complete: new Set([`token:${RCPT}`, ...complete]) });
   // A Jupiter Earn position counts only its own share token.
   const otherEarn = hold("hO", { kind: "jupiter-earn", mint: OTHER });
   const q1 = planWalletRefresh([tokenRead([], [])], [acct()], [otherEarn, shareH], new Map([valued("hO", 100), valued("hR", 0)]), DATE, NOW);
@@ -871,7 +884,7 @@ section("[solana] which positions can hold a token back, and refreshing one toke
   const q4 = planWalletRefresh([tokenRead(["jupiter-earn"], ["jupiter-earn"])], [acct()], [earnH, shareH], new Map([valued("hE", 99), valued("hR", 0)]), DATE, NOW, new Set(["hR"]));
   const q4v = new Map(q4.valuations.map((e) => [e.holdingId, e.amount]));
   ok(q4v.get("hE") === 0 && q4v.get("hR") === 99 && q4.valuations.length === 2,
-    "Earn answered in full without its position: refreshing the token alone also sets the Earn holding to 0, so the $99 counts once, not twice");
+    "Earn answered in full, the deposit withdrawn: refreshing the token alone also sets the Earn holding to 0, so the $99 counts once, not twice");
   const q5 = planWalletRefresh([read({ positions: [{ link: share, name: "jlX", valueUsd: 99, detail: "" }, { link: { kind: "jupiter-earn", mint: RCPT }, name: "Jupiter Earn X", valueUsd: 99, detail: "", receipts: [`token:${RCPT}`] }], answered: new Set([`token:${RCPT}`, "jupiter-earn"]) })],
     [acct()], [earnH, shareH], new Map([valued("hE", 90), valued("hR", 99)]), DATE, NOW, new Set(["hR"]));
   const q5v = new Map(q5.valuations.map((e) => [e.holdingId, e.amount]));
@@ -939,8 +952,8 @@ section("[solana] Track again and Stop tracking settle the linked holdings at on
     await store.saveAccount(acct());
     await store.saveHolding(hold("hE", { kind: "jupiter-earn", mint: RCPT }, earnArchived ? { archived: true } : {}));
     await store.saveHolding(hold("hR", tok("jlY", RCPT)));
-    await store.saveHoldingEvent({ id: "e0", holdingId: "hE", date: "2026-12-01", type: "valuation", amount: earn, note: WALLET_VALUATION_NOTE });
-    await store.saveHoldingEvent({ id: "r0", holdingId: "hR", date: "2026-12-01", type: "valuation", amount: share, note: WALLET_VALUATION_NOTE });
+    await store.addValuations([{ id: "e0", holdingId: "hE", date: "2026-12-01", type: "valuation", amount: earn, note: WALLET_VALUATION_NOTE }]);
+    await store.addValuations([{ id: "r0", holdingId: "hR", date: "2026-12-01", type: "valuation", amount: share, note: WALLET_VALUATION_NOTE }]);
     return store;
   };
   type Store = Awaited<ReturnType<typeof setup>>;
@@ -1118,8 +1131,8 @@ section("[solana] a share token with no current value reads 0 once its position 
   const plan = (shareEvents: HoldingEvent[]) => planWalletRefresh([both], [acct()], [earnH, shareH], new Map([valued("hE", 100), ["hR", shareEvents]]), DATE, NOW);
   const zero = valued("hR", 0)[1];
   const buy: HoldingEvent = { id: "b1", holdingId: "hR", date: "2026-12-03", type: "buy", units: 5, amount: 5 };
-  eq(currentHoldingValue([...zero, buy]), null, "(a buy after the last value leaves the holding with no current value)");
-  eq(plan([...zero, buy]).valuations.find((e) => e.holdingId === "hR")?.amount, 0, "the refresh writes 0 again, so it reads $0 rather than a blank");
+  eq(currentHoldingValue([...zero, buy]), 0, "(a buy after the last reading leaves it counting, BUG-35)");
+  eq(plan([...zero, buy]).valuations.find((e) => e.holdingId === "hR")?.amount, 0, "the refresh writes 0 again, so it is read since the buy");
   ok(!plan(zero).valuations.some((e) => e.holdingId === "hR"), "one already at 0 isn't written again every refresh");
   const sell: HoldingEvent = { id: "s1", holdingId: "hR", date: "2026-12-04", type: "sell", units: 5, amount: 5 };
   ok(!plan([...zero, buy, sell]).valuations.some((e) => e.holdingId === "hR"), "nor one whose buys and sells net to nothing (it already shows as sold)");
@@ -1139,8 +1152,8 @@ section("[solana] changing what is tracked while a service is down: counted once
     await store.saveHolding(hold("hE", { kind: "jupiter-earn", mint: RCPT }, earnArchived ? { archived: true } : {}));
     await store.saveHolding(hold("hR", tok("jlY", RCPT)));
     await store.saveHolding(hold("plain", undefined, { assetClass: "equity" }));
-    await store.saveHoldingEvent({ id: "e0", holdingId: "hE", date: "2026-12-01", type: "valuation", amount: earn, note: WALLET_VALUATION_NOTE });
-    await store.saveHoldingEvent({ id: "r0", holdingId: "hR", date: "2026-12-01", type: "valuation", amount: share, note: WALLET_VALUATION_NOTE });
+    await store.addValuations([{ id: "e0", holdingId: "hE", date: "2026-12-01", type: "valuation", amount: earn, note: WALLET_VALUATION_NOTE }]);
+    await store.addValuations([{ id: "r0", holdingId: "hR", date: "2026-12-01", type: "valuation", amount: share, note: WALLET_VALUATION_NOTE }]);
     return store;
   };
   type Store = Awaited<ReturnType<typeof setup>>;
@@ -1175,7 +1188,7 @@ section("[solana] changing what is tracked while a service is down: counted once
   {
     const store = await setup(false, 100, 0);
     let refreshed = false;
-    const failing = { getState: () => store.getState(), saveHolding: async () => { throw new Error("database is full"); } };
+    const failing = { getState: () => store.getState(), answerWallet: async () => { throw new Error("database is full"); } };
     const outcome = await toggleTracking(failing, holdingOf(store, "hE"), () => void (refreshed = true)).then(() => "saved", (e: unknown) => String(e));
     ok(outcome.includes("database is full") && !refreshed, "a tracking change that fails to save is reported to the caller, and nothing is refreshed");
   }
@@ -1234,7 +1247,7 @@ section("[solana] BUG-20: a value dated after the refresh's day (another device'
     ["hS", [{ id: "auto-hS-2026-12-06", holdingId: "hS", date: "2026-12-06", type: "valuation", amount: 1000, note: WALLET_VALUATION_NOTE }]],
     ["hU", [{ id: "typed", holdingId: "hU", date: "2026-12-06", type: "valuation", amount: 5000 }]],
   ];
-  const plan = planWalletRefresh([read({ positions: [{ link: sol, name: "SOL", valueUsd: 500, detail: "5 SOL" }], answered })], [acct()], [hold("hS", sol), hold("hU", usdc)], new Map(later), DATE, NOW);
+  const plan = planWalletRefresh([read({ positions: [{ link: sol, name: "SOL", valueUsd: 500, detail: "5 SOL" }, { link: usdc, name: "USDC", valueUsd: 0, detail: "0 USDC" }], answered })], [acct()], [hold("hS", sol), hold("hU", usdc)], new Map(later), DATE, NOW);
   eq(plan.valuations.map((v) => `${v.id}|${v.date}|${v.amount}`).join(), "auto-hS-2026-12-06|2026-12-06|500", "SOL: the 6 Dec record gets 500 (before: a 5 Dec record nobody saw, and 1,000 stayed)");
   ok(plan.skipped.some((x) => x.name === "hU" && x.reason.includes(formatDate("2026-12-06")) && x.reason.includes("entered by hand")), "USDC: the typed 6 Dec value is kept, and the banner names its date (before: \"Updated\" and 5,000 stayed)");
   // The store decides again inside its lock, from storage.
@@ -1256,7 +1269,7 @@ section("[solana] BUG-20: a value dated after the refresh's day (another device'
   eq((await store.applyWalletRefresh(again)).updated, 0, "a value typed for 7 Dec during the read: nothing written");
   eq(currentHoldingValue(evs()), 650, "and 650 shows");
   // The same amount as shown: nothing planned, reported unchanged.
-  const same = planWalletRefresh([read({ positions: [{ link: sol, name: "SOL", valueUsd: 1000, detail: "10 SOL" }], answered })], [acct()], [hold("hS", sol)], new Map([["hS", [{ id: "auto-hS-2026-12-01", holdingId: "hS", date: "2026-12-01", type: "valuation", amount: 1000, note: WALLET_VALUATION_NOTE }]]]), DATE, NOW);
+  const same = planWalletRefresh([read({ positions: [{ link: sol, name: "SOL", valueUsd: 1000, detail: "10 SOL" }], answered })], [acct()], [hold("hS", sol)], new Map([["hS", [{ id: "auto-hS-2026-12-01", holdingId: "hS", date: "2026-12-01", type: "valuation", amount: 1000, note: WALLET_VALUATION_NOTE, readFrom: walletTag(acct().wallet) }]]]), DATE, NOW);
   ok(same.valuations.length === 0 && same.unchanged.join() === "hS" && same.skipped.length === 0, "the wallet holds what shows (1,000): nothing written, reported unchanged");
   // Review r1, finding 4: a holding already at 0, read as 0 again (or not held at all): nothing
   // written, and reported unchanged so it isn't marked old.

@@ -2,7 +2,10 @@
 // encrypted backup/restore, and Google Drive shared-folder sync.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { humanError, syncSituation, SYNC_TONE_COLOR } from "./sync-readings";
+import { asksForPassword, humanError, syncSituation, SYNC_TONE_COLOR, versionWords } from "./sync-readings";
+import { failedText } from "./use-saving";
+import { isFailedWrite, reportFailedWrite } from "../state/failed-writes";
+import { readNumber, unreadable } from "../../../lib/util/number";
 import { fetchUsdRates } from "../../../lib/fx/fx-service";
 import { preloadGoogleSignIn, SignInRequiredError } from "../../../lib/google/drive-auth";
 import type { DatasetDiff } from "../../../lib/sync/diff";
@@ -14,9 +17,10 @@ import { isEncryptedFile } from "../../../lib/crypto/codec";
 import { formatDate, formatDateTime, todayIso } from "../../../lib/util/format";
 import { usePortfolio, useSyncStatus } from "../state/context";
 import { isStaleReview, isWrittenButNotReloaded, type PortfolioState } from "../state/store";
-import type { MergePreview, StartupCheck } from "../state/sync-controller";
+import { BackupNeedsPasswordError, type MergePreview, type StartupCheck } from "../state/sync-controller";
 import type { ImportBatch, SnapshotDoc } from "../model/types";
-import { Badge, Button, Card, Field, Modal, NumberInput, Select, SectionTitle, TextInput } from "./components";
+import { UnusableFileError } from "../model/read-document";
+import { Badge, Button, Card, Field, Modal, NumberInput, SaveError, Select, SectionTitle, TextInput } from "./components";
 import { CURRENCY_CHOICES } from "./helpers";
 import { isSolanaAddress } from "../../../lib/solana/address";
 import { isEvmAddress } from "../../../lib/evm/abi";
@@ -26,12 +30,16 @@ import { walletAccounts } from "../domain/wallets";
 import type { EvmChain } from "../model/types";
 import { lookupMint } from "../services/solana-service";
 import { lookupEvmToken } from "../services/evm-service";
+import { ImportDoublesCard } from "./ImportDoubles";
 import { AccountSwitchModal } from "./AccountSwitchModal";
 import { DiffModal } from "./DiffModal";
 import { MergeModal } from "./MergeModal";
 import { reviewRestore } from "./restore-review";
 import { ReviewHold } from "./review-hold";
 import { figuresForMerge } from "./merge-figures";
+import { UndoneLines } from "./ImportShared";
+import { importSummary, UNDO_LIMITS, undoneText, undoQuestion } from "./import-undo";
+import { planUndo } from "../domain/import/undo";
 import { reloadForNewVersion, useReadyVersion } from "../../../lib/app-update";
 import { APP_BUILT_AT, APP_VERSION_LABEL } from "../../../version";
 import { correctionContext, correctionsConverted, CORRECTIONS_FROM, oldCorrections, type DeviceBehind } from "../domain/corrections";
@@ -58,6 +66,8 @@ interface PendingLoad {
   hasLocalChanges?: boolean;
   /** Records one device deleted that this snapshot brings back or removes (BUG-03, BUG-04). */
   deletions?: MergeDeletion[];
+  /** What it adds that was deleted before (`RemoteCheck.rowsBack`). */
+  rowsBack?: ReadonlySet<string>;
   /** This device's deletion list was cut: up to when, and how many added records may be deletions. */
   forgotten?: { before: string; added: number };
 }
@@ -115,15 +125,25 @@ export function Settings({
   // for thrown errors (it read as a warning).
   // `untilSignedIn`: the message says Google signed the app out, so it goes once the app is signed
   // in again, however that came about (the Reconnect in the banner works from every screen).
-  // `reveal`: the message answers a step taken far down the page (a merge, an undo), so it is
+  // `untilUnlocked`: the message asks for a password, so it goes once one was accepted, wherever it
+  // was typed (BUG-58).
+  // `reveal`: the message answers a step taken far down the page (a merge, an undo, a restore), so it is
   // scrolled into view; it is shown at the top of the page.
-  const [msg, setMsg] = useState<{ text: string; tone: "info" | "error"; untilSignedIn?: boolean; reveal?: boolean } | null>(null);
+  const [msg, setMsg] = useState<{ text: string; tone: "info" | "error"; untilSignedIn?: boolean; untilUnlocked?: boolean; reveal?: boolean } | null>(null);
+  const keyless = status.phase === "locked" || status.phase === "no-vault";
+  const [wasKeyless, setWasKeyless] = useState(keyless);
+  if (keyless !== wasKeyless) {
+    setWasKeyless(keyless);
+    if (!keyless && msg?.untilUnlocked) setMsg(null);
+  }
   const msgRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (msg?.reveal) msgRef.current?.scrollIntoView?.({ block: "nearest" });
   }, [msg]);
   const [pending, setPending] = useState<PendingLoad | null>(null);
   const [restoreBytes, setRestoreBytes] = useState<Uint8Array | null>(null);
+  /** Why Download backup asks for the password, while it does. */
+  const [backupAsks, setBackupAsks] = useState<string | null>(null);
   /** A previewed merge awaiting the user's conflict choices. Carries the version
    *  bookkeeping commitMerge revalidates, so a stale plan can never be written. */
   const [mergePlan, setMergePlan] = useState<MergePreview | null>(null);
@@ -217,6 +237,7 @@ export function Settings({
             outstandingOthers: remote.outstandingOthers,
             hasLocalChanges: remote.hasLocalChanges,
             deletions: remote.deletions,
+            rowsBack: remote.rowsBack,
             forgotten: remote.forgotten,
             apply: async () => {
               assertFresh();
@@ -257,7 +278,7 @@ export function Settings({
     try {
       await fn();
     } catch (e) {
-      setMsg({ text: humanError(e), tone: "error", untilSignedIn: e instanceof SignInRequiredError, reveal: label === "merge" || label === "undo" });
+      setMsg({ text: humanError(e), tone: "error", untilSignedIn: e instanceof SignInRequiredError, untilUnlocked: asksForPassword(e), reveal: true });
     } finally {
       setBusy(null);
     }
@@ -278,8 +299,8 @@ export function Settings({
         // offer to enter the FILE's own passphrase (previewBackup then derives the
         // key from the file's header KDF). Only fall back if we haven't already
         // tried a passphrase — otherwise it's a genuine wrong-passphrase/corrupt
-        // failure that should surface.
-        if (isEncryptedFile(bytes) && !passphrase) {
+        // failure that should surface. So should a file that opened and can't be used.
+        if (isEncryptedFile(bytes) && !passphrase && !(e instanceof UnusableFileError)) {
           setRestoreBytes(bytes);
           return;
         }
@@ -364,7 +385,9 @@ export function Settings({
       </Card>
 
       <Card>
-        <SectionTitle>Backup &amp; restore</SectionTitle>
+        <SectionTitle info="Download backup saves your data in one file. Restore from file replaces the data on this device with the file's, after showing you what changes; the settings here stay. The file is checked first: one that is damaged, or was made by a newer version of the app, isn't restored, and nothing changes.">
+          Backup &amp; restore
+        </SectionTitle>
         <p className="mb-3 text-sm text-slate-500">
           {status.phase === "locked"
             ? "Locked — unlock above to download an encrypted backup."
@@ -379,8 +402,12 @@ export function Settings({
             disabled={status.phase === "locked"}
             onClick={() =>
               run("backup", async () => {
-                const bytes = await sync.exportBackup();
-                downloadBytes(bytes, `portfolio-${todayIso()}.pfdb`);
+                try {
+                  downloadBackup(await sync.exportBackup());
+                } catch (e) {
+                  if (!(e instanceof BackupNeedsPasswordError)) throw e;
+                  setBackupAsks(e.message);
+                }
               })
             }
           >
@@ -391,6 +418,7 @@ export function Settings({
       </Card>
 
       <ImportHistoryCard />
+      <ImportDoublesCard />
       <CorrectionsCard />
 
       <Card>
@@ -410,18 +438,18 @@ export function Settings({
         </div>
         <div className="grid gap-3 sm:grid-cols-2">
           <Field label="OAuth client ID" info={SYNC_HELP.clientId}>
-            {/* Single-field patches — saveSettings deep-merges `drive`, so
+            {/* Single-field patches: saveSettings deep-merges `drive`, so
                 pasting client id then api key won't clobber each other. */}
-            <TextInput
-              value={drive.clientId ?? ""}
-              onChange={(v) => void store.saveSettings({ drive: { clientId: v } })}
+            <DriveSetting
+              stored={drive.clientId ?? ""}
+              save={(v) => store.saveSettings({ drive: { clientId: v } })}
               placeholder="xxx.apps.googleusercontent.com"
             />
           </Field>
           <Field label="API key (for Picker)" info={SYNC_HELP.apiKey}>
-            <TextInput
-              value={drive.apiKey ?? ""}
-              onChange={(v) => void store.saveSettings({ drive: { apiKey: v } })}
+            <DriveSetting
+              stored={drive.apiKey ?? ""}
+              save={(v) => store.saveSettings({ drive: { apiKey: v } })}
               placeholder="AIza…"
             />
           </Field>
@@ -543,6 +571,7 @@ export function Settings({
           display={display}
           outstandingOthers={pending.outstandingOthers ?? 0}
           deletions={pending.deletions}
+          rowsBack={pending.rowsBack}
           forgotten={pending.forgotten}
           onCancel={() => {
             setPending(null);
@@ -676,7 +705,12 @@ export function Settings({
       )}
 
       {restoreBytes && (
-        <RestorePassphraseModal
+        <PassphraseModal
+          title="Restore encrypted backup"
+          text="This file is encrypted. Enter the passphrase it was saved with to decrypt and restore it."
+          label="Backup passphrase"
+          action="Decrypt & restore"
+          acting="Decrypting…"
           onClose={() => setRestoreBytes(null)}
           onSubmit={async (p) => {
             // Throws on a wrong passphrase → shown INSIDE the modal (not the page
@@ -686,6 +720,20 @@ export function Settings({
             const { diff, restore } = await reviewRestore(store, doc, adopt);
             setPending({ doc, version: doc.version, diff, isRestore: true, apply: restore });
             setRestoreBytes(null);
+          }}
+        />
+      )}
+      {backupAsks && (
+        <PassphraseModal
+          title="Download backup"
+          text={backupAsks}
+          label="Password"
+          action="Download backup"
+          acting="Encrypting…"
+          onClose={() => setBackupAsks(null)}
+          onSubmit={async (p) => {
+            downloadBackup(await sync.exportBackup(p));
+            setBackupAsks(null);
           }}
         />
       )}
@@ -743,10 +791,20 @@ function UndoMergeModal({ at, busy, onClose, onConfirm }: { at: string; busy: bo
   );
 }
 
-function RestorePassphraseModal({
+function PassphraseModal({
+  title,
+  text,
+  label,
+  action,
+  acting,
   onClose,
   onSubmit,
 }: {
+  title: string;
+  text: string;
+  label: string;
+  action: string;
+  acting: string;
   onClose: () => void;
   onSubmit: (passphrase: string) => Promise<void>;
 }) {
@@ -765,19 +823,17 @@ function RestorePassphraseModal({
     }
   };
   return (
-    <Modal title="Restore encrypted backup" onClose={onClose}>
+    <Modal title={title} onClose={onClose}>
       <div className="space-y-3">
-        <p className="text-sm text-slate-500">
-          This file is encrypted. Enter the passphrase it was saved with to decrypt and restore it.
-        </p>
+        <p className="text-sm text-slate-500">{text}</p>
         {err && <p className="text-sm text-red-600">{err}</p>}
-        <TextInput value={pass} onChange={setPass} type="password" placeholder="Backup passphrase" />
+        <TextInput value={pass} onChange={setPass} type="password" placeholder={label} ariaLabel={label} />
         <div className="flex justify-end gap-2">
-          <Button variant="ghost" onClick={onClose}>
+          <Button variant="ghost" className="min-h-11" onClick={onClose}>
             Cancel
           </Button>
-          <Button disabled={!pass || busy} onClick={() => void submit()}>
-            {busy ? "Decrypting…" : "Decrypt & restore"}
+          <Button className="min-h-11" disabled={!pass || busy} onClick={() => void submit()}>
+            {busy ? acting : action}
           </Button>
         </div>
       </div>
@@ -869,8 +925,108 @@ function PasswordChangeModal({
   );
 }
 
+/** A sync setting saved as it is typed. The text stays as typed until it is stored, and when that
+ *  fails, with the reason under it. Leaving the field then tries once more. */
+function DriveSetting({ stored, save, placeholder }: { stored: string; save: (v: string) => Promise<void>; placeholder: string }) {
+  const [typed, setTyped] = useState<string | null>(null); // null: what is stored
+  const [failed, setFailed] = useState<string | null>(null);
+  const last = useRef(0);
+  const change = (v: string): void => {
+    const mine = ++last.current;
+    setTyped(v);
+    save(v).then(
+      () => {
+        if (mine !== last.current) return;
+        setTyped(null);
+        setFailed(null);
+      },
+      (e: unknown) => {
+        if (mine === last.current) setFailed(failedText(e));
+      },
+    );
+  };
+  return (
+    <div onBlur={() => failed !== null && typed !== null && change(typed)}>
+      <TextInput value={typed ?? stored} onChange={change} placeholder={placeholder} />
+      <SaveError text={failed} />
+    </div>
+  );
+}
+
+/** One exchange rate. What is typed is used, instead of the rate from the internet, once the field
+ *  is left or Enter is pressed: on every key, "83.5" would be 8 and then 83 on the way, in every
+ *  figure (BUG-57). Text that isn't a number, or a rate that can't be saved, stays in the field
+ *  with the reason, and the rate in use stays as it was (BUG-27). A field that goes away with the
+ *  screen is left too, though a phone doesn't say so. */
+function FxRateField({ code, own, online }: { code: string; own: number | undefined; online: number | undefined }) {
+  const { store } = usePortfolio();
+  const [typed, setTyped] = useState<string | null>(null); // null: the rate in use
+  const [problem, setProblem] = useState<string | null>(null);
+  const last = useRef(0);
+  const saving = useRef<string | null>(null); // the text whose rate is being saved
+  const used = String(own ?? online ?? "");
+  const apply = (): void => {
+    if (typed === null || typed === saving.current || unreadable(typed)) return;
+    if (typed.trim() === used) {
+      setProblem(null);
+      return setTyped(null);
+    }
+    const rate = readNumber(typed);
+    if (rate !== null && !(rate > 0)) return setProblem("Type a rate above 0, or empty the field for the online rate");
+    const mine = ++last.current;
+    saving.current = typed;
+    store.setFxOverride(code, rate).then(
+      () => {
+        if (mine !== last.current) return;
+        saving.current = null;
+        setTyped(null);
+        setProblem(null);
+      },
+      (e: unknown) => {
+        if (!here.current) return reportFailedWrite(e, `The ${code} rate wasn't saved`);
+        if (mine !== last.current) return;
+        saving.current = null;
+        setProblem(failedText(e));
+      },
+    );
+  };
+  const here = useRef(true);
+  const leave = useRef(apply);
+  useEffect(() => {
+    leave.current = apply;
+  });
+  useEffect(() => {
+    here.current = true;
+    return () => {
+      here.current = false;
+      leave.current();
+    };
+  }, []);
+  return (
+    <div
+      onKeyDown={(e) => {
+        if (e.key === "Enter" && !e.nativeEvent.isComposing) apply();
+      }}
+    >
+      <Field label={`${code} per USD`} error={problem ?? undefined} hint={own !== undefined ? "Your rate" : undefined}>
+        <NumberInput
+          value={typed ?? used}
+          onChange={(v) => {
+            last.current++; // a save still running no longer puts its rate in the field
+            saving.current = null;
+            setTyped(v);
+            setProblem(null);
+          }}
+          onBlur={apply}
+          placeholder="auto"
+        />
+      </Field>
+    </div>
+  );
+}
+
 function FxSection({ onRefresh, busy }: { onRefresh: () => void; busy: boolean }) {
-  const { state, store } = usePortfolio();
+  const { state } = usePortfolio();
   const overrides = state.settings.fxOverrides;
   return (
     <Card>
@@ -882,21 +1038,12 @@ function FxSection({ onRefresh, busy }: { onRefresh: () => void; busy: boolean }
       </div>
       <p className="mb-3 text-xs text-slate-400">
         Anchored to USD. Last updated:{" "}
-        {state.settings.fxUpdatedAt ? formatDate(state.settings.fxUpdatedAt) : "never"}.
+        {state.settings.fxUpdatedAt ? formatDate(state.settings.fxUpdatedAt) : "never"}. A rate you type is used instead of the
+        online one once you leave the field. Empty the field to go back to the online rate.
       </p>
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
         {CURRENCY_CHOICES.filter((c) => c !== "USD").map((c) => (
-          <Field key={c} label={`${c} per USD`}>
-            <NumberInput
-              value={String(overrides[c] ?? state.fx.rates[c] ?? "")}
-              onChange={(v) =>
-                // Race-proof per-key update (reads latest overrides in the store,
-                // not a stale closure); empty/non-positive clears back to "auto".
-                void store.setFxOverride(c, v.trim() === "" ? null : Number(v))
-              }
-              placeholder="auto"
-            />
-          </Field>
+          <FxRateField key={c} code={c} own={overrides[c]} online={state.fx.rates[c]} />
         ))}
       </div>
     </Card>
@@ -969,14 +1116,17 @@ function SolanaTokens() {
       });
       setMint("");
       setSymbol("");
-    } catch {
-      setErr("Couldn't reach the Solana network to check the token. Try again in a moment.");
+    } catch (e) {
+      setErr(isFailedWrite(e) ? failedText(e, "The token wasn't added") : "Couldn't reach the Solana network to check the token. Try again in a moment.");
     } finally {
       setBusy(false);
     }
   };
   const remove = (m: string): void => {
-    void store.saveSettings((stored) => ({ solanaTokens: (stored.solanaTokens ?? []).filter((t) => t.mint !== m) }));
+    setErr(null);
+    store
+      .saveSettings((stored) => ({ solanaTokens: (stored.solanaTokens ?? []).filter((t) => t.mint !== m) }))
+      .catch((e: unknown) => setErr(failedText(e, "The token wasn't removed")));
   };
 
   return (
@@ -1037,14 +1187,17 @@ function EvmTokens() {
       });
       setAddress("");
       setSymbol("");
-    } catch {
-      setErr(`Couldn't reach ${EVM_CHAIN_LABEL[chain]} to check the token. Try again in a moment.`);
+    } catch (e) {
+      setErr(isFailedWrite(e) ? failedText(e, "The token wasn't added") : `Couldn't reach ${EVM_CHAIN_LABEL[chain]} to check the token. Try again in a moment.`);
     } finally {
       setBusy(false);
     }
   };
   const remove = (key: string): void => {
-    void store.saveSettings((stored) => ({ evmTokens: (stored.evmTokens ?? []).filter((t) => evmTokenKey(t) !== key) }));
+    setErr(null);
+    store
+      .saveSettings((stored) => ({ evmTokens: (stored.evmTokens ?? []).filter((t) => evmTokenKey(t) !== key) }))
+      .catch((e: unknown) => setErr(failedText(e, "The token wasn't removed")));
   };
 
   return (
@@ -1093,7 +1246,14 @@ function VaultSection() {
   const [pwModal, setPwModal] = useState<"change" | "reset" | null>(null);
   // "Join existing" only makes sense when a shared Drive folder is connected —
   // that's the only place an already-created password could exist to unlock.
-  const hasFolder = Boolean(state.settings.drive?.folderId);
+  const folder = state.settings.drive?.folderId;
+  const hasFolder = Boolean(folder);
+  // What was refused was about the folder it was tried on.
+  const [triedOn, setTriedOn] = useState(folder);
+  if (folder !== triedOn) {
+    setTriedOn(folder);
+    setErr(null);
+  }
 
   const act = async (fn: () => Promise<void>): Promise<void> => {
     setBusy(true);
@@ -1115,9 +1275,23 @@ function VaultSection() {
     <PasswordChangeModal
       mode={pwModal}
       onClose={() => setPwModal(null)}
-      onSubmit={(p) => (pwModal === "change" ? sync.changePassword(p) : sync.resetPassword(p))}
+      onSubmit={async (p) => {
+        await (pwModal === "change" ? sync.changePassword(p) : sync.resetPassword(p));
+        // What was typed in the form before, and refused, is over.
+        setErr(null);
+        setPass("");
+      }}
     />
   ) : null;
+
+  const forgotEl = (
+    <button
+      onClick={() => setPwModal("reset")}
+      className="text-left text-xs text-slate-500 underline hover:text-slate-700"
+    >
+      Forgot your password? Reset it.
+    </button>
+  );
 
   // Shared, plain-language explanation of what the password does.
   const lifecycle = (
@@ -1145,28 +1319,23 @@ function VaultSection() {
     return (
       <div className="space-y-3">
         <p className="text-sm text-slate-700">
-          🔒 Locked on this device. Type your password to open your encrypted backups & sync.
+          🔒 Locked on this device. Type the password to open your encrypted backups & sync.
         </p>
         {lifecycle}
         {err && <p className="text-sm text-red-600">{err}</p>}
         <div className="flex gap-2">
           <div className="flex-1">
-            <TextInput value={pass} onChange={setPass} type="password" placeholder="Your password" />
+            <TextInput value={pass} onChange={setPass} type="password" placeholder="Password" />
           </div>
           <Button disabled={!pass || busy} onClick={() => void act(() => sync.unlock(pass))}>
             Unlock
           </Button>
         </div>
         <p className="text-xs text-slate-400">
-          “Incorrect password” just means it doesn't match the one you set — there's no other way to
-          check it, since the password is never stored.
+          The password is never stored, so the app can only try the one you type.
+          {hasFolder && " If it was changed or reset on another device, type the new one, or the old one while Google Drive can't be reached."}
         </p>
-        <button
-          onClick={() => setPwModal("reset")}
-          className="text-left text-xs text-slate-500 underline hover:text-slate-700"
-        >
-          Forgot your password? Reset it.
-        </button>
+        {forgotEl}
         {pwModalEl}
       </div>
     );
@@ -1201,6 +1370,9 @@ function VaultSection() {
             ? "First time? Choose a password to turn on protection. Already set one on this shared Google Drive folder (e.g. on another device)? Type it and choose “I already have one.”"
             : "First time? Choose a password to turn on protection for your backups."}
         </p>
+        {/* A reset that was cut short ends here, with a folder that still has the forgotten password. */}
+        {hasFolder && forgotEl}
+        {pwModalEl}
       </div>
     );
   }
@@ -1250,12 +1422,12 @@ function RestoreButton({ onPicked }: { onPicked: (bytes: Uint8Array) => void }) 
   );
 }
 
-function downloadBytes(bytes: Uint8Array, filename: string): void {
+function downloadBackup(bytes: Uint8Array): void {
   const blob = new Blob([bytes as BlobPart], { type: "application/octet-stream" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = filename;
+  a.download = `portfolio-${todayIso()}.pfdb`;
   a.click();
   URL.revokeObjectURL(url);
 }
@@ -1269,10 +1441,6 @@ type ConvertStep =
   | { kind: "converting" }
   | { kind: "done"; count: number }
   | { kind: "failed"; why: string };
-
-/** Which version a device's latest sync file came from, in words. */
-const versionWords = (v: string | undefined): string =>
-  v === undefined ? "a version before 1.0.0" : v === "dev" ? "a development copy" : `v${v}`;
 
 /** Converting balance corrections to their own type (B28). Shown while some are still in the
  *  old form and the data isn't converted; after that `CorrectionConverter` converts any that
@@ -1304,7 +1472,7 @@ function CorrectionsCard() {
     setStep({ kind: "checking" });
     let devices: DeviceBehind[] | null;
     try {
-      devices = await sync.devicesNotReadingCorrections();
+      devices = await sync.devicesBefore(CORRECTIONS_FROM);
     } catch (e) {
       setStep({ kind: "unchecked", why: humanError(e) });
       return;
@@ -1399,6 +1567,9 @@ function CorrectionsCard() {
 const CORRECTIONS_HELP =
   "Correct balance records the difference between the app's balance and the bank's as one entry. Until the data is converted, that entry is income or an expense kept out of reports, the same shape as money lent or repaid in cash and a deposit's payout. Converting changes only each correction's type, which also records whether it raises or lowers the balance: its account, date, amount and note stay, so every balance, net worth, return and report is the same. Money lent or repaid in cash, deposit and sale payouts, and entries marked reporting only are not converted, except a payout whose deposit was deleted and whose note isn't the app's (typed in its place, or an entry already there that was linked as the payout): nothing tells it from a correction. After converting, Correct balance records corrections as their own type, and old ones that another device adds later (one that hadn't updated, or hadn't yet received the converted data) are converted by themselves. Restoring a backup from before converting brings the old form back, and this card offers to convert again. On a money-lent account only an entry with Correct balance's own note counts as a correction.";
 
+/** How many imports the history lists before it is opened. */
+const IMPORTS_SHOWN = 10;
+
 /** Recent CSV imports, each undoable. The list is device-local (never synced/backed up)
  *  and read on demand — it isn't part of the reactive portfolio state. */
 function ImportHistoryCard() {
@@ -1406,6 +1577,8 @@ function ImportHistoryCard() {
   const [batches, setBatches] = useState<ImportBatch[] | null>(null); // null = loading
   const [busy, setBusy] = useState<string | null>(null); // id being undone
   const [err, setErr] = useState<string | null>(null);
+  const [undone, setUndone] = useState<string[] | null>(null); // what the last undo did
+  const [all, setAll] = useState(false);
 
   const reload = (): void => {
     void store.listImportBatches().then(setBatches);
@@ -1414,79 +1587,71 @@ function ImportHistoryCard() {
     void store.listImportBatches().then(setBatches);
   }, [store]);
 
-  // One history list covers both importers, so describe each batch by its own kind.
-  const summarise = (b: ImportBatch): string =>
-    b.kind === "transactions"
-      ? [
-          `${b.counts.transactions ?? 0} transaction${(b.counts.transactions ?? 0) === 1 ? "" : "s"}`,
-          (b.counts.accounts ?? 0) > 0 ? `${b.counts.accounts} new account${b.counts.accounts === 1 ? "" : "s"}` : "",
-          (b.counts.categories ?? 0) > 0 ? `${b.counts.categories} new categor${b.counts.categories === 1 ? "y" : "ies"}` : "",
-          (b.counts.people ?? 0) > 0 ? `${b.counts.people} new person/people` : "",
-        ]
-          .filter(Boolean)
-          .join(" · ")
-      : [
-          `${b.counts.events} investment transaction${b.counts.events === 1 ? "" : "s"}`,
-          b.counts.holdings > 0 ? `${b.counts.holdings} new holding${b.counts.holdings === 1 ? "" : "s"}` : "",
-        ]
-          .filter(Boolean)
-          .join(" · ");
-
   const undo = (b: ImportBatch): void => {
-    // Be exact: undo removes every row the import added — INCLUDING ones you have since
-    // edited or re-categorised (they're still that import's rows). Only records the import
-    // never created, and accounts/categories something else still uses, are kept.
-    if (
-      !window.confirm(
-        `Undo this import? It removes everything it added (${summarise(b)}), including rows you've edited since. Records you created yourself are untouched.`,
-      )
-    )
-      return;
+    // The undo's own plan, to name the values that go with a sale.
+    const data = store.getState();
+    const plan = planUndo(b, batches ?? [], data, data.settings.importAliases, { now: new Date().toISOString(), today: todayIso(), fx: data.fx });
+    if (!window.confirm(undoQuestion(b, plan?.result.rests))) return;
     setBusy(b.id);
     setErr(null);
+    setUndone(null);
     void store
       .undoImportBatch(b.id)
-      .then(reload)
-      .catch(() => setErr("Couldn't undo that import — please try again."))
+      .then((r) => {
+        setUndone(undoneText(r));
+        reload();
+      })
+      .catch((e: unknown) => setErr(failedText(e, "That import wasn't undone")))
       .finally(() => setBusy(null));
   };
 
-  if (batches !== null && batches.length === 0) return null; // nothing imported yet → hide the section
+  if (batches !== null && batches.length === 0 && !undone) return null; // nothing imported yet → hide the section
 
   // The undo log stamps a full ISO timestamp; show the LOCAL calendar day (not UTC).
   const localDay = (iso: string): string => {
     const d = new Date(iso);
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
   };
+  const shown = all ? batches : batches?.slice(0, IMPORTS_SHOWN);
 
   return (
     <Card>
       <SectionTitle>Import history</SectionTitle>
       <p className="mb-3 text-sm text-slate-500">
-        Recent CSV imports (this device only). Undo removes exactly what an import added and restores anything it replaced —
-        your other holdings and manually-added transactions are left alone.
+        You can undo {UNDO_LIMITS}, on the device that made them. Undo takes out what the import added and puts back what it
+        changed or took out. An account, category, person or holding it created stays if you changed it since.
       </p>
       {err && <p className="mb-2 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">{err}</p>}
-      {batches === null ? (
+      {undone && (
+        <div className="mb-2">
+          <UndoneLines lines={undone} />
+        </div>
+      )}
+      {!batches || !shown ? (
         <p className="text-sm text-slate-400">Loading…</p>
       ) : (
         <ul className="divide-y divide-slate-100">
-          {batches.map((b) => (
+          {shown.map((b) => (
             <li key={b.id} className="flex items-center justify-between gap-3 py-2">
               <div className="min-w-0">
                 <div className="truncate text-sm font-medium text-slate-700" title={b.label}>
                   {b.label}
                 </div>
-                <div className="text-xs text-slate-400">
-                  {formatDate(localDay(b.createdAt))} · {summarise(b)}
+                <div className="text-xs text-slate-500">
+                  {formatDate(localDay(b.createdAt))} · {importSummary(b)}
                 </div>
               </div>
-              <Button variant="ghost" disabled={busy !== null} onClick={() => undo(b)}>
+              <Button variant="ghost" className="min-h-11 shrink-0" disabled={busy !== null} onClick={() => undo(b)}>
                 {busy === b.id ? "Undoing…" : "Undo"}
               </Button>
             </li>
           ))}
         </ul>
+      )}
+      {!all && batches && batches.length > IMPORTS_SHOWN && (
+        <Button variant="ghost" className="mt-2 min-h-11 w-full" onClick={() => setAll(true)}>
+          Show all {batches.length} imports
+        </Button>
       )}
     </Card>
   );

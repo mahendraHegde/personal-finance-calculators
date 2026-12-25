@@ -9,6 +9,8 @@
 //  - Entries that match a linked holding's trade (same signed amount, within TWIN_DAYS days of it):
 //    the trade already moves the account, so an entry for the same money (typically a bank
 //    statement imported into the account the holding's cash is linked to) moves it again.
+//  - A row of a file that is an entry of its own, beside an entry that stands for the same row:
+//    two devices imported the file with different answers, and a sync brought both together.
 
 import { isValidIsoDate } from "./holdings";
 import { interestSchedule } from "./interest-terms";
@@ -17,7 +19,7 @@ import type { CashMovement } from "./cash-link";
 
 export interface BalanceCheck {
   accountId: ID;
-  kind: "interest-entries" | "before-opening" | "trade-entries";
+  kind: "interest-entries" | "before-opening" | "trade-entries" | "file-rows";
   /** How many entries. */
   count: number;
   /** "before-opening": how many linked holdings' trades (cash movements) are also before it. */
@@ -111,6 +113,98 @@ export function tradeTwins(
   return out;
 }
 
+/** The rows of files that both stand for: `first` by its marks (`importedAs`), `second` by its marks or
+ *  as the row itself. */
+export function sharedRows(first: { importedAs?: ID[] }, second: { id: ID; importedAs?: ID[] }): ID[] {
+  return (first.importedAs ?? []).filter((id) => id === second.id || second.importedAs?.includes(id));
+}
+
+type Place = { accountId?: ID; transferToAccountId?: ID; holdingId?: ID };
+type Money = { type?: string; amount?: number; currency?: string; transferToAmount?: number; units?: number; price?: number };
+type Marked = Place & Money & { id: ID; importedAs?: ID[] };
+const places = (r: Place): (ID | undefined)[] => [r.accountId, r.transferToAccountId, r.holdingId];
+
+/** Is this row of a file one of an account or a holding that `r` is in? */
+export const rowIsIn = (id: ID, r: Place): boolean => places(r).some((p) => p && (id.startsWith(`imptxn:${p}:`) || id.startsWith(`import:${p}:`)));
+
+/** What an entry says of the money that row `id` of a file is about. Of a transfer, on the side of the
+ *  row's account. */
+const moneyOf = (r: Marked, id: ID): string => {
+  if (r.holdingId) return [r.type, r.units, r.price, r.amount].join("|");
+  return rowIsIn(id, { accountId: r.accountId }) ? `${r.type === "income" ? "" : "-"}${r.amount}` : `${r.transferToAmount ?? r.amount}`;
+};
+/** Does `r` say of its money what row `id` itself says, as far as the id tells (`rowContentKey`, `rowBaseKey`)? */
+const saysRow = (r: Marked, id: ID): boolean => {
+  const [kind, ...said] = /[:|]\d{4}-\d\d-\d\d\|(.*)#\d+$/.exec(id)?.[1]!.split("|") ?? [];
+  if (r.holdingId) return kind === r.type && [r.units, r.price, r.amount].every((x, i) => x === undefined || `${x}` === said[i]);
+  return kind !== undefined && moneyOf(r, id) === `${kind === "income" ? "" : "-"}${said[0]}`;
+};
+
+/** For a merge (`MergeContext.align`): the two copies of one entry, each with the rows of files that
+ *  either stands for. Lost with the copy that isn't kept, a row would come in again with the next import
+ *  of its file; and when it is an entry too, as the other device imported it, the two are found as one
+ *  row (`sureDoubles`). A copy gets a row of the other one only while it says the same of its money as that
+ *  one or the row, or that money would be in no entry; a card's `payment` by auto-pay gets the amount too.
+ *  A row that only one copy stands for goes from both when its own entry says that it is another payment
+ *  (`keepDoubles`, or its import was undone), or another entry stands for it on both devices.
+ *  When the copies are in different accounts, each gets only the rows of its own. */
+export function alignMarks(
+  mine: readonly Marked[],
+  theirs: readonly Marked[],
+  payment: (r: Marked) => boolean = () => false,
+): <T extends Marked>(a: T, b: T) => [T, T] {
+  /** On each device, by row: the entries that are it or stand for it. */
+  let sides: Map<ID, Marked[]>[] | undefined;
+  const read = (records: readonly Marked[]): Map<ID, Marked[]> => {
+    const out = new Map<ID, Marked[]>();
+    for (const r of records) for (const id of new Set([r.id, ...(r.importedAs ?? [])])) out.set(id, [...(out.get(id) ?? []), r]);
+    return out;
+  };
+  return (a, b) => {
+    const had = [a.importedAs ?? [], b.importedAs ?? []] as const;
+    if (had[0].join("\n") === had[1].join("\n")) return [a, b];
+    const [here, there] = (sides ??= [read(mine), read(theirs)]);
+    const off = (id: ID): boolean => {
+      if (id === a.id) return false;
+      const others = [here!, there!].map((side) => (side.get(id) ?? []).filter((r) => r.id !== a.id));
+      return others.flat().some((r) => r.id === id && r.importedAs?.includes(id)) || others.every((list) => list.some((r) => r.id !== id));
+    };
+    const samePlace = places(a).join("|") === places(b).join("|");
+    const fits = (id: ID, r: Marked): boolean => id === r.id || ((samePlace || rowIsIn(id, r)) && (payment(r) || (a.currency === b.currency && (moneyOf(a, id) === moneyOf(b, id) || saysRow(r, id)))));
+    const both = <T extends Marked>(r: T, own: readonly ID[], other: readonly ID[]): T => {
+      const rows = [...own, ...other.filter((id) => fits(id, r))].filter((id) => (own.includes(id) && other.includes(id)) || !off(id));
+      // In one order, as two devices can have been told the same in another one.
+      const out: T = { ...r, importedAs: [...new Set(rows)].sort() };
+      if (rows.length === 0) delete out.importedAs;
+      return out;
+    };
+    return [both(a, had[0], had[1]), both(b, had[1], had[0])];
+  };
+}
+
+/** Entries that stand for a row of a file (`importedAs`), each with the entry that is that row, or
+ *  that stands for it too. On one device the row was imported, on another it was answered to be the
+ *  entry already there, and the sync kept both. They needn't be equal in anything else. Each entry
+ *  is in one pair at most. */
+export function sureDoubles<T extends { id: ID; importedAs?: ID[] }>(records: readonly T[]): { first: T; second: T }[] {
+  const standing = records.filter((r) => r.importedAs?.length);
+  if (standing.length === 0) return [];
+  const byId = new Map(records.map((r) => [r.id, r]));
+  const holder = new Map<ID, T>();
+  const used = new Set<T>();
+  const out: { first: T; second: T }[] = [];
+  for (const first of standing) {
+    for (const id of first.importedAs!) {
+      const second = byId.get(id) ?? holder.get(id);
+      holder.set(id, first);
+      if (!second || second === first || used.has(first) || used.has(second)) continue;
+      used.add(first).add(second);
+      out.push({ first, second });
+    }
+  }
+  return out;
+}
+
 /** Every check that applies, accounts in the given order. Pass every account, not only the ones
  *  of interest: a transfer to an account not in the list is skipped by the trade check (the
  *  balance skips a transfer with a missing end), so filter the result instead. */
@@ -137,6 +231,7 @@ export function balanceChecks(
       else touching.set(id, [t]);
     }
   }
+  const again = new Set(sureDoubles(transactions).filter((d) => counts(d.first)).map((d) => d.second));
   const out: BalanceCheck[] = [];
   for (const a of accounts) {
     const txns = touching.get(a.id) ?? [];
@@ -170,6 +265,8 @@ export function balanceChecks(
         });
       }
     }
+    const twice = again.size === 0 ? [] : txns.filter((t) => again.has(t));
+    if (twice.length > 0) out.push({ accountId: a.id, kind: "file-rows", count: twice.length, amount: twice.reduce((s, t) => s + effect(t), 0) });
     const twins = tradeTwins(a.id, txns, movements, accounts);
     if (twins.length > 0) {
       out.push({ accountId: a.id, kind: "trade-entries", count: twins.length, amount: twins.reduce((s, t) => s + effect(t), 0) });

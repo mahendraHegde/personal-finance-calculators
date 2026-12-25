@@ -51,7 +51,7 @@ What the app costs today, as the baseline for both ratings:
 
 | Id | Title | Who benefits and how | Size | Data-safety risk | Performance | Storage | Status |
 |---|---|---|---|---|---|---|---|
-| B01 | Undo for deletes, and a confirmation before deleting a holding | Anyone entering data on a phone: a mis-tap no longer destroys a transaction or a holding's whole history | S | low | Neutral | None | Proposed |
+| B01 | Undo for deletes, and a confirmation before deleting a holding | Anyone entering data on a phone: a mis-tap no longer destroys a transaction or a holding's whole history | S | low | Neutral | None | Partly done |
 | B02 | Backup and storage health shown in the app | You: you can see when the last backup was made and whether this device has unsaved changes | S | low | Neutral | Negligible | Proposed |
 | B03 | A way back after Replace, Merge or Restore | Every synced device: the app keeps a copy before it overwrites data, and can undo the last load | M | medium | Small cost | Medium (this device only) | Partly done |
 | B04 | Balance per account, with a running-balance view | Whoever checks the app against a bank or card statement | M | none | Small cost | None | Partly done |
@@ -80,8 +80,20 @@ What the app costs today, as the baseline for both ratings:
 | B27 | Money lent to people you know | Whoever lends to family or friends without interest and is paid back in parts: what each person still owes is listed, counted in net worth but not as cash, and each repayment takes a few taps | M | low | Neutral | Small, but in synced data | Done |
 | B28 | Balance corrections as their own type | Whoever corrects balances to the bank's figure: corrections are labelled, left out of the list unless picked, and never mixed up with money lent in cash or a deposit's payout | M | medium | Small cost | Small, but in synced data | Done |
 | B29 | Money lent kept as a record only | Whoever wants to see who owes them, and how much, without counting it as wealth: a tick on the person's account leaves it out of net worth | S | low | Neutral | Negligible, but in synced data | Done |
+| B30 | An import review you can trust | Everyone who imports: money in and out, the dates and the balance before and after are shown before anything is saved, and no choice is made for them | M | low | Small cost | None | Done |
+| B31 | Imported money the right way round | Whoever imports a card or bank file: spending comes in as spending, proven by the bank's own running balance where the file has one | M | medium | Small cost | None | Done |
+| B32 | Broker history into a holding you typed | Whoever typed a holding and then imports it: they choose replace or add, with both totals shown, so nothing doubles | M | medium | Neutral | None | Done |
+| B33 | An undo that keeps your work | Whoever undoes an import: what they changed since stays, and the app says so | S to M | low | Neutral | Small (this device only) | Done |
+| B34 | Import reads files as banks and brokers write them | Whoever has a file with lines above the header, semicolons, CR and DR or European numbers: it reads, or says why not | M | low | Small cost | None | Done |
+| B35 | The same rows once, and a quick second import | Everyone who imports each month: the setup is remembered, and no row, account or holding is added twice, across devices too | L | medium | Small cost | Small, but in synced data | Done |
+| B36 | Brokers' own words, splits and fees | Whoever imports trades: splits, bonus shares, buybacks and fees come in right | M | low | Neutral | None | Done |
+| B37 | Transfers, card payments and corrections in an import | Whoever imports both the bank and the card file: a card payment is one transfer, not spending and income | M to L | medium | Small cost | None | Done |
+| B38 | Finding import and understanding it | New users: they learn that import exists, where to get the file, and what each choice means | S | none | Neutral | None | Done |
+| B39 | Wallet holdings to check | Whoever tracks a wallet: money that is no longer read, wasn't found, or counts twice is asked about | M | medium | Neutral | Negligible | Done |
 
 ## B01. Undo for deletes, and a confirmation before deleting a holding
+
+**Status.** Partly done (2026-12-25). "Delete holding" always asks first, in the holding's window. The question says how many entries go with it, what the holding is worth now, by how much the balance of a linked account changes, and that it can't be undone. Entries from a file can be imported again, and it says so. For a wallet's holding it says that the next refresh adds it again while the wallet still has it, and that Stop tracking is the way to leave it out. "Delete it" is on the other side than "Delete holding", so a double tap can't delete. When the holding changes while the question is open, also in another tab, the question goes and nothing is deleted. The words are in `P/domain/delete-question.ts`, the question in `P/ui/DeleteHoldingQuestion.tsx`. Tests: `tests/delete-question.test.ts`, and a browser at 320, 390 and 1280 px. Left: the Undo bar, for a transaction, a holding and one entry of a holding, and the retirement scenarios (Load and Delete still don't ask).
 
 **What you get.** After you delete a transaction, a holding or one entry in a holding's history, a bar says "Deleted" with an Undo button for a short time. "Delete holding" asks once first and says how many history entries go with it. Deleting or loading a saved retirement scenario gets the same treatment.
 
@@ -100,6 +112,7 @@ What the app costs today, as the baseline for both ratings:
 **Performance and storage.**
 - Performance: Neutral. The deleted records wait in memory until the Undo bar closes. A holding with a long history is a few hundred small records. A delete and an undo inside the 4-second autosave wait (`src/config.ts:18`) lead to one upload at most.
 - Storage: None. Nothing is written for undo, and it is gone on reload.
+- The question that is built: Neutral. It is worked out only while it is open: 0.6 ms for a holding with 100 of 20,000 entries, 6 ms for one with 5,000 of them. The app's script is 3 kB larger, 1 kB compressed. Nothing is stored.
 
 **Done when.**
 - Deleting a transaction and tapping Undo brings back the same row with the same id, category, split and currency fields.
@@ -185,7 +198,7 @@ The merge screen also shows, when you tap Show, what the merge does to your mone
 
 ## B04. Balance per account, with a running-balance view
 
-**Status.** Partly done (2026-12-15). The Accounts screen shows each account's balance in its own currency, hidden until Show balances is tapped, from the same scan as net worth (`scanBalances` in `P/ui/helpers.ts`). What is owed is said in words. The transaction list, filtered to one account, shows that account's balance above its entries, with what it counts besides them: the opening balance, the money its linked investments moved, and the app's interest estimate. Tests: `tests/account-view.test.ts`. Left: a running balance on each row, and opening an account's transactions by tapping it (a tap opens its edit form).
+**Status.** Partly done (2026-12-15). The Accounts screen shows each account's balance in its own currency, hidden until Show balances is tapped, from the same scan as net worth (`scanBalances` in `P/ui/helpers.ts`). What is owed on a card or loan is said in words, and so is one in your favour (BUG-01). The transaction list, filtered to one account, shows that account's balance above its entries, with what it counts besides them: the opening balance, the money its linked investments moved, and the app's interest estimate. Tests: `tests/account-view.test.ts`. Left: a running balance on each row, and opening an account's transactions by tapping it (a tap opens its edit form).
 
 **What you get.** The Accounts list shows each account's balance in its own currency: what is in each bank account, what is owed on each card and loan. Tapping an account opens its transactions with a running balance, so you can compare line by line with a statement.
 
@@ -309,6 +322,8 @@ The merge screen also shows, when you tap Show, what the merge does to your mone
 **Open questions for the owner.** None, beyond accepting the one-time shift in past totals.
 
 ## B08. Import that remembers each bank and suggests categories
+
+**Status.** Proposed. Since the second check of the import (2026-12-23), parts 1 and 3 are planned in B35 and part 4 in B34. What stays here is part 2, the category suggestions.
 
 **What you get.** The second time you import a file from the same bank, the columns, date format and account are already set. Each row comes with a suggested category, based on how you categorised similar descriptions before, and you review them before saving. Rows that look like something you already entered by hand are flagged.
 
@@ -869,7 +884,7 @@ Files for B: `src/utils/storage.ts`, `src/lib/sync/`, `P/state/sync-controller.t
 
 **What it took.**
 - `Holding.maturityDate`, read through `holdingMaturityDate` (`P/domain/holdings.ts`): a deposit's from its terms, any other holding's from the new field, only for the classes that take one (`takesMaturityDate`). The card, the detail and the Dashboard read it through `fdMaturityInfo` as before.
-- `maturityOpen` (`P/domain/holdings.ts`): a holding's maturity is still to be dealt with while it isn't settled, isn't sold out, and, for a bond or bill, has no sale on or after its maturity date. Only a sale counts: a last coupon recorded as a dividend, or a valuation, doesn't. One tracked by amount only never sells out, so that sale, or clearing the date, is what ends its reminder. `offersMaturityDate` and `maturityDateToSave` decide where the form offers the date and what it saves: the date typed, or none where the field isn't offered. `fdMaturityWatch` lists any holding with a date that is due, not only deposits; deposits without a date are still the only ones flagged as missing one.
+- `maturityOpen` (`P/domain/holdings.ts`): a holding's maturity is still to be dealt with while it isn't settled, isn't sold out, and, for a bond or bill, has no sale on or after its maturity date. Only a sale counts: a last coupon recorded as a dividend, or a valuation, doesn't. One tracked by amount only sells out when a sale is marked as everything (BUG-23), so that sale, one on or after the maturity date, or clearing the date, is what ends its reminder. `offersMaturityDate` and `maturityDateToSave` decide where the form offers the date and what it saves: the date typed, or none where the field isn't offered. `fdMaturityWatch` lists any holding with a date that is due, not only deposits; deposits without a date are still the only ones flagged as missing one.
 - `P/services/treasury-maturity.ts`: checks the CUSIP's or ISIN's check digit and that it is a Treasury one (starts with 912) before anything is sent, asks the Treasury's Fiscal Data API (`api.fiscaldata.treasury.gov`, auctions, filtered on the CUSIP) and takes the maturity date only when every auction of that CUSIP agrees on it.
 - `P/ui/Investments.tsx`: the field and, for debt, the lookup in the holding form, the date on the card and the detail, gone once the payout is recorded. Save waits while a lookup runs. Typing in the date field, even half a date, picking another class or ticking it as a deposit stops the lookup, and its answer is then ignored. `P/ui/Dashboard.tsx`: when the list holds more than deposits, its heading says Investments and its link no longer offers to settle or renew; its ⓘ explains the rule. A bond or bill gets no Record maturity button.
 
@@ -911,7 +926,7 @@ Files for B: `src/utils/storage.ts`, `src/lib/sync/`, `P/state/sync-controller.t
 **Risks and what must not break.**
 - Counted twice: if the credit is also entered or imported on the account, both count. The ⓘ says so, and the import's warning about bank lines that match a linked holding's trade now includes the payout.
 - A deposit the bank renews by itself would be counted as paid out. The ⓘ says it isn't for those.
-- A bond tracked in units and sold in part before maturity still pays the amount typed; its detail asks to check it. One with part of it entered or sold as an amount without a quantity (a statement import can write such a sale), or with more units sold than put in, isn't paid out at all once a sale before maturity is on record: the app can't tell what is left, and a sale of all of it would otherwise count twice. Its detail says so.
+- A bond tracked in units and sold in part before maturity still pays the amount typed; its detail asks to check it. One with part of it entered or sold as an amount without a quantity (a statement import can write such a sale), or with more units sold than put in, isn't paid out at all once a sale before maturity is on record: the app can't tell what is left, and a sale of all of it would otherwise count twice. A sale marked as everything (BUG-23) says that nothing is left, and no payout follows it. Its detail says so.
 - An older copy ignores the field: there the holding stays held and the account's balance lacks the payout until the real payout is recorded, so two devices on different versions show different net worth for it (`docs/MIGRATION_HISTORY.md`).
 - Net worth is unchanged at maturity for a deposit, with the switch on or off (tested): the money moves from the deposit to the account.
 
@@ -985,7 +1000,7 @@ The dialog counts what is owed as the list and net worth do (an entry dated afte
 
 **What it took.**
 - `P/model/types.ts`: `TxnType` gains `"correction"`; `Transaction.lowersBalance?: boolean` (missing means it raises the balance).
-- `P/domain/corrections.ts` (new): which entries are old corrections (`isOldCorrection`, `txnKind`), converting one (`asCorrection`), whether the data is converted (`correctionsConverted`: it holds one of the new type), and the device check (`readsCorrections`, `devicesBehind`).
+- `P/domain/corrections.ts` (new): which entries are old corrections (`isOldCorrection`, `txnKind`), converting one (`asCorrection`), whether the data is converted (`correctionsConverted`: it holds one of the new type), and the device check (`isFrom`, `devicesBehind`).
 - `P/domain/networth.ts` (`accountTxnDelta`, so balances, net worth and total return), `balance-checks.ts` (`entryEffect`), `transactions.ts` (reports skip corrections; the Type filter matches by `txnKind`; `ledgerFilter` leaves corrections out by default unless one account is shown), `lent.ts` (a lowering correction counts as a repayment, as the old expense did), `balance-correction.ts` (the new type once converted).
 - `P/model/schema.ts`: `docSchemaVersion`, 4 for a snapshot that holds a correction and 3 otherwise. The IndexedDB version stays 3. `P/state/sync-controller.ts` loads 4 by itself and gains `devicesNotReadingCorrections`. `P/state/store.ts`: `convertCorrections`, and the exports carry `docSchemaVersion`.
 - `P/state/PortfolioProvider.tsx`: `CorrectionConverter`, held like the card auto-payments. `P/state/merge-result.ts`: a converted merge converts the old ones it holds (`withCorrectionsConverted`). `P/ui/Settings.tsx`: the card. `P/ui/Expenses.tsx`: the label, sign, filter and form. `P/ui/CorrectBalance.tsx`, `P/ui/merge-labels.ts` (`changesToShow`), `P/ui/DiffModal.tsx`. `P/ui/components.tsx`: `MultiSelect` takes a short summary for its button.
@@ -1045,6 +1060,142 @@ The dialog counts what is owed as the list and net worth do (an entry dated afte
 - The 1.0.0 build, renaming an account with the tick, kept it.
 
 **Not included.** Leaving any other kind of account out of net worth. Interest: money lent has none (B27), but an account that keeps an interest rate from before it was made money lent still shows the estimate as income in the reports.
+
+## B30 to B38. Import, in nine packages
+
+**Status.** Done (2026-12-23), all nine in one change. Each says below what was built, with its figures. The owner's answers to the four questions are at the end. They come from a second check of the CSV import on v1.1.0, asked for by the owner: every open import entry of `docs/BUGS.md` was run again, and BUG-85 to BUG-107 were added. Each package can be released on its own. They are listed in the order to build them.
+
+BUG-02 was the only Critical one left, and B32 closed it. Two packages come before it because its question needs the new review, and because statements are imported far more often than trades.
+
+**What a good import looks like.** Choose the account, then the file. The app works out the layout and asks only about what is in doubt, each time with a real row from the file. The review says, for example: "Hilltop Bank, 1 to 31 January. Money out 28,200. Money in 150,000. Balance 100,000 to 221,800, the same as the bank's last line." Every row can be left out. The result has "Show them" and "Undo". The next month it is: choose the file, look at the review, import.
+
+### B30. An import review you can trust
+
+- **What you get.** Totals, dates, the account, and the balance before and after, on the review. All rows with a tick each. A question, "Should these rows change your balance?", in place of a box ticked in advance. No currency or account assumed for trades. Nothing lost by a tap outside.
+- **Closes.** BUG-50, BUG-85, BUG-91, BUG-107. On the screens: "Reporting only" ticked by default; a list that looks empty after importing an earlier year (a "Show them" button); the dead end when there is no account yet; the two wizards asking in a different order, with the owner starting as Shared; sentences that promise more than the code does ("Any CSV works", "Everything stays on this device").
+- **Risk.** Low. The same records are written, minus the rows left out.
+- **Performance and storage.** One balance calculation per review, 20 rows drawn at a time. Nothing stored.
+- **Done when.** The balance on the review equals the balance after the import, a row left out isn't written, no holding is saved in a currency nobody chose, and a tap outside asks first.
+- **Built** (2026-12-23). Both imports start with the account, then the file. The review opens with the account, the owner, the dates, money out and money in with a row of each, and the balance before and after. All rows are there with a tick each, 20 at a time, and skipped rows with their reason (the first 500). "Should these rows change your balance?" is asked every time with nothing picked, and a "Likely" line when the statement's last balance or the opening date makes it plain. A new holding takes no currency or account by itself. Closing asks first once a file is chosen, and is off while it writes. The phone's Back button goes one step back, and on the first step it does what × does (`P/ui/use-back-button.ts`, checked with the browser's Back, not on a phone). The result has "Show them" and "Undo".
+- **Performance:** 20,000 rows next to 20,000 stored entries, in Node on the development container: finding the direction 380 to 440 ms, matching with what is there 200 ms, both once per file or changed column; then under 100 ms after each answer. Trades: 10,000 into 100 holdings in 15 to 20 ms, balances with 20,000 entries about 10 ms.
+- **Storage:** nothing new.
+
+### B31. Imported money the right way round
+
+- **What you get.** Income as income and spending as spending.
+- **How.** Each row must equal the change in the file's running balance. Tried on five made-up files, this picked the right direction in the four bank files, worked out that a file runs newest first, and showed where a row was missing. On a card file the balance is what is owed, so the account type decides which way it goes. With no running balance: the account type, then one question about a real row.
+- **Closes.** BUG-12, BUG-42, BUG-99, and the gap in BUG-13.
+- **Risk.** Medium. Turning rows imported backwards changes stored rows, so it is offered and never automatic.
+- **Performance and storage.** One pass over the file for each reading tried. No new fields.
+- **Done when.** Every layout gives totals worked out by hand, in both orders, and a file imported backwards and then corrected is there once.
+- **Built** (2026-12-23). See BUG-12, 42 and 99. The review says "Checked: the amounts add up to the balance in the file" with the last balance, or names the rows where it doesn't. A row that went the other way, or that no balance shows, has a button that turns it round.
+- **Performance:** in the figures under B30: each way the file can be read is tried once.
+- **Storage:** no new field.
+
+### B32. Broker history into a holding you typed
+
+- **What you get.** For each holding with entries that didn't come from an import: "Replace mine with the file" or "Add to mine", with both totals. One card per holding on a phone, where the cost column is cut off today. Any bank balance the trades move is named.
+- **Closes.** BUG-02, BUG-18, BUG-43, BUG-45, BUG-69, BUG-92.
+- **Risk.** Medium. Replace deletes typed entries: it must be chosen, and undo must bring them back.
+- **Performance and storage.** None worth noting. Replaced entries stay in the undo record on this device until it expires.
+- **Done when.** A typed 100 units and 146,000 stay 100 and 146,000 after Replace, undo gives the original back, a cancelled purchase adds 0, and amounts in another currency are skipped with a reason.
+- **Built** (2026-12-23). See BUG-02, 18, 43, 45, 69 and 92.
+- **Performance:** as B30.
+- **Storage:** no new field. Replaced entries stay in the undo record on this device, about 85 bytes each, until it expires. Replacing makes the synced data smaller by the entries taken out, less the record of their deletion.
+
+### B33. An undo that keeps your work
+
+- **What you get.** Undo takes out what the import added and keeps what you changed since, and says what it kept.
+- **Closes.** BUG-41, BUG-63, BUG-66, BUG-88, BUG-100, BUG-101, BUG-105, BUG-106.
+- **Risk.** Low. The worst case is an empty account left behind, with a message.
+- **Performance and storage.** About 65 bytes per row in the undo record on this device (652 KB for 10,000 rows). Snapshots get smaller after a big undo. The list of deletions keeps its shape.
+- **Done when.** An account or holding edited after the import stays, a row that two imports hold stays until both are undone, and a deletion made by hand is still remembered after a large undo.
+- **Built** (2026-12-23). One planner for both kinds of import (`planUndo` in `P/domain/import/undo.ts`), with its words in `P/ui/import-undo.ts`. Undo also brings back entries an import took out (one that a later import has too waits for that import) and sets back what it changed, and says what stayed and why, in Settings and on the import's own last screen. The last 100 imports can be undone, for 30 days each. A tab that still runs v1.1.0 can't undo an import of this version: it says so and changes nothing.
+- **Performance:** undoing 10,000 rows takes 0.8 to 1.0 seconds in Chrome on the test machine, from tap to list. It was 0.5 to 0.7 before. The difference is reading the stored records again before deleting. Deciding what goes takes under 10 ms of it, also with 99 other imports in the history or with every row in a later import too; 20 to 30 ms when the import had taken out card bills that auto-pay records, with 20,000 entries.
+- **Storage:** on this device only: 50 to 65 bytes per row an import added or found already there (about 510 KB for 10,000 rows with short notes), a copy of each record it created, and up to 100 records in place of 25. Snapshots: nothing for an import undone before the next upload or backup. Before, 4,000 such rows put 3,000 entries (427 KB) on the list in every snapshot. One undone row adds 14 bytes for its mark.
+
+### B34. Import reads files as banks and brokers write them
+
+- **What you get.** Files with lines above the header, no header, semicolons or tabs, CR and DR, "Rs. 500" and European numbers read right. What can't be read is listed with the reason. Two sample values from the file under each column choice.
+- **Closes.** BUG-44, BUG-48, BUG-49, BUG-64, BUG-65, BUG-67, BUG-68, BUG-94, BUG-95, BUG-96, BUG-97, BUG-103.
+- **Risk.** Low. Anything in doubt becomes a question or a skipped row. Rows already imported must keep their ids, or a repeat import adds them again.
+- **Performance and storage.** A few more passes over the text. Nothing stored.
+- **Done when.** Every shape tried reads right or says why not, and the ids of the files in today's tests don't change.
+- **Built** (2026-12-23). See the entries it closes. The columns step shows the line with the names, two values of each column, and how dates and numbers are read, each with a real example. Cells copied from a spreadsheet can be pasted.
+- **Performance:** a file of 20,000 rows is read in about 30 ms.
+- **Storage:** none. The ids of the files in the tests are the same as before.
+
+### B35. The same rows once, and a quick second import
+
+- **What you get.** The second import from the same bank goes straight to the review. No doubles across devices, tabs, renamed or archived holdings, and rows typed by hand.
+- **How.** Ids of created accounts, holdings and categories made from their content. The file's own symbol kept on the holding (one new optional field, synced). The column choices kept per layout on this device. A second comparison by account, date, amount and direction that only asks.
+- **Closes.** BUG-14, BUG-15, BUG-16, BUG-51, BUG-70, BUG-86, BUG-87, BUG-90, BUG-102.
+- **Risk.** Medium. Matching decides where rows go. It needs an entry in `docs/MIGRATION_HISTORY.md`, and a check that an older copy keeps the new field.
+- **Performance and storage.** One lookup by date and amount, built once per review. Under 1 KB per remembered layout on this device, and a short text per imported holding in synced data.
+- **Done when.** The same file on two devices, in two tabs, after a rename and after archiving adds nothing twice, and a typed row in the file is asked about.
+- **Built** (2026-12-23). See the entries it closes. Next month's file of the same bank goes from choosing it straight to the review, when every name in it is known and nothing is in doubt; one line there says how it was read, with an example and a way to change it. Entries that past imports put in twice are listed in Settings under "Look for doubles". The list changes nothing by itself: each pair has "Delete" for either one, and "Both are right" hides it. Pairs that stand for one row of a file (two devices answered differently) come first, are listed without a tap, and the Dashboard says which account or holding they are in.
+- **Performance:** bank: in the figures under B30. Trades: working out the review for 10,000 in 100 holdings takes about 15 ms when all are new and about 30 ms when all are there already; with all 10,000 asked about, about 40 ms. The list of doubles takes about 75 ms for 40,000 entries, only when asked for. Measured in Node.
+- **Storage:** synced: `importedAs`, 60 to 230 bytes, only on an entry that was answered "the same" or that became a transfer, and the same again on the list of deletions when such an entry is deleted. `importSymbols`, about 25 bytes a holding. Entries of a holding that an import creates are a little smaller than before, 258 bytes and not 292, because its id is shorter and stands in every entry twice. On this device only: under 1 KB per remembered layout, at most 30.
+
+### B36. Brokers' own words, splits and fees
+
+- **What you get.** Splits and bonus shares add units at no cost, a buyback is a sale, "Bought" and "Sold" are understood, unknown words are asked about, and a fee already inside the total isn't added again.
+- **Closes.** BUG-46, BUG-47, BUG-98, BUG-104.
+- **Risk.** Low. Units at no cost are a buy at 0, which the app already knows. No screen may show it as an unknown cost.
+- **Performance and storage.** None.
+- **Done when.** 100 units and a split that adds 150 give 250, and the fee cases give 1,005 and 1,012.
+- **Built** (2026-12-23). See BUG-46, 47, 98 and 104: 250 units, 1,005 and 1,012.
+- **Performance:** none that can be measured (10,000 rows are read in about 30 ms, as before).
+- **Storage:** no new field. A reinvested dividend is two entries, about 290 bytes each.
+
+### B37. Transfers, card payments and corrections in an import
+
+- **What you get.** Likely pairs (the same amount, opposite directions, two of your accounts, a few days apart) offered as one transfer. A warning for rows from before a balance correction, and for payments that card auto-pay already makes.
+- **Closes.** BUG-17, BUG-89, BUG-93.
+- **Risk.** Medium. A wrong pair hides real spending, so nothing is paired without a tap. The second file must recognise its side of the pair, or it comes back at the next import.
+- **Performance and storage.** Uses the lookup of B35. One entry in place of two.
+- **Done when.** A bank and a card file with one payment give 20,000 spending and no income, with the right balances, with and without auto-pay, and when both files are imported twice.
+- **Built** (2026-12-23). See BUG-17, 89 and 93. Nothing is paired, taken out or left out without an answer, each pair can be ticked off, and undo sets back what was changed. Card files imported in any order give each month its own auto-payment, and a payment the bank's file has too keeps the bank's amount.
+- **Performance:** in the figures under B30. Working out what auto-pay will add takes about 60 ms with 20,000 card and bank entries, after each answer.
+- **Storage:** one entry in place of two, with the ids of both files' rows in `importedAs`.
+
+### B38. Finding import and understanding it
+
+- **What you get.** A line and a button on the empty screens, "Where do I get this file?", ⓘ on each choice, "Step 2 of 4" in place of cut-off names, undo linked from the list with both its limits, and errors that say what to do. The window works with a keyboard and a screen reader, and its controls are 44 px high.
+- **Risk.** None. **Performance and storage.** None. It doesn't depend on the others.
+- **Done when.** Checked at 320 and 390 px for sizes, names and focus.
+- **Built** (2026-12-23). The Dashboard, Transactions and Investments say on their empty screens that a file can be brought in, with a button that opens the import. Both imports have an ⓘ next to the title, "Where do I get this file?", an ⓘ on each choice and a link to undo with both its limits. On a phone the steps read "Step 2 of 4: Columns". Every dialog in the app is now announced as one with its title, keeps the Tab key inside, closes with Escape (or asks, when something would be lost), and gives the focus back to the button that opened it. Boxes and buttons in dialogs are 44 px high. Checked at 320, 390 and 1280 px.
+- **Performance:** none. **Storage:** none.
+
+**Not included.** Reading Excel or PDF files (cells copied from a spreadsheet can be pasted instead), a ready-made profile for each bank, and dropping likely duplicates without asking.
+
+**Open questions for the owner.**
+1. Should a new statement change the balance? Suggested: ask each time, with the likely answer picked from the dates.
+2. Broker history onto a typed holding: replace or add? Suggested: always ask, with nothing picked.
+3. A row that looks like one typed by hand: skip it or import it? Suggested: show them together and ask once.
+4. Should the app look for doubles from past imports, after B35? Suggested: a list that changes nothing by itself.
+
+**The owner's answers** (2026-12-23).
+1. Should a new statement change the balance? Ask each time, with nothing picked.
+2. Broker history onto a typed holding: always ask, replace or add.
+3. A row that looks like one typed by hand: ask, with the details of both so it is clear what each one is.
+4. Doubles from past imports: a list that changes nothing by itself.
+
+## B39. Wallet holdings to check
+
+**Status.** Done (2026-12-24), approved by the owner as the fix of BUG-21, BUG-34 and BUG-35. How it works, with examples, tests and limits: their Status lines in `docs/BUGS.md`.
+
+**What you get.** The panel "Wallet holdings to check" on Investments and a line on the Dashboard; the question when an account that has wallet holdings is archived or loses its address; "not read", "not found" and "not counted" badges; "Stop counting", "Count again", "It's gone" and "Keep it at this value" in the holding; a line in the Refresh banner for every holding that drops to 0, comes back, or counts again, also when the wallet was read because a transaction was added; when a value typed today counts, the line names that one. When two holdings count the same money, or may, both amounts are shown wherever the app asks, and before "Count again" is saved.
+
+**Why it was worth doing.** Net worth kept money of wallets that nothing reads any more, and lost money when a service answered with an empty list. Both without a word.
+
+**Performance and storage.**
+- Performance: Neutral. Measured with 200 wallet holdings and 20,000 entries. Working out what is in doubt takes 1.5 ms when all is well and up to 10.9 ms when all 200 are, once per change of the data, and nothing for people with no wallet. With 400 holdings in two accounts, 200 of them asked about beside another one, it takes 13.2 ms. The plan of a refresh takes 5.6 ms (2.5 ms before), the gain of every holding 1.6 ms (0.4 ms before), the flows of the return 4.2 ms (1.6 ms before). Saving an answer for all 200 takes 33 ms (stop) or 127 ms (keep). No new request to any service.
+- Storage: Negligible. 25 bytes more per value read from a wallet, for the mark of the wallet (ten holdings refreshed every week: 13 kB a year). About 90 bytes per holding that is stopped, 230 bytes per answer "keep" or "gone", and about 45 bytes more when it was kept beside another holding. On the device, not synced: 65 bytes per holding that wasn't found. Nothing for anyone without a wallet.
+
+**Not included.** Recognising a deposit's own token in one account and the deposit in another as the same money.
+
+---
 
 ## Considered and not recommended
 

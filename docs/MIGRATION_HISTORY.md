@@ -627,7 +627,8 @@ the first reconcile on a current copy writes nothing (test "no churn on existing
   repair is offered (the user has none).
 - A charge entered later, or a refund deleted later, that falls in a past statement with no
   recorded payment adds its amount to the next recorded payment rather than creating one for that
-  statement. The totals are the same.
+  statement. The totals are the same. (Since "Card auto-pay and imported files" below it gets its
+  own payment, when the recorded ones next to it were made under the settings of today.)
 - A payment recorded from the wrong account stays on it, and that account can't be deleted while
   it has one (Archive works). To move it, pay that statement by hand from the right account, dated
   on or before its closing date: the automatic payment then owes nothing and goes. The auto-pay
@@ -649,10 +650,12 @@ that deleted it then loaded it back at start-up without asking, as a plain addit
   `{ collection, id, at }`. Newest first, at most 3,000, and never a record that exists here
   (putting one back, same id, takes it off). Not recorded: a card's automatic payment (every
   device's reconcile rebuilds those) and anything in a device-local collection. Emptied when the
-  device moves to another folder, since it describes that folder's data. A list learned from
-  another device's snapshot is taken only for those same collections.
+  device moves to another folder (but for what says nothing to a merge, see the last entry below),
+  since it describes that folder's data. A list learned from another device's snapshot is taken only
+  for those same collections.
 - A snapshot this device publishes carries that list as `deletions`, next to `incorporated`, left
-  out when empty. Backups don't carry it and a restore never reads it.
+  out when empty. Backups don't carry it and a restore never reads it (but for the rows of files
+  deleted by hand, see the last entry below).
 - A holding's first opening, made by "Set quantity held", gets the id `opening-{holdingId}`
   instead of a random one (a random one if a record already has that id). Two devices that each
   set the first quantity then write one record in two versions.
@@ -677,13 +680,14 @@ that deleted it then loaded it back at start-up without asking, as a plain addit
     own earlier stays suggested for deletion.
 - A record kept although it was deleted and not changed since gets an edit time just after the
   deletion (the current time, or one millisecond past the deletion when the deleting device's
-  clock ran ahead), so the device that deleted it loads it back without asking again.
+  clock ran ahead), so a merge on the device that deleted it suggests keeping it. That device still
+  asks before it loads it (BUG-108).
 - The same goes for a record that a restore or a confirmed load brings back over this device's own
   deletion: bringing it back is the later decision, so the next merge suggests keeping it instead
   of deleting it again.
-- Start-up no longer loads by itself a snapshot that brings back a record this device deleted and
-  nobody changed since: it asks. The review says how many and offers Merge, which suggests keeping
-  them deleted.
+- Start-up no longer loads by itself a snapshot that brings back a record this device deleted: it
+  asks. When nobody changed it since, the review says how many and offers Merge, which suggests
+  keeping them deleted. For one that was kept, edited or brought back since, see BUG-108.
 - Loading another device's snapshot, or merging it, adds its list to this device's, so this
   device's next snapshot passes it on.
 
@@ -712,8 +716,9 @@ and those records can still come back in a merge, as before.
 - A device counts as joining a folder only until its first merge there. When the folder holds
   several devices' unread snapshots, the later merges suggest deleting what those devices deleted
   there, the device's own rows included. The dialog shows each one.
-- More than 3,000 deletions (an import of thousands of rows undone at once) keeps only the newest.
-  Since the entry "Deletions past the 3,000 limit" below, the time up to which a device forgot is
+- More than 3,000 deletions (an import of thousands of rows undone at once) keeps the newest, but the
+  rows of an undone import only fill the room the others leave (since "What an import can undo"
+  below). Since the entry "Deletions past the 3,000 limit" below, the time up to which a device forgot is
   kept, and the records that may be forgotten deletions are named instead of coming back silently.
 - A backup from an unrelated set of data, restored and synced, lists every record it replaced as
   deleted: another device that merges is offered to delete all of them, with Keep all one tap
@@ -772,7 +777,8 @@ unticks the box on one.
 
 ### Why
 
-A device keeps its newest 3,000 deletions (see "Deletions remembered" above). Undoing a large
+A device keeps its newest 3,000 deletions (see "Deletions remembered" above, and "What an import
+can undo" below for which ones stay since then). Undoing a large
 import, or restoring a backup that removes more rows than that, cut the oldest ones off silently.
 Those records then came back with any merge on another device, and the device that deleted them
 loaded them again at start-up without asking, as plain additions. At 20,000 transactions a year,
@@ -1371,3 +1377,367 @@ None. An account without the field counts, as before.
 - Its account form keeps the field (checked in a browser on the 1.0.0 build: renaming the account
   there kept it).
 - Its merge view names the field "lent record only" from its stored name, with "yes" or "none".
+
+## 2026-12: A card or loan in your favour, confirmed (new optional account field)
+
+### Why
+
+What is owed on a card or loan is an opening balance below 0. Typed as a plain number it counted as
+money (BUG-01). The app now asks about each such account, and has to remember a "no".
+
+### What changed in stored data
+
+- `Account.openingInFavour?: boolean`: `true` when the owner has said that the opening balance above
+  0 on this card or loan really is in their favour (overpaid, or refunded). It only stops the
+  question: every figure still goes by the sign of `openingBalance`. Stored only with that answer,
+  given to the question or picked in the account form. Dropped when the amount becomes a debt, 0 or
+  empty, or the account something other than a card or loan, the next time it is saved in the form.
+- An answer "I owe it" changes the sign of `openingBalance` and stores nothing else. On a card with
+  auto-pay the payments then follow by the rule already there (BUG-11): added for past statements,
+  or a recorded one's amount raised.
+
+### Migration path
+
+None by itself: nothing is changed without the owner's answer. An account with an opening balance
+above 0 and no field is asked about.
+
+### What an older copy of the app does with the new data
+
+Checked in a browser on the 1.0.0 and 1.1.0 builds, with a loan and an auto-pay card answered "I owe
+it" and a card answered "in my favour":
+- Both read a repaired account as owed, with the same net worth, and leave the card's payments as
+  they are: the auto-pay rule is the same.
+- Both keep the field, and the sign and decimals of the amount, when they edit the account.
+- Neither asks, and their forms still take a debt only with a minus. An amount typed there without
+  one is asked about once a current copy has it.
+- Their merge view names the field "opening in favour" from its stored name.
+
+### Known limits
+
+- If an older copy changes the amount of an account marked in your favour to another positive one,
+  the mark stays and it isn't asked about again. Its balance still says "in your favour".
+- A device that hasn't loaded the answer yet and edits the account makes a conflict of the whole
+  account at the next merge. If its copy is kept, the amount is positive again, and is asked about.
+
+## 2026-12: Imported rows the app knows again (new optional fields, ids made from content)
+
+### Why
+
+The same payment or trade could come in twice: typed by hand and in the file, from two files, after
+a rename, under another account, or from a second device (BUG-14, BUG-16, BUG-86, BUG-87, BUG-102).
+A card bill paid from the bank came in as spending and as income (BUG-17). A row deleted by hand
+came back with the next import (BUG-70).
+
+### What changed in stored data
+
+- `Transaction.importedAs?: string[]` and `HoldingEvent.importedAs?: string[]`: ids of rows in files
+  that this entry stands for, besides its own. Written after the answer "the same" or "one
+  transfer", and when one of a double is deleted from the list in Settings. "Both are right" there
+  takes the shared ids off one of the two again. When the other one is the row itself, its own id is
+  written into its own `importedAs`: that means "another payment, asked and answered". Undoing an
+  import does the same, without a new edit time, when it takes an id off an entry and the row with
+  that id is an entry of its own. Typed entries,
+  and the payments card auto-pay records, can have it too.
+- `Holding.importSymbols?: string[]`: the names files use for the holding, upper case. Written when
+  an import creates it, adds to it, or asked which holding it is. A name used in the files of another
+  account than the holding's own has that account's id in front: `<account id>/ABC`.
+- The ids of an account, category, person and holding that an import creates are a kind and a short
+  hash of what the file says: `impacc-`, `impcat-`, `impper-` or `imphold-` and up to 11 letters and
+  digits, with `-1`, `-2` behind it for another one on purpose. They were random. What goes in: name,
+  currency and owner of an account; parent and name of a category; name of a person; account, owner,
+  currency and symbol of a holding. The ids of rows are built as before, so rows of earlier imports
+  are still recognised.
+- `Deletion.rows?: string[]` (synced, in the list of deletions): the rows of files that went with a deleted
+  entry, except those that another entry stands for. The next import knows the rows of an entry deleted by
+  hand as deleted too. A merge suggests keeping an entry that stands for a row not listed here, when no other
+  entry does: the device that deleted it didn't know of that row, and the row's money would be in no entry.
+  The same when the row is listed, but the deleting device hadn't heard of the other device's import of it.
+- The list of deletions can hold `{collection: "importedAs", id: <row>, at}` (synced): an import at that time
+  made an entry stand for the row. Each import has its own, so there can be several for one row. An import
+  writes it, and so does an undo or a backup that puts such an entry back. Ordinary saves don't. An undo sets
+  `undone` on those that its device knows of. The mark is off when none without `undone` is left, so the undo
+  of one device's import leaves the other device's. No times are compared. A device that loads a snapshot in
+  which its own import is missing has that to send.
+- The list keeps 3,000 deletions. Rows of undone imports are cut first, then the oldest deletions made by
+  hand. The entries about marks have their own room: what is left of the 3,000, and at least 1,000. They never
+  push out a deletion. When the entry of an import is cut, the `undone` ones of its row go too, and
+  `{collection: "importedAs", id: "cut"}` says that some are missing. A mark can then wrongly stay, but never
+  wrongly go.
+- In a snapshot the time (`at`) of an entry about a mark is a number, not a text. 1.1.0 keeps the newest 3,000
+  entries of what it reads, whatever they are, and would lose a deletion for each mark. One without a text
+  there it skips.
+- An import can write a transfer (type "transfer"), and a transfer can be for reporting only
+  (`excludeFromBalance`): then it moves no balance. The form could already save both, not together.
+- Units at no cost are a buy with `price: 0`. The entry form could already save one.
+- `settings.importAliases` is written in the same step as the rows, with the id of an account the
+  import created. Its shape is the same.
+- In a merge, `importedAs`, `importSymbols` and `createdAt` are never a choice. Both copies get the marks
+  of either, as long as they say the same money. A copy with another amount gets the mark only when that is
+  the amount of the file's row. Both get the earlier `createdAt` when they say the same, or for a value that a
+  refresh wrote the later one. A load without a review keeps this device's earlier `createdAt`, and the device
+  then has a change to send. A mark that was taken off stays off until an import gives it again.
+- `author` can be `app <time> <last edit>` on every kind of record: the app wrote it at that time (a row or a
+  record from a file, a converted correction, what an undo puts back). Nothing reads or shows `author` except
+  the merge, which then goes by the last edit (`writtenByApp`, `editTime` in `src/lib/sync/merge.ts`). It is
+  there and not in a new field because v1.1.0 would ask about a new one on every record. A later save, also by
+  v1.1.0, makes it an edit again.
+- `ImportChange.edited`, on this device only: the edit time and author before an import changed an entry.
+- On this device only: `ImportBatch.changedTransactions`, `changedEvents`, `changedHoldings` and
+  `removedTransactions`, what undo takes back. Outside the data, in `localStorage`:
+  `portfolio-import-layouts` (how a file's columns were read, at most 30) and
+  `portfolio-import-not-doubles` (pairs marked "Both are right").
+
+### Migration path
+
+None. Nothing stored is changed until an import runs or a double is deleted. Entries without the
+fields are matched by account, date, amount and direction, holdings by ticker, name and rows, and
+asked about.
+
+### What an older copy of the app does with the new data
+
+Read in the code of 1.1.0, not tried in a browser:
+
+- It ignores `importedAs`, and its two entry forms drop it when the entry is edited there. The next
+  import then asks about that row again. Its own import doesn't look at the field, so it can add such
+  a row a second time. Its holding form keeps `importSymbols`.
+- It drops `rows` when it rewrites the list of deletions. Those rows then read as new. It drops the
+  `importedAs` entries too, so a mark that was taken off can come back.
+- While a device still runs 1.1.0, an undo on one device can also take away a mark that another device's
+  later import made. The card payment then follows the charges, and the bank's amount is in no entry. Import
+  the file again.
+- When it deletes a card's charge, or a typed entry that a file's row was matched to, a merge there suggests
+  deleting the entry that stands for the row too, and the row goes with it. Importing the file again brings
+  it back.
+- It shows and counts transfers as before. Its form drops "reporting only" from a transfer that is
+  edited there: the balances of both accounts then move.
+- The new ids are plain text to it. An import there still makes accounts and holdings with random ids.
+- Its merge compares `createdAt`. The same file imported on two devices then shows each entry as a
+  choice between two equal ones. Either choice is right.
+- It shows units at no cost as "150 × 0", with the same units and cost.
+- Undo there removes what an import added, but leaves `importedAs` and `importSymbols` as they are.
+
+### Known limits
+
+- Records that an import created before this version keep their random ids. The same first import on
+  two devices from before stays double.
+- Two different names can in theory give one hash. With 1,000 records made by imports the chance is
+  about 1 in 18 billion.
+- Deleting one of a double puts its row on the entry that stays. If the import that brought that
+  entry is undone later, the row of the other file goes with it.
+- When the list is full and an import matched more than 1,000 entries, undoing it can leave the oldest marks
+  in place after a sync (1,200 marks: 200 came back. 900: none).
+- When a card's charges were changed on one device, and the other one imports the bank's payment as an entry,
+  the payment auto-pay recorded and that entry can both be there. The list in Settings names the two. It
+  doesn't when the payment was gone in between and a sync brought charges back, or when no import ever said
+  that the two are one: the other device imported the bank's file before it heard of the charge.
+- The same can happen when both devices import the bank's file and the card's file, and one undoes the card's
+  file. The Dashboard and the list in Settings name the two then. Dropping the bank's row there leaves the
+  payment at what the bank paid.
+- When the import that said that a payment and a row are one is undone on one device, and the row is an entry
+  on the other, both stay. Settings lists them as possible doubles, the Dashboard doesn't.
+- The list on the device itself keeps the times about marks as text. A tab of 1.1.0 that is still open there,
+  with a full list, can push out one deletion for each mark when it deletes something. It records that some
+  were forgotten.
+- When both devices import the same file and one undoes its import, the merge suggests deleting the rows that
+  are entries of their own, as in 1.1.0. It lists them first. Importing the file again brings them back.
+- An import that finds every row there already writes nothing, so a deletion or an undo on another device
+  that hadn't heard of it still counts.
+- Two devices that answer differently about one row can both keep an entry for it after a merge. The
+  Dashboard and the list in Settings name such pairs. Nothing removes one by itself.
+
+## 2026-12: What an import can undo (new optional fields, on this device and in the deletion list)
+
+### Why
+
+Undo went by the ids an import had added. It couldn't tell what a person changed since, what a later import also had, or whether the rows had ever left the device (B33).
+
+### What changed in stored data
+
+- `ImportBatch` (this device only): `createdRecords` (a copy of each record the import created), `version` (the version of the data it was written at, left out when its rows may have been in a snapshot before), `alreadyThere` (rows of the file that were stored already) and `previousAliases` (`from` and `to`, the remembered names before and after).
+- An undo can add to a later import's record: rows, created records and changes that import shares. `counts` stays what the import itself wrote, so the history counts the lists.
+- `AppSettings.sharedVersion` (this device only): the newest version put in a snapshot or backup, or taken from one.
+- `Deletion.undone?: true` (synced, in the list of deletions): an undo deleted this one record. Written only when it is alone at its time.
+- Up to 100 undo records are kept, was 25.
+- Which deletions stay when the list is over 3,000: see BUG-100.
+
+### Migration path
+
+None. A record without the new fields is undone as the version that wrote it did, except that what was changed since stays, and its rows are listed as deleted. Without `sharedVersion`, only `lastSyncedVersion` counts until the first upload or backup.
+
+### What an older copy of the app does with the new data
+
+Read from the code, not run:
+- Snapshots differ in one field, `undone`. An older copy ignores it, and drops it when it rewrites the list. The row then reads as deleted by hand: the next import of that file leaves it out and says so, and it can be ticked.
+- An older tab open on the same device keeps the new settings field. It uploads without noting `sharedVersion`, but the finished upload moves `lastSyncedVersion`, which is checked too. It can't undo an import made by this version (see "Card auto-pay and imported files"), and cuts the undo records to its newest 25.
+
+### Known limits
+
+- An upload from an older tab that arrives but whose end is never recorded isn't known. Rows of an import undone after it aren't listed as deleted, so a merge can bring them back.
+- An account that an import created stays when another import's entry still used it at the undo. The
+  undo says so. Undoing that other import later doesn't remove the account, which is then empty.
+- Card auto-pay records its payments again when undo changes a card's balance. After undoing every
+  import, a payment can be dated a month later than before. The total is the same.
+- An account, category, person or holding changed by a later version's own feature, not by a person, counts as changed and stays.
+
+## 2026-12: Card auto-pay and imported files (undo records only)
+
+### Why
+
+BUG-93: card statements imported newest first gave one auto-payment for two months, so the bank's two
+payments couldn't be matched with it and the bank paid twice. And undoing a card's file took out the
+payment that the bank's file had been matched with.
+
+### What changed
+
+- Undo records, which stay on this device, have two new optional fields. `paidBy`: by entry, the payment
+  it was taken out for and since when. `unpaidBefore`: payments that were already gone when the import
+  was made. A record without `paidBy` puts its entries back. No other record changes. The payments
+  are the same `autopay:{cardId}:{closeDate}` transfers.
+- An undo record holds `kind` and `createdHoldingIds` inside `made`, no longer in the record itself
+  (`toStored` and `fromStored` in `src/features/portfolio/domain/import/undo.ts`). Records of v1.1.0 are read as before.
+- A closed statement before the last recorded payment gets a payment of its own when it owes something
+  and has none, dated on its due date. Only when the recorded payments right before and after it have
+  the paying account and the due date that auto-pay has now.
+- A payment with a row of a file of the account that pays in `importedAs` (`imptxn:<paying account>:`)
+  keeps its amount and is never removed by auto-pay. A row of the card's own file doesn't do that.
+- When you have a bank's row taken out because auto-pay records it, the payment gets that row in
+  `importedAs`. An entry that an import takes out is marked `undone` in the deletion list, as it wasn't
+  deleted by hand.
+- The deletion list can hold auto-payments now (`transactions`, `autopay:...`), always with `undone` and,
+  when it had any, `rows`. Only an undo writes one. It is used only for a copy that has a row of the paying
+  account's file and whose rows were all undone too. Before, no auto-payment was ever listed.
+- A row that only such a payment stood for is listed under its own id (`imptxn:...`, `undone`), though no
+  entry had that id. A reader that finds no such entry ignores it.
+
+### Migration path
+
+None. On the first open, a charge that was entered late for an old statement can move out of the next
+payment into one of its own. The amounts add up to the same total. Balances without estimated interest stay the same.
+On an account with estimated interest the balance can change, mostly when its opening balance has no date:
+interest then starts at the older payment. Giving the opening balance a date fixes the start. A small
+difference can remain, as the money leaves earlier.
+
+### What an older copy of the app does
+
+- It keeps the added payments: it recognises them by their ids. It would not have added them itself.
+- It writes the amount of a matched payment again from the card's charges, and that syncs. A current
+  copy then keeps that amount. It can also remove such a payment. A current copy's merge puts it back and the
+  older copy removes it again, and the amount of the next payment changes with it each time, until every
+  device is updated. Loading the older copy's snapshot instead of merging loses the bank's row. Update every
+  device. The import's first step names devices that last synced with a version before 1.2.0.
+- It doesn't know that a listed auto-payment is only for some copies. Its merge can suggest deleting a
+  payment that a file on that device still has, and shows it first. Its next look at the card adds the
+  payment again when the card still owes it.
+- v1.1.0 can't undo an import made by this version. Its undo needs `createdHoldingIds` in the record
+  itself, stops before it writes anything and says that it couldn't. Its list shows a bank import as
+  "0 investment transactions". Run with the v1.1.0 build in an open tab: records and data stay, and this
+  version then undoes the import in full.
+
+## 2026-12: Every backup and snapshot is checked before it is used (no format change)
+
+### Why
+
+A restore took any file that parsed. One without a version left the device unable to sync while it said
+"synced" (BUG-29), and one with a damaged record could empty the database (BUG-19).
+
+### What changed
+
+- No format change. The files written are the same as before.
+- From this release a copy refuses a backup or snapshot with a higher `schemaVersion`, a later format
+  marker, or rows in a collection it doesn't know. So raising any of these stops older copies from
+  loading the file until they are updated, where v1.1.0 loaded it and dropped what it didn't know.
+- A stored `localVersion`, `lastSyncedVersion` or `joinedAtVersion` that can't be counted from is
+  repaired when the settings are read, and stored with the next settings write. If one was lost,
+  counting starts again at 1e15, above any number another device may remember having read. Devices
+  whose versions are whole numbers, which is every device that never restored a file edited by hand,
+  are left alone.
+
+## 2026-12: The key kept in the browser carries its id (device-only)
+
+### Why
+
+The key and the password file that names it are written in two places. When only the first write went
+through, the device took one key for another (BUG-62).
+
+### What changed in stored data
+
+- Database `pf-vault` (on this device only, never in a snapshot or backup), record `vault`: new optional
+  field `dekId`, the id of the password file the key belongs to.
+- Same database, a second record `name`: `{ print, dekId }`. It gives a key that was saved without an id
+  its id later. `print` is the SHA-256 of the key, so the record says nothing about any other key.
+
+### Migration path
+
+None. A key without an id is still read. No file in the folder changes.
+
+### What an older copy of the app does
+
+- It reads the key and ignores the rest. When it saves a key, the id is left out again, and `name` doesn't
+  fit the new key, so a current copy treats it as one without an id.
+
+## 2026-12: Answers about wallet holdings (new optional fields)
+
+Nothing is converted, and old data is read as before.
+
+- New optional field `Holding.stoppedCountingOn` (a day), stored together with `archived: true`. Missing means it wasn't stopped for this reason.
+- The answers "keep" and "gone" are ordinary values (`type: "valuation"`) with ids `keep-unread-<holding>-<day>`, `keep-unlisted-<holding>-<day>` and `gone-<holding>-<day>`, and a note that starts with `auto: wallet`, as a wallet refresh writes them.
+- New optional field `HoldingEvent.readFrom` on values read from a wallet, and carried on by the answers: a short mark (a hash) of the wallet, never the address. It stays on the values when the address is removed from the account: the address can't be read from it, but someone who has the data and an address can check whether the two match. Missing means that it isn't known. The first refresh after the update writes each value once more, also when the amount is the same, to note it.
+- New optional field `HoldingEvent.keptWith` on the answers "keep": the ids of the holdings that were shown beside it. Missing means none. A refresh takes the id of a holding it adds or counts again out of earlier answers.
+- In a merge neither field is asked about (`MARKS` in `src/lib/sync/diff.ts`), and each copy keeps its own, so they are right for the copy that is kept (`alignWalletMarks`). Two cases say one thing in both copies. The same amount written on two devices: what the later one says, and when that one doesn't name the wallet, the wallet the other one names. One answer of which a device ended a pair since: it has ended.
+- On the device only: `missing` in the record of price checks (first day not found, and when last).
+
+What v1.1.0 does with it (run on data this version wrote): it shows the same values and leaves stopped holdings out, keeps the new field when it edits a holding, and takes the answers for values of a wallet refresh. It does not bring a stopped holding back by itself when the address is put back ("Track again" does). It still sets a position that isn't listed to 0 when it refreshes, and it still shows no value after a buy dated on or after the reading. So all devices should be updated.
+
+More about a device that is still on v1.1.0:
+
+- It reads wallets without noting which one, and drops both new fields when it edits a value. The app then says "it may be the same money" and asks once more.
+- Its own merge doesn't know the two fields. When both devices read the same amount on the same day, it can ask about "readFrom" where it already asks about "createdAt". Either choice keeps the money.
+- "Track again" and "Stop tracking" there leave `stoppedCountingOn` on the holding. One that was stopped by the question here, then tracked again and stopped by hand in v1.1.0, counts again here at the next refresh that finds it, with a line in the banner. There is no way to tell the two kinds of stopping apart in that case. Tap Stop tracking here once more, and it stays stopped.
+- Its own merge suggests its own copy when only the times differ. When a holding was called gone here and found again on the same day, and v1.1.0 has its own earlier reading of that day, its merge can leave the holding at 0 until the next refresh. This version keeps the later reading.
+- A holding that is tracked again there, or deleted and found again, isn't taken out of the answers that name it. Two holdings that were kept together before that aren't asked about again.
+
+## 2026-12: Sales as an amount (no new field)
+
+Nothing is converted, and there is no new field. Two existing ones are used in more places:
+
+- `HoldingEvent.amount` on a sale, without `units` and `price`: what the sale brought in, before the fee. Settling a deposit and imports already wrote sales like that.
+- `HoldingEvent.createdAt` of an entry saved in "Set quantity held" stays that of the entry, and of several the latest. Before, it was the time of the save. It is the time of the save for a first entry, and when a live price can't be worked out for a new quantity.
+- Of two values with the same date and the same `createdAt`, the one edited last counts. Before, it was the one with the higher id.
+- `HoldingEvent.closes` on a sale of any holding without a quantity, not only of a settled deposit: the owner said that everything was sold. Missing means a part, as before.
+- The value of the rest after a part sale is an ordinary value (`type: "valuation"`). Its id names the sale: `rest-<uuid>:<sale id>`, with a new uuid for each value typed. When two equal sales are made into one, only the sale's part of the id changes, so two devices that do it write one record. That is how the app finds it when the sale is deleted or changed. A sale can have several, when the first went out of date and another was typed. Values saved before have other ids and belong to no sale.
+
+What v1.1.0 does with it (its own code run on such data): the same figures. 100,000 put in and sold for 160,000 as everything: closed, a gain of 60,000, counted in the returns, 160,000 in the linked account. Sold in part for 60,000 with the rest at 55,000: worth 55,000, a gain of 15,000. Sold in part without a value for the rest: "needs value". Its form for editing a sale asks for units and a price, so a sale as an amount can be read and deleted there, but should be edited here. It keeps the ids as they are, so the two still belong together back here. Deleting such a sale there leaves the value of the rest: this version then says on the card that its sale is gone, and v1.1.0 says nothing.
+
+## 2026-12: What was deleted, in another folder and in a backup (two new kinds of entry in the list of deletions)
+
+### Why
+
+An import leaves out a row that was deleted by hand by looking at the list of deletions. The list was emptied by a move and left out of a backup, so the next import added the row again. A device also loaded by itself what it had deleted before the move, once another device brought it into the new folder (BUG-70).
+
+### What changed in stored data
+
+- The list of deletions can hold `{collection: "deletedRow", id: <row>, at}` (synced): this row of a file was deleted by hand. It is no deletion of a record. Imports read it, and so does a device before it loads a snapshot by itself. A merge looks records up by their collection and finds nothing for it.
+- A move to another folder turns the entries that were deleted by hand into these, as far as they are rows of files (`imptxn:`, `import:`), with the rows they stood for (`Deletion.rows`). Deletions made as a group (an import undone, a holding with its trades) are not turned into these.
+- A backup has an optional `deletions` with only these entries. It is left out when there are none, so other backups are as before. A restore takes them with the time of the restore, as what it brings back is the state of the backup. Of other entries in such a list it takes only the rows deleted by hand.
+- One goes out of the list when a record is that row or stands for it (`importedAs`), and when something later is known of the row: deleted again, an import undone, a mark taken off.
+- They have 3,000 places of their own, the newest first. They push out no deletion, and cutting one doesn't move `deletionsForgottenBefore`.
+- In a snapshot and a backup their time is a number, as for the marks (`importedAs`), so that 1.1.0 skips them.
+- The single row that a restore takes out is marked `undone`, as one that an undo takes out is. So is the last one left of several that went at one time when it is an entry with `rows`, not only when it is a row itself. In a full list such an entry is not cut before others for that.
+- The list can also hold `{collection: "deletedBefore", id: "<collection>:<id>", at, rows?}` (synced): this record was deleted before the device changed folders. A move makes one of every deletion on the list, whatever it was, and keeps those of earlier moves. The deletions themselves leave the list, as before.
+- Only the look before a snapshot is loaded by itself reads them (and an undo of an import, to know that other devices can still have its rows). A merge and an import don't. One goes out of the list when the record exists again.
+- They have 3,000 places of their own, the newest first, and push out no deletion, mark or row. `{collection: "deletedBefore", id: "cut", at}` says up to when some may be missing: the newest one that found no place, or the `deletionsForgottenBefore` of the folder before. That field itself is still cleared by a move, so merges in the new folder don't go by it.
+- They go to the other devices of the new folder: one that joined it from the old one would otherwise load such a record without a word. A full 3,000 of them make a snapshot 320 to 470 kB larger. They don't go into a backup, which is about the data, and only an import needs the rows.
+- In a snapshot their time is a number too.
+- A merge can put a deletion on the list again with the time of the merge: when "Delete it" was chosen for a record written after the deletion (BUG-108). Deletions of one time still get one time, so what was deleted as a group doesn't read as deleted by hand.
+- No schema version change.
+
+### Migration path
+
+None. What a move or a backup forgot before this version stays forgotten.
+
+### What an older copy of the app does with the new data
+
+Its own code was run on it, with devices of both versions in three pretend folders:
+
+- 1.1.0 skips these entries in a snapshot and ignores the list in a backup. Its merge plans are the same with and without them.
+- Opened on a device that has them, it keeps them until its next load, merge, restore or move, and sends them on. While they are there they count towards its 3,000, so with a full list it can cut deletions of the folder. It then remembers up to when it cut, and both versions ask about such a record instead of loading it. After its next load, merge, restore or move they are gone there: the rows read as new on that device, and it no longer asks about records deleted before a move. The other devices keep theirs.

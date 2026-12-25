@@ -1,8 +1,8 @@
 // Pure net-worth & rollup compute. Converts every native-currency balance and
 // holding value into the base currency, then aggregates: total, assets vs
 // liabilities, per-person, and asset-class allocation. Anything contributing a
-// negative base value counts as a liability — so the liability sign convention
-// doesn't matter.
+// negative base value counts as a liability, whatever the account's type: a card or
+// loan is a debt only while it is below 0, and money you have above it (owed.ts).
 
 import type { CurrencyCode, FxTable } from "../../../lib/money/currency";
 import { tryConvert } from "../../../lib/money/currency";

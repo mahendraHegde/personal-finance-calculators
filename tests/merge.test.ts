@@ -475,6 +475,15 @@ section("[merge] an automatic card payment that differs only in its amount is no
   eq(noted.conflicts.length, 1, "a payment with another note is still a choice");
   eq(noted.conflicts[0]?.changedFields.join(","), "note", "and only the note is listed");
 
+  // One that a file has too keeps its amount (BUG-93), so the two amounts are a choice.
+  const row = ["imptxn:BANK:2026-06-05|expense|1800|||CARD BILL#0"];
+  for (const [mine, theirs] of [[{ ...older, importedAs: row }, newer], [older, { ...newer, importedAs: row }]]) {
+    eq(planMerge({ transactions: [mine!] }, { transactions: [theirs!] }, ctx).conflicts[0]?.changedFields.includes("amount"), true, "a payment found in a file: its amount is a choice, whichever copy says so");
+  }
+
+  const cardRow = ["imptxn:CARD:2026-06-05|income|1800|||PAYMENT RECEIVED#0"];
+  eq(planMerge({ transactions: [{ ...older, importedAs: cardRow }] }, { transactions: [{ ...newer, importedAs: cardRow }] }, ctx).conflicts.length, 0, "found only in the card's own file, it follows the card's charges as before");
+
   // A row with the prefix that auto-pay leaves as stored keeps every field a choice.
   const stray = (amount: number, at: string): Keyed => pay({ amount, transferToAccountId: "OTHER", updatedAt: at });
   eq(planMerge({ transactions: [stray(1800, "2026-07-01T10:00:00.000Z")] }, { transactions: [stray(1500, "2026-07-01T11:00:00.000Z")] }, ctx).conflicts.length, 1, "a row auto-pay doesn't manage (paying another card) is a choice");
@@ -527,10 +536,10 @@ section("[merge/controller] device-local collections survive a merge");
 // recognises. These guard the two ways that broke.
 // ---------------------------------------------------------------------------
 
-import { AHEAD_OF_CLOCK_MS, aheadOfClock, choicesSoFar, describe, editedLabel, editedLabels, humanField, latestDeletionDay, savedAtText, sectionCounts, makeNameResolver, showValue, SYNC_HELP } from "../src/features/portfolio/ui/merge-labels";
+import { AHEAD_OF_CLOCK_MS, aheadOfClock, choicesSoFar, describe, editedLabel, editedLabels, humanField, latestDeletionDay, savedAtText, sectionCounts, makeNameResolver, newerBy, rowsBackText, showValue, SYNC_HELP } from "../src/features/portfolio/ui/merge-labels";
 import { readFileSync } from "node:fs";
 import { SYNC } from "../src/config";
-import { clockUnclear, isNewerHere, suggestFor } from "../src/lib/sync/merge";
+import { clockUnclear, editTime, isNewerHere, suggestFor, writtenByApp } from "../src/lib/sync/merge";
 
 section("[merge] UX A: each copy in a conflict says when it was last edited, by the time the suggestion uses");
 {
@@ -574,6 +583,21 @@ section("[merge] UX A: each copy in a conflict says when it was last edited, by 
   eq(editedLabel(rec({ updatedAt: "junk", editedAt: "" })), "No edit time recorded", "unreadable and empty count as none");
   eq(editedLabel(rec({})), "No edit time recorded", "no edit time");
   ok(hasLocalParts(editedLabel(rec({ editedAt: iso(0) }), { now: a }), 0), "the very first moment is a time, as in the merge");
+
+  // What the app wrote by itself says so, with the edit before it, and is an edit again once it is saved.
+  const [added, turned] = [writtenByApp(rec({}), iso(b)), writtenByApp(rec({ updatedAt: iso(a) }), iso(b))];
+  ok(editedLabel(added, { now: b }).startsWith("Saved by the app ") && editedLabel(added, { now: b }).endsWith(", no edit time recorded"), "a row of a file, or an entry from before edit times that an undo put back");
+  ok(/^Edited .+, changed by the app /.test(editedLabel(turned, { now: b })), "an entry that was edited before");
+  eq([editTime(added), editTime(turned), editTime(writtenByApp(turned, iso(b + 1)))].join(), `,${a},${a}`, "the edit time is a person's last, also after a second write");
+  eq([{ ...added, editedAt: iso(b + 1) }, { ...added, author: undefined }, { ...added, author: "Asha" }].map(editTime).join(), `${b + 1},${b},${b}`, "a later save changes the time or the author, and is an edit");
+  // Over an edit it isn't suggested, whatever its time. Between two that nobody edited the later write is.
+  const sides = (x: Keyed, y: Keyed): string => `${suggestFor(x, y, b).suggestion} ${suggestFor(y, x, b).suggestion}`;
+  eq(sides(rec({ updatedAt: iso(a) }), added), "mine theirs", "an edit and a row that a file brought later");
+  eq(sides(rec({ updatedAt: iso(a + 1) }), turned), "mine theirs", "an edit and one from before it that the app changed later");
+  eq(sides(rec({ updatedAt: iso(a) }), turned), "theirs mine", "the same edit on both: the app's copy is the newer one");
+  eq(sides(writtenByApp(rec({}), iso(a)), added), "theirs mine", "no edit on either: the later write");
+  const word = (mine: Keyed, theirs: Keyed): string => newerBy({ mine, theirs });
+  eq([word(rec({ updatedAt: iso(a) }), rec({ updatedAt: iso(b) })), word(rec({ updatedAt: iso(a + 1) }), turned), word(rec({ updatedAt: iso(a) }), turned), word(writtenByApp(rec({}), iso(a)), added)].join(), "edited,edited,saved,saved", "what the review calls the newer one: edited only when the edits differ, also when the app saved the other copy later");
 
   // A time more than a day past this device's clock is said to be; a day or less is not.
   const now = Date.UTC(2026, 11, 18, 9, 0);
@@ -636,6 +660,8 @@ section("[merge] UX G: the review screen counts in words, not symbols");
   const n = (k: number) => Array.from({ length: k }, (_, i) => i);
   eq(sectionCounts({ added: n(2), modified: n(1), removed: n(3) }), "2 new, 1 changed, 3 removed", "all three, in that order");
   eq(sectionCounts({ added: [], modified: n(2), removed: [] }), "2 changed", "empty kinds are left out");
+  eq(rowsBackText(1).join(" "), "1 record it adds was deleted before, or is the same entry as one that was. Another device still has it, or added it again (marked “deleted before” in the list below). Loading this snapshot brings it back. To keep it out, delete it again afterwards.", "one record that was deleted before a change of folder (BUG-70)");
+  eq(rowsBackText(1200, "Merge").join(" "), "1,200 records it adds were deleted before, or are the same entries as ones that were. Another device still has them, or added them again (marked “deleted before” in the list below). Loading this snapshot brings them back, and so does “Merge” if you change nothing there. To keep any of them out, delete it again afterwards.", "several, and the merge keeps them too");
   eq(sectionCounts({ added: n(1), modified: [], removed: n(1) }), "1 new, 1 removed", "with the gap closed");
   eq(sectionCounts({ added: [], modified: [], removed: [] }), "no changes", "nothing at all");
   ok(!/[+~\u2212\u2013\u2014]/.test(sectionCounts({ added: n(1), modified: n(1), removed: n(1) })), "no plus, tilde, minus or dash");
@@ -1720,6 +1746,13 @@ section("[merge] an edit time far past this device's clock doesn't decide the de
   ok(review.includes("can't tell which is newer</span>"), "and marks their rows");
   ok(review.includes("{unclear > 0 && ("), "and says why in the warning when there are any");
   ok(review.includes("{unclear && ("), "the row's mark shows only on those rows");
+  // Records that were deleted before a change of folder (BUG-70): said, marked in the list, and not called "up to date".
+  const settings = readFileSync(new URL("../src/features/portfolio/ui/Settings.tsx", import.meta.url), "utf8");
+  ok(settings.includes("rowsBack: remote.rowsBack,") && settings.includes("rowsBack={pending.rowsBack}"), "Pull latest hands the review the records deleted before that come back");
+  ok(review.includes("{rowsBackCount > 0 && (") && review.includes("rowsBackText(rowsBackCount, mergeOffered ? mergeLabel : undefined)"), "which says so");
+  ok(review.includes('rowsBack?.has(deletionKey(name, r.id)) ? "deleted before"') && review.includes("rowsBack={rowsBack}"), "marks them");
+  ok(review.includes("(comingBack.length > 0 || rowsBackCount > 0) && !isRestore") && review.includes("comingBack.length > 0 || rowsBackCount > 0\n"), "and offers to load the snapshot, not to bring this device up to date");
+  ok(review.includes("too, and that import wasn't known there: "), "of a deletion that a file on this device is newer to, it says that the import wasn't known");
   ok(review.includes("isRestore ? 0 : clockUnclear(diff, recomputedFields)"), "a restore offers no Merge, so it counts none");
   ok(review.includes("unclear: clockUnclearIn(name, m, recomputedFields)"), "a row whose only change auto-pay works out again isn't marked, as it isn't counted");
   ok(/!snapshotMissesRecords && wouldOverwriteOurEdits\s*\? `\$\{unclear\} of them can't`/.test(review), "counted among records already said to be overwritten, they're called \"of them\", not more records");
@@ -2364,9 +2397,9 @@ section("[startup] a refused apply reports what is really left, not zero");
 
 section("[startup] a snapshot from a NEWER build is never applied automatically");
 {
-  // `importAll` skips collections this build has no store for, so an automatic apply would drop
-  // the peer's rows while recording the file as incorporated — and the next push would publish
-  // without them. The merge path handles it; the silent lane must not.
+  // `importAll` skips collections this build has no store for, so applying it would drop the
+  // peer's rows while recording the file as incorporated, and the next push would publish
+  // without them. `readDocument` refuses such a file, so the review can't load it either.
   const store = await deviceWith([tx("local-1")], 3);
   await store.markSynced(store.getState().version);
   await store.saveSettings({ drive: { folderId: "F1", folderName: "Family" } });
@@ -2472,8 +2505,7 @@ section("[startup] a STRICT-SUPERSET snapshot still goes to review when local wo
 
 section("[startup] an unknown COLLECTION is refused even at our own schema version");
 {
-  // The schema guard is `schemaVersion <= ours && every collection known`. The existing test bumps
-  // the version, which short-circuits the && — so the collection clause was never evaluated.
+  // The test above has a newer schema version, which is refused before the collections are looked at.
   const store = await deviceWith([tx("local-1")], 3);
   await store.markSynced(store.getState().version);
   await store.saveSettings({ drive: { folderId: "F1", folderName: "Family" } });
@@ -2797,7 +2829,7 @@ section("[sync] a successful push records what the folder held afterwards");
     },
     prune: async () => 0,
   };
-  c.provider = { list: async () => [] };
+  c.provider = { list: async () => [], listKeyrings: async () => [] };
   c.codec = {};
   c.sessionVerified = true; // skip the DEK backstop, which needs a real provider
   c.keyringEnsured = true;
@@ -2856,7 +2888,7 @@ section("[sync] a push that loses the race still records what the other device p
     },
     prune: async () => 0,
   };
-  c.provider = { list: async () => [] };
+  c.provider = { list: async () => [], listKeyrings: async () => [] };
   c.codec = {};
   c.sessionVerified = true;
   c.keyringEnsured = true;
@@ -2890,7 +2922,7 @@ section("[sync] a successful push dates the pill from the listing taken AFTER it
     },
     prune: async () => 0,
   };
-  c.provider = { list: async () => [] };
+  c.provider = { list: async () => [], listKeyrings: async () => [] };
   c.codec = {};
   c.sessionVerified = true;
   c.keyringEnsured = true;
@@ -3126,7 +3158,7 @@ section("[sync] a diagnostic never outlives the message it explains");
     push: async () => meta("mine", store.getState().version + 1, store.getState().settings.deviceId),
     prune: async () => 0,
   };
-  c.provider = { list: async () => [] };
+  c.provider = { list: async () => [], listKeyrings: async () => [] };
   c.codec = {};
   c.sessionVerified = true;
   c.keyringEnsured = true;
@@ -4153,7 +4185,7 @@ section("[provenance] Sync now publishes the document WITH provenance");
   await store.saveTransaction(tx("edit")); // dirty, so the push actually happens
   const controller = new SyncController(store);
   let pushed: SnapshotDoc | undefined;
-  const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown };
+  const c = controller as unknown as { engine: unknown; provider: unknown; codec: unknown; sessionVerified: boolean };
   builtForItsFolder(controller);
   c.engine = {
     list: async () => [],
@@ -4167,6 +4199,7 @@ section("[provenance] Sync now publishes the document WITH provenance");
   };
   c.provider = { list: async () => [] };
   c.codec = {};
+  c.sessionVerified = true; // which key it is isn't the question here
   await controller.syncNow();
   eq(pushed?.incorporated?.watermark, 4, "the pushed snapshot carries our watermark");
   ok(pushed?.incorporated?.seen.includes("P@4") ?? false, "…and our seen-log");

@@ -8,6 +8,8 @@ import { walletAccounts, walletReadsHolding } from "../domain/wallets";
 import { isHeld } from "../domain/holdings";
 import { fetchPrices } from "../services/price-service";
 import type { PortfolioState, PortfolioStore } from "../state/store";
+import { reportFailedWrite } from "../state/failed-writes";
+import { humanError } from "./sync-readings";
 import { eventsByHoldingOn } from "./helpers";
 import { KEPT_TODAY } from "../domain/prices";
 import { refreshCanValue } from "../domain/holding-figures";
@@ -35,6 +37,7 @@ export interface PriceRun {
  *  `walletsRead`: the wallets answered in full, so the run read what there was to read. */
 export function runOutcome(state: Pick<PortfolioState, "holdings" | "accounts">, tickers: PriceRun["tickers"], tickerWritten: readonly string[], wallets: WalletRefreshResult, walletIds: ReadonlySet<string> | null): RunOutcome {
   const checked = new Set([...tickerWritten, ...tickers.unchanged]);
+  const unlisted: string[] = [];
   const failed: RunOutcome["failed"] = tickers.skipped.filter((s) => !KEPT_TODAY.has(s.reason)).map((s) => ({ id: s.id, reason: s.reason }));
   const onchain = state.holdings.filter((h) => h.onchain && !h.archived && (walletIds === null || walletIds.has(h.id)));
   const w = wallets.wallets;
@@ -48,10 +51,11 @@ export function runOutcome(state: Pick<PortfolioState, "holdings" | "accounts">,
     const asked = new Set(onchain.map((h) => h.id));
     for (const s of w.plan.skipped) {
       if (s.id === undefined || KEPT_TODAY.has(s.reason) || !asked.has(s.id) || checked.has(s.id)) continue;
-      failed.push({ id: s.id, reason: s.reason });
+      if (s.unlisted) unlisted.push(s.id);
+      else failed.push({ id: s.id, reason: s.reason });
     }
   }
-  return { checked: [...checked], failed, walletsRead: Boolean(w && "plan" in w && w.problems.length === 0) };
+  return { checked: [...checked], failed, unlisted, walletsRead: Boolean(w && "plan" in w && w.problems.length === 0) };
 }
 
 /** Read live prices and wallets and save what was found: for every holding, or with `ids` just
@@ -91,7 +95,7 @@ export async function readPrices(store: PortfolioStore, providers: PriceProvider
 export function keepRun(store: Pick<PortfolioStore, "getState">, run: PriceRun, opts: { full: boolean; auto?: boolean }): void {
   const updated = run.tickers.updated + run.wallets.done.updated + run.wallets.done.created.length;
   const unchanged = run.tickers.unchanged.length + (run.wallets.wallets && "plan" in run.wallets.wallets ? run.wallets.wallets.plan.unchanged.length : 0);
-  const report = walletReport(run.wallets.wallets);
+  const report = walletReport(run.wallets.wallets, run.wallets.done);
   recordRun(run.outcome, new Set(store.getState().holdings.map((h) => h.id)), new Date().toISOString(), {
     full: opts.full,
     ...(opts.auto
@@ -153,9 +157,10 @@ export async function autoRefresh(store: PortfolioStore, providers: () => PriceP
     const run = await readPrices(store, providers());
     if (run) keepRun(store, run, { full: true, auto: true });
   } catch (e) {
+    reportFailedWrite(e, "The refreshed prices weren't saved");
     recordRun({ checked: [], failed: [] }, new Set(store.getState().holdings.map((h) => h.id)), new Date().toISOString(), {
       full: true,
-      auto: { day: today, updated: 0, unchanged: 0, failed: 0, error: String(e), found: [], problems: [], notes: [] },
+      auto: { day: today, updated: 0, unchanged: 0, failed: 0, error: humanError(e), found: [], problems: [], notes: [] },
     });
   } finally {
     end();

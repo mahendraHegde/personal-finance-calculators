@@ -3,6 +3,7 @@
 
 import type { CurrencyCode, FxTable } from "../../../lib/money/currency";
 import { rebase } from "../../../lib/money/currency";
+import { readNumber } from "../../../lib/util/number";
 import type { BadgeTone } from "./components";
 import type { PortfolioState } from "../state/store";
 import { SHARED } from "../model/types";
@@ -25,6 +26,7 @@ import { cashMovements, withAutoPayouts } from "../domain/cash-link";
 import { currentHoldingValue, withFdAccrual } from "../domain/holdings";
 import type { InterestCredit } from "../../../lib/money/interest";
 import { isAmountOrder, type TxnSort } from "../domain/transactions";
+import { openingToSave, type OpeningSide } from "../domain/owed";
 import { isValueOrder, type HoldingSort } from "../domain/holding-filter";
 
 /** Badge styling + label for a holding's data-quality classification. */
@@ -66,7 +68,8 @@ export const INTEREST_FREQUENCY_OPTIONS: Array<{ value: InterestFrequency; label
  * Maps the AccountForm's raw string state into the persisted Account fields. It
  * exists to make the three fiddly rules that are easy to break in a refactor pure
  * and unit-testable:
- *  - opening-balance parsing: blank/NaN/±Infinity → undefined (never reaches store);
+ *  - opening-balance parsing: blank/NaN/±Infinity → undefined (never reaches store), and on a
+ *    card or loan the sign from the side the user picked (BUG-01);
  *  - drop a stray opening-DATE when there's neither a balance nor interest to anchor;
  *  - PRESERVE the auto-pay `since` anchor across edits (via `existingSince`) so
  *    tweaking the cycle doesn't silently re-backfill past statements.
@@ -74,7 +77,10 @@ export const INTEREST_FREQUENCY_OPTIONS: Array<{ value: InterestFrequency; label
  * a same-currency payer), so this stays a pure function of its inputs.
  */
 export function composeAccountExtras(input: {
+  type: Account["type"];
   openingBalance: string;
+  /** Which way the amount goes. It counts on a card or loan only: any other type keeps the sign typed. */
+  openingSide: OpeningSide;
   openingDate: string;
   interestEnabled: boolean;
   interestRate: string;
@@ -86,21 +92,22 @@ export function composeAccountExtras(input: {
   dueNextMonth: boolean;
   existingSince: string | undefined;
   today: string;
-}): Pick<Account, "openingBalance" | "openingBalanceDate" | "interest" | "autopay"> {
-  const obNum = input.openingBalance.trim() === "" ? undefined : Number(input.openingBalance);
-  const openingBalance = obNum !== undefined && Number.isFinite(obNum) ? obNum : undefined;
+}): Pick<Account, "openingBalance" | "openingInFavour" | "openingBalanceDate" | "interest" | "autopay"> {
+  const side = isAssetAccount({ type: input.type }) ? undefined : input.openingSide;
+  const openingBalance = openingToSave(input.openingBalance, side);
+  const openingInFavour = side === "favour" && (openingBalance ?? 0) > 0 ? true : undefined;
 
-  const rate = Number(input.interestRate);
+  const rate = readNumber(input.interestRate) ?? 0;
   const interest =
-    input.interestEnabled && Number.isFinite(rate) && rate > 0
+    input.interestEnabled && rate > 0
       ? { ratePct: rate, frequency: input.interestFreq }
       : undefined;
 
   const autopay: AutopayTerms | undefined = input.autopayEnabled
     ? {
         fromAccountId: input.fromAccountId,
-        statementDay: Math.trunc(Number(input.statementDay)),
-        dueDay: Math.trunc(Number(input.dueDay)),
+        statementDay: Math.trunc(readNumber(input.statementDay) ?? NaN),
+        dueDay: Math.trunc(readNumber(input.dueDay) ?? NaN),
         dueNextMonth: input.dueNextMonth,
         since: input.existingSince ?? input.today,
       }
@@ -109,7 +116,7 @@ export function composeAccountExtras(input: {
   const openingBalanceDate =
     input.openingDate && (openingBalance !== undefined || interest) ? input.openingDate : undefined;
 
-  return { openingBalance, openingBalanceDate, interest, autopay };
+  return { openingBalance, openingInFavour, openingBalanceDate, interest, autopay };
 }
 
 /** FX table re-expressed in the user's chosen display currency (falls back). */
@@ -192,6 +199,9 @@ export function accountLabel(
   return `${account.name}${ccy}${owner}`;
 }
 
+/** An account's name for a sentence, with its owner when another account has the same name. */
+export const accountNameIn = (state: PortfolioState) => (a: Account): string => (state.accounts.some((x) => x.id !== a.id && x.name === a.name) ? accountLabel(state, a) : a.name);
+
 /** Look up an account by id and label it, or a fallback ("—") when missing. */
 export function accountLabelById(
   state: PortfolioState,
@@ -240,12 +250,14 @@ export function accountOptions(
 export const canHoldHoldings = (a: Pick<Account, "type">): boolean => isAssetAccount(a);
 
 /** How an account's balance is shown: the figure to print, whether it is below 0 (red), and what
- *  it is then called after the figure: owed on a card or loan, overdrawn on any other account. One
+ *  it is called after the figure: owed on a card or loan below 0, and in your favour above it, so a
+ *  debt saved with the wrong sign can be seen (BUG-01); overdrawn on any other account below 0. One
  *  that prints as 0.00 is 0 in all three, so a card paid in full never reads as a debt. */
 export function shownBalance(a: Pick<Account, "type">, balance: number): { amount: number; below: boolean; word: string } {
   const amount = withoutResidue(balance);
   const below = amount < 0;
-  return { amount, below, word: below ? (isAssetAccount(a) ? " overdrawn" : " owed") : "" };
+  const word = isAssetAccount(a) ? (below ? " overdrawn" : "") : below ? " owed" : amount > 0 ? " in your favour" : "";
+  return { amount, below, word };
 }
 
 /** A return card's sub-label, marked "approx." when `approximate` of the figures behind it used a
@@ -408,7 +420,7 @@ export function eventsByHoldingOn(state: PortfolioState, today: string): Map<str
   return groupByHolding(withAutoPayouts(state.holdings, state.holdingEvents, state.accounts, today));
 }
 
-function groupByHolding(events: readonly HoldingEvent[]): Map<string, HoldingEvent[]> {
+export function groupByHolding(events: readonly HoldingEvent[]): Map<string, HoldingEvent[]> {
   const map = new Map<string, HoldingEvent[]>();
   for (const e of events) {
     const list = map.get(e.holdingId) ?? [];
@@ -493,3 +505,6 @@ export function holdingValuesToday(
 ): Map<string, number | null> {
   return new Map(holdings.map((h) => [h.id, currentHoldingValue(withFdAccrual(h, byHolding.get(h.id) ?? [], today))]));
 }
+
+/** "1 row", "20,000 rows". */
+export const plural = (n: number, one: string, many = `${one}s`): string => `${n.toLocaleString("en-US")} ${n === 1 ? one : many}`;

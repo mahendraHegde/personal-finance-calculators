@@ -22,6 +22,13 @@ import { compareKeys, extractKey, inRange } from "./keys";
 
 const tiebreak = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
+/** The browser's database refuses a record it finds no id in, so this one does too: a test must not
+ *  pass on data a browser wouldn't take (BUG-19). A number is an id there, and another than its text. */
+function refuseWithoutId(record: Entity | null | undefined): void {
+  const id: unknown = record?.id;
+  if (typeof id !== "string" && !Number.isFinite(id)) throw new Error("a record without an id can't be stored");
+}
+
 class MemoryCollection<T extends Entity> implements Collection<T> {
   private readonly rows = new Map<string, T>();
   private readonly indexes: Map<string, IndexSpec>;
@@ -35,10 +42,12 @@ class MemoryCollection<T extends Entity> implements Collection<T> {
   }
 
   async put(record: T): Promise<void> {
+    refuseWithoutId(record);
     this.rows.set(record.id, structuredClone(record));
   }
 
   async putMany(records: T[]): Promise<void> {
+    records.forEach(refuseWithoutId); // all of them first: all or nothing, as in the browser
     for (const r of records) this.rows.set(r.id, structuredClone(r));
   }
 

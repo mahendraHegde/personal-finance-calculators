@@ -4,7 +4,7 @@
 
 An audit of the Portfolio (investment) app at commit 3b065d6, the version that is deployed. The aim was to find and document problems, not to fix them. No source or test file was changed.
 
-There are 84 entries: 2 Critical, 20 High, 32 Medium and 30 Low. BUG-80 and BUG-81 were added on 2026-12-18 by a later review of sync, BUG-82 and BUG-83 on 2026-12-19, and BUG-84 on 2026-12-19 while measuring B22 on the large test data. The entries marked "Yes, soon" in the last column of the summary are the ones to start with. Several entries are small and share one cause, so the number of separate fixes is lower than 84.
+There are 109 entries: 2 Critical, 25 High, 48 Medium and 34 Low. BUG-80 and BUG-81 were added on 2026-12-18 by a later review of sync, BUG-82 and BUG-83 on 2026-12-19, and BUG-84 on 2026-12-19 while measuring B22 on the large test data. BUG-85 to BUG-107 were added on 2026-12-23 by a second check of the CSV import, which also ran every open import entry again on v1.1.0. All of them still happened there. `docs/BACKLOG.md` groups them into B30 to B38, which fixed them the same day. BUG-108 and BUG-109 were added on 2026-12-24 by the last review of what a deletion leaves behind. The entries marked "Yes, soon" in the last column of the summary are the ones to start with. Several entries are small and share one cause, so the number of separate fixes is lower than 107.
 
 **In scope.** Everything under `src/features/portfolio/` and the libraries it uses (`src/lib/money`, `fx`, `prices`, `sync`, `storage`, `crypto`, `google`, `solana`, `evm`, `util`), and how `src/App.tsx` mounts it. The retirement calculator was out of scope.
 
@@ -16,6 +16,7 @@ There are 84 entries: 2 Critical, 20 High, 32 Medium and 30 Low. BUG-80 and BUG-
 - Two findings were also checked in a browser: a private headless Chrome with a throwaway profile and made-up sample data, driven by script (`ui_*.js` in the probe folder). The other findings about forms are from reading the form code, and say so.
 
 **How to read the labels.**
+- Paths. `P/` stands for `src/features/portfolio/`.
 - Severity. Critical: a wrong money figure a person would act on, or lost or damaged data, in a normal flow. High: the same in an unusual but realistic situation, or a seriously misleading display. Medium: wrong in edge cases, or confusing, with limited harm. Low: wording, cosmetics, minor robustness.
 - Confidence. "Confirmed by probe", "Confirmed by reading" (the exact lines are given), or "Suspected" (with the reason it was not confirmed).
 - Effort. S: under an hour. M: a few hours. L: a day or more.
@@ -26,8 +27,8 @@ There are 84 entries: 2 Critical, 20 High, 32 Medium and 30 Low. BUG-80 and BUG-
 
 | ID | Title | Area | Severity | Confidence | Effort | Fix risk | Worth fixing |
 |---|---|---|---|---|---|---|---|
-| BUG-01 | A loan or card debt typed as a normal (positive) number is counted as money you own | Net worth, Accounts | Critical | Confirmed by probe and in the browser | M | Medium (existing accounts need a one-time review, no schema change) | Yes, soon |
-| BUG-02 | Importing broker history into a holding that was added by hand doubles its units and cost, with no warning | Import, holdings | Critical | Confirmed by probe | M | Medium (replacing hand-entered buys must be an explicit, undoable choice) | Yes, soon |
+| BUG-01 | A loan or card debt typed as a normal (positive) number is counted as money you own | Net worth, Accounts | Critical | Confirmed by probe and in the browser | M | Medium (existing accounts need a one-time review, no schema change) | Fixed |
+| BUG-02 | Importing broker history into a holding that was added by hand doubles its units and cost, with no warning | Import, holdings | Critical | Confirmed by probe | M | Medium (replacing hand-entered buys must be an explicit, undoable choice) | Fixed |
 | BUG-03 | Correcting a holding's quantity on one device, then merging on another, counts the holding twice, and the first device takes the result back without asking | Sync, merge | High | Confirmed by probe | S to M for the direct causes, L for a general fix | Low for the direct fixes, High for recording deletions in general (changes stored data and merge together) | Fixed |
 | BUG-04 | A backup restore is undone by any other device that merges, and the restoring device takes the removed rows back without asking | Sync, restore | High | Confirmed by probe | S for the wording, M for the guard | Low | Fixed |
 | BUG-05 | On merge, an edit to an account, holding, person, category or holding entry made on the other device is pre-selected to be thrown away | Sync, merge | High | Confirmed by probe | M | Medium (more starts would show a review unless bookkeeping fields are ignored in the comparison) | Fixed |
@@ -37,68 +38,68 @@ There are 84 entries: 2 Critical, 20 High, 32 Medium and 30 Low. BUG-80 and BUG-
 | BUG-09 | A holding's currency can change after it has history, and choosing an account changes it without asking | Investments, holding form | High | Confirmed in the browser | S | Low | Fixed |
 | BUG-10 | Settling a fixed deposit erases the interest it earned from both return figures | Returns, fixed deposits | High | Confirmed by probe | M | Medium (a repair of already settled deposits is optional and needs care) | Fixed |
 | BUG-11 | Switching card auto-pay off, archiving the card or changing the paying account rewrites every past auto-payment | Accounts, card auto-pay | High | Confirmed by probe | M | Medium (every synced device rebuilds these rows, so all must run the new rule) | Fixed |
-| BUG-12 | Transaction import turns expenses into income for card exports and for expense sheets that contain one refund | Import, transactions | High | Confirmed by probe | S | Low | Yes, soon |
+| BUG-12 | Transaction import turns expenses into income for card exports and for expense sheets that contain one refund | Import, transactions | High | Confirmed by probe | S | Low | Fixed |
 | BUG-13 | Negative numbers in separate debit and credit columns flip the direction of every such row | Import, transactions | High | Confirmed by probe | S | Low | Fixed |
-| BUG-14 | Importing the same file twice doubles everything if one column is mapped differently the second time | Import, duplicates | High | Confirmed by probe | M | Low (the extra check must only warn, never drop rows) | Yes |
-| BUG-15 | An account created by an import is not remembered, so the next import can land in another person's account of the same name and add every row again | Import, transactions | High | Confirmed by probe | S | Low | Yes |
-| BUG-16 | A repeat import creates a second copy of a holding that was archived, renamed, or first imported under another account choice | Import, holdings | High | Confirmed by probe | M | Medium (a new optional field on holdings that syncs) | Yes |
-| BUG-17 | Importing both a bank and a card statement counts card payments twice in reports and invents income | Import, transactions, reports | High | Confirmed by probe (a known design limit: the wizard does not mention it) | S for a warning, M to L for pairing | Low | Yes |
-| BUG-18 | Importing part of a holding's history deletes the owner's cost estimate and collapses the cost basis | Import, holdings | High | Confirmed by probe | M | Medium (keeping an estimate can count money twice, so the choice must be visible) | Yes |
-| BUG-19 | Restoring a damaged plain backup can wipe most of the local database while the screen still shows the old data | Storage, restore | High | Confirmed by reading (the browser database was not run; rests on standard IndexedDB behaviour) | S to M | Low | Yes, soon |
+| BUG-14 | Importing the same file twice doubles everything if one column is mapped differently the second time | Import, duplicates | High | Confirmed by probe | M | Low (the extra check must only warn, never drop rows) | Fixed |
+| BUG-15 | An account created by an import is not remembered, so the next import can land in another person's account of the same name and add every row again | Import, transactions | High | Confirmed by probe | S | Low | Fixed |
+| BUG-16 | A repeat import creates a second copy of a holding that was archived, renamed, or first imported under another account choice | Import, holdings | High | Confirmed by probe | M | Medium (a new optional field on holdings that syncs) | Fixed |
+| BUG-17 | Importing both a bank and a card statement counts card payments twice in reports and invents income | Import, transactions, reports | High | Confirmed by probe (a known design limit: the wizard does not mention it) | S for a warning, M to L for pairing | Low | Fixed |
+| BUG-18 | Importing part of a holding's history deletes the owner's cost estimate and collapses the cost basis | Import, holdings | High | Confirmed by probe | M | Medium (keeping an estimate can count money twice, so the choice must be visible) | Fixed |
+| BUG-19 | Restoring a damaged plain backup can wipe most of the local database while the screen still shows the old data | Storage, restore | High | Confirmed by reading (the browser database was not run; rests on standard IndexedDB behaviour) | S to M | Low | Fixed |
 | BUG-20 | A price or wallet refresh has no visible effect when a value with a later date exists, and still says "Updated" | Investments, refresh | High | Confirmed by probe (wallet refresh), confirmed by reading (ticker price refresh) | S to M | Medium (the rule "never overwrite a value entered by hand" must stay intact) | Fixed |
-| BUG-21 | Wallet holdings keep counting at their last value, with no warning, once no account reads the wallet any more | Wallets | High | Confirmed by probe | M | Low (do not archive holdings automatically, their cost records live on them) | Yes |
+| BUG-21 | Wallet holdings keep counting at their last value, with no warning, once no account reads the wallet any more | Wallets | High | Confirmed by probe | M | Low (do not archive holdings automatically, their cost records live on them) | Fixed |
 | BUG-22 | A buy or sell dated in the past leaves the saved value at the old quantity | Investments, valuation | Medium | Confirmed by probe | S | Low | Fixed |
-| BUG-23 | A sale can leave a holding with negative units: property or gold entered by value cannot be sold, and overselling is accepted | Investments, sell | Medium | Confirmed by probe | M | Low | Yes |
-| BUG-24 | A fixed deposit shows no value for the rest of the evening after an entry dated today, for people west of UTC | Investments, fixed deposits, time zones | Medium | Confirmed by probe | S | Low | Yes |
+| BUG-23 | A sale can leave a holding with negative units: property or gold entered by value cannot be sold, and overselling is accepted | Investments, sell | Medium | Confirmed by probe | M | Low | Fixed |
+| BUG-24 | A fixed deposit shows no value for the rest of the evening after an entry dated today, for people west of UTC | Investments, fixed deposits, time zones | Medium | Confirmed by probe | S | Low | Fixed |
 | BUG-25 | The "As of" date of an opening balance is ignored: older transactions added later are counted on top of it | Accounts, balances | Medium | Confirmed by probe | M | Medium (changes balances of accounts that have rows before the date) | Partly fixed. The rest: Yes |
-| BUG-26 | Editing the amount of a transfer between two currencies keeps the old amount on the receiving side | Transactions, transfers | Medium | Confirmed by reading | S | Low | Yes |
-| BUG-27 | Number fields do not accept a decimal comma, and two places drop the typed value silently | Forms | Medium | Confirmed by reading | S | Low | Yes |
+| BUG-26 | Editing the amount of a transfer between two currencies keeps the old amount on the receiving side | Transactions, transfers | Medium | Confirmed by reading | S | Low | Fixed |
+| BUG-27 | Number fields do not accept a decimal comma, and two places drop the typed value silently | Forms | Medium | Confirmed by reading | S | Low | Fixed |
 | BUG-28 | Card auto-pay pays a statement a second time when it was paid by hand before the due date | Accounts, card auto-pay | Medium | Confirmed by probe | M | Medium (auto-pay rows are derived on every device) | Later |
-| BUG-29 | Restore applies any JSON that parses: a file without a numeric version cuts the device off from sync while it says "synced" | Sync, restore | Medium | Confirmed by probe | S to M | Low (files that load today could be refused, so keep accepting numbers written as text) | Yes |
+| BUG-29 | Restore applies any JSON that parses: a file without a numeric version cuts the device off from sync while it says "synced" | Sync, restore | Medium | Confirmed by probe | S to M | Low (files that load today could be refused, so keep accepting numbers written as text) | Fixed |
 | BUG-30 | "Change password" says existing backups stay readable, but a backup downloaded earlier opens on a new device only with the old password | Backup, password | Medium | Confirmed by probe | S | Low | Yes, soon |
 | BUG-31 | A restore cannot be completed when the folder holds a snapshot this device has not read | Sync, restore | Medium | Confirmed by probe | M | High (it is exactly the overwrite the upload guard exists to stop) | Partly fixed. The rest: Later |
-| BUG-32 | The merge dialog lists conflicts that are not real differences | Sync, merge | Medium | Confirmed by probe | S | Low | Yes |
-| BUG-33 | If a save or delete fails, the form still closes and nothing is said | Forms, robustness | Medium | Confirmed by reading | M | Low | Partly fixed. The rest: Yes |
-| BUG-34 | A lending service that answers "OK" with an empty or partial list sets real positions to 0, with no warning | Wallets, Solana lending | Medium | Confirmed by probe for the app's behaviour. Not known whether the services ever answer this way (no live service was contacted) | S for a banner line, M for the rest | Low for the banner line. Medium for the rest (a closed position could keep its value if a service really drops closed rows) | Yes |
-| BUG-35 | Recording a buy dated today on a wallet holding blanks its value, and a failed re-read says nothing | Wallets | Medium | Confirmed by probe | S | Low | Partly fixed. The rest: Yes |
+| BUG-32 | The merge dialog lists conflicts that are not real differences | Sync, merge | Medium | Confirmed by probe | S | Low | Fixed |
+| BUG-33 | If a save or delete fails, the form still closes and nothing is said | Forms, robustness | Medium | Confirmed by reading | M | Low | Fixed |
+| BUG-34 | A lending service that answers "OK" with an empty or partial list sets real positions to 0, with no warning | Wallets, Solana lending | Medium | Confirmed by probe for the app's behaviour. Not known whether the services ever answer this way (no live service was contacted) | S for a banner line, M for the rest | Low for the banner line. Medium for the rest (a closed position could keep its value if a service really drops closed rows) | Fixed |
+| BUG-35 | Recording a buy dated today on a wallet holding blanks its value, and a failed re-read says nothing | Wallets | Medium | Confirmed by probe | S | Low | Fixed |
 | BUG-36 | Returns show a total loss after money moves between two positions of the same wallet | Wallets, returns | Medium | Confirmed by probe | S for a note, M to L for a "moved to" action | Low for the note | Yes |
-| BUG-37 | After a forgotten-password reset, reloading the same tab stalls sync on "Vault doesn't match" (known, from the sync review) | Sync, folder password | Medium | Confirmed by probe (known, from the sync review; still true) | S | Low | Yes |
-| BUG-38 | An interrupted forgotten-password reset leaves no way forward in the app after reopening (known, from the sync review) | Sync, folder password | Medium | Confirmed by probe (known, from the sync review; still true) | M | Medium (touches the rule for dropping a key and the check before every upload) | Yes |
+| BUG-37 | After a forgotten-password reset, reloading the same tab stalls sync on "Vault doesn't match" (known, from the sync review) | Sync, folder password | Medium | Confirmed by probe (known, from the sync review; still true) | S | Low | Fixed |
+| BUG-38 | An interrupted forgotten-password reset leaves no way forward in the app after reopening (known, from the sync review) | Sync, folder password | Medium | Confirmed by probe (known, from the sync review; still true) | M | Medium (touches the rule for dropping a key and the check before every upload) | Fixed |
 | BUG-39 | A device gives up the folder's key when the newest snapshot from another device is damaged and the password file is missing (known, from the sync review) | Sync, folder password | Medium | Confirmed by probe (known, from the sync review; still true) | M | Medium (this check is what stops a device putting its password file into someone else's folder) | Yes |
-| BUG-40 | "Turn on protection" can start a second key over a folder that is already encrypted | Sync, folder password | Medium | Confirmed by probe | S | Medium (the guard decides when a device may create a key) | Yes |
-| BUG-41 | Undoing an import deletes the account it created, together with the opening balance the owner added afterwards | Import, undo | Medium | Confirmed by probe | S | Low | Yes |
-| BUG-42 | "Type" column mode misreads common values and ignores the sign of the amount | Import, transactions | Medium | Confirmed by probe | S to M | Low | Yes |
-| BUG-43 | A reversed buy (negative quantity and negative amount) adds cost instead of being skipped | Import, holdings | Medium | Confirmed by probe | S | Low | Yes |
-| BUG-44 | European number formats are half accepted: some rows are skipped and others come in wrong by a factor of 1000 | Import, number parsing | Medium | Confirmed by probe | S to M | Low | Yes |
-| BUG-45 | Holdings import writes amounts of another currency into a holding without converting, with only a warning line | Import, holdings | Medium | Confirmed by probe | S | Low | Yes |
-| BUG-46 | Share splits, bonus shares and reinvested dividends cannot be imported correctly, and the defaults drop or misfile them | Import, holdings | Medium | Confirmed by probe | S to M | Low | Yes |
-| BUG-47 | Import fees: a fee column written as negative numbers is dropped, and a fee is added twice when the amount already includes it | Import, holdings | Medium | Confirmed by probe | S | Low | Later |
-| BUG-48 | A CSV file that breaks the quoting rules can change amounts or lose rows with nothing reported | Import, file reading | Medium | Confirmed by probe | S | Low | Yes |
-| BUG-49 | The "which currency is this file in" question is skipped when a currency column exists but does not hold currency codes | Import, transactions | Medium | Confirmed by probe | S | Low | Yes |
-| BUG-50 | Choosing the file in the transaction import jumps past the options of step 1 | Import, transactions | Medium | Confirmed by reading | S | Low | Yes |
-| BUG-51 | A real purchase is dropped as a duplicate when an identical row arrives in another file for the same holding | Import, duplicates | Medium | Confirmed by probe | M | Low | Later |
+| BUG-40 | "Turn on protection" can start a second key over a folder that is already encrypted | Sync, folder password | Medium | Confirmed by probe | S | Medium (the guard decides when a device may create a key) | Fixed |
+| BUG-41 | Undoing an import deletes the account it created, together with the opening balance the owner added afterwards | Import, undo | High | Confirmed by probe | S | Low | Fixed |
+| BUG-42 | "Type" column mode misreads common values and ignores the sign of the amount | Import, transactions | High | Confirmed by probe | S to M | Low | Fixed |
+| BUG-43 | A reversed buy (negative quantity and negative amount) adds cost instead of being skipped | Import, holdings | Medium | Confirmed by probe | S | Low | Fixed |
+| BUG-44 | European number formats are half accepted: some rows are skipped and others come in wrong by a factor of 1000 | Import, number parsing | Medium | Confirmed by probe | S to M | Low | Fixed |
+| BUG-45 | Holdings import writes amounts of another currency into a holding without converting, with only a warning line | Import, holdings | Medium | Confirmed by probe | S | Low | Fixed |
+| BUG-46 | Share splits, bonus shares and reinvested dividends cannot be imported correctly, and the defaults drop or misfile them | Import, holdings | Medium | Confirmed by probe | S to M | Low | Fixed |
+| BUG-47 | Import fees: a fee column written as negative numbers is dropped, and a fee is added twice when the amount already includes it | Import, holdings | Medium | Confirmed by probe | S | Low | Fixed |
+| BUG-48 | A CSV file that breaks the quoting rules can change amounts or lose rows with nothing reported | Import, file reading | Medium | Confirmed by probe | S | Low | Fixed |
+| BUG-49 | The "which currency is this file in" question is skipped when a currency column exists but does not hold currency codes | Import, transactions | Medium | Confirmed by probe | S | Low | Fixed |
+| BUG-50 | Choosing the file in the transaction import jumps past the options of step 1 | Import, transactions | Medium | Confirmed by reading | S | Low | Fixed |
+| BUG-51 | A real purchase is dropped as a duplicate when an identical row arrives in another file for the same holding | Import, duplicates | Medium | Confirmed by probe | M | Low | Fixed |
 | BUG-52 | A transaction dated in the future already changes today's balance and net worth | Accounts, balances | Low | Confirmed by probe | S | Low | Later |
 | BUG-53 | Yearly return (XIRR) gives a wrong or missing answer in three edge cases | Returns | Low | Confirmed by probe | S | Low | Later |
 | BUG-54 | A fee typed on a dividend, value or adjustment entry is saved but never used | Investments, entries | Low | Confirmed by probe | S | Low | Later |
 | BUG-55 | Google Finance prices are matched by row position, so two refreshes at once could swap prices | Live prices, Google Sheet | Low | Confirmed by reading | S | Low | Later |
 | BUG-56 | The first deposit or cost of a holding can only be edited through "Set quantity held", which demands a quantity | Investments, holding detail | Low | Confirmed by reading | S | Low | Later |
-| BUG-57 | A manual exchange rate is applied on every keystroke while it is being typed | Settings, exchange rates | Low | Confirmed by reading | S | Low | Later |
-| BUG-58 | The amber message in Settings stays after the folder's password has been accepted (known, from the sync review) | Settings, sync messages | Low | Confirmed by reading (known, from the sync review; still true) | S | Low | Yes |
-| BUG-59 | Restoring a backup with the folder's password leaves the "different password" banner up (known, from the sync review) | Sync, restore | Low | Confirmed by probe (known, from the sync review; still true) | S | Low | Yes |
-| BUG-60 | Password messages contradict each other, and say "your data" where the folder's password is meant (known, from the sync review) | Sync, wording | Low | Confirmed by probe (known, from the sync review; still true) | S | Low | Yes |
-| BUG-61 | The reset's "this device is behind" message tells the owner to use a control that does not exist | Sync, wording | Low | Confirmed by reading | S | Low | Yes |
-| BUG-62 | A crash between two writes can leave the device's key and its password record out of step | Sync, folder password | Low | Suspected (by reading, the window is one step wide and was not reproduced) | M | Medium | Later |
-| BUG-63 | The import undo list keeps only the last 25 imports, while the screen says "kept for 30 days" | Import, undo | Low | Confirmed by probe | S | Low | Yes |
-| BUG-64 | Import date edge cases: future dates in holdings, two-digit years, trailing characters, silent day-first guess | Import, dates | Low | Confirmed by probe | S | Low | Yes |
-| BUG-65 | Common ways of writing amounts are refused, so rows or whole files are skipped | Import, number parsing | Low | Confirmed by probe | S | Low | Yes |
-| BUG-66 | Undo can leave an empty holding behind, or restore an old cost next to a newer one | Import, undo | Low | Confirmed by probe | S | Low | Later |
-| BUG-67 | A cell that equals a built-in JavaScript property name (such as "constructor") crashes the transaction import | Import, robustness | Low | Confirmed by probe | S | Low | Later |
-| BUG-68 | The import's column guesses can pick the wrong column | Import, column mapping | Low | Confirmed by probe | S | Low | Yes |
-| BUG-69 | Smaller gaps between the import preview and what is written | Import, holdings | Low | Confirmed by probe | S | Low | Later |
-| BUG-70 | An imported row that the owner deleted comes back on the next import of the same file | Import, duplicates | Low | Confirmed by probe | S to M | Low | Later |
+| BUG-57 | A manual exchange rate is applied on every keystroke while it is being typed | Settings, exchange rates | Low | Confirmed by reading | S | Low | Fixed |
+| BUG-58 | The amber message in Settings stays after the folder's password has been accepted (known, from the sync review) | Settings, sync messages | Low | Confirmed by reading (known, from the sync review; still true) | S | Low | Fixed |
+| BUG-59 | Restoring a backup with the folder's password leaves the "different password" banner up (known, from the sync review) | Sync, restore | Low | Confirmed by probe (known, from the sync review; still true) | S | Low | Fixed |
+| BUG-60 | Password messages contradict each other, and say "your data" where the folder's password is meant (known, from the sync review) | Sync, wording | Low | Confirmed by probe (known, from the sync review; still true) | S | Low | Fixed |
+| BUG-61 | The reset's "this device is behind" message tells the owner to use a control that does not exist | Sync, wording | Low | Confirmed by reading | S | Low | Fixed |
+| BUG-62 | A crash between two writes can leave the device's key and its password record out of step | Sync, folder password | Low | Suspected (by reading, the window is one step wide and was not reproduced) | M | Medium | Fixed |
+| BUG-63 | The import undo list keeps only the last 25 imports, while the screen says "kept for 30 days" | Import, undo | Low | Confirmed by probe | S | Low | Fixed |
+| BUG-64 | Import date edge cases: future dates in holdings, two-digit years, trailing characters, silent day-first guess | Import, dates | Low | Confirmed by probe | S | Low | Fixed |
+| BUG-65 | Common ways of writing amounts are refused, so rows or whole files are skipped | Import, number parsing | Medium | Confirmed by probe | S | Low | Fixed |
+| BUG-66 | Undo can leave an empty holding behind, or restore an old cost next to a newer one | Import, undo | Low | Confirmed by probe | S | Low | Fixed |
+| BUG-67 | A cell that equals a built-in JavaScript property name (such as "constructor") crashes the transaction import | Import, robustness | Low | Confirmed by probe | S | Low | Fixed |
+| BUG-68 | The import's column guesses can pick the wrong column | Import, column mapping | Medium | Confirmed by probe | S | Low | Fixed |
+| BUG-69 | Smaller gaps between the import preview and what is written | Import, holdings | Low | Confirmed by probe | S | Low | Fixed |
+| BUG-70 | An imported row that the owner deleted comes back on the next import of the same file | Import, duplicates | Low | Confirmed by probe | S to M | Low | Fixed |
 | BUG-71 | A device with a wrong clock wins merge defaults and is labelled "edited more recently" | Sync, merge | Low | Confirmed by probe | S | Low | Fixed |
 | BUG-72 | The review before a replace or restore lists at most 50 rows of each kind, and applies all of them | Sync, review dialog | Low | Confirmed by reading | S | Low | Later |
-| BUG-73 | A damaged encrypted backup is reported as a wrong password | Backup, wording | Low | Confirmed by probe | S | Low | Yes |
+| BUG-73 | A damaged encrypted backup is reported as a wrong password | Backup, wording | Low | Confirmed by probe | S | Low | Fixed |
 | BUG-74 | A restore does not check whether the data changed while its review dialog was open | Sync, restore | Low | Confirmed by reading | S | Low | Fixed |
 | BUG-75 | Picking sides per conflict can produce a category three levels deep, which the two-level screens cannot show | Sync, merge | Low | Confirmed by probe | S | Low | Later |
 | BUG-76 | Saving the key in the browser would never finish if its database transaction were aborted | Storage, key store | Low | Confirmed by reading | S | Low | Later |
@@ -110,6 +111,31 @@ There are 84 entries: 2 Critical, 20 High, 32 Medium and 30 Low. BUG-80 and BUG-
 | BUG-82 | A merge asks which amount to keep for a card payment that auto-pay works out again anyway | Sync, merge, card auto-pay | Low | Confirmed by probe | S | Low | Fixed |
 | BUG-83 | A tab keeps showing data another tab has since changed, such as a merge that tab undid | Sync, two tabs | Low | Confirmed by probe | S | Low | Fixed |
 | BUG-84 | With a large history, opening Net worth, Holdings, a return or a breakdown on the Dashboard blanks the whole app | Returns, Dashboard | High | Confirmed in the browser | S | Low | Fixed |
+| BUG-85 | Holdings import stores a rupee trade book in dollars unless the person notices | Import, holdings | High | Confirmed by probe and in the browser | S | Low | Fixed |
+| BUG-86 | The same file on two devices, or in two tabs, doubles what it creates | Import, duplicates, sync | High | Confirmed by probe and in the browser | M | Medium | Fixed |
+| BUG-87 | A row typed by hand that is also in the file counts twice | Import, duplicates | High | Confirmed by probe | M | Low | Fixed |
+| BUG-88 | Undoing one import takes out rows a later import also contained | Import, undo | Medium | Confirmed by probe | M | Low | Fixed |
+| BUG-89 | A statement imported into an account with a balance correction counts the money twice | Import, balances | Medium | Confirmed by probe | S | Low | Fixed |
+| BUG-90 | Rows imported as "Reporting only" can't be switched by importing again | Import, duplicates | Medium | Confirmed by probe | S to M | Low | Fixed |
+| BUG-91 | The advice about trade rows gives wrong reports | Import, transactions | Medium | Confirmed by probe | S | Low | Fixed |
+| BUG-92 | A holdings import can move a bank balance or stop a deposit's payout, and the review doesn't say so | Import, holdings, linked accounts | Medium | Confirmed by probe | S to M | Low | Fixed |
+| BUG-93 | Card auto-pay plus an imported statement pays the card twice | Import, card auto-pay | Medium | Confirmed by probe | M | Medium | Fixed |
+| BUG-94 | Common file shapes can't be imported, and the screen doesn't say why | Import, file reading | Medium | Confirmed by probe and in the browser | M | Low | Fixed |
+| BUG-95 | A currency sign that disagrees with the account is ignored | Import, currency | Medium | Confirmed by probe | S | Low | Fixed |
+| BUG-96 | An account column overrides the account the person chose | Import, transactions | Medium | Confirmed by probe | S | Low | Fixed |
+| BUG-97 | Rejected orders and pending card rows are imported | Import, file reading | Medium | Confirmed by probe | S | Low | Fixed |
+| BUG-98 | Several brokers' words, and files without an action column, don't import | Import, holdings | Medium | Confirmed by probe and in the browser | S to M | Low | Fixed |
+| BUG-99 | Correcting the direction and importing again adds the file a second time | Import, duplicates | Medium | Confirmed by probe | S | Low | Fixed |
+| BUG-100 | Undoing a big import makes the device forget what else was deleted | Import, undo, sync | Medium | The list confirmed by probe, the effect on a merge by reading | S to M | Medium | Fixed |
+| BUG-101 | Undo deletes a holding the person has set up since | Import, undo | Medium | Confirmed by probe | S | Low | Fixed |
+| BUG-102 | A row the bank put in another category is imported again | Import, duplicates | Medium | Confirmed by probe | S | Low | Fixed |
+| BUG-103 | Older Windows text files store broken letters | Import, file reading | Low | Confirmed in the browser | S | Low | Fixed |
+| BUG-104 | Only one fee column can be chosen | Import, holdings | Low | Confirmed by probe | S | Low | Fixed |
+| BUG-105 | Undo doesn't forget the choices that were wrong | Import, undo | Low | Confirmed by probe | S | Low | Fixed |
+| BUG-106 | An empty account or category stays after undoing two imports | Import, undo | Low | Confirmed by probe | S | Low | Fixed |
+| BUG-107 | The result of an import can be lost or look like a failure | Import, robustness | Low | Confirmed by probe and in the browser | S | Low | Fixed |
+| BUG-108 | A record deleted on one device and kept on another comes back on the first without a question | Sync, merge | Medium | Confirmed by probe | S | Low | Fixed |
+| BUG-109 | The first unlock of a folder from 2026-07 or earlier can bring back a deleted entry | Sync, upgrade | Low | Confirmed by probe | M | Medium (the only way in for such a folder) | Later |
 
 ## The bugs in detail
 
@@ -143,6 +169,26 @@ Area: Net worth, Accounts. Severity: Critical. Confidence: Confirmed by probe an
 
 **Worth fixing.** Yes, soon. It is the largest error found: a normal step puts twice the size of a loan into net worth, and no screen shows the balance that would reveal it.
 
+**Status. Fixed** (2026-12-23). The maths is unchanged: net worth, auto-pay and every balance still go by the sign alone, as a card can truly be in credit. The rules are in `src/features/portfolio/domain/owed.ts`.
+
+- **Typing it.** On a card or loan the account form asks for the "Amount you owe" as a plain number, with two buttons under it: "I owe this" (picked on a new account) and "It's in my favour" (you paid too much, or got a refund). The button gives the sign, so nothing depends on a minus key, and -5000 typed under "I owe this" is still a debt of 5,000. A line says what will be saved, in words. Text the app can't read as a number ("5000,50") stops Save there, instead of dropping the debt.
+- **Seeing it.** A card or loan above 0 now says "in your favour" after its balance, as one below 0 says "owed": on the Accounts list, above an account's transactions, and beside the opening balance in the merge screen.
+- **Repairing it.** A note, "Do you owe this?", names each card or loan (archived ones too, as net worth counts them) whose opening balance is above 0 and not confirmed. It is on the Dashboard above net worth and over the list of accounts in Manage, with no amounts. Check opens the question for one account and says what a yes changes: its balance, net worth, the card payments, and the account they come from. Yes turns the sign. No keeps the amount and marks the account (`openingInFavour`), so no device asks again. Nothing changes without an answer.
+- **Changing the type.** Turning a bank account with money in it into a loan picks neither button, and Save waits for one. A debt turned into a bank account shows its number with the minus. There and back gives the same amount; a bank account's own amount returns whatever button was picked on the way, unless it was typed over.
+- **Before Save.** When a save would turn a stored amount from a debt into money you have, or the other way, on any type of account, the form lists what it changes. It is worked out from the very record Save stores (`toSave` in `src/features/portfolio/ui/Accounts.tsx`), so a date, a currency or an auto-pay setting changed at the same time counts too.
+- **Editing anything else** leaves the opening balance exactly as stored.
+
+**Card auto-pay.** A payment's amount follows its statement (BUG-11), so once the opening balance is a debt, past statements owe more. With no payment recorded, each past statement since auto-pay was turned on gets its payment, dated on its due date. With some recorded, a statement from before them that now owes something gets its payment too, as long as the recorded ones were made under the settings of today; otherwise the first recorded one that now owes more takes the rest, on the date it already has (since 2026-12-23, BUG-93). Either way the total is what auto-pay would have paid had the debt been typed right, and the paying account goes down by it. The question says how many payments, their dates and that account's balance before and after, and what to do if that balance was already right (delete the entry or correction that made up for it). Turning the amount back in the form takes the same payments away again. With auto-pay off, no payment is added, and those already recorded still follow their statements.
+
+Two tabs that both answer: the first answer counts, and the second tab says the account was changed meanwhile (`answerOpening` in `store.ts` checks what is stored). Two devices that answer the same way agree with nothing to choose; if they differ, the merge asks, starting on the later answer.
+
+Tests: `tests/owed.test.ts` (typing, editing the name only, type changes, the question, the figures with and without auto-pay, two tabs, the merge wording), "[two devices] a card's 5,000 debt typed without its minus" in `tests/two-devices.test.ts` (both answers, Undo merge, an edit on a device that hasn't loaded the answer), and the mark in the backup round trip (`tests/backup.test.ts`). `tests/retirement-extras.test.ts` now builds its home loan below 0; its overpaid card still shows that a positive one is left out of the retirement import. Also checked in a browser at 320, 390 and 1280 px, and with a repaired account edited on 1.0.0 and 1.1.0.
+
+- Performance: Neutral. The note is one look at each account. Measured on the development container (not a phone) in headless Chrome at 390 px, with 200,000 transactions over 10 years and 15 accounts (median of 15 per run, two runs each): coming back to the Dashboard with Net worth open took 179 and 186 ms, against 173 and 174 ms on 1.1.0. Opening the question took 0.48 s for a card with auto-pay and 0.33 s for a loan, only on the tap; with 20,000 transactions the same sum takes about 25 ms. The form works it out only when a save would turn the sign, after a pause in the typing.
+- Storage: Negligible, but in synced data. 23 bytes on an account answered "in my favour" (`"openingInFavour":true`), in every snapshot. Nothing on any other account; a yes changes only the sign.
+
+**Left.** A loan with no opening balance but with repayments reads as in your favour and isn't asked about: there is no amount to turn, so what was owed at the start has to be typed. An account form left open while the account is answered elsewhere saves the whole account as it was, as every form does (a whole record is saved); the question then comes back. An older copy that changes the amount of an account marked in your favour to another positive one isn't asked about again. A decimal comma is still not read as one (BUG-27).
+
 ### BUG-02. Importing broker history into a holding that was added by hand doubles its units and cost, with no warning
 
 Area: Import, holdings. Severity: Critical. Confidence: Confirmed by probe. Effort: M. Fix risk: Medium (replacing hand-entered buys must be an explicit, undoable choice). Worth fixing: Yes, soon.
@@ -167,6 +213,16 @@ Area: Import, holdings. Severity: Critical. Confidence: Confirmed by probe. Effo
 **Stored data.** A repair is needed for people already affected and cannot be automatic. A check that lists holdings whose hand-entered units equal their imported net units would find most cases.
 
 **Worth fixing.** Yes, soon. The most natural way to start using the import doubles every holding it touches.
+
+**Status. Fixed** (2026-12-23), with B32. When the file adds trades to a holding that has buys, sales, a starting position or an adjustment typed by hand, its card on the review asks "Does the file replace them, or add to them?" (`mineQuestion` in `P/domain/import/holdings.ts`, `MineQuestion` in `P/ui/ImportHoldingsReview.tsx`). It lists each typed entry with its date, units, price, amount and note, says what the file adds, and shows the units and cost after either answer. Nothing is picked in advance, though a "Likely" line says when the file makes it plain. Replace is said to be likely only when each entry it takes out surely has its own new row in the file: the same kind of trade, 4 days off at most, with the same quantity within 0.5% and the same money within 1%, with or without the fee (without a quantity, the same amount within 0.5%; without a price, the same quantity on the same day; a typed price of 0 is never the file's). A row with the day, the quantity and the money of an entry (within 0.01%) is that entry before anything else. If some are exact like that, one on another day counts only with the same money, as the days and prices were typed as they are. An entry dated before the file's first trade or after its last is never taken as in the file, however well a row fits, as the file may not cover that day. One order that the file has in several rows of one day counts too. Where entries and rows fit each other in more than one way, as in a plan that buys the same every week, there must be as many entries as rows, none of them exact, and they must fit in order of date without the prices saying another order. With more than 200 rows of a kind within a few days nothing is sure. A starting position counts only when the file's trades up to its day leave its units at its cost within 1% (without units, its cost within 0.5%), and nothing from an earlier import is in the holding. Nothing is recommended when a row of the holding is left out because it was deleted by hand, or when Replace would open a holding again that was sold entirely. Add is said to be likely only when the file sells more than it buys, the typed entries cover that, and all of them are from before its first new trade.
+
+Each entry that Replace takes out and that isn't surely in the file is named in the first note, as one that Replace loses if the file doesn't have it: a trade, a dividend, a starting position with or without a quantity, one that looks like a row of an earlier import, and one typed again after its row was deleted. The note gives the closest row, or what the file has up to the day of a starting position, and says which are dated outside the file. What Add would count twice comes after what Replace loses. Three notes are shown, and the others behind "more notes".
+
+Limits: a starting position is taken for the file's trades when both agree within those bounds, so 470 units typed and 472 in the file count as the same. What else can't be told apart is a trade that isn't in the file, when the file has another one of the same quantity a few days off at most and with money within 1%, and no other typed trade is exact (or the money is the same); and a trade from just before the file that was typed late, onto a day the file covers. A plan that buys at one price every day, typed a day late throughout, looks like exact entries a day further on, so notes can land on the next row.
+
+Two faults on the way here. The first version compared only the units of the whole holding, and the second compared each trade's quantity and day but not its price or the file's dates. So a buy typed on 30 March and another one of the same quantity in the April file were called the same trade, and Replace lost the March one. Import stays off until every such holding is answered or left out, and the store refuses a plan with an open question. In the case above: Replace gives 100 units and 146,000, Add gives 200 and 292,000.
+
+What Replace takes out: the typed buys, sales, starting positions and adjustments, and typed dividends only when the file has dividends of its own for that holding. Values stay, and so do entries from an earlier import and typed entries that were matched to a row of a file before. Money a typed entry moved in a linked account goes back, as when the entry is deleted by hand, and the file's rows move theirs. Undo puts every entry back as it was, except for the time it was last saved. When a later import brought the same trade itself (the same kind and units or money, within 4 days), the typed one waits until that import is undone too, so it is never there twice. Each trade goes with one row (`P/domain/import/stand-ins.ts`). In a run of equal purchases, such as a monthly plan, the whole run is matched in order of date, so a trade typed on the day it settled isn't taken for the next one, and a rounded price doesn't matter. So only the trades a later file has wait, and one whose own row goes with the undo is back at once. A trade that is several rows in the file, as an order filled in parts, waits when one of those parts stays. A starting position or an adjustment waits while a later import has buys or sales in that holding. The screen says what waits and for which import. Tests: "[replace or add]" in `tests/import-holdings.test.ts`. A row that is surely a typed trade (as above, but also outside the file's dates and at another price on the same day, as the person has chosen Replace) keeps what the file can't say (`withMarks`): the note, that its money is on record elsewhere, and on a sale that it was everything and the account entry it was paid as. So a holding without units that was sold entirely stays sold. Limits: an entry with no such row loses its marks, and the card says so; fees that were typed and that the file doesn't have, and the note of a starting position, are not kept (said too); the sale that settled a deposit can be replaced by a row that isn't surely it, and then the entry it paid into the account stays, and with a linked account the file's row pays the money in a second time (said too). A row that only may be the trade gets none of the marks: "Everything" on the wrong sale would hide what is still held. If the file has no sale that is surely the one marked "Everything", the card says that Replace opens the holding again, with its last value, and that the file's sale can be edited and "Everything" chosen. A value typed for what was left after a part was sold stays, but no longer belongs to a sale: the holding says so. A file that adds only dividends isn't asked about (B35). Nothing stored changes shape. An older copy of the app can undo the import too.
 
 ### BUG-03. Correcting a holding's quantity on one device, then merging on another, counts the holding twice, and the first device takes the result back without asking
 
@@ -233,7 +289,7 @@ Area: Sync, merge. Severity: High. Confidence: Confirmed by probe. Effort: M. Fi
 
 **Worth fixing.** Yes. The default choice is wrong exactly when two people use the app.
 
-**Status. Fixed** for records saved from now on. Every local write stamps the people, accounts, categories, holdings and holding entries it puts with `editedAt` (`stampEdits`, called from `commit` in `src/features/portfolio/state/store.ts`; a merge, pull or restore writes records as they arrived). The merge reads `editedAt` where a record has no `updatedAt`, so it pre-selects the newer copy as it does for transactions, and a copy that differs only in its edit time is no conflict and no change in the pull review (`src/lib/sync/merge.ts`, `src/lib/sync/diff.ts`). The pull review no longer says "just brings it up to date" when records changed; it asks the user to check them. Since 2026-12-18 it also counts the changed records whose copy on this device is the newer one by the merge's own rule (a later edit time, or the only one: `newerHere` and `suggestFor` in `src/lib/sync/merge.ts`). When there are any it warns that loading puts the older copies back and offers Merge, which pre-selects this device's copies, also on a device with nothing unsynced: the device that made an edit used to be offered only the load, after a merge elsewhere had kept the older copy. It still names the case where the other device's copy is right (kept there on purpose, or changed with an older version of the app). A device on an older version of the app still offers only the load there. Test "a merge elsewhere kept an older copy" in `tests/two-devices.test.ts`. A different name from `updatedAt` on purpose: an older copy keeps the stamp unchanged when its forms edit a record, and its merge would then prefer that stale time. Test "[store] BUG-05" in `tests/store.test.ts` replays the steps above: the phone's two edits and the tablet's own rename are each pre-selected. Limits: a record last saved before this change has no stamp. Since 2026-12-18 a merge pre-selects the copy that has one (BUG-71), so the first edit made on a current copy is kept, while an edit made with an older version, which records none, loses that default, also on a device updated after making it (the row says to check it); the stamp is the device's clock; and one stamp covers the whole record, so edits to different fields of one record on two devices are still one conflict. See docs/MIGRATION_HISTORY.md.
+**Status. Fixed** for records saved from now on. Every local write stamps the people, accounts, categories, holdings and holding entries it puts with `editedAt` (`stampEdits`, called from `commit` in `src/features/portfolio/state/store.ts`; a merge, pull or restore writes records as they arrived). Since 2026-12-23 what the app writes by itself (a row or record from a file, a mark, a converted correction, what an undo puts back) is not an edit (`writtenByApp` in `src/lib/sync/merge.ts`): an import that only recognised an entry used to be suggested over an edit made on another device. The merge reads `editedAt` where a record has no `updatedAt`, so it pre-selects the newer copy as it does for transactions, and a copy that differs only in its edit time is no conflict and no change in the pull review (`src/lib/sync/merge.ts`, `src/lib/sync/diff.ts`). The pull review no longer says "just brings it up to date" when records changed; it asks the user to check them. Since 2026-12-18 it also counts the changed records whose copy on this device is the newer one by the merge's own rule (a later edit time, or the only one: `newerHere` and `suggestFor` in `src/lib/sync/merge.ts`). When there are any it warns that loading puts the older copies back and offers Merge, which pre-selects this device's copies, also on a device with nothing unsynced: the device that made an edit used to be offered only the load, after a merge elsewhere had kept the older copy. It still names the case where the other device's copy is right (kept there on purpose, or changed with an older version of the app). A device on an older version of the app still offers only the load there. Test "a merge elsewhere kept an older copy" in `tests/two-devices.test.ts`. A different name from `updatedAt` on purpose: an older copy keeps the stamp unchanged when its forms edit a record, and its merge would then prefer that stale time. Test "[store] BUG-05" in `tests/store.test.ts` replays the steps above: the phone's two edits and the tablet's own rename are each pre-selected. Limits: a record last saved before this change has no stamp. Since 2026-12-18 a merge pre-selects the copy that has one (BUG-71), so the first edit made on a current copy is kept, while an edit made with an older version, which records none, loses that default, also on a device updated after making it (the row says to check it); the stamp is the device's clock; and one stamp covers the whole record, so edits to different fields of one record on two devices are still one conflict. See docs/MIGRATION_HISTORY.md.
 
 ### BUG-06. "By family member" ignores money moved between two people's accounts
 
@@ -400,7 +456,7 @@ Area: Accounts, card auto-pay. Severity: High. Confidence: Confirmed by probe. E
 
 **Worth fixing.** Yes, soon. Archiving a closed card is ordinary housekeeping, and it silently rewrites years of payments.
 
-**Status. Fixed.** A payment once recorded is history. The reconcile keeps every recorded payment with its paying account and date, and a change of settings (auto-pay off, card archived, another paying account, statement or due day) applies only to statements after the last recorded payment (`desiredAutopayTransfers` in `src/features/portfolio/domain/autopay.ts`). A recorded payment's amount still follows the card's real transactions, and it goes only when its statement owes nothing. Turning auto-pay on again counts the recorded payments in the running total, so the first new payment covers only what is still owed (the trap described before this fix). Deleting an account that has recorded auto-payments is refused with a pointer to Archive, as the delete dialog already did. The help text says this. Test "[autopay] BUG-11" in `tests/portfolio.test.ts` replays the steps above: archived or switched off, the bank stays at 5,000 and the card at 0; with another paying account the old bank stays at 5,000 and the next payment comes from the new one. The agreed design said settings would need dates; they don't, because the app records each payment when it falls due, so every payment made before a change is already recorded when the change is saved. Limits: a device still on an older version rebuilds the payments its old way and syncs that (the user accepted this on 2026-12-14: update every device after deploying); payments it deleted are not brought back. Cards switched off before this fix keep their lost payments (none in the user's data). See docs/MIGRATION_HISTORY.md.
+**Status. Fixed.** A payment once recorded is history. The reconcile keeps every recorded payment with its paying account and date, and a change of settings (auto-pay off, card archived, another paying account, statement or due day) applies only to statements after the last recorded payment (`desiredAutopayTransfers` in `src/features/portfolio/domain/autopay.ts`). A recorded payment's amount still follows the card's real transactions, and it goes only when its statement owes nothing (since 2026-12-23 one that an imported file has too keeps its amount, and an older statement can get its own payment: BUG-93). Turning auto-pay on again counts the recorded payments in the running total, so the first new payment covers only what is still owed (the trap described before this fix). Deleting an account that has recorded auto-payments is refused with a pointer to Archive, as the delete dialog already did. The help text says this. Test "[autopay] BUG-11" in `tests/portfolio.test.ts` replays the steps above: archived or switched off, the bank stays at 5,000 and the card at 0; with another paying account the old bank stays at 5,000 and the next payment comes from the new one. The agreed design said settings would need dates; they don't, because the app records each payment when it falls due, so every payment made before a change is already recorded when the change is saved. Limits: a device still on an older version rebuilds the payments its old way and syncs that (the user accepted this on 2026-12-14: update every device after deploying); payments it deleted are not brought back. Cards switched off before this fix keep their lost payments (none in the user's data). See docs/MIGRATION_HISTORY.md.
 
 ### BUG-12. Transaction import turns expenses into income for card exports and for expense sheets that contain one refund
 
@@ -424,6 +480,27 @@ Area: Import, transactions. Severity: High. Confidence: Confirmed by probe. Effo
 
 **Worth fixing.** Yes, soon. A whole statement lands inverted and only the counts hint at it.
 
+**Checked again** (2026-12-23). The suggested fix above is wrong: "the more frequent sign is spending" reverses an ordinary bank file with one rent, one salary and one line of interest, which is read correctly today. In this order instead: the running balance when the file has one, then the account type, then one question about a real row ("CAFE, 12.50: did you spend this or receive it?"). BUG-99 has to ship with it, or a file imported backwards before the fix is added a second time.
+
+**Status. Fixed** (2026-12-23), with B31. The app no longer trusts a guess about the sign. It goes in this order (`guessReading` in `P/domain/import/direction.ts`):
+1. The file's own running balance, when it has one. Each way of reading the rows is tried, and the right one is the one whose amounts add up to the changes in that balance. This works whether the newest row is first or last. On a card or loan the balance can be what is owed or the credit left, and both are tried.
+2. Separate columns for money out and money in, "Dr" and "Cr" next to the amounts, or words in a type column, when every value is known.
+3. A question about a real row: "Rent, 25000: did you spend it or receive it?" Next stays off until it is answered.
+
+The review shows money out and money in with an example row of each, and the balance of each account before and after. Tests: "[direction]" in `tests/import-direction.test.ts`. The oldest row of a file that only its balance settles has no balance before it, so the review points at it: "Check this row: did the money go out or come in?", with a button that reads it the other way. The same button is next to a row that the balance shows went the other way. A file of one day, whose order can't be seen from the dates, is tried in both orders.
+
+When a file writes plain amounts for money out and money in alike, with no words, its balance says which way each row went ("One column, the balance shows it", `signByBalance`).
+
+A file can often be read in more than one way: a minus can say that money went out, or that a purchase was taken back, and on a card the balance can be what you owe or the credit you have left. So each way is weighed by what speaks against it (`weigh`, `decide`): a row whose own word says the opposite, a card on which most rows would be money in, a bank that writes money out without a minus. One way is taken when it is clearly the best. When two come out close and a row differs between them, that row is asked about, and each answer says how the rest then goes, with a row of the other sign as an example and the number of rows that stay open. Rows the balance says nothing about are never the ones asked about, and one that is stored, or was deleted by hand, the other way round counts as that same row, so the same file again asks nothing. How the last file was read is remembered for the next one with the same columns, and used when the new file doesn't show it by itself (`chooseReading`). What the last file taught never beats the new file's own balance: when that adds up better another way, it is read that way. A word you answered about last time isn't asked about again unless the new file shows it otherwise. That includes the usual sign: when an account's "Debit" rows had no minus last time, a "Debit" with a minus was taken back.
+
+Some banks print an overdrawn balance without a minus. Then the changes in the balance go the wrong way round for the rows below zero, and a file with "Dr" and "Cr" was read backwards by its balance. The app now tries each balance as printed and below zero (`withItsMinus`). When the account crosses zero in the file, that settles it. When every balance could be below zero, it asks about one row, once. Each account of a file with several is looked at by itself. Next to an account that is above zero, one that is always below is read that way when the file's words are plainly about the direction (Debit, Withdrawal), as those mean the same in the whole file. A balance with a minus anywhere in the file is taken at its word. A minus on an amount says nothing about the balance, so a bank file with signed amounts whose balance also fits below zero is asked about, once. When a file with only "Debit" and "Credit" was sorted again in a spreadsheet, so that its balance is out of step, the words stand.
+
+Some files are written from the bank's side, as in a ledger: money that comes in is under "Debit". When the balance shows that for separate columns or for "Dr" and "Cr" marks, the app asks about one row and remembers the answer (`columnsTurned`). It can also be set by hand under "Read it another way": "The two columns are", and then "Money out, then money in" or "The other way round".
+
+A card file without words can fit its balance both ways, one as what you owe and one as the credit left. In a quiet month the wrong one can look better. So it is asked about once, and your answer is used for the next files (`both` in `chooseReading`). The same goes when a file fits the balance one way and also fits it the way the last file was read (`unlike`).
+
+Limits: a file that names accounts of both kinds (a bank and a card) isn't checked against its balance. A file with no signs, no words and no balance shows nothing, so it goes by your answer or by the last file. A few equal amounts within a few days can fit both ways, and so can a file with only money in on a card. A small file where every "Debit" has a minus because each was taken back is read as money out, unless the last file shows better. In a test with 6,000 made-up files in all these shapes, 69 had a wrong row that nothing on the review pointed at, and 51 of those were files with nothing to go by. The review shows money in and out with an example of each.
+
 ### BUG-13. Negative numbers in separate debit and credit columns flip the direction of every such row
 
 Area: Import, transactions. Severity: High. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes, soon.
@@ -446,6 +523,8 @@ Area: Import, transactions. Severity: High. Confidence: Confirmed by probe. Effo
 
 **Status. Fixed.** In debit and credit mode, a column whose every non-zero value is negative is read without the sign; a negative is a reversal only in a column that mixes signs. The audit's two files now give "expense:25000 | expense:3200.5 | income:150000" and "expense:1200 | income:800 | income:4200". Rule in `toCanonicalTxnRows` (`src/features/portfolio/domain/import/transactions.ts`); tests "[import-txn] BUG-13" and the reworked sign test in `tests/import-transactions.test.ts` (the old test pinned a file whose only debit was negative as a refund, which is the bug). A row's direction is part of its import id, so a row read from a minus sign is also matched against the same row imported earlier the other way round (before this fix, or from a file of the same month whose column read the sign differently). It is skipped like any row already imported, and the preview says how many and asks the user to check which direction is right (the stored row can be the right one, when an earlier file read its column the other way). A row this file owns under that id itself, such as a same-day reversal next to its charge, is still imported: the match counts this file's own rows first. The import screen explains the rule under "Separate debit & credit columns".
 
+**Checked again** (2026-12-23). The fix holds, with one gap: when the only debit in a file is a reversal of -500, it is read as spending where money in is right. One row leaves nothing to compare with. The running balance check of B31 settles it.
+
 ### BUG-14. Importing the same file twice doubles everything if one column is mapped differently the second time
 
 Area: Import, duplicates. Severity: High. Confidence: Confirmed by probe. Effort: M. Fix risk: Low (the extra check must only warn, never drop rows). Worth fixing: Yes.
@@ -465,6 +544,12 @@ Area: Import, duplicates. Severity: High. Confidence: Confirmed by probe. Effort
 **Stored data.** Doubled data needs undo, or a "find duplicate imported rows" tool.
 
 **Worth fixing.** Yes. The screen tells people it is safe.
+
+**Status. Fixed** (2026-12-23), with B35.
+
+Bank import: a row's id still depends on what was read, so ids of rows already imported don't change. What is new is a second look by account, date, amount and direction (`sameEntries` in `P/domain/import/matches.ts`): with the description column left out, every row of the same file is shown next to the entry it looks like, and one question asks if they are the same. Once answered "the same", the entry remembers the row (`importedAs`), so the next import of the file, read either way, asks nothing. Tests: "[same]" in `tests/import-matches.test.ts`.
+
+Investments import: a new row with the same day, action and units (or amount within 0.01) as an entry of the holding is no longer added in silence, when the file has no other row for that entry (`alikePairs` and `AlikeQuestion` in `P/domain/import/holdings.ts`). The holding's card asks "Are these rows entries you already have?", lists each row beside the entry it looks like, and shows the units and cost for both answers. "Likely" is said only when nothing in the pairs differs. In the case above, "the same" leaves 100 units and 146,000, and "others" gives 200 and 292,000. "The same" adds nothing: the row's id is kept on the stored entry (`HoldingEvent.importedAs`), so the next import of either file knows it. A typed dividend that the file has too is asked about in the same way; typed trades are still "replace or add" (BUG-02), which comes first. Tests: "[same trade?]" in `tests/import-holdings.test.ts`. Limits: a row with another day, or with both other units and another amount, isn't recognised. Entries that an earlier import doubled are listed in Settings, under "Look for doubles", when they have the same day, kind and figures.
 
 ### BUG-15. An account created by an import is not remembered, so the next import can land in another person's account of the same name and add every row again
 
@@ -486,6 +571,8 @@ Area: Import, transactions. Severity: High. Confidence: Confirmed by probe. Effo
 
 **Worth fixing.** Yes. It mixes two people's money and doubles the rows.
 
+**Status. Fixed** (2026-12-23), with B35. Where each name of the file was filed is remembered in the same write as the rows, for accounts the import created too, by the account's id. So a renamed account is found again. When two accounts have exactly the file's name and nothing is remembered, the choice is left empty and has to be made. Tests: "[made]" in `tests/import-matches.test.ts` and "[review] where the file's names were filed" in `tests/import-direction.test.ts`. Limit: the remembered names travel with the synced settings, so a second device knows them after a sync, not before.
+
 ### BUG-16. A repeat import creates a second copy of a holding that was archived, renamed, or first imported under another account choice
 
 Area: Import, holdings. Severity: High. Confidence: Confirmed by probe. Effort: M. Fix risk: Medium (a new optional field on holdings that syncs). Worth fixing: Yes.
@@ -503,6 +590,8 @@ Area: Import, holdings. Severity: High. Confidence: Confirmed by probe. Effort: 
 **Stored data.** Duplicate holdings must be deleted by hand.
 
 **Worth fixing.** Yes. Monthly re-imports are the normal use, and renaming a holding is normal too.
+
+**Status. Fixed** (2026-12-23), with B35. A holding keeps the names files use for it (`Holding.importSymbols`), written by an import that adds something to it or after the person was asked. The next file is matched by that name first, then by ticker, then by name, in the chosen account. A holding that is archived (a settled deposit, or a wallet holding no longer tracked) is found too when no other one matches, and its card says that it doesn't count in the totals. When nothing in the chosen account matches but another holding has the same rows, in any account, the review asks "Is ABC in the file a holding you already have?" with the holding's account, units, cost and how many of the rows it has. The same is asked when more than half of the rows match, or when the name does and there are no units to compare. A holding in another account keeps the name together with the account of the file, so that account's next file finds it without a question. Answers: it is that one, it is a separate one, or leave it out. Import stays off until it is answered, also when several holdings match. Before, such rows were left out unless someone chose. Tests: "[which holding]" in `tests/import-holdings.test.ts`. Limits: a holding imported before this version and since renamed with another ticker has no kept name, so it is found by its rows and asked about. Holdings made twice by an earlier version must be deleted by hand.
 
 ### BUG-17. Importing both a bank and a card statement counts card payments twice in reports and invents income
 
@@ -524,6 +613,8 @@ Area: Import, transactions, reports. Severity: High. Confidence: Confirmed by pr
 
 **Worth fixing.** Yes. Importing both statements is what most people do, and yearly spending is then overstated by the whole card bill.
 
+**Status. Fixed** (2026-12-23), with B37. A new row with an entry for the same amount the other way in another of your accounts, at most 4 days apart, is shown as a pair, and the review asks if they are one transfer (`transferPairs` in `P/domain/import/matches.ts`). The other side can be an entry already stored or a row of the same file. Each pair can be ticked off. "One transfer" keeps one entry that moves both balances and stays out of reports, and it remembers both files' rows, so either file imported again adds nothing. In the case above: bank 80,000, card 0, spending 20,000, income 0, in either order. When only the card's file is imported, its payment rows are asked about too: a transfer from an account you choose, or money in. Tests: "[transfers]" and "[payments]" in `tests/import-matches.test.ts`. Limits: both accounts must have the same currency, and a side that is for reporting only can't be joined with one that counts. Payments imported before this fix aren't joined afterwards. In "Look for doubles" a transfer can't be deleted in favour of one of its two sides, as that would leave the other account wrong: the line says to delete the side instead (`cantGo` in `P/domain/import/doubles.ts`).
+
 ### BUG-18. Importing part of a holding's history deletes the owner's cost estimate and collapses the cost basis
 
 Area: Import, holdings. Severity: High. Confidence: Confirmed by probe. Effort: M. Fix risk: Medium (keeping an estimate can count money twice, so the choice must be visible). Worth fixing: Yes.
@@ -543,6 +634,8 @@ Area: Import, holdings. Severity: High. Confidence: Confirmed by probe. Effort: 
 **Stored data.** Cannot be detected from the data afterwards.
 
 **Worth fixing.** Yes. Broker exports are usually limited to recent years, so this is the common case, not the rare one.
+
+**Status. Fixed** (2026-12-23), with B32. An estimate is no longer replaced by itself: it is part of the question under BUG-02. In the case above the card shows 56,000 for Replace and 556,000 for Add, and says that the file comes to 56,000 of the 500,000 typed, so it may hold only part of the history and neither answer is exact. That line shows when the cost after Replace is under 80% of the typed cost. It also says when typed entries are dated before the file's first trade or after its last one. Tests: "[replace or add] BUG-18" in `tests/import-holdings.test.ts`.
 
 ### BUG-19. Restoring a damaged plain backup can wipe most of the local database while the screen still shows the old data
 
@@ -564,6 +657,8 @@ Area: Storage, restore. Severity: High. Confidence: Confirmed by reading (the br
 **Stored data.** No repair possible after the fact.
 
 **Worth fixing.** Yes, soon. It is the one path found that can destroy local data, and the fix is a few lines.
+
+**Status. Fixed** (2026-12-23). A write that fails half way is aborted, so the database stays as it was, and the person is told that nothing was changed. The tests' database now refuses a record without a usable id, as a browser does. Stored data is unchanged. Tests: `tests/backup.test.ts`.
 
 ### BUG-20. A price or wallet refresh has no visible effect when a value with a later date exists, and still says "Updated"
 
@@ -617,6 +712,38 @@ A third case is reported correctly and is only a note here: moving the address f
 
 **Worth fixing.** Yes. Archiving an emptied wallet's account is the natural thing to do, and it freezes the old amount into net worth.
 
+**Status. Fixed** (2026-12-24). A wallet holding that no account reads is found from the accounts and holdings alone (`unreadHoldings` in `src/features/portfolio/domain/wallet-watch.ts`), so it is said without a refresh and on every device. It counts as unread when its account is archived, has no address, has an address that isn't valid or is of the other kind (Solana or EVM), is gone, or when another account with the same address is the one that is read.
+
+- **Where it is said.** Investments has a panel over the list, "Wallet holdings to check", per account with the number of holdings, their amount, why they aren't read and an Answer button. It is there with nothing to refresh too. The card has a "not read" badge and the reason. The Dashboard says that there is something to answer, with no amounts.
+- **Before the change is saved.** Removing the address, changing it to one of the other kind, or archiving the account (from the row or from the delete window) lists the holdings with their values and the total, and asks: "Stop counting them" or "Keep them at this value". Nothing is picked, and Save or Archive stays off until there is an answer. The account and the answer are written in one commit (`answerWallet` in `state/store.ts`, `answerUnread` in `ui/wallet-refresh.ts`).
+- **Stop counting.** The holding is archived and gets the day (`Holding.stoppedCountingOn`). It leaves net worth and the returns from then on; its buys and past values stay. It counts again by itself when an account reads the wallet and finds it, with the value found and a line in the Refresh banner, in the same record, so no second holding is made. "Count again" in the holding brings it back at its last value. A holding stopped by hand with "Stop tracking" while its wallet was read stays stopped, as before. Manage says, when an account is unarchived or its address is put back, how many holdings wait for the next Refresh prices.
+- **Keep.** Its value is stored once more on the day of the answer, marked "Last value, kept by you". Nothing is said here of coins sent to another account: nothing was found missing, and what was sent before the last reading isn't in this value. The question comes back when the account is changed again for another reason, when a reading came after the answer and the wallet is unread again, or when another holding starts to count the same position (next point).
+- **The same money in two holdings.** Whenever two holdings of the same position count and one of them isn't read or wasn't found, the owner is asked, in every order of changes, unless they were shown exactly these two and kept both. The panel, the card, the window and the account form name the other holding with its account and amount, and say what "Stop" and "Keep" leave in net worth.
+  - The answer carries what it was about: `HoldingEvent.keptWith` holds the ids of the holdings that were shown beside it. Only the last answer after the last reading counts. An answer about two holdings is over when one of them stops and counts again, by hand or by a refresh, when it is deleted and found again, or when it was called gone and is found.
+  - SOL is in every wallet, so the same kind of position in two holdings can be two sums of money. Each value says from which wallet it was read (`HoldingEvent.readFrom`, a short mark worked out from the address, not the address). Same wallet: "counts the same money". Two wallets: not asked. Not known (a value from before this version, or read by v1.1.0): "it may be the same money", once per pair. A Jupiter loan is one position in whatever wallet it is.
+  - "Count again" and "Track again" say it before anything is saved: "This position counts already", with both amounts and the new total, and "Count both" or "Leave it out".
+  - Two accounts that are both read are two wallets, so they aren't asked about, except while the value of one is still from the wallet its account had before, or may be, or a loan was found in another wallet since. The screens call these "to check", not "not read any more". The next refresh that reads the wallet settles them without an answer.
+  - The reason that is given is one the app knows. It says "the last value is from another wallet than the one Phantom has now" when the value says so itself, and "it isn't known which wallet the last value is from, maybe an earlier one of Phantom" when it doesn't. A new name or another edit of the account is no reason, and neither is a value that names the wallet the account has now.
+  - A reading that was corrected by hand is still a reading (`isWalletReading` in `domain/marks.ts`, by its id): it doesn't take the mark of an earlier value, and it ends an earlier answer. A value typed new, or one from a live price, isn't taken for a reading.
+  - The mark of a value stays with that value in a merge, whichever copy is kept, so a merge that keeps the value of the earlier wallet next to the new address is asked about.
+  - When another account has the address now and is the one that is read, the window says "Ledger has the wallet address now that Phantom had. Once it counts there, stop counting it here, or it counts twice." It doesn't say when that will be: the app would have to know what the next refresh finds. It doesn't tell the owner to unarchive the first account, as that wouldn't have it read.
+  - "To have it read again" is one sentence for every reason: the account must not be archived, and must be the only one with the wallet address the value is from. That is all a read needs, whatever was changed since.
+  - With one address on two accounts, the banner and the account form say to remove it from the account that isn't read. Taken off the other one, this account would read that wallet, and a value it has from its own earlier wallet would be written over.
+- **One wallet, two accounts.** The account whose holdings count is the one that is read, then one whose stopped holdings can come back, then the smallest id. Holdings of the other account are asked about.
+
+Example of the same money twice: SOL worth $10,000 in Phantom, whose address is removed with "Keep". The address goes on a new account Ledger and is read: net worth has $20,000. The app asks about Phantom's $10,000 and says "Ledger counts the same money: $10,000". "Stop counting it" leaves $10,000; "Keep it" leaves $20,000 and isn't asked again until one of the two stops and counts again.
+
+Example: four holdings, $44,500. The address is removed and "Stop counting" picked: net worth goes down by $44,500 and nothing is deleted. The address is put back and prices are refreshed: the same four holdings count again.
+
+Tests: `tests/wallet-notes.test.ts` (sections "BUG-21: ...", "The same money in two holdings: ...", "Backup and restore keep the answers", "The three together"), `tests/two-devices.test.ts` (section on BUG-21 and BUG-34). Limits: holdings worth less than $1 aren't asked about and keep their value. The app has no chart of net worth over time, so no past figure on a screen changes. After an address moves to another account, the buys stay with the old account's holding. About money in two holdings:
+
+- v1.1.0 doesn't note from which wallet it reads. A device that is still on it and hasn't heard of a changed address reads the earlier wallet once more, and after the merge that money can count twice. No service has to fail for that. The app asks ("it may be the same money") when this version has read the account with its earlier wallet before. It can't know, and doesn't ask, when the address was moved before the first refresh with this version, or when v1.1.0 changed the address, read the other wallet, and the address was then put back. The same goes when all of it happens on one day: v1.1.0 writes over the only value that named its wallet, so nothing shows that the two are one. Until the next refresh here the money counts twice and nothing is said; that refresh settles it in each case.
+- The other way round, it can ask without need: an address moved between two accounts, v1.1.0 knows it and refreshes, and the amount in one of the two was the same as before, so v1.1.0 didn't write that one again. The next refresh here ends the question.
+- When the owner keeps two holdings on one device, and the other device stops one of them before it has heard of that and counts it again later, the answer stands after the merge: they were shown the two.
+- When an address change replaces a value with that of the new wallet, that is said in the account form before it is saved, and not again after the refresh. Another device that only gets the change with a sync isn't told.
+- A pair that was answered as "may be the same money" isn't asked about again when it later turns out to be the same wallet.
+- A deposit's own token kept in one account while the deposit is counted in another account isn't recognised as the same money: they are two positions.
+
 ### BUG-22. A buy or sell dated in the past leaves the saved value at the old quantity
 
 Area: Investments, valuation. Severity: Medium. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes.
@@ -668,6 +795,33 @@ Area: Investments, sell. Severity: Medium. Confidence: Confirmed by probe. Effor
 
 **Worth fixing.** Yes. Selling a house is exactly the moment someone checks their figures, and the gain is silently dropped.
 
+**Status. Fixed** (2026-12-24). The Sell form follows the holding.
+
+- **A holding without a quantity** (property, gold, anything entered by value) is sold as an amount: "What the sale brought in", before the fee. The form then asks "Was everything sold?" and saves only once that is answered. "Everything" closes the holding, and its gain counts in the returns: 100,000 put in, sold for 160,000 with a fee of 1,000, is a gain of 59,000, shown in the form before Save. "A part" asks what the rest is worth today. Left empty, the form says that the holding will show "needs value" and count for nothing in net worth until a value is added. The sale and the value of the rest are saved in one write.
+- **The value of the rest belongs to its sale** for good, also when it was typed later, on a sale that was already there, or corrected since. Deleting the sale takes it out in the same write. In the history, "remove" on such a sale asks first and names what goes, with the amounts as they are now; everything else there still goes with one tap. Undoing the import that brought the sale, or importing a file that shows it as cancelled, takes the value out too and says so. The question before an undo names only values that really go: a sale that a later import has too stays, with its value. Replacing your own trades with a file's keeps it.
+- **A stored sale that is changed:** another amount or an earlier date keeps the value of the rest, and the form says so. Moved to a later date than that value, it no longer counts, and the form asks for a new one. Made "Everything", the value stays in the history and counts for nothing while the holding is closed. Changed to another type, the value goes in the same write. Each is said before Save.
+- If the sale alone is gone (deleted in v1.1.0, or kept apart in a merge), the card and the holding say that the value was typed for what was left after a sale that isn't here any more. A deposit that goes on growing from such a value says it too.
+- **An imported sale deleted by hand** stays out of the next import and is listed there as deleted, also when a value for the rest went with it. The two are one deletion in the list that each device keeps. Before, two deletions with one time read as an undone import, and the sale came back with the next file. The rows of an import that was undone can still come in again.
+- **A holding with units** can't be sold below what was held on that date: "10 were held on Dec 24, 2026" under the field, and Save is off. Units sold later count too, so a sale typed for an earlier day can't take what a later sale used. "Sell all of them" fills in the number. This is a rule of the form only: imports and stored data are taken as before, in any order.
+- **A holding with both** (part of it without a quantity), and a wallet's holding, offers both ways of entering a sale.
+- **A deposit**: Sell is for taking out a part. For all of it the form points to Settle FD, which asks where the money went. Settling is unchanged.
+- **Already below 0**: the card says "More was sold than was held. Open it to put the sale right." The holding then says which sale it is, with buttons: "Put the sale right" (one unit on a holding without a quantity: opens it as the same money, as an amount) or "Correct the sale", "Add a buy" and "Set quantity held". Nothing is changed by the app itself. Such a sale can be saved again as it is, for example to correct its note or price, but not with more units than before.
+- The money of a sale goes to the linked account as before, and the form says how much. Editing the sale changes the balance once, deleting it takes the money back.
+- Lowering a buy below what was sold since is warned about, not refused.
+
+Where: `src/features/portfolio/domain/sale.ts` (the rules), `ui/use-sale-form.tsx`, `ui/BelowZeroNotice.tsx`, `ui/Investments.tsx`.
+
+Tests: `tests/sale.test.ts` (124 checks, by hand), the BUG-23 sections of `tests/import-undo.test.ts` (undo, cancelled rows, a sale deleted by hand and the next import, two devices), and the last section of `tests/deletions.test.ts` (the list, also when it is full). In a browser at 320, 390 and 1280 px: a flat sold in full, corrected to a part, a sale of 12 of 10 units refused, both kinds of holding below 0 put right, a part of a deposit and its deletion, a stored sale changed in each of the ways above, and removing one from the history.
+
+Limits: after a part sale the rest is worth what the owner types; the app can't work it out. A holding with units and a part without a quantity still closes at 0 units, as before, and now says so before the sale is saved. A gain is shown for a holding sold in full, not for a part (that is a separate item in the backlog).
+
+Two devices: when both make the same two equal sales into one, the value of the rest is there once. When one does that while the other corrects that value, the merge keeps both, the corrected one counts, and the holding says that its sale isn't here any more. Adding a new value settles it. A device that still runs v1.1.0 doesn't know that a sale and its rest are one deletion: an import there adds the sale again.
+
+For the five fixes of that day together (BUG-23, 24, 26, 27, 33):
+
+- Performance: Neutral. Value and gain of 200 holdings with 20,000 records take 1.2 ms (1.1 to 1.3 ms before), and the check for holdings below 0 units 0.1 ms. Whether a value has lost its sale takes 0.2 ms for the same data. The app's script is 1,237 kB instead of 1,222 kB, 395 kB instead of 390 kB when compressed. The broker import's change of the same day adds another 8 kB, 3 kB compressed.
+- Storage: Negligible. A sale as an amount takes 199 bytes, against 194 for one in units. The value of the rest after a part sale is one more record of about 230 bytes, as its id holds the id of the sale too. Nothing else is stored.
+
 ### BUG-24. A fixed deposit shows no value for the rest of the evening after an entry dated today, for people west of UTC
 
 Area: Investments, fixed deposits, time zones. Severity: Medium. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes.
@@ -692,6 +846,16 @@ Area: Investments, fixed deposits, time zones. Severity: Medium. Confidence: Con
 **Stored data.** No repair. It heals itself the next day.
 
 **Worth fixing.** Yes. It is short-lived, but it makes net worth drop by the whole deposit right after the owner adds money, which looks like data loss.
+
+**Status. Fixed** (2026-12-24). A deposit's worked-out value is made from every deposit and typed value up to its day, so a record of that day can't make it out of date, whatever time it was typed. Only a later date can. Before, the value carried the time 23:59:59 UTC and was compared with the real time of each record, which west of UTC is already the next day in the evening.
+
+Example: 100,000 from 1 January 2026 at 7% a year, compounded quarterly, and 5,000 added on 24 December. Added in the morning, the deposit was worth 112,023. Added at 19:30 in a zone 5 hours behind UTC it showed a dash until midnight, and net worth was 112,023 lower. Now it shows 112,023 at any hour.
+
+Where: `latestValuation` and `invalidatesValuation` in `src/features/portfolio/domain/holdings.ts`. Nothing stored changes, and nothing has to be repaired.
+
+Tests: `tests/fd-evening.test.ts` (162 checks): zones on both sides of UTC, a minute before and after local and UTC midnight, with a new deposit, a top-up, a withdrawal, a typed value, settling and renewing in the same evening. In a browser with the clock at 20:30 in New York, 22:30 in Honolulu and 00:15 in India.
+
+Limits: a record dated after today still hides the value until that day, as it does for every holding (the form warns about it).
 
 ### BUG-25. The "As of" date of an opening balance is ignored: older transactions added later are counted on top of it
 
@@ -745,6 +909,18 @@ Area: Transactions, transfers. Severity: Medium. Confidence: Confirmed by readin
 
 **Worth fixing.** Yes. A simple correction of a typo produces a silent loss between two accounts.
 
+**Status. Fixed** (2026-12-24). On edit, the amount received follows the amount sent by the rate the transfer was saved with, until the owner types the rate or what arrived.
+
+Example: 8,000 INR sent, 95.50 USD received. Change the amount to 16,000 and the received amount becomes 191.00. Before, it stayed at 95.50. Back at 8,000 it is 95.50 again, to the cent.
+
+- Opened and saved without a change, both amounts stay exactly as stored. They are not worked out again.
+- Another currency on either side uses today's rate. Back at the first pair of currencies, the stored rate counts again.
+- A transfer without a received amount (an import can join two rows that way) keeps none. The form shows what balances use, says that none is saved, and saves one only when it is typed.
+
+Where: `transferEntry` in `src/features/portfolio/domain/fx-entry.ts`. Tests: the [26] sections of `tests/number-entry.test.ts`, and a browser at three widths.
+
+Limits: transfers that were edited wrongly before keep what was saved. The app can't tell them from ones where the bank's rate was poor.
+
 ### BUG-27. Number fields do not accept a decimal comma, and two places drop the typed value silently
 
 Area: Forms. Severity: Medium. Confidence: Confirmed by reading. Effort: S. Fix risk: Low. Worth fixing: Yes.
@@ -771,6 +947,29 @@ Area: Forms. Severity: Medium. Confidence: Confirmed by reading. Effort: S. Fix 
 **Stored data.** No repair.
 
 **Worth fixing.** Yes. It blocks or silently damages entry for a whole group of users.
+
+**Status. Fixed** (2026-12-24). Commas are not accepted, in any number field: "1,500" is 1500 to one person and 1.5 to another. While a field holds text that isn't a plain number, a line stands under it: "Type it without commas. Use . for decimals, like 1500.50", or "Not a number". Save is off as long as any field in the form can't be read, optional ones too, and a line beside it names the field. When a phone's number keypad has only a comma, the field switches to the full keyboard once a comma is typed.
+
+The places that lost data:
+
+- "Set quantity held" with a cost of "5,500" deleted the stored cost of 5,000, its fee of 12 and the mark of the import it came from, so the next import would have added the row again. Now Save is off, and a saved change keeps the fee, the note, the mark and the time of the entry. Emptying a cost that is stored gives a warning first, and takes the fee with it: alone, a fee of 12 would count as all that was paid, and nearly the whole value as gain.
+- The same window with several starting positions showed the first one's units, and saving threw the others away. It now starts from what they come to together and lists them. Saved without a change, nothing is written and they stay as they are. When the quantity, the cost or the date is changed, they are made into one entry. That entry keeps their fees added up, each different note once, the marks of all the rows they came from (another import of the file adds nothing), and the time of the latest of them, so a value typed after they were entered still stands. If one has no quantity, the field stays empty and the window asks for the units of all together. If one was changed or taken out meanwhile, also in another tab, the save is refused with a message.
+- **What the holding shows now and after** stands above Save whenever the two differ, worked out by the rule of the card, with the date of the value. Example: 10 units from 1 January, a value of 1,100 typed for 1 February, 90 units more from 1 March, made into one from 1 January: "Now the holding shows “needs value”. Saved like this, it shows ₹1,100, the value of Feb 1, 2026. Add a new value if that isn't what all of it is worth." When only the quantity changes and a typed value stays, the window says that it stays. A live price is worked out again for the new quantity. If it can't be, because part of the holding has no quantity, the holding needs a value, as before.
+- **What the account gets.** A deposit with "Pay it into this account at maturity" on, whose day has come, counts as paid into its account at an amount worked out from its entries and terms. When "Set quantity held" or the transaction form changes that amount, or what the account paid for the starting position, it says so above Save with the account's name and both amounts. Example: 1,00,000 from 1 August 2025 at 7% a year, compounded quarterly, corrected to 2,00,000: "Now River Bank gets ₹1,07,185.90 from the payout on Aug 1, 2026. Saved like this, it gets ₹2,14,371.81." The line is worked out from the very records that the save writes, with one time for all of them (`entriesSaved`), so a part taken out on the day of maturity with 67,000 typed for the rest says 67,000. Before, both forms changed the balance without a word. A bond pays the amount that was typed, so its cost changes nothing there. Taking an entry out of the history ("remove") still says nothing about the payout.
+- **Edit details** says by how much each account's balance goes up or down, whatever was changed: another account, no account any more, another rate, the payout switched off. Example: a deposit of 1,00,000 with 50,000 added later, moved from one account to another: "Saved like this, the balance of River Bank goes up by ₹1,50,000 and the balance of Lake Bank goes down by ₹1,50,000." It compares the balances by account, with everything of the holding that moves them and with the interest the account is estimated to earn. Two accounts with one name are told apart by their owner ("Savings · Ravi"). Before, a changed link moved the balances without a word.
+- The history calls such an entry "Starting position", as the window does. It said "Opening (cost basis)".
+- Saved without a change it now writes nothing. Before, the entry got a new time, and a stored cost of 0 was dropped.
+- An exchange rate of "84,5" typed over your own 83 deleted the 83. Now the 83 stays, with the message under the field.
+
+Found on the way and treated the same: the fee and the opening value in the holding form, the cost and fee of a holding's transaction, opening balances, interest rates, the split of money owed, the tenure of a new deposit, and every number field of the retirement calculator.
+
+The retirement calculator saves as you type and has no Save button. A box that can't be read counts as its last readable number and says which one. The plan reads "Saved, without the number marked red", and "Save plan", the import from the portfolio and "Work it out" are off meanwhile.
+
+BUG-57 is fixed with it, see there. Files and pasted cells are read as before.
+
+Where: `src/lib/util/number.ts` (the one reading), `ui/number-fields.ts` and `ui/components.tsx` (message and Save), `src/components/retirement/ui.tsx`. Tests: the [27] sections of `tests/number-entry.test.ts` (one of them fails when a field reads typed text its own way) and `tests/set-quantity.test.ts` (69 checks) and the last two sections of `tests/cash-link.test.ts` (what the account gets, and each account's balance).
+
+Limits: several starting positions made into one count from one date in the yearly return, and undoing an import no longer takes its part out of that entry (the window says both). When one device makes 10 + 5 units into one entry while another corrects the 5 to 6, the merge asks and suggests keeping the 6: the holding then shows two starting positions and 21 units. Choose "Delete it" there, or put it right in "Set quantity held", which lists both. In the calculator, text that can't be read is gone when its section is closed (the number that counts stays). The arrow keys still step a number there, the small mouse arrows are gone.
 
 ### BUG-28. Card auto-pay pays a statement a second time when it was paid by hand before the due date
 
@@ -816,6 +1015,14 @@ Also in this group:
 **Stored data.** Only devices that already stored "NaN", repaired by the read-side check.
 
 **Worth fixing.** Yes. Unlikely, but there is no way out in the app once it happens.
+
+**Status. Fixed** (2026-12-23). `readDocument` (`model/read-document.ts`) checks every backup and snapshot before anything is shown or written. It refuses a missing version or one that isn't a number, a newer schema or format ("made by a newer version of the app, update first"), unknown collections with rows in them, collections that aren't lists, and rows whose id is missing, repeated or of a kind the app can't use. `null` and numbers too large to count from are read as version 0, because affected devices wrote them; fractions are rounded down.
+
+A device whose stored version had to be repaired counts as having unsent changes until it syncs: it is asked to review what is in the folder, its own older snapshot included, and is offered the merge. The next settings write stores the repaired version. Until an affected device updates and syncs, the others treat its snapshots as v1.1.0 does.
+
+A number as an id is accepted for people, accounts, categories and holdings, because v1.1.0 restored such files and a device that holds one must be able to read its own backups. It is left as it is. For transactions and holding events it is refused, because no page can show them. A card with a number for an id had its whole debt paid again by auto-pay every month; it is now paid once, and the next pass takes the extra payments out, except one the bank's own file has too.
+
+Limits: deleting a record with a number id isn't remembered, so a merge can bring it back. An id picked in a form or an import is saved as text, so it doesn't match such a record. If an affected device saved over a snapshot another device had read, a third device's next snapshot can be taken for read; that device is then asked, and the review names the records missing from the folder: Merge keeps them. Tests: `tests/backup.test.ts`, `tests/google.test.ts`, `tests/merge.test.ts`.
 
 ### BUG-30. "Change password" says existing backups stay readable, but a backup downloaded earlier opens on a new device only with the old password
 
@@ -867,6 +1074,8 @@ Area: Sync, merge. Severity: Medium. Confidence: Confirmed by probe. Effort: S. 
 
 **Worth fixing.** Yes. Fewer false conflicts make the real ones visible.
 
+**Status. Fixed** (2026-12-23). An empty note counts as no note, in the review and in the merge (`sameEmptiness`). Merging 20,000 entries takes about 60 ms (69 before). Limit: empty text in any other field still asks, because undoing an import tells it from a missing one. Tests: `tests/folder-password.test.ts`.
+
 ### BUG-33. If a save or delete fails, the form still closes and nothing is said
 
 Area: Forms, robustness. Severity: Medium. Confidence: Confirmed by reading. Effort: M. Fix risk: Low. Worth fixing: Yes.
@@ -884,6 +1093,36 @@ Area: Forms, robustness. Severity: Medium. Confidence: Confirmed by reading. Eff
 **Worth fixing.** Yes. Failures are rare, but when storage is full every entry is lost one by one with no message.
 
 **Status. Partly fixed** (2026-12-14). Adding or editing a holding's transaction waits for the save, and the form stays open with "Not saved" and the reason when it fails (`EventForm` in `src/features/portfolio/ui/Investments.tsx`; no test covers it). Left: saving or deleting in the transaction list, the person and account forms, deleting a holding's entry, the display currency, manual exchange rates, and one notice for any failed write.
+
+**Status. Fixed** (2026-12-24). Every form waits for its save. While it waits, the button is off, so a second tap can't save twice. If the save fails, the form stays open with what was typed and "Not saved: " with the reason. The reason is never empty or "null": when the browser gives none, the app says so and what to try. A save made of several records is written in one go, so nothing is half saved.
+
+What happens on a failure, by place:
+
+| Place | On a failure |
+|---|---|
+| Transaction form: save, delete | stays open, "Not saved" / "Not deleted" and the reason |
+| Holding form (holding, starting cost and value in one write) | stays open, nothing stored |
+| A holding's transaction: save, delete; quantity held | stays open |
+| "remove" in a holding's history | the entry stays, the reason above the list |
+| Delete holding, Settle FD, adding a missing sale (both windows) | stays open |
+| Money lent, Correct the balance | stays open |
+| Person, account, category; merging categories; archiving with a question; deleting | stays open |
+| Archive and unarchive with one tap | the notice at the top |
+| Imports, undoing an import, entries found twice | the reason in the same window |
+| Questions about wallets and about money owed | the reason in the same place |
+| Exchange rate, Google Drive fields, wallet tokens in Settings | under the field, with what was typed; leaving the field tries again. A rate that fails after its screen is gone: the notice at the top |
+| Display currency | the notice at the top, the old currency stays selected |
+| Saved by the app itself (prices, rates, card auto-pay) | the notice at the top, says what wasn't saved |
+| Restore, merge, sync | their own messages, as before |
+| Retirement calculator: plan, saved plans | "Not saved (browser storage blocked)"; the saved plan's own message |
+
+The notice is one for the whole app: any failed write that no window dealt with shows there until it is dismissed.
+
+The other way round, a save that worked is no longer called failed: a screen that can't draw the new data, or the tidying of old undo records after an import, doesn't turn a finished save into an error. In the calculator, "Saved" was shown for a plan that wasn't written; that is corrected.
+
+Where: `src/lib/storage/indexeddb-adapter.ts` (the reason), `state/failed-writes.ts`, `ui/use-saving.ts`, `ui/FailedWriteNotice.tsx`. Tests: `tests/failed-saves.test.ts` (67 checks). In a browser with writes that are aborted or have no room left: every window above, with a double tap on Save where that adds something. For wallet tokens the network's answer was a made-up one.
+
+Limits: the lists of rates and prices kept only to save requests are not reported when they can't be kept; they are fetched again.
 
 ### BUG-34. A lending service that answers "OK" with an empty or partial list sets real positions to 0, with no warning
 
@@ -909,6 +1148,26 @@ The banner only says "Updated N". The reason "none left in the wallet" is stored
 
 **Worth fixing.** Yes, at least the banner line. A drop to 0 should never be silent.
 
+**Status. Fixed** (2026-12-24). A read now tells three cases apart (`WalletRead.empty` and `complete`, `planWalletRefresh` in `src/features/portfolio/domain/wallets.ts`):
+
+- **Listed with nothing in it** (a Jupiter Earn row with no shares, a closed loan row, a Kamino row worth 0, a token account or EVM balance of 0): the value goes to 0 as before. The Refresh banner now says it ("the wallet holds none of it now, so it went from $7,000.00 to $0.00") and the card says what it was.
+- **Not listed at all**, or the node has no account for it: the last value stays and nothing is written. The panel and the card say "not found in the wallet", the window also since when, and the owner answers "It's gone" (0 from the first day it wasn't found) or "Keep it at this value". When the whole wallet is missing at once, the window says that a partial answer is likelier. An answer "Keep" is about the holdings that were shown with it, as in BUG-21: when another account reads the same position later, the app asks once more ("You kept a value here before, and since then another holding counts the same position"), on every device. When the wallet's own SOL account is missing and only wrapped SOL is found, a lower value is held back in the same way.
+- **Sent to another own account.** The app doesn't work out whether it counts there by now: a value there can be typed, from before the move, or put back by a merge or a backup. One sentence stands once in the window, over the answers, and is the same in every state: "If you sent it to another account here, look whether it counts there by now (Ledger, Cold wallet). If it does, pick It's gone, or it counts twice. If it doesn't yet, answer later. Keep it if it is still where it was and counts nowhere else." In brackets are the other accounts that count the same position (`UnlistedHolding.others`), whatever is known of them; with none, there are no brackets. The panel and the card only say that the last value still counts until there is an answer.
+- **The value is from an earlier wallet of the account.** The new wallet can't say whether it is gone, so the question says "That value is from the wallet Phantom had before its address was changed, which only an account with that address can read." ("may be from" when the value doesn't name its wallet).
+- **Below $1 before**: 0 without a question, as closing an emptied token account is normal on Solana.
+
+An answered question doesn't come back while nothing changes. Listed again later: the holding counts with the value read, and the banner says so if it had been called gone; if it is then lost once more, the question is asked again. A token that may be the receipt of a position that wasn't listed and still counts isn't valued beside it.
+
+A second device asks after its own refresh, and stops once it has the answer through sync. If one device keeps a holding and another later calls it gone, the app asks again and the money counts meanwhile.
+
+Example of the same money twice: a loan position at $25,000 in Phantom, whose address is changed to another wallet. The loan isn't found and is kept. The old address goes on its own account and is read: $25,000 twice. Before: no question. Now: it is asked about, with both amounts.
+
+Example of a move: Phantom has 10 SOL ($1,000) and Ledger 500 ($50,000). All 10 go to Ledger. After a refresh net worth has $52,000 and the wallets hold $51,000. The owner sees $51,000 in Ledger, so it counts there: "It's gone" makes it $51,000, "Keep" leaves $52,000. If Ledger wasn't read by that refresh, or an older value of it came back with a backup, the owner sees $50,000 there: not yet, so they answer later. $51,000 counts meanwhile, which is right, and "It's gone" would leave $50,000.
+
+Example: the services answer "200 OK" with empty lists. Before: $44,500 became $0 with nothing said. Now: $44,500 stays and four holdings are asked about.
+
+Tests: `tests/wallet-notes.test.ts` (sections "BUG-34: ..."), `tests/solana.test.ts`, `tests/evm.test.ts`, `tests/two-devices.test.ts`. Limits: an EVM node that answers every balance with 0 can't be told from an empty wallet, so the values go to 0, now with a line for each. The first day a position wasn't found is known per device. Coins sent to another own account count twice when the owner keeps them, now or before that account is read: the two values are from two wallets, so the app can't know it and doesn't ask again. The window says what to look at first. The public documentation of Jupiter and Kamino doesn't say whether a closed position stays in the list, so a position the owner really closed may be asked about once.
+
 ### BUG-35. Recording a buy dated today on a wallet holding blanks its value, and a failed re-read says nothing
 
 Area: Wallets. Severity: Medium. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes.
@@ -928,6 +1187,14 @@ Area: Wallets. Severity: Medium. Confidence: Confirmed by probe. Effort: S. Fix 
 **Worth fixing.** Yes. Following the app's own advice makes 10,000 leave net worth without a word.
 
 **Status. Partly fixed** (2026-12-22), with B11. A re-read that fails is no longer silent: the holding's card shows the reason ("Last refresh: ...") until a value is saved after it (`src/features/portfolio/ui/price-news.ts`, tests: `tests/holding-values.test.ts`). Left: the value still leaves net worth until a read succeeds.
+
+**Status. Fixed** (2026-12-24). The value of a wallet holding is what the wallet held when it was read, so a buy, sale, dividend, adjustment or quantity recorded after the reading no longer blanks it (`currentHoldingValue`, `overtakenReading` in `src/features/portfolio/domain/holdings.ts`). The reading stays in net worth, and the card says from which day it is and that a record was added after it, until the wallet is read or a new value is typed. Until then the holding has no gain and stays out of the returns, also in the retirement planner's import: a new buy's cost would be set against a value that may not have it. The next read is written even when the amount is the same. A record dated after today doesn't stop a wallet's value from being saved. A holding sold out on record shows no value, as before.
+
+Other holdings follow the rules of BUG-20 and BUG-22 as before. Every figure of 100,000 random holdings that aren't from a wallet, and of 69,240 wallet holdings with no later record, was the same before and after.
+
+Example: SOL read at $10,000, a buy dated today is added and the network is down. Before: no value, and net worth $10,000 lower. Now: $10,000 still counts, with the line on the card.
+
+Tests: `tests/wallet-notes.test.ts` (sections "BUG-35: ..."), `tests/holding-values.test.ts` (one text of the banner changed).
 
 ### BUG-36. Returns show a total loss after money moves between two positions of the same wallet
 
@@ -969,6 +1236,8 @@ Area: Sync, folder password. Severity: Medium. Confidence: Confirmed by probe (k
 
 **Worth fixing.** Yes. The error text sends the owner to a password box that is not there, right after a stressful reset.
 
+**Status. Fixed** (2026-12-23). Sync goes on when the folder's password file is for this device's key, the key is known to be that one (BUG-62), and this device has read or replaced every file in the folder. When a tab's last upload was sealed with another key than the one it holds now, its data goes up again, once. A device left open while the password is reset elsewhere is asked for the new one at its next sync. After its first sync a tab makes one more small request per sync (5 instead of 4). Limit: when this device's password files were deleted or damaged in the folder, and a reset elsewhere wrote one with a lower number but not its data, a tab left open says "synced" until it is opened again. Tests: `tests/folder-password.test.ts`.
+
 ### BUG-38. An interrupted forgotten-password reset leaves no way forward in the app after reopening (known, from the sync review)
 
 Area: Sync, folder password. Severity: Medium. Confidence: Confirmed by probe (known, from the sync review; still true). Effort: M. Fix risk: Medium (touches the rule for dropping a key and the check before every upload). Worth fixing: Yes.
@@ -992,6 +1261,8 @@ Area: Sync, folder password. Severity: Medium. Confidence: Confirmed by probe (k
 **Stored data.** No repair. Devices already stuck recover once the link is offered.
 
 **Worth fixing.** Yes. The partial fix is small and removes the dead end.
+
+**Status. Fixed** (2026-12-23), with BUG-37 and BUG-62. The link "Forgot your password? Reset it." is also on the form without a password when a folder is connected, so a reset that stopped early can be done again. One whose fresh start didn't reach the folder is finished by the next sync. Tests: `tests/folder-password.test.ts` lets every write and every request of a reset fail in turn.
 
 ### BUG-39. A device gives up the folder's key when the newest snapshot from another device is damaged and the password file is missing (known, from the sync review)
 
@@ -1033,9 +1304,11 @@ Area: Sync, folder password. Severity: Medium. Confidence: Confirmed by probe. E
 
 **Worth fixing.** Yes. Same family as the previous item: a rare fault must not cost the key.
 
+**Status. Fixed** (2026-12-23). A key is made only for a folder with no files and no password file. An old folder (from before password files) is upgraded unless a file in it names a later format, or its newest file is damaged and this device doesn't hold that data. "Change password" is refused when the folder's password file can't be read and either is for another key or this device's key opens no file in the folder. Every refusal says what to do. A first set-up makes one more request. Limits: a device that still runs an older version can make a second key. When a reset elsewhere got no further than its password file, and that file is damaged, "Change password" is refused here though the old password still works. Tests: `tests/folder-password.test.ts`.
+
 ### BUG-41. Undoing an import deletes the account it created, together with the opening balance the owner added afterwards
 
-Area: Import, undo. Severity: Medium. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes.
+Area: Import, undo. Severity: High. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes.
 
 **What happens.** On undo, an account the import created is kept only if a remaining transaction, a holding or another card's auto-pay still uses it. An opening balance, interest setting or new name given by the owner does not count. Typical path: the import creates the bank account, the owner types its balance, and later undoes the import to run it again with other options. The confirm text does say the new account is removed, and also says "Records you created yourself are untouched".
 
@@ -1051,9 +1324,13 @@ Area: Import, undo. Severity: Medium. Confidence: Confirmed by probe. Effort: S.
 
 **Worth fixing.** Yes. Undo is the safety net, and here it removes something the owner typed.
 
+**Checked again** (2026-12-23). Raised from Medium to High. It deletes something the owner typed (an opening balance of 500,000 was gone after undo), and the question before it says "Records you created yourself are untouched". BUG-101 is the same for holdings.
+
+**Status. Fixed** (2026-12-23), with B33. An import now keeps a copy of every account, category and person it creates in its undo record (`ImportBatch.createdRecords`). Undo compares each with what is stored (`edited` in `P/domain/import/undo.ts`). One that differs stays, only the import's rows go, and Settings says "Kept “HDFC”: you changed it after the import." The time of the last save doesn't count as a change, so an account opened and saved with nothing changed still goes. Auto-pay, price refresh and wallet refresh never change an existing account, holding, category or person, so they don't count either. An owner or category that a kept record needs stays with it. An entry the import had changed, and whose kind or account you changed after that, stays as it is now and is counted in the message. In the case above the bank and its 500,000 stay. Undo reads what is stored, not what the open tab shows, so an edit made in another tab counts too. Tests: "BUG-41" in `tests/import-undo.test.ts`. An undo record made by 1.1.0 or older has no copy. There, a record with a later edit time than the import stays.
+
 ### BUG-42. "Type" column mode misreads common values and ignores the sign of the amount
 
-Area: Import, transactions. Severity: Medium. Confidence: Confirmed by probe. Effort: S to M. Fix risk: Low. Worth fixing: Yes.
+Area: Import, transactions. Severity: High. Confidence: Confirmed by probe. Effort: S to M. Fix risk: Low. Worth fixing: Yes.
 
 **What happens.** Any header that contains "type" (for example "Payment Type") switches the wizard to type-column mode. Unknown values default to expense, and values are matched by how they start. Defaults then include: "Credit Card" as income, "Credit Card Payment" as income, "Income Tax" as income, "Direct Deposit" as expense, "Interest Credit" as expense, "POS Refund" as expense, "Dividend" as expense. In this mode the sign of the amount is dropped, so a purchase of 4,000 and its refund of minus 4,000 are recorded as 8,000 of spending. The value list is shown on step 2 and can be corrected there.
 
@@ -1066,6 +1343,10 @@ Area: Import, transactions. Severity: Medium. Confidence: Confirmed by probe. Ef
 **Stored data.** Undo and import again.
 
 **Worth fixing.** Yes. The defaults are wrong for very common bank wording.
+
+**Checked again** (2026-12-23). Raised from Medium to High. Signed amounts with a Type column are a common shape, and all four made-up files of that shape came in with no income at all on the defaults.
+
+**Status. Fixed** (2026-12-23), with B31. A type column is used only when it helps: when the running balance proves what each word means, or when every word is known. Words are matched whole, one side only ("Credit card" and "Debit card" name how it was paid, so they say nothing). A word that isn't known has to be answered, with the number of rows and an example. When the amounts have a minus as well, a plain "minus" and the words are both tried against the balance; without a balance, both are weighed the same way (BUG-12), and one row is asked about when they come out close. On a card or loan "Payment" counts as a sign of how the file reads, not as an answer. "Interest", "reversal", "return" and "adjustment" say nothing alone, so they are asked too. In a column that marks one side only ("Cr", or nothing), the empty cells are the other side. In the shoes case the refund is money in. Tests: "[direction] a type column is settled by the balance, then by whole words, else asked" in `tests/import-direction.test.ts`.
 
 ### BUG-43. A reversed buy (negative quantity and negative amount) adds cost instead of being skipped
 
@@ -1087,6 +1368,10 @@ Area: Import, holdings. Severity: Medium. Confidence: Confirmed by probe. Effort
 
 **Worth fixing.** Yes. It doubles the cost of a cancelled order.
 
+**Checked again** (2026-12-23). The suggested fix above is incomplete: skipping the reversal alone leaves the original buy (100 units and 1,000 where 0 is right). Pair the reversal with the matching earlier buy and leave out both. With no match, skip it and say so.
+
+**Status. Fixed** (2026-12-23), with B32. A buy with a quantity below 0, and a row whose action says cancelled or reversed, is paired with the latest earlier trade of the same security, side and quantity, with the same amount or price within 1% (`cancels` and `toCanonicalRows` in `P/domain/import/holdings.ts`). Both are left out and listed under the skipped rows, each naming the other's row. With no match the reversal is skipped alone, with that reason. A rejected order is ignored unless its figures are below 0. "Cancelled buy" and "Cancelled sale" can be picked in the matching step. If an earlier import saved the cancelled purchase, or the reversal as an extra buy, this import takes those out, the card says so, and undo puts them back. Tests: "[cancelled]" in `tests/import-holdings.test.ts`. Limits: a reversal in a later file than its purchase finds no match and is skipped; a dividend below 0 is still only skipped, and the dividend it reverses stays.
+
 ### BUG-44. European number formats are half accepted: some rows are skipped and others come in wrong by a factor of 1000
 
 Area: Import, number parsing. Severity: Medium. Confidence: Confirmed by probe. Effort: S to M. Fix risk: Low. Worth fixing: Yes.
@@ -1103,6 +1388,8 @@ Area: Import, number parsing. Severity: Medium. Confidence: Confirmed by probe. 
 
 **Worth fixing.** Yes. EUR is one of the offered currencies, and the error is silent for the rows that slip through.
 
+**Status. Fixed** (2026-12-23), with B34. It is decided for the whole file (`hasDecimalComma` in `P/domain/import/common.ts`): one number such as "3,50" or "1.250,00" says the comma is the decimal mark, unless another number says the opposite. "12.500" is then 12,500. The columns step says which way the numbers are read, with one of the file's own numbers as the example, and it can be changed. "0,125" alone is no longer read as 125. Tests: "[file] numbers" in `tests/import-files.test.ts`. Limit: a file in which every number could be either ("12.500" only) is read with the point as the decimal mark, and the line on the columns step is what shows it.
+
 ### BUG-45. Holdings import writes amounts of another currency into a holding without converting, with only a warning line
 
 Area: Import, holdings. Severity: Medium. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes.
@@ -1118,6 +1405,8 @@ Area: Import, holdings. Severity: Medium. Confidence: Confirmed by probe. Effort
 **Stored data.** Affected entries cannot be told apart later.
 
 **Worth fixing.** Yes. A warning line is not enough for an amount that is wrong by the exchange rate.
+
+**Status. Fixed** (2026-12-23), with B32. A row in another currency than its holding is skipped, with the reason. If an earlier import had stored that row under the holding's currency, the reason says to check that entry. A new holding with rows in several currencies asks which one it is in: rows in the others, and rows that state none, are left out. The other rows keep the ids an earlier import gave them, so nothing comes in twice. Tests: "[currency] BUG-45" in `tests/import-holdings.test.ts`. Limit: entries already stored under the wrong currency aren't corrected.
 
 ### BUG-46. Share splits, bonus shares and reinvested dividends cannot be imported correctly, and the defaults drop or misfile them
 
@@ -1137,6 +1426,12 @@ Area: Import, holdings. Severity: Medium. Confidence: Confirmed by probe. Effort
 
 **Worth fixing.** Yes. Splits and bonus issues are routine, and the holding's value is wrong after the next price refresh.
 
+**Status. Fixed** (2026-12-23), with B36. There is an action "Units at no cost", the default for splits, bonus shares and stock dividends. It is stored as a buy at a price of 0, which every screen reads as units that cost nothing: 100 units at 10 and a split that adds 150 give 250 units, cost 1,000, 4 each. The holding's list and the review say "150 at no cost". A buyback is a sale, and a rights issue a buy.
+
+A reinvested dividend in one row has its own action, "Dividend, reinvested". It is saved as two entries: the dividend, and a buy of the same amount, as brokers do that write two rows. In the case above: 1,050 units, 500 of income, cost 10,500, gain right, and a linked account pays 10,000 in all. When the file also has the dividend as a row of its own, it counts once. "Transfer In" isn't guessed: the matching step asks, and says that such shares are a Buy whose cost is the price in the file, or not known without one.
+
+A split with only a ratio, and a split that takes units away (both of its rows), are listed under the skipped rows with what to do by hand. Tests: "[no cost]" in `tests/import-holdings.test.ts`. Limit: "Invested" counts the reinvested dividend, so it shows 10,500 and not the 10,000 paid from outside.
+
 ### BUG-47. Import fees: a fee column written as negative numbers is dropped, and a fee is added twice when the amount already includes it
 
 Area: Import, holdings. Severity: Medium. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Later.
@@ -1154,6 +1449,10 @@ Area: Import, holdings. Severity: Medium. Confidence: Confirmed by probe. Effort
 **Stored data.** No repair.
 
 **Worth fixing.** Later. Small sums per row.
+
+**Checked again** (2026-12-23). No question is needed: when the amount equals quantity times price plus or minus the fee, the amount already holds the fee.
+
+**Status. Fixed** (2026-12-23), with B36. When every figure in a fee column is 0 or below, its size is the fee: the first case gives 1,005, 1,195 and a gain of 190. In a column with both signs, one below 0 is money back and isn't added, as before. A fee that the amount already holds isn't added again: rows with quantity, price, amount and fee show which way the file writes it, and that goes for all its rows. A file with no such row (no price) is taken as holding the fee, as the amount is then what was paid or received: 1,005, not 1,010. The ⓘ on the review says so. Tests: "[fees] BUG-47". Limit: entries saved with the fee twice stay as they are. Undo that import, or correct them by hand.
 
 ### BUG-48. A CSV file that breaks the quoting rules can change amounts or lose rows with nothing reported
 
@@ -1176,6 +1475,8 @@ Area: Import, file reading. Severity: Medium. Confidence: Confirmed by probe. Ef
 
 **Worth fixing.** Yes. A wrong amount with a clean "0 skipped" is the worst kind of import error.
 
+**Status. Fixed** (2026-12-23), with B34. A quote that never closes, or that runs over a line break and goes on after it, is read as a plain character, so it can't swallow the rows below (`parseCsv` in `src/lib/util/csv.ts`). Spaces before a quote are allowed. A row with more filled cells than the file has columns is skipped with that reason, unless every row has the same extra cell. The three files above give 5 of 5 rows, a skipped row in place of 345, and 500. Tests: "[file] quotes" in `tests/import-files.test.ts`.
+
 ### BUG-49. The "which currency is this file in" question is skipped when a currency column exists but does not hold currency codes
 
 Area: Import, transactions. Severity: Medium. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes.
@@ -1194,6 +1495,8 @@ Area: Import, transactions. Severity: Medium. Confidence: Confirmed by probe. Ef
 
 **Worth fixing.** Yes. 94,000 rupees shown as 94,000 dollars.
 
+**Status. Fixed** (2026-12-23), with B34. Each row keeps the currency it states: its currency cell, else a sign or code in the amount, else in the heading. "Rs", "₹" and "INR" are the rupee. A new account whose rows state no currency, or a sign that several share ("$"), makes the app ask which one it is, and Import stays off until then. Tests: "[bank] the currency a row states" in `tests/import-files.test.ts`.
+
 ### BUG-50. Choosing the file in the transaction import jumps past the options of step 1
 
 Area: Import, transactions. Severity: Medium. Confidence: Confirmed by reading. Effort: S. Fix risk: Low. Worth fixing: Yes.
@@ -1210,6 +1513,8 @@ Area: Import, transactions. Severity: Medium. Confidence: Confirmed by reading. 
 
 **Worth fixing.** Yes. Rows can land in the wrong account without the owner having seen the question.
 
+**Status. Fixed** (2026-12-23), with B30. The account comes first and nothing is picked unless there is only one. The owner is the account's until another is chosen. Whether the rows change the balance is asked on the review and never picked in advance. The review starts with the account, the dates and the owner. Checked in Chrome at 320, 390 and 1280 px.
+
 ### BUG-51. A real purchase is dropped as a duplicate when an identical row arrives in another file for the same holding
 
 Area: Import, duplicates. Severity: Medium. Confidence: Confirmed by probe. Effort: M. Fix risk: Low. Worth fixing: Later.
@@ -1225,6 +1530,8 @@ Area: Import, duplicates. Severity: Medium. Confidence: Confirmed by probe. Effo
 **Stored data.** No repair.
 
 **Worth fixing.** Later. It needs two files for one holding and no reference column.
+
+**Status. Fixed** (2026-12-23), with B35. The review lists the rows that are here already, each with what stands for it, and a tick brings one in anyway, as another payment. It takes the next free number of its content, so the file adds nothing by itself after that. Tests: "[here] a second purchase just like the first" in `tests/import-matches.test.ts`. In the investments import they are on the holding's card: the rows that are already there are listed on the card, closed at first, 50 at a time, each with its line in the file, date, units and price. A tick imports one after all, under the next free number, so the next import of the file knows both. Tests: "[left out] BUG-51".
 
 ### BUG-52. A transaction dated in the future already changes today's balance and net worth
 
@@ -1339,6 +1646,8 @@ Area: Settings, exchange rates. Severity: Low. Confidence: Confirmed by reading.
 
 **Worth fixing.** Later. A half-typed rate changes net worth by a factor of ten until someone notices.
 
+**Status. Fixed** (2026-12-24), together with BUG-27. A rate you type counts when you leave the field or press Enter, not with every key, so 0.92 can be typed and a rate is never 8 on the way to 83.5. Emptying the field goes back to the online rate, and nothing else does. A rate that is typed and not left yet is saved when the screen changes, as a phone may not report that the field was left; one that can't be read leaves the stored rate alone. "Not saved" goes away once a later save worked.
+
 ### BUG-58. The amber message in Settings stays after the folder's password has been accepted (known, from the sync review)
 
 Area: Settings, sync messages. Severity: Low. Confidence: Confirmed by reading (known, from the sync review; still true). Effort: S. Fix risk: Low. Worth fixing: Yes.
@@ -1355,6 +1664,8 @@ Area: Settings, sync messages. Severity: Low. Confidence: Confirmed by reading (
 
 **Worth fixing.** Yes. One line, and it removes a message that contradicts the card below it.
 
+**Status. Fixed** (2026-12-23). A message that asks for a password goes once one is accepted, wherever it was typed. Tests: `tests/folder-password.test.ts`.
+
 ### BUG-59. Restoring a backup with the folder's password leaves the "different password" banner up (known, from the sync review)
 
 Area: Sync, restore. Severity: Low. Confidence: Confirmed by probe (known, from the sync review; still true). Effort: S. Fix risk: Low. Worth fixing: Yes.
@@ -1370,6 +1681,8 @@ Area: Sync, restore. Severity: Low. Confidence: Confirmed by probe (known, from 
 **Stored data.** No repair.
 
 **Worth fixing.** Yes. One line.
+
+**Status. Fixed** (2026-12-23). Restoring a backup with the folder's password clears the request for it. Tests: `tests/folder-password.test.ts`.
 
 ### BUG-60. Password messages contradict each other, and say "your data" where the folder's password is meant (known, from the sync review)
 
@@ -1389,6 +1702,8 @@ Area: Sync, wording. Severity: Low. Confidence: Confirmed by probe (known, from 
 
 **Worth fixing.** Yes. A person locked out needs the message to name the right password.
 
+**Status. Fixed** (2026-12-23). The message says whose password was tried: the folder's, this device's, or, without a connection, the last one this device knows. Tests: `tests/folder-password.test.ts`.
+
 ### BUG-61. The reset's "this device is behind" message tells the owner to use a control that does not exist
 
 Area: Sync, wording. Severity: Low. Confidence: Confirmed by reading. Effort: S. Fix risk: Low. Worth fixing: Yes.
@@ -1404,6 +1719,8 @@ Area: Sync, wording. Severity: Low. Confidence: Confirmed by reading. Effort: S.
 **Stored data.** No repair.
 
 **Worth fixing.** Yes. A text change.
+
+**Status. Fixed** (2026-12-23). The message names the button that is there, "Re-pick folder", and says that the old folder stays as it is. Tests: `tests/folder-password.test.ts`.
 
 ### BUG-62. A crash between two writes can leave the device's key and its password record out of step
 
@@ -1421,6 +1738,10 @@ Area: Sync, folder password. Severity: Low. Confidence: Suspected (by reading, t
 
 **Worth fixing.** Later. Very narrow window. The way out is "Require password again", then unlock.
 
+**Status. Fixed** (2026-12-23). The key and its id are saved in one write. A key kept under another id than the one on record is not used: the device is locked and asks for the password. Without this, the fix of BUG-37 would have let a device upload files that no password opens.
+
+A key saved by v1.1.0 or older has no id. It is used, but nothing is sent with it until it opens a file in the folder. It gets its id when the password is typed, when "Change password" goes through in the folder that has its password file, or when it opens another device's newest file and the folder's password file is exactly the one on record. A person with one device can so be asked for the password once, for example after picking an empty folder. A backup with such a key asks for the password first and is sealed with the key it opens: a person with one device is asked for that once. Tests: `tests/folder-password.test.ts` (every write on the device fails in turn, or the app is closed right after it).
+
 ### BUG-63. The import undo list keeps only the last 25 imports, while the screen says "kept for 30 days"
 
 Area: Import, undo. Severity: Low. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes.
@@ -1432,6 +1753,10 @@ Area: Import, undo. Severity: Low. Confidence: Confirmed by probe. Effort: S. Fi
 **Suggested fix.** Say "the last 25 imports, for up to 30 days", or raise the limit.
 
 **Stored data.** No repair. **Worth fixing.** Yes, a text change.
+
+**Checked again** (2026-12-23). Do both: raise the limit, and write both limits on the screen.
+
+**Status. Fixed** (2026-12-23), with B33. The last 100 imports can be undone, for 30 days each (`UNDO_IMPORTS`, `UNDO_DAYS` in `P/domain/import/undo.ts`). Both limits are written in Settings and on the last screen of both imports, from those two numbers. Settings lists the newest 10 first, with a button for all. Tests: "102 imports" in `tests/import.test.ts`, and "what the history and the question say" in `tests/import-undo.test.ts`.
 
 ### BUG-64. Import date edge cases: future dates in holdings, two-digit years, trailing characters, silent day-first guess
 
@@ -1449,9 +1774,11 @@ Area: Import, dates. Severity: Low. Confidence: Confirmed by probe. Effort: S. F
 
 **Stored data.** No repair. **Worth fixing.** Yes. A wrong month on a whole US-style file is silent.
 
+**Status. Fixed** (2026-12-23), with B34. The whole cell must be a date, with or without a time behind it. A date more than a year ahead is skipped with a reason in both imports, as a mistyped year. When both orders make sense for every date, the order of the rows decides (read the wrong way they jump back and forth, or lie in the future), and when that doesn't settle it, the columns step asks, with a real date as the example. A new file starts afresh. Two-digit years stay 1970 to 2069. Tests: "[file] dates" in `tests/import-files.test.ts`.
+
 ### BUG-65. Common ways of writing amounts are refused, so rows or whole files are skipped
 
-Area: Import, number parsing. Severity: Low. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes.
+Area: Import, number parsing. Severity: Medium. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes.
 
 **What happens.** A lone "-" in the unused debit or credit cell makes every row unreadable. A leading plus sign drops all credits. Also refused: "500 CR", "500.00 Dr", "Rs. 500", "500-", the Unicode minus sign, the yen sign. These are safe failures (the rows are listed as skipped), but a half-imported statement is easy to miss.
 
@@ -1460,6 +1787,10 @@ Area: Import, number parsing. Severity: Low. Confidence: Confirmed by probe. Eff
 **Suggested fix.** Treat a lone dash as empty and accept a leading plus. Consider "CR" and "DR" endings.
 
 **Stored data.** No repair. **Worth fixing.** Yes. Dashes for empty cells are very common in bank files.
+
+**Checked again** (2026-12-23). Raised from Low to Medium. Every row of a card file with "Cr" and "Dr" after the amount is refused, so that file can't be imported at all.
+
+**Status. Fixed** (2026-12-23), with B34. Read as amounts now: a plus, a minus before or after (also the longer minus sign), "Rs. 500", "INR 500", "¥", and "500 Cr" or "500 Dr", where Cr is money in and Dr money out. A lone dash is an empty cell. When only the money coming in is marked ("200.00 Cr"), a number without a mark is money out. A month without any mark is read like the last file with the same columns. Tests: "[file] numbers" and "[bank] CR and DR next to the amounts" in `tests/import-files.test.ts`.
 
 ### BUG-66. Undo can leave an empty holding behind, or restore an old cost next to a newer one
 
@@ -1475,6 +1806,8 @@ Area: Import, undo. Severity: Low. Confidence: Confirmed by probe. Effort: S. Fi
 
 **Stored data.** No repair. **Worth fixing.** Later. It needs an unusual order of steps.
 
+**Status. Fixed** (2026-12-23), with B33. A holding the first import created and the second one added to is passed on to the second one's undo record, so undoing both leaves nothing, in either order. An old starting position doesn't come back when a newer one was typed after the import: the cost stays 146,000, and the screen says why. Entries an import took out also wait while a later import's rows stand in their place, as both would count twice. They come back when that import is undone, and the screen says so. Tests: "BUG-66" in `tests/import-undo.test.ts`.
+
 ### BUG-67. A cell that equals a built-in JavaScript property name (such as "constructor") crashes the transaction import
 
 Area: Import, robustness. Severity: Low. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Later.
@@ -1487,9 +1820,11 @@ Area: Import, robustness. Severity: Low. Confidence: Confirmed by probe. Effort:
 
 **Stored data.** No repair. **Worth fixing.** Later.
 
+**Status. Fixed** (2026-12-23), with B34. Every lookup of a file's text checks that the entry was put there (`pick` in `P/domain/import/common.ts`). Tests: "[bank] a cell that is a word of the language itself" in `tests/import-files.test.ts`.
+
 ### BUG-68. The import's column guesses can pick the wrong column
 
-Area: Import, column mapping. Severity: Low. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes.
+Area: Import, column mapping. Severity: Medium. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes.
 
 **What happens.** The first header that contains a keyword wins. Examples: with "Transaction Date, Transaction Type, Scheme Name, Unit Price, Quantity, Amount" the action is guessed as "Transaction Date" and both units and price as "Unit Price". With "Fund House, Scheme" the symbol is guessed as "Fund House", so all schemes of one fund house merge into one holding. "Value Date" is taken as the amount when it comes before "Amount". One "Debit/Credit" column is taken as both the debit and the credit column. The owner can correct the mapping, but the guesses are what most people accept.
 
@@ -1498,6 +1833,10 @@ Area: Import, column mapping. Severity: Low. Confidence: Confirmed by probe. Eff
 **Suggested fix.** Rank the keywords, and never give one header to two fields.
 
 **Stored data.** No repair. **Worth fixing.** Yes. A bad guess feeds the more serious import items above.
+
+**Checked again** (2026-12-23). Raised from Low to Medium. A column called "Account Balance" is taken as the account: a file of 5,000 rows then offered 5,000 new accounts on one page.
+
+**Status. Fixed** (2026-12-23), with B34. Columns are found by whole words, the ones that are easy to confuse first, one column for one use (`guessTransactionColumns` and `guessHoldingColumns` in `P/domain/import/layout.ts`): "Account Balance" is the balance, "Value Date" is no amount, one "Debit/Credit" column is a type. The cells are looked at too: a column of numbers is no type column. Under each choice the screen shows two values of that column. Tests: "[file] which column is which" in `tests/import-files.test.ts`. Limit: headings in other languages than English aren't known and have to be picked.
 
 ### BUG-69. Smaller gaps between the import preview and what is written
 
@@ -1514,6 +1853,8 @@ Area: Import, holdings. Severity: Low. Confidence: Confirmed by probe. Effort: S
 
 **Stored data.** No repair. **Worth fixing.** Later.
 
+**Status. Fixed** (2026-12-23), with B32. There is one card per holding, however many symbols go into it: the two above show 100 units and 146,000. The card names a sale or purchase with an amount but no quantity (in a holding tracked in units), and a row whose quantity times price is more than 3% from its amount, with its fee allowed for, giving both figures and which one is used. The sentence that called cost and units exact now says how cost is worked out. A holding the file sells out shows a value of 0, not "not known". Tests: "[review]" in `tests/import-holdings.test.ts`.
+
 ### BUG-70. An imported row that the owner deleted comes back on the next import of the same file
 
 Area: Import, duplicates. Severity: Low. Confidence: Confirmed by probe. Effort: S to M. Fix risk: Low. Worth fixing: Later.
@@ -1525,6 +1866,27 @@ Area: Import, duplicates. Severity: Low. Confidence: Confirmed by probe. Effort:
 **Suggested fix.** Keep a small list of dismissed import ids, or show such rows as "previously deleted" on the review.
 
 **Stored data.** No repair. **Worth fixing.** Later.
+
+**Checked again** (2026-12-23). The app now has what this needs: it remembers deletions for merges (BUG-03), and the deleted row is on that list. Undo writes to the same list with one time for all its rows, so a group with one shared time is an undo and must stay importable.
+
+**Status. Fixed** (2026-12-23), with B35. A row you deleted by hand is left out, and the review says "You deleted this entry" with a tick to bring it back. The app goes by its list of deletions (`deletedByHand` in `P/domain/import/common.ts`): an entry deleted alone was deleted by hand, while a group with one time is an import undone or an account deleted, and those can come in again. Tests: "[here] a row deleted by hand stays deleted" in `tests/import-matches.test.ts`. An entry you had matched to a row of the file, and then deleted, counts too: the deletion keeps the row (`Deletion.rows`). The investments import does the same, with the row on the holding's card: "1 row you deleted after an earlier import, left out". Tests there: "[left out] BUG-70" in `tests/import-holdings.test.ts`. Limits: the list holds the newest 3,000 deletions, and entries deleted by a version before 1.1.0 aren't on it.
+
+**Also after a move and from a backup** (2026-12-24). The list of deletions is about one folder, so a device that connects to Drive for the first time, or moves to another folder, empties it, and a backup leaves it out. The next import of the file then added the deleted row again: a sale of 300 that was deleted by hand came back, and the linked account went from 900 to 1,200. Now the rows of files that were deleted by hand stay known in the new folder, on the devices that join it, and in a backup. Of every other deletion a move keeps only that it was one, so that the device asks before it loads the record again (below). A merge never offers to delete anything for either. A row that is brought back leaves them, on every device after a sync. An import that was undone can still come in again, and so can the rows of a holding that was deleted.
+
+Two smaller cases, put right with it. A row that was brought back and then undone counted as deleted by hand when an entry that had stood for it was deleted earlier. A backup restore that took out one single row made it count as deleted by hand.
+
+Two more, found in a second look:
+
+- **A deleted row came back without a word.** A laptop deleted a bank row and moved to another folder. A phone that had never heard of it moved there too and merged. The laptop then loaded the row by itself: the bank went from 1,150 to 850. The same happened with everything else that can be deleted: a typed entry, several at once, an import undone, an account, a person, a category, a holding with its entries, a sale with the value of its rest, and what a restore took out. Now the laptop asks, whether it is opened, comes back into sight, is open in a second tab or looks at a folder that it was just connected to. The review says "1 record it adds was deleted before, or is the same entry as one that was." and marks it "deleted before". That also holds after several moves, after a move back, and when the list was too full to keep them all: then the review says that the record may have been deleted. An import that was undone can still come in again from its file. BUG-108 has the same for the folder that the record was deleted in.
+- **"You deleted this entry" when nobody did.** A restore took out a typed rent that stood for a row of the bank's file, and a second row. A later file brought the second one back. The rent was then alone at its time and counted as deleted by hand, so the next file left it out: the bank showed 900 instead of 200. The same happened to an entry that went with its holding when only the holding came back.
+
+A backup with very many rows for one entry (200,000 were tried) stopped the restore with an error text of the browser. Now it is restored, and the newest 3,000 are kept, as below.
+
+Where: `ROW_DELETED`, `DELETED_BEFORE`, `deletedBefore`, `rowsByHand`, `byHand` and `combineDeletionsCut` in `src/lib/sync/deletions.ts`, `rowsBack` in `src/lib/sync/merge.ts`, `startupCheck` in `state/sync-controller.ts`, `ui/DiffModal.tsx`, `pointSyncAt`, `exportDocument` and `applyDocument` in `state/store.ts`. Tests: the BUG-70 sections of `tests/deletions.test.ts`, `tests/google.test.ts` and `tests/import-matches.test.ts`.
+
+Limits: a backup made by v1.1.0 doesn't say which rows were deleted. A device that moves while it runs v1.1.0 forgets what it had deleted, as before, and so does one on which v1.1.0 is opened after the move and loads, merges or restores something. When another device brings a deleted record into the new folder, its merge keeps it, as that folder never heard of the deletion. A device that knows of the deletion doesn't load the record by itself: the review says so and marks it, but loading and merging both bring it back, and to keep it out it has to be deleted again. One edited after the deletion is asked about too (BUG-108). The newest 3,000 rows and the newest 3,000 records deleted before a move are kept. What was deleted before a move isn't in a backup, so a new device that starts from a backup doesn't ask about it.
+
+What else a move resets, and what comes of it: which files were seen and up to where, so that all of the new folder counts as unread (it asks more, never less); the marks of entries that an import had matched and an undo took off again (another device can bring one back, which is a change to a record and so a review; no figure changes); and the way back from the last merge (it is refused, and nothing changes). In each case the data stayed as it was until the review was answered.
 
 ### BUG-71. A device with a wrong clock wins merge defaults and is labelled "edited more recently"
 
@@ -1540,7 +1902,7 @@ Area: Sync, merge. Severity: Low. Confidence: Confirmed by probe. Effort: S. Fix
 
 **Status. Partly fixed** (2026-12-18): the one-sided stamp. A sync review found it worse than written here: the kinds that got `editedAt` with BUG-05 carry no stamp on any record saved before then, so the first current device to edit such a record was the only one with a stamp, and the other device's merge pre-selected its own stale copy. Accepting the defaults put a corrected opening balance back and brought a settled deposit back while its payout stayed. When only one copy has a stamp, the merge now pre-selects that copy and flags it (`suggestionFromOneTimestamp` in `src/lib/sync/merge.ts`); the merge dialog says so in its summary and on the row, and asks for a check when the record was changed with an older version of the app, which records no stamp, so that edit loses this default (also on a device updated since). Tests: "an edit time on only ONE copy" and "the four ways a default is chosen" in `tests/merge.test.ts`, and "data saved before edit times existed" in `tests/two-devices.test.ts`.
 
-**Status. Fixed** (2026-12-19): the stamp in the future. When both copies carry different edit times and either is more than a day past this device's clock (the same limit as the "later than this device's clock" label), the times no longer decide: this device's copy is pre-selected only because one has to be, nothing says either copy was "edited more recently", and the conflict is flagged `clockAhead` (`suggestFor` in `src/lib/sync/merge.ts`, which takes the merge's own time). The merge dialog gives those conflicts their own clause in its summary and a row note asking the person to check this device's date and time and compare both copies. The load review marks such a record "can't tell which is newer", says loading may put an older copy back, and offers Merge (`clockUnclear`). A stamp on only one copy still pre-selects that copy however far ahead it is: that copy was saved after edit times existed and the other wasn't, so its value doesn't matter (the row already warns about the clock). Once the real date reaches the stamp, less a day, the time counts again. Tests: "an edit time far past this device's clock doesn't decide the default" in `tests/merge.test.ts`. Nothing stored changes. An older copy of the app still lets the far stamp win, as before.
+**Status. Fixed** (2026-12-19): the stamp in the future. When both copies carry different edit times and either is more than a day past this device's clock (the same limit as the "later than this device's clock" label), the times no longer decide: this device's copy is pre-selected only because one has to be, nothing says either copy was "edited more recently", and the conflict is flagged `clockAhead` (`suggestFor` in `src/lib/sync/merge.ts`, which takes the merge's own time). The merge dialog gives those conflicts their own clause in its summary and a row note asking the person to check this device's date and time and compare both copies. The load review marks such a record "can't tell which is newer", says loading may put an older copy back, and offers Merge (`clockUnclear`). A stamp on only one copy still pre-selects that copy however far ahead it is: that copy was saved after edit times existed and the other wasn't, so its value doesn't matter (the row already warns about the clock). Once the real date reaches the stamp, less a day, the time counts again. Tests: "an edit time far past this device's clock doesn't decide the default" in `tests/merge.test.ts`. Nothing stored changes. An older copy of the app still lets the far stamp win, as before. Since 2026-12-23 a copy that only the app wrote is not suggested over one that a person edited, whatever its time. Imports made by v1.1.0 still count as edits.
 
 **Limits.** The rule compares stamps with the clock of the device that merges, so it acts there and not on the device whose clock is wrong: a device whose clock is still ahead sees its own stamps as current, and its copy still wins there and is called "edited more recently". A merging device whose own clock is more than a day slow sees the other device's real recent edits as "ahead": they are flagged and the default is this device's older copy (before, the newer stamp won, which was right in that case and wrong in the mirrored one; the two can't be told apart from the stamps). Each flagged conflict defaults to the copy of the device that merges, so two devices that each merge keep their own until someone picks, as for records with no edit time. The unattended merge behind a version collision (`sync-controller.ts`, `applyChoices(planMerge(...), {})`) takes the defaults with no dialog, as before; there the flag is not shown.
 
@@ -1567,6 +1929,8 @@ Area: Backup, wording. Severity: Low. Confidence: Confirmed by probe. Effort: S.
 **Suggested fix.** In `previewBackup`, catch a failure of the contents after the key opened, and say the file is damaged.
 
 **Stored data.** No repair. **Worth fixing.** Yes, a small change that saves a locked-out person from guessing.
+
+**Status. Fixed** (2026-12-23). Once the password opens the key, a failure is reported as a damaged file. If the key itself doesn't open, or the backup is in the oldest format, the two can't be told apart and the message names both. Nothing stored changes. Tests: `tests/backup.test.ts`.
 
 ### BUG-74. A restore does not check whether the data changed while its review dialog was open
 
@@ -1728,12 +2092,406 @@ The retirement calculator's Portfolio import gathers an account's flows the same
 
 **Status. Fixed** (2026-12-20). `xirr` finds the first and last date in one loop (`src/lib/money/xirr.ts`). The three places that add one account's or one holding's flows to a longer list add them one at a time: `totalReturn` (`P/domain/networth.ts`), `holdingReturnFlows` (`P/domain/holdings.ts`, the same spread, found while fixing; Total return and Portfolio return both use it) and the retirement calculator's Portfolio import (`src/utils/portfolioImport.ts`). The other calls that spread a list into arguments are over lists that stay short whatever the history, for example a deposit's rate bands, one page of a Drive listing (at most 1,000) and the card auto-payments a merge adds. Tests: "[xirr] 200,000 flows, more than a browser lets one call take (BUG-84)" in `tests/lib.test.ts`, "[totalReturn / portfolioReturn] 200,000 entries in one account or one holding (BUG-84)" in `tests/portfolio.test.ts` and "[P1] Portfolio import: a holding with 200,000 trades (BUG-84)" in `tests/retirement-extras.test.ts`. Each fails with the same `RangeError` in Node when its fix is taken out. In Chrome, with the made-up data from the steps above, each of the six sections now opens, at 390 px and 1280 px: Net worth in about 0.85 s (it works the heavy figures out first), Total return in about 0.75 s (opening it builds every account's flows again for the past-rate lookup and works the heavy figures out again; about 0.4 to 0.5 s at 100,000 on the builds before and after the fix), the other four in about 0.1 s or less. The build before the fix still blanks on each of them. Nothing stored changes.
 
+### BUG-85. Holdings import stores a rupee trade book in dollars unless the person notices
+
+Area: Import, holdings. Severity: High. Confidence: Confirmed by probe and in the browser. Effort: S. Fix risk: Low. Worth fixing: Yes, in B30.
+
+**Steps.** New install, three INR accounts. Investments, Import CSV, choose a trade book, Preview, Import.
+
+**Expected vs actual.** Expected: ABC 146,000 in INR, or a question. Actual: "$0.00 to $146,000", saved with no account.
+
+**Evidence.** `P/ui/ImportHoldings.tsx:97` starts on the display currency, which is USD on a new install (`P/state/store.ts:306`), and the account starts on "none". The currency box is on step 1, but nothing asks. The transaction import does ask in this case.
+
+**Suggested fix.** Start with no currency and stop with the question the transaction import uses. Preselect the account when there is only one brokerage account.
+
+**Stored data.** None. Holdings already stored need an undo.
+
+**Status. Fixed** (2026-12-23), with B30. No currency is assumed for a new holding. It takes the one its rows state, else the chosen account's, else the review asks and Import stays off. The account is picked in advance only when there is exactly one brokerage account; otherwise it has to be chosen, "No account" included. New holdings start with the account's owner. The store refuses a plan without a currency. Tests: "[currency] BUG-85" in `tests/import-holdings.test.ts`. Limit: holdings already saved in the wrong currency aren't corrected.
+
+### BUG-86. The same file on two devices, or in two tabs, doubles what it creates
+
+Area: Import, duplicates, sync. Severity: High. Confidence: Confirmed by probe and in the browser. Effort: M. Fix risk: Medium. Worth fixing: Yes, in B35.
+
+**Steps.** Import a file that creates an account on two devices, then sync both.
+
+**Expected vs actual.** Expected: 2 accounts, spending 25,500. Actual: 3 accounts, spending 51,000, "0 conflicts". Trade book: two ABC holdings of 100 units. A new category: two of the same name and one conflict. Two tabs: 4 holdings and 6 entries, expected 2 and 3.
+
+**Evidence.** Random ids at `P/domain/import/holdings.ts:452` and `P/domain/import/transactions.ts:557, 601, 770`. A row's id contains its account's id, so rows differ too. `applyImport` (`P/state/store.ts:1163`) compares with this tab's memory. The transaction import compares with storage and passed the two-tab test.
+
+**Suggested fix.** Make the id of a created record from its content (account: owner, name, currency. Holding: account, symbol). If that id exists, use that record, even if renamed. Add a number when the person picks "create" on purpose. Make `applyImport` read storage.
+
+**Stored data.** New ids are ordinary text to an older version. Existing records keep theirs.
+
+**Status. Fixed** (2026-12-23), with B35. An account, person, category or holding that an import creates gets an id made from what the file says (`madeId` in `P/domain/import/common.ts`), so two devices, or two tabs, make the same record, and a merge has one of each. The id stays when the record is renamed. Creating one on purpose next to it adds a number. When the two devices answered a question differently (one imported the row, the other took it for an entry it had), a merge has both. The Dashboard then says which account or holding has something twice, and Settings, "Doubles from imports", lists the pairs, to delete one or to say that both are right (`sureDoubles` in `P/domain/balance-checks.ts`). Nothing is deleted by itself. When one of two copies of an entry has the mark that it stands for a row, both get it and nothing is asked (`alignMarks`), as long as they say the same money. It goes when the row's own entry says it is another payment. Each import notes the rows it gave to entries in the list of deletions, and an undo takes back only the notes its device knows of (`ROW_MARK` in `src/lib/sync/deletions.ts`): undoing an import on one device leaves the marks of the other device's import of the same file. Rows that became entries of their own are still suggested for deletion then, as in 1.1.0; importing the file again brings them back. Deleting an entry on a device that didn't know that a file has it too, or hadn't heard of the other device's import, no longer loses the row: the merge suggests keeping it and says why (`in-file` in `findDeletions`). Of two copies that say the same, both keep the earlier `createdAt`, so a value typed after the first import still shows (`withFirstTime`). Records made earlier keep their ids. Tests: "[made] the same file on two devices" in `tests/import-matches.test.ts`. Limit: two devices that both merge after importing still ask about fields that differ, such as a name changed on one of them.
+
+Investments import: the id of a holding that an import creates is made from its account, owner, currency and symbol (`madeId` in `P/domain/import/common.ts`). The same file on two devices gives the same 2 holdings and 3 entries, and the merge finds nothing to choose: the time an entry was recorded no longer counts as a difference (`BOOKKEEPING` in `src/lib/sync/diff.ts`). If the holding was renamed or moved since, it is found by that id. A separate holding chosen on purpose gets a number after it. `applyImport` now reads holdings, entries, accounts and people from storage inside the lock, so a second tab with the same review open writes nothing twice. Tests: "[same rows]" and "[write]" in `tests/import-holdings.test.ts`. Limit: holdings created by an earlier version have random ids, so the same first import done on two devices before the update stays double.
+
+### BUG-87. A row typed by hand that is also in the file counts twice
+
+Area: Import, duplicates. Severity: High. Confidence: Confirmed by probe. Effort: M. Fix risk: Low. Worth fixing: Yes, in B35.
+
+**Steps.** Opening balance 100,000. Type rent of 25,000 on 10 January. Import a statement with that rent and a shop at 500, balances on.
+
+**Expected vs actual.** Expected: 74,500, or a question. Actual: 49,500 and no hint.
+
+**Evidence.** Only ids are compared.
+
+**Suggested fix.** List rows with the same account, date, direction and amount as an entry that isn't from this file. Ask once for the group. Never drop them quietly. B08 planned this as the "looks like an existing row" flag.
+
+**Stored data.** None.
+
+**Status. Fixed** (2026-12-23), with B35. The review shows each row that looks like an entry you have, side by side: the file's date, text and amount, and the entry's date, note, category and who entered it. An entry typed by hand matches when the amount and direction are the same to the cent and it is at most 4 days away, as banks book later than you pay. An entry from another file must have the same day. One question covers the group ("the same" or "other payments"), and single rows can be ticked off. "The same" keeps your entry as you typed it and leaves the file's row out. In the case above the balance is 74,500. Tests: "[same]" in `tests/import-matches.test.ts`.
+
+### BUG-88. Undoing one import takes out rows a later import also contained
+
+Area: Import, undo. Severity: Medium. Confidence: Confirmed by probe. Effort: M. Fix risk: Low. Worth fixing: Yes, in B33.
+
+**Steps.** Import 1 to 20 January, then 20 January to 5 February. Both hold a shop at 500. Undo the first.
+
+**Expected vs actual.** Expected: 98,600 (100,000 - 500 - 900). Actual: 99,100. The 500 is gone.
+
+**Evidence.** The second import skipped the shop as a duplicate and kept no note of it. `undoTransactionBatch` (`P/state/store.ts:1638`).
+
+**Suggested fix.** Keep in each undo record the ids it skipped as duplicates. Undo keeps a row that another live record lists.
+
+**Stored data.** The undo record only, on this device.
+
+**Status. Fixed** (2026-12-23), with B33. An import notes the rows of its file that were there already (`ImportBatch.alreadyThere`). When an undone import's row is also in a later import, it stays and passes to that import's undo record, so undoing that one takes it out. The case above gives 98,600, then 100,000. Rows turned round, matched or changed by a later import work the same way. Tests: "BUG-88" and "entries an import changed or took out" in `tests/import-undo.test.ts`. Limits: a file whose rows were all there already makes no undo record, so it holds no rows. Imports made by 1.1.0 or older noted nothing.
+
+### BUG-89. A statement imported into an account with a balance correction counts the money twice
+
+Area: Import, balances. Severity: Medium. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes, in B37.
+
+**Steps.** Opening 100,000. A correction of -25,500 on 31 January. Import January's statement, which explains those 25,500, with balances on.
+
+**Expected vs actual.** Expected: 74,500, what the bank said. Actual: 49,000. The Dashboard's checks say nothing.
+
+**Evidence.** Rows before the opening date have the same effect (74,500 where 100,000 is right), but there the Dashboard does warn afterwards. That case is BUG-25.
+
+**Suggested fix.** On the review: "This account was corrected on 31 January. These rows are from before that." Offer reporting only, or removing the correction.
+
+**Stored data.** None.
+
+**Status. Fixed** (2026-12-23), with B37. When the new rows start on or before the day of a balance correction, the question about the balance has a third answer: "Yes, and take out the balance correction", naming it. The figures after each answer are shown: 49,000 with both, 74,500 with the rows in place of the correction, 74,500 for reporting only. Undo puts the correction back. Tests: "[correction]" in `tests/import-matches.test.ts`.
+
+### BUG-90. Rows imported as "Reporting only" can't be switched by importing again
+
+Area: Import, duplicates. Severity: Medium. Confidence: Confirmed by probe. Effort: S to M. Fix risk: Low. Worth fixing: Yes, in B35.
+
+**Steps.** Opening balance 100,000. Import rent of 25,000 and a shop at 500 with "Reporting only" ticked. Import the same file again with it unticked.
+
+**Expected vs actual.** Expected: balance 74,500. Actual: both rows are "already imported", the balance stays 100,000 and nothing explains why.
+
+**Suggested fix.** Say "These 2 rows are already here as reporting only" and offer to make them count.
+
+**Stored data.** Changes an existing field.
+
+**Status. Fixed** (2026-12-23), with B35. The list of rows already here says which are for reporting only, and one tick makes them count in the balance. One that is made to count can then be joined to the other side of a transfer. Undo makes them reporting only again. Tests: "[here] rows here for reporting only can be made to count" in `tests/import-matches.test.ts`.
+
+### BUG-91. The advice about trade rows gives wrong reports
+
+Area: Import, transactions. Severity: Medium. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes, in B30.
+
+**Steps.** A bank statement with a shop at 500 and a trade of 10,000 that a linked holding already took from the bank. Follow the advice on the review.
+
+**Expected vs actual.** Expected: balance 89,500 and spending 500. Actual: balance 90,000 and spending 10,500.
+
+**Evidence.** The text at `P/ui/ImportTransactions.tsx:1119` says to go back and tick "Reporting only". That applies to the whole file, so the ordinary shop row stops counting too, and the trade counts as spending.
+
+**Suggested fix.** Let the person leave out just those rows on the review. Change the text to match.
+
+**Stored data.** None.
+
+**Status. Fixed** (2026-12-23), with B30. The review names the rows that look like trades a linked holding already took from the account, and each row has its own tick, so only those are left out. The advice to go back and tick "Reporting only" is gone. In the case above: balance 89,500 and spending 500. Tests: "[review] the balance shown is the balance after the import" in `tests/import-direction.test.ts`.
+
+### BUG-92. A holdings import can move a bank balance or stop a deposit's payout, and the review doesn't say so
+
+Area: Import, holdings, linked accounts. Severity: Medium. Confidence: Confirmed by probe. Effort: S to M. Fix risk: Low. Worth fixing: Yes, in B32.
+
+**Expected vs actual.** Expected: The review names the account and the change. Actual: A buy of 10,000 into a holding linked to the bank took the bank from 100,000 to 90,000. That is right, but unannounced. For a deposit that pays out by itself, one imported row of 1,000 dated after maturity took the bank from 103,509.92 to 49,000, because it stops the payout.
+
+**Evidence.** The plan's warnings are empty in both.
+
+**Suggested fix.** Work out balances before and after with `cashMovements` and show any that change.
+
+**Stored data.** None.
+
+**Status. Fixed** (2026-12-23), with B32. The review has a "Balances and net worth" panel: each account the trades move, by name, before and after, and the change in net worth, worked out from the data as the import would leave it (`afterHoldingsImport` in `P/ui/holdings-review.ts`, `importEffect` in `P/ui/import-figures.ts`). It also says when the import stops an automatic payout at maturity, with the amount, the account and the reason, including a payout still to come (`payoutsStopped`). In the second case above it shows the bank going from 103,510 to 49,000 and why. Tests: "[balances]" in `tests/import-holdings.test.ts`, which compare the panel with the balance after the import and after the undo.
+
+### BUG-93. Card auto-pay plus an imported statement pays the card twice
+
+Area: Import, card auto-pay. Severity: Medium. Confidence: Confirmed by probe. Effort: M. Fix risk: Medium. Worth fixing: Yes, in B37.
+
+**Steps.** A card with auto-pay. Import the card's statement (a meal of 20,000 and its payment) and the bank's (the payment).
+
+**Expected vs actual.** Expected: Bank 80,000, card 0. Actual: Bank 60,000, card +20,000.
+
+**Evidence.** Auto-pay adds its own transfer next to the two imported rows.
+
+**Suggested fix.** For a card with auto-pay, list payment rows on the review and suggest leaving them out. Same family as BUG-28.
+
+**Stored data.** None.
+
+**Status. Fixed** (2026-12-23), with B37. For a card with auto-pay, the payment rows of the card's file are asked about first ("Leave them out": auto-pay records them). When the bank's file came first, the app works out which payments auto-pay will now add and asks about the bank's entry for the same money (`coveredByAutopay` in `P/domain/import/review.ts`): take it out, or keep both. The case above gives bank 80,000 and card 0 in either order. Two card statements imported newest first gave one payment for both months, which the bank's two rows couldn't be matched with. So an older statement that owes something now gets its own payment on its own due date, when the payments before and after it were made from the same account and on the same days as auto-pay has now. Otherwise the next recorded payment takes it, as before (BUG-11). A payment that is also in a file of the account that pays is what was really paid: it keeps its amount and stays, whatever is added to or removed from the card (`inPayersFile` in `P/domain/autopay.ts`), and its amount is a choice in a merge. That also goes for a bank row that you had taken out because auto-pay records it: the payment then stands for that row, so the next file finds it. A payment that only the card's own file has still follows its statement, as that file doesn't say which account paid.
+
+Undo knows about auto-pay too. An import notes which payment each entry was taken out for (`paidBy`). Undoing it brings the entry back, unless another import still makes auto-pay record that payment for the same amount. For another amount, a typed entry waits only for an import made after it went out, and a row of the bank's file comes back. An entry that another import took out comes back when an undo ends its payment (`planUndo` in `P/domain/import/undo.ts`). Undoing a card's file no longer takes out the payment that the bank's file has. The card then shows money ahead until its file is imported again. When two files overlap, a row stays as long as one import that has it is there, in whatever order they are undone (`rowsWritten`, `nextOwner`). That also goes for a row that one import took out and a later file brought again. Once the import in between is undone, the later file no longer takes the row out, also when the first import's own record is gone (over 30 days old, or made on another device). A row that is out stays in an undo record until the last import that has it is undone. In rare orders, when the record of the import that first brought the row is gone, undoing the later ones can still take the row out.
+
+An undo never takes an entry out again. You may have changed it since, or said that both are right. When an undo makes auto-pay record a payment, or change one, and there is an entry for the same money, the message names that entry with its amount and date. It says to delete the entry if it is the same payment and you keep the card's imports, and to wait if you will undo those too, as auto-pay's payment goes with them (`alsoPaid`). The review of an import also says when the file ends or lowers a payment that an entry is out for, as when it has other money for the card. It names the payment and the entry (`lessPaid` in `P/domain/import/review.ts`). Neither changes anything by itself.
+
+Known limits. When only a part of a statement is in the app, auto-pay's payment is for another amount than the bill. After an undo both can then be there, and the message doesn't name them. The same goes for an entry on another account than the one that pays now. An undo record is kept for 30 days and the last 100 imports: an entry that still waits in it goes with it. An entry you delete because the message says so isn't brought back by a later undo. The number of entries "set back" can be one off. A tab that still runs v1.1.0 can't undo an import of this version: it says that it couldn't, and changes nothing.
+
+Payments are gone through once, the oldest first. Each can have two entries, the bank's row and the card's, and both are named (`entriesFor`). An entry that is found no longer counts in later statements. When a card's auto-pay is changed while the review is open, so that nothing would pay the card any more, the import stops, writes nothing and says to start again.
+
+An undo takes out a card payment that nothing owes any more in the same step, and notes it in the synced list of deletions with the rows it stood for. Before that, another device that had the bank's file brought the payment back, and the bank was 1,000 short. The note is only used for a payment that keeps a file's amount and whose rows are all undone (`deletionsFor` in `P/state/store.ts`). A payment that a file on the other device has stays. Every device needs this version for that.
+
+ Tests: "[auto-pay]" in `tests/import-matches.test.ts`, "a card payment in each file" in `tests/import-undo.test.ts`. BUG-28 (a payment typed by hand before the due date) is still open.
+
+### BUG-94. Common file shapes can't be imported, and the screen doesn't say why
+
+Area: Import, file reading. Severity: Medium. Confidence: Confirmed by probe and in the browser. Effort: M. Fix risk: Low. Worth fixing: Yes, in B34.
+
+**Expected vs actual.** Expected: The file is read, or a sentence says what it is and what to do. Actual: Lines above the header, a semicolon file, a file with no header, and an Excel file each stop at "Match columns" with odd choices such as `Datum;Text;Betrag` or `PK`. A tab file gets through and every row is refused. "DR" and "CR" as column names aren't recognised. With no header row, the first transaction becomes the header.
+
+**Evidence.** `src/lib/util/csv.ts` splits on commas and takes the first filled row as the header.
+
+**Suggested fix.** Try comma, semicolon and tab. Take as header the first row that looks like column names, and show it. Offer "my file has no header row". Recognise Excel files and say how to save as CSV.
+
+**Stored data.** None.
+
+**Status. Fixed** (2026-12-23), with B34. Commas, semicolons and tabs are told apart by the lines themselves. The line with the column names is the first with a word for a date and another word a statement has, and no dates or numbers; the screen shows it and it can be changed, also to "there are no column names". Cells copied from a spreadsheet can be pasted. An Excel file, a PDF and a web page saved as .xls are each named, with what to do. Tests: "[file] where the rows start" in `tests/import-files.test.ts`.
+
+### BUG-95. A currency sign that disagrees with the account is ignored
+
+Area: Import, currency. Severity: Medium. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes, in B34.
+
+**Expected vs actual.** Expected: A question. Actual: -$1200.00 into a rupee account is stored as 1,200 rupees.
+
+**Evidence.** `P/domain/import/common.ts:64` removes the sign. A heading such as "Amount (GBP)" is ignored too.
+
+**Suggested fix.** Collect the signs and codes seen in the amount cells and its heading. If they disagree with the account, ask, as for "Currency of this file".
+
+**Stored data.** None.
+
+**Status. Fixed** (2026-12-23), with B34. A row that states another currency than its account is skipped, with both named, and never stored as the account's currency. "$" fits any dollar account. Tests: "[bank] the currency a row states" in `tests/import-files.test.ts`.
+
+### BUG-96. An account column overrides the account the person chose
+
+Area: Import, transactions. Severity: Medium. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes, in B34.
+
+**Steps.** Choose "Main bank" on step 1. The file has "Account Number" with one value, XX1234.
+
+**Expected vs actual.** Expected: Main bank. Actual: The import offers to create an account called XX1234. The same happens with "Card No." and with the cardholder's name.
+
+**Suggested fix.** When the column has one unknown value, map it to the chosen account and remember it.
+
+**Stored data.** None.
+
+**Status. Fixed** (2026-12-23), with B34. When the account column has one value and nothing in the app has that name, it goes to the account chosen on the first step, and the name is remembered for the next file. Checked in Chrome with a card file that has a "Card No." column (`prefill` in `P/ui/ImportTransactions.tsx`).
+
+### BUG-97. Rejected orders and pending card rows are imported
+
+Area: Import, file reading. Severity: Medium. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes, in B34.
+
+**Expected vs actual.** Expected: 10 units, spending of 10. Actual: 20 units with a rejected order counted. Spending of 310 with a pending hotel hold of 300.
+
+**Evidence.** No code looks at a status column.
+
+**Suggested fix.** Find a status column. Skip rejected, cancelled, reverted and pending rows with a reason, and let the person include them.
+
+**Stored data.** None.
+
+**Status. Fixed** (2026-12-23), with B34. A status column is found by its name and its words. Rows marked rejected, cancelled, failed, declined, pending, reversed, on hold and the like are left out, and the columns step lists each status with its number of rows and a tick, so any can be included. Tests: "[bank] rows that aren't final are left out" and "[broker] status" in `tests/import-files.test.ts`.
+
+### BUG-98. Several brokers' words, and files without an action column, don't import
+
+Area: Import, holdings. Severity: Medium. Confidence: Confirmed by probe and in the browser. Effort: S to M. Fix risk: Low. Worth fixing: Yes, in B36.
+
+**What happens.** "Bought", "Sold", "YOU BOUGHT", "YOU SOLD" and "REINVESTMENT" are guessed as Ignore. The US broker file gave "Nothing to import". The message does say to check the Type mapping. A file that shows a sale as a negative quantity, with no action column, can't be imported at all.
+
+**Evidence.** `guessAction` at `P/ui/ImportHoldings.tsx:62`.
+
+**Suggested fix.** Match whole words including these. Without an action column, let the sign of the quantity decide. Leave unknown words unchosen and ask.
+
+**Stored data.** None.
+
+**Status. Fixed** (2026-12-23), with B36. Whole words are matched, with "Bought", "Sold", "YOU BOUGHT", "YOU SOLD", "REINVESTMENT", "B" and "S" among them, and the first one decides, not the security's name after it (`guessAction`). A word that says nothing ("Journal", "Conversion") is no longer ignored in silence: it stands first in the matching step, unchosen, and Next stays off until it is chosen. One button ignores all of them. Without a type column the sign of the quantity decides, and the screen says how many rows that makes a buy and how many a sale. Tests: "[words]".
+
+### BUG-99. Correcting the direction and importing again adds the file a second time
+
+Area: Import, duplicates. Severity: Medium. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes, in B31.
+
+**Expected vs actual.** Expected: 79,000 (100,000 - 25,000 + 4,000), or a notice. Actual: 100,000: the wrong rows and the right rows cancel out, and reports hold both.
+
+**Evidence.** The check for "imported earlier the other way round" (`P/domain/import/transactions.ts:704`) only covers files with two amount columns.
+
+**Suggested fix.** Run that check in every mode, and offer to turn the stored rows round. It must ship together with BUG-12 and BUG-42.
+
+**Stored data.** Changes the type of rows the person agrees to turn.
+
+**Status. Fixed** (2026-12-23), with B31. The check runs in every way of reading a file. Rows here the other way round are asked about: turn the stored ones, leave them, or add the file's rows as other payments. "Turn" changes only the direction, so categories and notes stay. In the case above the balance is 79,000. Undo turns them back. Tests: "[turned]" in `tests/import-direction.test.ts`.
+
+### BUG-100. Undoing a big import makes the device forget what else was deleted
+
+Area: Import, undo, sync. Severity: Medium. Confidence: The list confirmed by probe, the effect on a merge by reading. Effort: S to M. Fix risk: Medium. Worth fixing: Yes, in B33.
+
+**Steps.** Delete one entry by hand. Import 4,000 rows. Undo.
+
+**Expected vs actual.** Expected: The hand deletion is still remembered. Actual: It isn't. The list is full with 3,000 import rows, and the list adds 427 KB to every snapshot, before any compression.
+
+**Evidence.** The cap in `src/lib/sync/deletions.ts:35`.
+
+**Suggested fix.** Don't list rows that were never in a published snapshot. For the rest, let hand deletions win over undone rows when the list is cut.
+
+**Stored data.** The synced list. Its shape doesn't change, so older versions read it as before.
+
+**Status. Fixed** (2026-12-23), with B33. Two changes:
+- The device remembers the newest version of its data that went into a snapshot, a backup file or a merge (`AppSettings.sharedVersion`, written before the data leaves). An import undone before that happened leaves nothing on the deletion list. In the case above only the hand deletion is on it.
+- When the list is over 3,000, rows of an undone import only fill the room the other deletions leave (`combineDeletionsCut` in `src/lib/sync/deletions.ts`). `deletionsForgottenBefore` still is the newest time among what was cut.
+
+When the device can't be sure, it lists the rows: for records of older versions, for rows that were on the list before (the same file imported, undone and imported again), and once the list has ever been cut. A single row deleted by an undo is marked (`Deletion.undone`), because one entry alone otherwise reads as deleted by hand. Tests: "BUG-100" and "one row undone" in `tests/import-undo.test.ts`. Limit: a holding deleted by hand together with its imported trades looks like an undo in the list, so those trades give way as well. The holding itself stays listed. If the browser has no room to note that an import is about to be shared, the upload stops and the message says so: without the note, undoing it would tell no other device. A backup is still made then.
+
+### BUG-101. Undo deletes a holding the person has set up since
+
+Area: Import, undo. Severity: Medium. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes, in B33.
+
+**Steps.** Import a file that creates a holding. Give it a name, a ticker, a note and a linked account. Undo the import.
+
+**Expected vs actual.** Expected: the holding stays, its imported rows go, and the screen says so. Actual: undo removes it, with everything typed on it.
+
+**Evidence.** `P/state/store.ts:1572` only looks at entries, not at the holding.
+
+**Suggested fix.** Compare with the record as it was created. Keep it if it changed. Fix it with BUG-41.
+
+**Stored data.** The undo record only.
+
+**Status. Fixed** (2026-12-23), with B33, the same way as BUG-41. A holding that was renamed, or given a ticker, a note or a linked account, stays without its imported rows, and the screen names it. Prices the app fetched for a position that is gone go too. Tests: "BUG-101" in `tests/import-undo.test.ts`. An import made by 1.1.0 has no copy of what it created: there, a holding with a later edit time than the import stays.
+
+### BUG-102. A row the bank put in another category is imported again
+
+Area: Import, duplicates. Severity: Medium. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes, in B35.
+
+**Expected vs actual.** Expected: 0 new rows. Actual: 1.
+
+**Evidence.** The file's category is part of the row's id (`P/domain/import/transactions.ts:401`).
+
+**Suggested fix.** The check from BUG-87 catches it. Don't change the id: every row imported so far would look new. Small once BUG-87 is built.
+
+**Stored data.** None.
+
+**Status. Fixed** (2026-12-23), with B35, by the check of BUG-87: a row of the same day, amount and direction is asked about whatever its category or text says. Tests: "[same]" in `tests/import-matches.test.ts`.
+
+### BUG-103. Older Windows text files store broken letters
+
+Area: Import, file reading. Severity: Low. Confidence: Confirmed in the browser. Effort: S. Fix risk: Low. Worth fixing: Yes, in B34.
+
+**What happens.** "Café" is stored as "Caf" and a replacement mark, and an amount with a pound sign is skipped.
+
+**Suggested fix.** If the text isn't valid UTF-8, read it as Windows-1252.
+
+**Stored data.** Notes already stored stay as they are.
+
+**Status. Fixed** (2026-12-23), with B34. A file that isn't valid UTF-8 is read as Windows-1252, and one that starts with the mark of UTF-16 as that (`decodeText` in `src/lib/util/csv.ts`). Tests: "[file] what it is written in" in `tests/import-files.test.ts`.
+
+### BUG-104. Only one fee column can be chosen
+
+Area: Import, holdings. Severity: Low. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes, in B36.
+
+**Expected vs actual.** Expected: 1,012 with commission 5 and fees 7. Actual: 1,005.
+
+**Suggested fix.** Allow a second fee column and add them.
+
+**Stored data.** None.
+
+**Status. Fixed** (2026-12-23), with B36. A second fee column can be chosen, and the two are added: 1,012 in the case above. Both are guessed from their names. A column named as a total is taken alone. Tests: "[fees] BUG-104". Limit: two columns, not three.
+
+### BUG-105. Undo doesn't forget the choices that were wrong
+
+Area: Import, undo. Severity: Low. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes, in B33.
+
+**What happens.** A bank name mapped to the wrong account is offered again after undo.
+
+**Suggested fix.** Keep the previous choices in the undo record and restore them.
+
+**Stored data.** On this device only.
+
+**Status. Fixed** (2026-12-23), with B33. The undo record holds each remembered name before and after the import (`ImportBatch.previousAliases`). Undo puts back the one before, or forgets it when there was none. A name changed since is left. A name a later import filed too stays until that one is undone. Tests: "BUG-105" in `tests/import-undo.test.ts`.
+
+### BUG-106. An empty account or category stays after undoing two imports
+
+Area: Import, undo. Severity: Low. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes, in B33.
+
+**What happens.** The first import created the account, the second used it. After undoing both, first one first, the empty account stays.
+
+**Suggested fix.** When an undo keeps a created record because another import uses it, hand it to that import's undo record.
+
+**Stored data.** On this device only.
+
+**Status. Fixed** (2026-12-23), with B33. An account, category, person or holding that stays because a later import uses it passes to that import's undo record, with its copy. Undoing both leaves nothing empty, in either order. Tests: "BUG-106" in `tests/import-undo.test.ts`.
+
+### BUG-107. The result of an import can be lost or look like a failure
+
+Area: Import, robustness. Severity: Low. Confidence: Confirmed by probe and in the browser. Effort: S. Fix risk: Low. Worth fixing: Yes, in B30.
+
+**What happens.** A tap outside while the button says "Importing" closes the wizard. 20,000 rows were stored and nothing said so. If saving the remembered choices fails after the rows were written, the person sees only an error, though the import worked.
+
+**Suggested fix.** Don't close while busy. Save the choices in the same write.
+
+**Stored data.** None.
+
+**Status. Fixed** (2026-12-23), with B30. Neither import can be closed while it writes. The names the file's banks, people and categories were filed under are saved in the same write as the rows, so a full disk can't leave one without the other. When a write fails, the screen says that nothing was imported and why. Tests: "[review] where the file's names were filed is saved with the rows, in one write" in `tests/import-direction.test.ts`. How the columns were read is remembered on the device after that, and a full disk only means it is asked again.
+
+### BUG-108. A record deleted on one device and kept on another comes back on the first without a question
+
+Area: Sync, merge. Severity: Medium. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Fixed.
+
+**What happens.** The laptop deletes a rent of 300, so its bank shows 1,150. The phone still has the rent and merges. There the owner picks "Keep it", or that is preselected because the phone has just joined the folder. When the laptop is opened next, it loads the rent by itself: the bank shows 850, and the only word is "Loaded the latest changes". The same happened when the rent was edited on the phone after it was deleted, when a backup restored there brought it back, and when the phone, not having heard of the deletion, imported the file after it: a row of a bank's file, or a holding with its trades.
+
+**Why.** A merge that keeps a record writes it as edited just now, so that the merge on the deleting device doesn't suggest to delete it again. An import writes the present time too. The look before a load took every record written after its deletion for news.
+
+**Status. Fixed** (2026-12-24). A device asks before it loads any record that it knows as deleted. It doesn't matter how it was deleted (by hand, a holding with its trades, an import undone, a restore, before a change of folder), nor what brought it back or when. An entry that stands for a deleted row of a file is asked about too. The device asks when it is opened, comes back into sight or is open in a second tab. The review marks the record "deleted before" and says: "Another device still has it, or added it again". "Load this snapshot" brings it back, "Not now" leaves everything as it is.
+
+- **It is asked once.** After "Load this snapshot" or a merge the record is off the list, here and in the snapshot that this device sends. Another device that knows of the deletion asks for itself. If the record is deleted again, the other devices are told to delete it.
+- **What the app makes again by itself loads without a question:** a card's automatic payment, and the day's value that a price or wallet refresh wrote after that day's value was deleted. A payout at maturity is worked out on reading, so it is no record.
+- **"Delete it" in a merge holds.** Chosen for a record that was kept or edited since, it left the first deletion's time on the list. The other device then suggested to keep the record once more, and it went back and forth. It now counts as a deletion made at that moment. So does a day's value deleted there after a refresh had fetched it again: a device that knows of it asks before it loads that value from a third one. A row of an undone import that is deleted this way doesn't count as deleted by hand, also when the lists of both devices are full, so the next import of the file brings it in.
+- What a merge suggests and what "Keep it" writes are as before. No new field.
+
+Performance: with all lists full and 30,000 records added, the look takes about 30 ms instead of 15.
+
+Where: `rowsBack` and `carriedOut` in `src/lib/sync/merge.ts`, `everDeleted` in `src/lib/sync/deletions.ts`, `madeAgain` in `P/state/store.ts`, `checkRemote` and `startupCheck` in `P/state/sync-controller.ts`, `rowsBackText` in `P/ui/merge-labels.ts`. Tests: the BUG-108 sections of `tests/deletions.test.ts` and `tests/google.test.ts`.
+
+Limits:
+
+- A question more than needed, once on each other device that knows of the deletion: a file that was imported, undone and imported again, a row that was ticked again on purpose, a "Replace" that was undone after the device had loaded it, a wallet's holding that was deleted and that the next refresh found again.
+- An import that was undone before it ever left the device isn't on the list (BUG-100), so what another device imported from the same file loads without a question.
+- When the list is full and has let go of a deletion, a record that another device kept since then loads without a question, as its edit time is later than what the list forgot.
+- "Delete it" in a merge, on an entry that was typed and stands for a row of a file: the row counts as deleted by hand from then on, also when its import had been undone. The next import leaves it out, says so, and brings it in when it is ticked.
+- v1.1.0 loads such a record by itself, as before. Beside it, or with the clocks of two devices more than a day apart, two reviews can go on suggesting opposite answers for one record, also as before. To end it, pick the answer that isn't suggested on one of the two, then update, or set the clock right.
+
+### BUG-109. The first unlock of a folder from 2026-07 or earlier can bring back a deleted entry
+
+Area: Sync, upgrade. Severity: Low. Confidence: Confirmed by probe. Effort: M. Fix risk: Medium (it is the only way in for such a folder). Worth fixing: Later.
+
+**What happens.** Folders from 2026-07 and earlier have no password file. The first device that unlocks such a folder converts it, and for that it first takes over the newest file in it. There is no review:
+
+- The laptop has entries of 10, 20 and 30. In the phone's newer file the first is gone and the second is 99. After the unlock the laptop has 99 and 30.
+- A second file with the same version number is joined, so that nothing in it is lost. If it holds an entry that was deleted on this device, the entry is back.
+
+A device with changes that it hasn't sent refuses to convert the folder and says so. Nothing is lost there.
+
+**How likely.** It can't happen to a folder that any device has unlocked since: it has a password file, and every look at it goes through the review. What is left is a folder that nobody has opened with a version of the app from after 2026-07.
+
+**Where.** `migrateFromV1` in `P/state/sync-controller.ts`: the load of the newest file, and the files at the same version after it.
+
+**Suggested fix.** Convert the folder without taking its data over, and let the normal look with its review follow. That needs the old key for one more read, after the password file is written.
+
+**Stored data.** None to repair. A deleted entry that came back this way can be deleted again.
+
 ## Already in the backlog, not repeated as bugs
 
 These were seen again during the audit. `docs/BACKLOG.md` already describes them, so they have no entry above.
 
-- No confirmation and no undo when deleting a transaction, a holding or one entry of a holding (B01).
-- No account shows its own balance anywhere, so a wrong balance cannot be spotted (B04, whose balances per account are built: Show balances on the Accounts screen, and one account's balance above its transactions). This made BUG-01 and the opening-balance items much harder to notice.
+- No confirmation and no undo when deleting a transaction, a holding or one entry of a holding (B01, partly done 2026-12-25: deleting a holding asks first).
+- No account shows its own balance anywhere, so a wrong balance cannot be spotted (B04, whose balances per account are built: Show balances on the Accounts screen, and one account's balance above its transactions). This made BUG-01 (fixed since) and the opening-balance items much harder to notice.
 - The category list is not added up under parent categories (B06).
 - The ledger totals and the category list use today's exchange rate, the monthly chart uses each day's rate, so the same period can show two totals (B07).
 - A value of any age counts as current, the fund price's own date is thrown away, and a value typed today loses to a price refresh (B11, done 2026-12-22 except the fund price's own date).

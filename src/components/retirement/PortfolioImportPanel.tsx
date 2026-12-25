@@ -10,10 +10,12 @@ import {
   type PortfolioSnapshot,
 } from "../../utils/portfolioImport";
 import { SHARED } from "../../features/portfolio/model/types";
+import { errorWords } from "../../features/portfolio/state/failed-writes";
 import { todayIso } from "../../lib/util/format";
-import { formatCurrency, inputCls, num } from "./format";
+import { ReportToDialog, unreadableText, useProblems } from "../../features/portfolio/ui/number-fields";
+import { formatCurrency, inputCls } from "./format";
 import { HELP } from "./help";
-import { Field, InfoTip, NumberField } from "./ui";
+import { Field, InfoTip, NumberBox, NumberField } from "./ui";
 
 // Extra explanation for groups whose suggested return needs one.
 const GROUP_HELP: Partial<Record<ImportGroupKey, string>> = {
@@ -48,6 +50,8 @@ export function PortfolioImportPanel({
   // The imported buckets grow before retirement, so their interest is taxed
   // at today's rate, which may differ from the retirement rate set below.
   const [taxToday, setTaxToday] = useState(defaultTaxRate);
+  // The boxes that hold text no number can be read from: nothing is imported until they can.
+  const [unread, reportUnread] = useProblems();
   const [edits, setEdits] = useState<
     Partial<Record<ImportGroupKey, { include?: boolean; ret?: number; vol?: number }>>
   >({});
@@ -59,7 +63,7 @@ export function PortfolioImportPanel({
         if (!cancelled) setSnapshot(s);
       },
       (e: unknown) => {
-        if (!cancelled) setError(e instanceof Error ? e.message : String(e));
+        if (!cancelled) setError(errorWords(e));
       },
     );
     return () => {
@@ -90,6 +94,7 @@ export function PortfolioImportPanel({
     setEdits((e) => ({ ...e, [key]: { ...e[key], ...p } }));
 
   return (
+    <ReportToDialog value={reportUnread}>
     <div className="mb-4 rounded-md border-2 border-green-300 bg-white p-4">
       <div className="mb-2 flex items-center text-sm font-semibold text-green-900">
         Import from Portfolio
@@ -212,12 +217,12 @@ export function PortfolioImportPanel({
                   </div>
                   <Field className="col-span-6 sm:col-span-3" label="Return %" help={HELP.returnAfterTax}>
                     {(id) => (
-                      <input id={id} type="number" step="0.1" value={ret} onChange={(e) => edit(group.key, { ret: num(e.target.value) })} className={inputCls} />
+                      <NumberBox id={id} name={`Return % of ${group.label}`} step="0.1" value={ret} empty={0} onChange={(v) => edit(group.key, { ret: v ?? 0 })} />
                     )}
                   </Field>
                   <Field className="col-span-6 sm:col-span-3" label="Volatility %" help={HELP.importVolatility}>
                     {(id) => (
-                      <input id={id} type="number" step="0.5" min={0} value={vol} onChange={(e) => edit(group.key, { vol: num(e.target.value) })} className={inputCls} />
+                      <NumberBox id={id} name={`Volatility % of ${group.label}`} step="0.5" min={0} value={vol} empty={0} onChange={(v) => edit(group.key, { vol: v ?? 0 })} />
                     )}
                   </Field>
                 </div>
@@ -254,14 +259,16 @@ export function PortfolioImportPanel({
             <button
               type="button"
               onClick={() => onImport(toBuckets(), "replace")}
-              className="rounded-md bg-green-600 px-3 py-1.5 text-sm text-white hover:bg-green-700"
+              disabled={unread.size > 0}
+              className="rounded-md bg-green-600 px-3 py-1.5 text-sm text-white hover:bg-green-700 disabled:opacity-50"
             >
               Replace my buckets
             </button>
             <button
               type="button"
               onClick={() => onImport(toBuckets(), "add")}
-              className="rounded-md border border-green-600 px-3 py-1.5 text-sm text-green-800 hover:bg-green-50"
+              disabled={unread.size > 0}
+              className="rounded-md border border-green-600 px-3 py-1.5 text-sm text-green-800 hover:bg-green-50 disabled:opacity-50"
             >
               Add to my buckets
             </button>
@@ -271,6 +278,10 @@ export function PortfolioImportPanel({
           Cancel
         </button>
       </div>
+      {preview && ticked.length > 0 && unread.size > 0 && (
+        <p className="mt-2 text-sm text-red-700">{unreadableText([...unread.values()]).replace("you can save", "you can import")}</p>
+      )}
     </div>
+    </ReportToDialog>
   );
 }

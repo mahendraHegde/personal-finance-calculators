@@ -9,9 +9,12 @@
 // A payment once recorded is history (BUG-11): a change of settings (auto-pay off,
 // card archived, another paying account, statement or due day) never deletes it,
 // moves it to another account or re-dates it. The settings in force apply only to
-// statements after the last recorded payment. A recorded payment's amount still
-// follows the card's real transactions (a charge or refund entered later), and it
-// goes only when its statement owes nothing at all.
+// statements after the last recorded payment, and to an older one that owes something
+// now, as when a file imported later brings its charges, if the payments next to it
+// were made under them (BUG-93). A recorded payment's amount still follows the card's
+// real transactions (a charge or refund entered later), and it goes only when its
+// statement owes nothing at all. One that a file of the paying account has too is what
+// was really paid: it keeps its amount and stays, unless the file's row is an entry too.
 //
 // The payoff amount is the statement balance AS OF THE CLOSING DATE — not the
 // card's live balance — so charges made after the statement closed (next cycle's)
@@ -25,6 +28,7 @@ import { isoFromParts } from "../../../lib/util/date";
 import { isValidIsoDate } from "./holdings";
 import type { Account, AutopayTerms, ID, Transaction } from "../model/types";
 import { SHARED } from "../model/types";
+import { importTxnIdPrefix } from "./import/matches";
 import { accountTxnDelta } from "./networth";
 
 /** Deterministic id for a card's payoff of the cycle closing on `closeDate`. Stable
@@ -62,8 +66,14 @@ export function parseAutopayId(id: string): { cardId: ID; close: string } | unde
  *  with the prefix is left exactly as stored. */
 export function isWorkedOutPayment(t: Pick<Transaction, "id" | "type" | "transferToAccountId" | "date">): boolean {
   const named = parseAutopayId(t.id);
-  return named !== undefined && t.type === "transfer" && t.transferToAccountId === named.cardId && isValidIsoDate(t.date);
+  return named !== undefined && t.type === "transfer" && String(t.transferToAccountId) === named.cardId && isValidIsoDate(t.date);
 }
+
+/** A row of an imported file of the paying account was found to be this payment (`importedAs`), so its
+ *  amount is what was really paid: it no longer follows the card's charges, and the payment stays. A
+ *  row of the card's own file doesn't say which account paid, so with only that one it can still be
+ *  replaced by a payment entered by hand. */
+export const inPayersFile = (t: Pick<Transaction, "accountId" | "importedAs">): boolean => t.importedAs?.some((id) => id.startsWith(importTxnIdPrefix(t.accountId))) === true;
 
 /** The fields of such a payment that the next pass writes again from the card's own charges (or it
  *  deletes the payment, when its statement owes nothing). Its date and paying account are history
@@ -127,9 +137,9 @@ function closedCycles(terms: AutopayTerms, asOf: string): Cycle[] {
 /**
  * The transfers that SHOULD exist for every card: the payments already recorded
  * (history, kept with their paying account and date, the amount brought up to date),
- * then, while auto-pay is on, one per CLOSED billing cycle after the last recorded
- * payment that owes something, moving that cycle's statement balance from the payer
- * to the card, dated at the due date. Deterministic from the stored rows, the card's
+ * then, while auto-pay is on, one per other CLOSED billing cycle that owes something
+ * (before the last recorded payment: see the top), moving that cycle's statement balance
+ * from the payer to the card, dated at the due date. Deterministic from the stored rows, the card's
  * config and its REAL (non-autopay) transactions.
  *
  * The card's balance at each cycle close is a single O(deltas) prefix-sum over the
@@ -148,34 +158,47 @@ function closedCycles(terms: AutopayTerms, asOf: string): Cycle[] {
  * archived / a missing / different-currency / self-referential payer (a transfer
  * can't be mis-scaled or self-paid); their recorded payments stay. A managed row
  * whose id doesn't parse, or that doesn't pay its own card, is returned unchanged.
+ *
+ * `replaces`: asked for each payment, a card's oldest first, which of `transactions` it takes the
+ * place of. Those don't count in the statements after it, as if they weren't there.
  */
 export function desiredAutopayTransfers(
   accounts: Account[],
   transactions: Transaction[],
   asOf: string,
   fx?: FxTable,
+  replaces?: (payment: Transaction, close: string) => readonly Transaction[],
 ): Transaction[] {
   const byId = new Map(accounts.map((a) => [a.id, a]));
   const real = transactions.filter((t) => !isAutopayTransaction(t));
   const out: Transaction[] = [];
   // The payments already recorded, by card, oldest statement first.
   const recorded = new Map<ID, { close: string; t: Transaction }[]>();
-  // Ids held by rows left as stored: a new payment never takes one, or the reconcile would
-  // write over a row this function promises to leave alone.
+  // Ids held by stored rows: a new payment never takes one, or the reconcile would write over a row
+  // this function promises to leave alone, or over a payment of card 5 for card "5", and back again.
   const taken = new Set<string>();
   for (const t of transactions) {
     if (!isAutopayTransaction(t)) continue;
+    taken.add(t.id);
     const named = parseAutopayId(t.id);
-    if (!named || !isWorkedOutPayment(t)) {
+    const cardId = t.transferToAccountId; // not the text in the id: a card's id may be a number (BUG-29)
+    if (!named || cardId === undefined || !isWorkedOutPayment(t)) {
       out.push(t); // not ours to judge: left exactly as stored
-      taken.add(t.id);
       continue;
     }
-    const list = recorded.get(named.cardId);
+    const list = recorded.get(cardId);
     if (list) list.push({ close: named.close, t });
-    else recorded.set(named.cardId, [{ close: named.close, t }]);
+    else recorded.set(cardId, [{ close: named.close, t }]);
   }
 
+  // The rows that a payment stands for can be entries too, as another device imported them (`sureDoubles`
+  // lists the two). The payment then goes when its statement owes nothing: the money is in those entries. With
+  // anything owed it stays as it was paid, or both would count and not be listed. With `replaces` such an
+  // entry can be one that the payment takes the place of.
+  const ids = new Set(replaces ? [] : transactions.map((t) => t.id));
+  const goes = (t: Transaction, owed: number): boolean => owed <= 0 && t.importedAs!.every((id) => ids.has(id));
+
+  const replaced = new Set<Transaction>();
   for (const card of accounts) {
     const history = (recorded.get(card.id) ?? []).sort((a, b) => (a.close < b.close ? -1 : a.close > b.close ? 1 : 0));
     const lastClose = history.length > 0 ? history[history.length - 1].close : undefined;
@@ -186,52 +209,66 @@ export function desiredAutopayTransfers(
     const terms = card.autopay;
     const payer = terms ? byId.get(terms.fromAccountId) : undefined;
     const canPay = terms !== undefined && !card.archived && payer !== undefined && payer.id !== card.id && payer.currency === card.currency;
-    const fresh =
-      canPay && terms
-        ? closedCycles(terms, asOf).filter(
-            (c) =>
-              (lastClose === undefined || (c.close > lastClose && lastDue !== undefined && c.due > lastDue)) &&
-              !taken.has(autopayId(card.id, c.close)),
-          )
-        : [];
+    const closed = canPay && terms ? closedCycles(terms, asOf) : [];
+    // A statement before the last recorded payment gets one of its own when it owes something now, as a
+    // file imported after a newer one brings its charges (BUG-93). Not when the payments next to it
+    // were made under other settings.
+    const dueOf = new Map(closed.map((c) => [c.close, c.due]));
+    const asNow = (h: { close: string; t: Transaction } | undefined): boolean => h === undefined || (h.t.accountId === payer?.id && dueOf.get(h.close) === h.t.date);
+    const fresh = closed.filter((c) => {
+      if (taken.has(autopayId(card.id, c.close))) return false;
+      if (lastClose === undefined || lastDue === undefined) return true;
+      if (c.close > lastClose) return c.due > lastDue;
+      const next = history.findIndex((h) => h.close >= c.close);
+      return history[next]!.close !== c.close && asNow(history[next]) && asNow(history[next - 1]);
+    });
     const cycles: { close: string; due: string; kept?: Transaction }[] = [
       ...history.map((h) => ({ close: h.close, due: h.t.date, kept: h.t })),
       ...fresh,
-    ];
+    ].sort((a, b) => (a.close < b.close ? -1 : 1));
     if (cycles.length === 0) continue;
 
     // Build the card's dated balance changes once (opening balance + every real
     // transaction that touches it), then sweep them against the ascending cycle
     // closes to get the balance at each close in one linear pass.
-    const deltas: { date: string; amt: number }[] = [];
+    const deltas: { date: string; amt: number; t?: Transaction }[] = [];
     if (card.openingBalance) {
       deltas.push({ date: card.openingBalanceDate ?? EPOCH_SENTINEL, amt: card.openingBalance });
     }
     for (const t of real) {
       const d = accountTxnDelta(t, card, fx);
-      if (d !== 0) deltas.push({ date: t.date, amt: d });
+      if (d !== 0) deltas.push({ date: t.date, amt: d, t });
     }
     deltas.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
 
     let priorPaid = 0;
     let i = 0;
     let running = 0;
+    const pay = (payment: Transaction, close: string): void => {
+      out.push(payment);
+      for (const t of replaces?.(payment, close) ?? []) replaced.add(t);
+    };
     for (const { close, due, kept } of cycles) {
-      while (i < deltas.length && deltas[i].date <= close) running += deltas[i++].amt;
+      for (; i < deltas.length && deltas[i].date <= close; i++) if (!replaced.has(deltas[i].t!)) running += deltas[i].amt;
       // Amount still owed on this statement = the debt at close, less what earlier
       // cycles' payoffs already covered.
       // To the cent, so tiny float residue in the summed balance doesn't churn the reconcile diff.
       const owed = roundCents(Math.max(0, -(running + priorPaid)));
+      if (kept && inPayersFile(kept) && !goes(kept, owed)) {
+        priorPaid += kept.amount;
+        pay(kept, close);
+        continue;
+      }
       if (owed <= 0) continue;
       priorPaid += owed;
       if (kept) {
         // The amount (and the card's currency, which the statement is in) follow the statement;
         // the date and the account it was paid from are history.
-        out.push({ ...kept, amount: owed, currency: card.currency });
+        pay({ ...kept, amount: owed, currency: card.currency }, close);
         continue;
       }
       if (!payer) continue;
-      out.push({
+      pay({
         id: autopayId(card.id, close),
         date: due,
         type: "transfer",
@@ -242,7 +279,7 @@ export function desiredAutopayTransfers(
         currency: card.currency,
         note: "Statement auto-pay",
         updatedAt: "",
-      });
+      }, close);
     }
   }
   return out;

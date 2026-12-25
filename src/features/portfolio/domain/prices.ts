@@ -6,8 +6,8 @@
 import type { Holding, HoldingEvent } from "../model/types";
 import { roundCents } from "../../../lib/money/currency";
 import { formatDate } from "../../../lib/util/format";
-import { currentHoldingValue, isClosed, latestValuation, netUnits, unitsIncomplete } from "./holdings";
-import { AUTO_VALUATION_NOTE, autoValuationId, isAutoMark } from "./marks";
+import { currentHoldingValue, isClosed, latestValuation, netUnits, overtakenReading, unitsIncomplete } from "./holdings";
+import { AUTO_VALUATION_NOTE, autoValuationId, isAutoMark, isKeptMark, walletAnswerOf } from "./marks";
 
 export { AUTO_VALUATION_NOTE, WALLET_VALUATION_NOTE, autoValuationId, isAutoMark } from "./marks";
 
@@ -28,7 +28,7 @@ export interface RefreshSlot {
 }
 
 const ACTIVITY_LABEL: Readonly<Record<HoldingEvent["type"], string>> = {
-  opening: "an opening balance",
+  opening: "a starting position",
   buy: "a buy",
   sell: "a sale",
   dividend: "a dividend",
@@ -43,7 +43,7 @@ export const ENTERED_TODAY = "a value for today was entered by hand, not overwri
 export const KEPT_TODAY: ReadonlySet<string> = new Set([EDITED_TODAY, ENTERED_TODAY]);
 /** The refresh's own record for today, edited by hand, is never written over, but it no longer
  *  counts: something was recorded after it, so the holding shows no value until a new one is
- *  added. A failure, unlike KEPT_TODAY. */
+ *  added. A failure, unlike KEPT_TODAY. Not on a wallet holding, whose value still counts. */
 export const OVERTAKEN_TODAY = "today's value, edited by hand, no longer counts as something was recorded after it: add a new value";
 
 /**
@@ -58,15 +58,18 @@ export const OVERTAKEN_TODAY = "today's value, edited by hand, no longer counts 
  *   shown, say from a device whose date is already the next day); one entered by hand is kept,
  *   and the reason names its date;
  * - a buy, sale, dividend or adjustment is dated after that: no value can show before then, so
- *   nothing is written, and the reason names its date.
+ *   nothing is written, and the reason names its date. A wallet's value (`wallet`) shows whatever
+ *   is recorded beside it (BUG-35), so it is written.
  * The plans (buildValuations, domain/wallets) and the store's checks inside its lock all decide
  * with this. `events` are the holding's.
  */
-export function refreshTarget(events: readonly HoldingEvent[], holdingId: string, day: string): RefreshSlot | { reason: string } {
+export function refreshTarget(events: readonly HoldingEvent[], holdingId: string, day: string, wallet = false): RefreshSlot | { reason: string } {
   const blocked = refreshBlockedOn(events, holdingId, day);
   const latest = latestValuation(events);
-  // A sold-out holding keeps the reason it always had: no value is shown for it either way.
-  const counts = isClosed(events) || currentHoldingValue([...events]) !== null;
+  // A sold-out holding keeps the reason it always had: no value is shown for it either way. A
+  // wallet holding's value overtaken by a record still shows, but a fresh reading is better.
+  const shows = isClosed(events) || currentHoldingValue([...events]) !== null;
+  const counts = shows && !overtakenReading(events, day);
   const own = autoValuationId(holdingId, day);
   if (blocked === "entered" && counts && latest && latest.date === day && !isAutoMark(latest)) return { reason: ENTERED_TODAY };
   let slot: RefreshSlot = { id: own, date: day };
@@ -74,15 +77,19 @@ export function refreshTarget(events: readonly HoldingEvent[], holdingId: string
     if (!isAutoMark(latest)) {
       return { reason: `a value entered by hand is dated ${formatDate(latest.date)}, after today, so today's wasn't saved. Correct its date if it's wrong` };
     }
-    slot = { id: latest.id, date: latest.date };
+    // The owner's answer about a wallet holding keeps its own record: the reading goes beside it, or
+    // it would pass for their answer.
+    if (walletAnswerOf(latest) === undefined) slot = { id: latest.id, date: latest.date };
+    else if (refreshBlockedOn(events, holdingId, latest.date) === "edited") return { reason: EDITED_TODAY };
+    else slot = { id: autoValuationId(holdingId, latest.date), date: latest.date };
   }
   let after: HoldingEvent | undefined;
   for (const e of events) if (e.type !== "valuation" && e.date > slot.date && (!after || e.date > after.date)) after = e;
-  if (after) {
+  if (after && !wallet) {
     return { reason: `${ACTIVITY_LABEL[after.type]} is dated ${formatDate(after.date)}, after today, so no value can show before then and today's wasn't saved` };
   }
   if (blocked === "edited" && slot.id === own) {
-    return { reason: !counts && latest?.id === own ? OVERTAKEN_TODAY : EDITED_TODAY };
+    return { reason: !shows && latest?.id === own ? OVERTAKEN_TODAY : EDITED_TODAY };
   }
   return slot;
 }
@@ -92,6 +99,14 @@ export function refreshTarget(events: readonly HoldingEvent[], holdingId: string
 export const shownAlready = (events: readonly HoldingEvent[], amount: number): boolean => {
   const shown = currentHoldingValue([...events]);
   return shown !== null && roundCents(shown) === roundCents(amount);
+};
+
+/** The same for a value read from a wallet on `day`. A reading from before a later record, or a
+ *  value the owner kept, is written again even when it is the same amount: from then on it is a
+ *  value that was read. */
+export const readAlready = (events: readonly HoldingEvent[], amount: number, day: string): boolean => {
+  const v = latestValuation(events);
+  return shownAlready(events, amount) && !overtakenReading(events, day) && !(v && isKeptMark(v));
 };
 
 export interface PricedValuations {
@@ -131,7 +146,7 @@ export function buildValuations(
       continue;
     }
     if (unitsIncomplete(events)) {
-      skipped.push({ holding: h, reason: "part of it has no quantity: open the holding and add the quantity to each buy, sale or opening without one" });
+      skipped.push({ holding: h, reason: "part of it has no quantity: open the holding and add the quantity to each buy, sale or starting position without one" });
       continue;
     }
     // Deterministic per-(holding, day) id: re-refreshing the same day OVERWRITES

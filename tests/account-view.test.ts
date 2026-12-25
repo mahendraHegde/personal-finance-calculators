@@ -363,9 +363,9 @@ section("[account-view] when an account's ledger is shown, and its extra rows");
     return `${v.amount}${v.word}${v.below ? " red" : ""}`;
   };
   eq(
-    [look("bank", -1), look("brokerage", -1), look("creditcard", -1), look("liability", -1), look("bank", 0), look("creditcard", 5)].join("|"),
-    "-1 overdrawn red|-1 overdrawn red|-1 owed red|-1 owed red|0|5",
-    "below 0 only: owed on a card or loan, overdrawn elsewhere",
+    [look("bank", -1), look("brokerage", -1), look("creditcard", -1), look("liability", -1), look("bank", 0), look("bank", 5), look("creditcard", 0), look("creditcard", 5), look("liability", 5)].join("|"),
+    "-1 overdrawn red|-1 overdrawn red|-1 owed red|-1 owed red|0|5|0|5 in your favour|5 in your favour",
+    "below 0: owed on a card or loan, overdrawn elsewhere; above 0: in your favour on a card or loan (BUG-01), no word elsewhere",
   );
 }
 

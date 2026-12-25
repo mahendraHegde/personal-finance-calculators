@@ -81,7 +81,7 @@ import {
   type RateHistory,
 } from "../src/features/portfolio/domain/fx-history";
 import type { PortfolioState } from "../src/features/portfolio/state/store";
-import { balanceNote, changeText, figuresForMerge, figuresOf, listedNames, mergeFigures, netWorthNote, stateAfterMerge, type MergeFigures } from "../src/features/portfolio/ui/merge-figures";
+import { afterAutopay, balanceNote, changeText, figuresForMerge, figuresOf, listedNames, mergeFigures, netWorthNote, stateAfterMerge, type MergeFigures } from "../src/features/portfolio/ui/merge-figures";
 import { planMerge, type MergePlan } from "../src/lib/sync/merge";
 import type { Keyed } from "../src/lib/sync/diff";
 import { accruedInterest, compoundValue } from "../src/lib/money/interest";
@@ -1846,6 +1846,21 @@ section("[autopay] withDuePayments: the payments a merge records in its own writ
   );
   const refunded = paid.filter((t) => t.id !== "c1");
   ok(withDuePayments(accounts, refunded, "2025-07-01", undefined, stamp) === refunded, "a payment no longer owed is left in place: removing it is the reconcile's, which records it as deleted");
+
+  // The bank's file says 500, and the card owes 800 now.
+  const [a, b] = ["imptxn:BANK:a#0", "imptxn:BANK:b#0"];
+  const marked = (...importedAs: string[]): Transaction[] => more.map((t) => (isAutopayTransaction(t) ? { ...t, importedAs } : t));
+  const row: Transaction = { id: a, date: "2025-06-05", type: "expense", accountId: "BANK", personId: "p1", amount: 500, currency: "USD", updatedAt: "" };
+  const due = (list: Transaction[]): number | undefined => withDuePayments(accounts, list, "2025-07-02", undefined, later).find(isAutopayTransaction)?.amount;
+  eq([due(marked(a)), due([...marked(a), row])].join(), "500,500", "a payment that stands for the file's row stays as it is, also when the row is an entry too: followed the 800, nothing would say that the two are one");
+  const shown = (list: Transaction[]): number | undefined => afterAutopay({ accounts, transactions: list } as unknown as PortfolioState, "2025-07-02").transactions.find(isAutopayTransaction)?.amount;
+  eq([shown(marked(a)), shown([...marked(a), row])].join(), "500,500", "and the merge screen counts it so");
+  // Without the charges the statement owes nothing.
+  const free = (list: Transaction[]): Transaction[] => list.filter((t) => isAutopayTransaction(t) || t === row);
+  const left = (list: Transaction[], replaces?: () => Transaction[]): number => desiredAutopayTransfers(accounts, free(list), "2025-07-02", undefined, replaces).length;
+  eq([left(marked(a)), left([...marked(a), row]), left([...marked(a, b), row])].join(), "1,0,1", "nothing owed: it goes when the row is an entry, and not when it stands for a second row that isn't one");
+  eq(left([...marked(a), row], () => []), 1, "asked what it takes the place of, that can be the row itself: it stays");
+  eq([shown(free(marked(a))), shown(free([...marked(a), row]))].join(), "500,", "the same on the merge screen");
 }
 
 section("[autopay] BUG-11: a recorded payment is history; settings changes apply only to later statements");
@@ -1920,6 +1935,39 @@ section("[autopay] BUG-11: a recorded payment is history; settings changes apply
   const grown = runDays([ccAcct("CC", undefined), bank], [...paid, charge("late", "CC", "2025-03-02", 200)], "2025-11-02", "2025-11-02");
   eq(auto(grown).find((t) => t.id === autopayId("CC", "2025-03-10"))?.amount, 700, "with auto-pay off a recorded payment still follows its statement");
 
+  // March had nothing to pay, and got no payment. Its charge of 300 comes later, as from an older file
+  // (BUG-93): it is paid on March's own due date, and the payments after it stay as they are.
+  const noMarch = spend.filter((t) => t.date !== "2025-03-01");
+  const paidNoMarch = runDays([card, bank], noMarch, "2025-01-01", "2025-11-01");
+  eq(auto(paidNoMarch).length, 9, "(nine payments, none for March)");
+  const march = [...paidNoMarch, charge("march", "CC", "2025-03-02", 300)];
+  const withMarch = show(runDays([card, bank], march, "2025-11-02", "2025-11-03"));
+  eq(withMarch, before.replace("2025-03-25:BANK:500", "2025-03-25:BANK:300"), "an older statement gets its own payment");
+  // Paid from another account since, or on other days: March's isn't made up under those. It goes with April's.
+  for (const [how, over] of [["another paying account", { fromAccountId: "BANK2" }], ["another due day", { dueDay: 28 }], ["another statement day", { statementDay: 11 }]] as const) {
+    const now = show(runDays([ccAcct("CC", { ...terms, ...over }), bank, bank2], march, "2025-11-02", "2025-11-03"));
+    eq(now, before.replace("2025-03-25:BANK:500 2025-04-25:BANK:500", "2025-04-25:BANK:800"), `${how} since: the next recorded payment takes it`);
+  }
+  // Changed between March and April: the payments on both sides have to be as auto-pay is now.
+  const switched = runDays([ccAcct("CC", { ...terms, fromAccountId: "BANK2" }), bank, bank2], runDays([card, bank, bank2], noMarch, "2025-01-01", "2025-03-31"), "2025-04-01", "2025-11-01");
+  eq(show(switched).slice(0, 65), "2025-01-25:BANK:500 2025-02-25:BANK:500 2025-04-25:BANK2:500 2025", "(paid from another account from April)");
+  ok(!show(runDays([ccAcct("CC", { ...terms, fromAccountId: "BANK2" }), bank, bank2], [...switched, charge("march", "CC", "2025-03-02", 300)], "2025-11-02", "2025-11-03")).includes("2025-03-25"), "the one before March was paid from the old account: none is made up");
+
+  // A payment that a file has too is what was really paid (BUG-93): 500 in April, whatever its charges.
+  const row = "imptxn:BANK:2025-04-25|expense|500|||CARD BILL#0";
+  const known = paid.map((t) => (t.id === autopayId("CC", "2025-04-10") ? { ...t, importedAs: [row] } : t));
+  const more = runDays([card, bank], [...known, charge("x", "CC", "2025-04-02", 200)], "2025-11-02", "2025-11-02");
+  eq(show(more), before.replace("2025-05-25:BANK:500", "2025-05-25:BANK:700"), "a charge added to April is paid with May's statement");
+  const fewer = runDays([card, bank], known.filter((t) => t.date !== "2025-04-01"), "2025-11-02", "2025-11-02");
+  eq(show(fewer), before.replace(" 2025-05-25:BANK:500", ""), "April's charge gone: its 500 were paid all the same, and May then owes nothing");
+  // The card's own file doesn't say who paid, so a payment by hand on the closing date still takes its place.
+  const cards = known.map((t) => (t.importedAs ? { ...t, importedAs: ["imptxn:CC:2025-04-25|income|500|||PAYMENT RECEIVED#0"] } : t));
+  const byHand = manualPay("hand", "BANK2", "CC", "2025-04-10", 500);
+  const withHand = (list: Transaction[]): string => show(runDays([card, bank, bank2], [...list, byHand], "2025-11-02", "2025-11-02"));
+  eq(`${withHand(cards).includes("2025-04-25")}|${withHand(known).includes("2025-04-25")}`, "false|true", "paid by hand from another account: a payment found in the card's file goes, one in the bank's file stays");
+  const itself = known.map((t) => (t.importedAs ? { ...t, importedAs: [t.id] } : t));
+  eq(show(runDays([card, bank], [...itself, charge("x", "CC", "2025-04-02", 200)], "2025-11-02", "2025-11-02")), before.replace("2025-04-25:BANK:500", "2025-04-25:BANK:700"), "a payment that is said to be no row of a file follows its statement");
+
   // Not ours to judge: a managed row that doesn't parse, or pays another card, stays as stored.
   const odd = [manualPay("autopay:weird", "BANK", "CC", "2025-05-05", 10), manualPay("autopay:CC:2025-04-10", "BANK", "OTHER", "2025-04-25", 10)];
   const keptOdd = desiredAutopayTransfers([card, bank], [...spend, ...odd], "2025-11-01");
@@ -1939,6 +1987,8 @@ section("[autopay] BUG-11: a recorded payment is history; settings changes apply
 section("[autopay] composeAccountExtras: parsing, drop-stray-date, since preservation");
 {
   const base = {
+    type: "bank" as const,
+    openingSide: "owe" as const,
     openingBalance: "",
     openingDate: "",
     interestEnabled: false,

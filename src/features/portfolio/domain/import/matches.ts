@@ -1,0 +1,183 @@
+// What a file's new rows look like next to the entries already there (BUG-14, 17, 87, 89, 93, 102):
+// the same payment typed by hand or read from another file, the other side of a transfer between two
+// of the person's own accounts, a card payment. Only looks: the review asks, nothing is decided here.
+
+import { isValidIsoDate } from "../holdings";
+import { TWIN_DAYS } from "../balance-checks";
+import { isAssetAccount } from "../networth";
+import type { Account, ID, Transaction } from "../../model/types";
+
+/** A new row, and the stored entry that looks like the same money. */
+export interface LookAlike {
+  row: Transaction;
+  stored: Transaction;
+}
+
+/** A new row, and an entry for the same amount the other way in another account. */
+export interface TransferPair {
+  row: Transaction;
+  other: Transaction;
+  /** `other` is a stored entry; if not, it is a new row of the file too. */
+  stored: boolean;
+}
+
+/** The start of every row of a bank or card file. */
+export const IMPORTED_TXN = "imptxn:";
+/** Prefix marking a transaction as owned by an import of `accountId`. Keyed on the
+ *  ACCOUNT (not the file) so re-importing the same statement dedups even if the file is
+ *  renamed, and so a row's id is stable as long as it lands in the same account. */
+export function importTxnIdPrefix(accountId: string): string {
+  return `${IMPORTED_TXN}${accountId}:`;
+}
+
+/** What an entry does to one account. A transfer has two sides. */
+export interface Side {
+  t: Transaction;
+  accountId: ID;
+  cents: number;
+  day: number;
+  /** A file's row already stands for this side: only the very same day is the same payment. */
+  exact: boolean;
+}
+
+const cents = (n: number): number => Math.round(n * 100);
+const dayNumber = (iso: string): number => Math.round(Date.parse(`${iso}T00:00:00Z`) / 86_400_000);
+
+export function sidesOf(t: Transaction, currencyOf: ReadonlyMap<ID, string>): Side[] {
+  if (t.type === "correction" || !isValidIsoDate(t.date)) return [];
+  const side = (accountId: ID, amount: number): Side => {
+    const prefix = importTxnIdPrefix(accountId);
+    const seen = [t.id, ...(t.importedAs ?? [])].find((id) => id.startsWith(prefix))?.slice(prefix.length, prefix.length + 10);
+    const exact = seen !== undefined && isValidIsoDate(seen);
+    return { t, accountId, cents: cents(amount), day: dayNumber(exact ? seen : t.date), exact };
+  };
+  if (t.type !== "transfer") return [side(t.accountId, t.type === "income" ? t.amount : -t.amount)];
+  const out = [side(t.accountId, -t.amount)];
+  const to = t.transferToAccountId;
+  const arrives = t.transferToAmount ?? (to !== undefined && currencyOf.get(to) === t.currency ? t.amount : undefined);
+  if (to !== undefined && arrives !== undefined) out.push(side(to, arrives));
+  return out;
+}
+
+/** Each of `rows` with the nearest of `others` that has the same key, at most TWIN_DAYS days apart.
+ *  The closest days go first, and each is used once, so a run of equal amounts stays in step. */
+function nearest(rows: readonly Side[], others: readonly Side[], keyOf: (s: Side) => string, wants: (s: Side) => string, fits: (a: Side, b: Side) => boolean): [Side, Side][] {
+  const at = new Map<string, Side[]>();
+  for (const o of others) {
+    const k = `${keyOf(o)}|${o.day}`;
+    const list = at.get(k);
+    if (list) list.push(o);
+    else at.set(k, [o]);
+  }
+  const used = new Set<Side>();
+  const found: [Side, Side][] = [];
+  let open = rows;
+  for (let gap = 0; gap <= TWIN_DAYS && open.length > 0; gap++) {
+    open = open.filter((r) => {
+      for (const day of gap === 0 ? [r.day] : [r.day - gap, r.day + gap]) {
+        const o = at.get(`${wants(r)}|${day}`)?.find((x) => !used.has(x) && (gap === 0 || !x.exact) && fits(r, x));
+        if (!o) continue;
+        used.add(o);
+        found.push([r, o]);
+        return false;
+      }
+      return true;
+    });
+  }
+  return found;
+}
+
+export const currencies = (accounts: readonly Account[]): Map<ID, string> => new Map(accounts.map((a) => [a.id, a.currency]));
+const sameAccount = (s: Side): string => `${s.accountId}|${s.cents}`;
+
+/** The new rows that look like an entry already there: the same account, amount and direction, on the
+ *  same day for a row of another file, or a few days apart for an entry typed by hand and for a
+ *  transfer. `here(stored, account)`: that entry already is another row of this file. */
+export function sameEntries(
+  rows: readonly Transaction[],
+  stored: readonly Transaction[],
+  accounts: readonly Account[],
+  here: (stored: ID, accountId: ID) => boolean,
+): LookAlike[] {
+  const ccy = currencies(accounts);
+  const inFile = new Set(rows.map((t) => t.accountId));
+  const others = stored.flatMap((t) => sidesOf(t, ccy)).filter((s) => inFile.has(s.accountId) && !here(s.t.id, s.accountId));
+  return nearest(rows.flatMap((t) => sidesOf(t, ccy)), others, sameAccount, sameAccount, () => true).map(([a, b]) => ({ row: a.t, stored: b.t }));
+}
+
+/** Finds what `entries` have for a payment into a card (a transfer): the nearest entry that moves the bank
+ *  by the same amount and the nearest that moves the card, a few days apart at most, wherever they came
+ *  from. A transfer between the two is both. Each entry is found once. `added`: a new row of this file.
+ *  `close`: the end of the statement that is paid. */
+export function entriesFor(entries: readonly Transaction[], accounts: readonly Account[], added: (t: Transaction) => boolean): (payment: Transaction, close: string) => Transaction[] {
+  const ccy = currencies(accounts);
+  /** That the money of a row of the card's file came from this bank is only what was answered for it now.
+   *  The bank's own row for it is another entry then. */
+  const halfKnown = (t: Transaction): boolean => added(t) && t.id.startsWith(importTxnIdPrefix(t.transferToAccountId ?? "")) && !t.importedAs;
+  const at = new Map<string, Transaction[]>();
+  for (const t of entries) {
+    for (const s of sidesOf(t, ccy)) {
+      if (t.type === "transfer" && s.accountId === t.accountId && halfKnown(t)) continue;
+      const key = `${sameAccount(s)}|${s.day}`;
+      const list = at.get(key);
+      if (list) list.push(t);
+      else at.set(key, [t]);
+    }
+  }
+  const used = new Set<Transaction>();
+  return (payment, close) => {
+    const card = payment.transferToAccountId;
+    const found: Transaction[] = [];
+    const isBoth = (t: Transaction): boolean => t.type === "transfer" && !halfKnown(t);
+    const fits = (t: Transaction): boolean =>
+      !used.has(t) &&
+      (t.type !== "transfer" || t.transferToAccountId === card) && // money sent somewhere else
+      (t.date > close || (t.accountId !== card && t.transferToAccountId !== card)) && // counted by the statement already
+      !(isBoth(t) && found.length > 0);
+    let open = sidesOf(payment, ccy);
+    for (let gap = 0; gap <= TWIN_DAYS; gap++) {
+      for (const s of open) {
+        const t = [s.day - gap, s.day + gap].flatMap((day) => at.get(`${sameAccount(s)}|${day}`) ?? []).find(fits);
+        if (!t) continue;
+        used.add(t);
+        if (isBoth(t)) return [t];
+        found.push(t);
+        open = open.filter((o) => o !== s);
+      }
+    }
+    return found;
+  };
+}
+
+const isFlow = (t: Transaction): boolean => (t.type === "income" || t.type === "expense") && !t.excludeFromReports && !t.lentCash;
+
+/** Whether auto-pay records this card's payments by itself on `date`. */
+export const autopays = (a: Account | undefined, date: string): boolean => a?.autopay !== undefined && !a.archived && date >= a.autopay.since;
+
+/** The new rows with an entry for the same amount the other way in another account, a few days apart
+ *  at most: money moved between two of the person's own accounts looks like that, and so does a card
+ *  bill paid from the bank. The money a card with auto-pay gets isn't looked at: `cardPayments` is. */
+export function transferPairs(rows: readonly Transaction[], stored: readonly Transaction[], accounts: readonly Account[]): TransferPair[] {
+  const byId = new Map(accounts.map((a) => [a.id, a]));
+  const ccy = currencies(accounts);
+  const key = (s: Side, cents: number): string => `${ccy.get(s.accountId)}|${cents}`;
+  const flows = (list: readonly Transaction[]): Side[] =>
+    list.filter((t) => isFlow(t) && byId.has(t.accountId) && !(t.type === "income" && autopays(byId.get(t.accountId), t.date))).flatMap((t) => sidesOf(t, ccy)).map((s) => ({ ...s, exact: false }));
+  const find = (a: Side[], b: Side[]): [Side, Side][] => nearest(a, b, (s) => key(s, s.cents), (s) => key(s, -s.cents), (x, y) => x.accountId !== y.accountId);
+  const mine = flows(rows);
+  const withStored = find(mine, flows(stored));
+  const taken = new Set(withStored.map(([a]) => a));
+  const left = mine.filter((s) => !taken.has(s));
+  const withNew = find(left.filter((s) => s.cents < 0), left.filter((s) => s.cents > 0));
+  return [...withStored.map(([a, b]) => ({ row: a.t, other: b.t, stored: true })), ...withNew.map(([a, b]) => ({ row: a.t, other: b.t, stored: false }))];
+}
+
+const PAYMENT = /\b(re)?payment\b|\bp(ay)?mt\b|\bpaid\b|thank you|auto[- ]?pay|direct debit|\bemi\b|instal|\b(neft|rtgs|imps|upi)\b|bill ?(pay|desk)|transfer|received/i;
+const NOT_PAYMENT = /refund|revers|cash ?back|reward|return|charge ?back|dispute|adjust|discount/i;
+
+/** The rows that bring money into a card or loan and read like a payment of what was owed, not like a
+ *  refund. */
+export function cardPayments(rows: readonly Transaction[], accounts: readonly Account[]): Transaction[] {
+  const debts = new Set(accounts.filter((a) => !isAssetAccount(a)).map((a) => a.id));
+  return rows.filter((t) => t.type === "income" && debts.has(t.accountId) && PAYMENT.test(t.note ?? "") && !NOT_PAYMENT.test(t.note ?? ""));
+}

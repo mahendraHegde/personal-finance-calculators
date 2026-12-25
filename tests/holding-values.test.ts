@@ -5,7 +5,8 @@
 
 import { createMemoryStorage } from "../src/lib/storage/memory-adapter";
 import { SCHEMA } from "../src/features/portfolio/model/schema";
-import { createPortfolioStore } from "../src/features/portfolio/state/store";
+import { createPortfolioStore, madeAgain } from "../src/features/portfolio/state/store";
+import { findDeletions } from "../src/lib/sync/merge";
 import type { Holding, HoldingEvent } from "../src/features/portfolio/model/types";
 import { currentHoldingValue, dataQuality, holdingPnl } from "../src/features/portfolio/domain/holdings";
 import { AUTO_VALUATION_NOTE, EDITED_TODAY, ENTERED_TODAY, WALLET_VALUATION_NOTE, buildValuations, refreshTarget } from "../src/features/portfolio/domain/prices";
@@ -101,7 +102,7 @@ section("[values] BUG-22: correcting the opening leaves the value typed");
   const now = () => `${currentHoldingValue(evs())}|${holdingPnl(evs()).invested}|${overtakenBy(evs())?.trade.type ?? "none"}|${evs().length}`;
   eq(now(), "80000|50000|none|2", "80,000 at a cost of 50,000");
   await store.setOpeningPosition("G", { units: 10, cost: 51000, date: "2026-01-01" });
-  ok((evs().find((e) => e.id === "o")?.createdAt ?? "") > at("2026-12-01"), "a corrected opening is saved with a new time, after the value's (as in 1.0.0)");
+  eq(evs().find((e) => e.id === "o")?.createdAt, at("2026-11-01"), "a corrected opening keeps its time, before the value's");
   eq(now(), "80000|51000|none|2", "the cost corrected to 51,000: the value stays 80,000");
   await store.setOpeningPosition("G", { units: 10, cost: 51000, date: "2026-02-01" });
   eq(now(), "80000|51000|none|2", "the date corrected: 80,000");
@@ -361,7 +362,7 @@ section("[auto refresh] what each holding's read found");
   // id, so only it gets the reason; a line about one not added yet (no id) is about no holding.
   const twins: Holding[] = [{ ...hs[2]!, id: "x1", name: "SOL · Phantom" }, { ...hs[2]!, id: "x2", name: "SOL · Phantom" }];
   const lines = [
-    { name: "SOL · Phantom", reason: "is a second holding for the same wallet position as SOL · Phantom: archive one of them", id: "x2" },
+    { name: "SOL · Phantom", reason: "is a second holding for the same wallet position as SOL · Phantom: stop tracking one of them", id: "x2" },
     { name: "Fund A", reason: "not added: no price for 3 FOO" },
   ];
   const dup = runOutcome({ holdings: [...hs, ...twins], accounts }, { updated: 0, unchanged: [], skipped: [] }, [], { wallets: { plan: { ...plan, valuations: [], skipped: lines }, problems: [] }, done: { created: [], updated: 0, written: ["x1"] } }, null);
@@ -606,6 +607,74 @@ section("[values] a record added later the same day as today's typed value (revi
   eq(JSON.stringify(refreshTarget([buy, typed, typed23, today], H, "2026-12-22")), JSON.stringify({ reason: `a value entered by hand is dated ${formatDate("2026-12-23")}, after today, so today's wasn't saved. Correct its date if it's wrong` }), "a typed value dated tomorrow: its date named, not \"today's value\"");
 }
 
+section("[values] a value the app wrote is a person's once they saved it, whichever way it is saved");
+{
+  const [DAY, NEXT] = ["2026-12-09", "2026-12-10"];
+  type Store = Awaited<ReturnType<typeof createPortfolioStore>>;
+  const ways: Record<string, (s: Store, e: HoldingEvent) => Promise<unknown>> = {
+    alone: (s, e) => s.saveHoldingEvent(e),
+    "with others": (s, e) => s.saveTogether({ holdingEvents: [e] }),
+    "with a link": (s, e) => s.saveHoldingEventWithLink(e, { accountId: "A", from: "2026-01-01" }),
+  };
+  const id = `auto-h-${DAY}`;
+  const live = ev(id, { date: DAY, type: "valuation", amount: 77, price: 7.7, note: AUTO_VALUATION_NOTE, createdAt: at(DAY) });
+  const start = async (...events: HoldingEvent[]): Promise<Store> => {
+    const db = createMemoryStorage(SCHEMA);
+    await (await createPortfolioStore(db)).saveTogether({ accounts: [{ id: "A", name: "Broker", type: "brokerage", currency: "INR", personId: "shared" }], holdings: [holding], holdingEvents: [ev("b", { date: "2026-01-05", type: "buy", units: 10, price: 5 })] });
+    await db.batch(events.map((value) => ({ collection: "holdingEvents", op: "put", value }))); // as a refresh wrote them
+    return createPortfolioStore(db);
+  };
+  const values = (s: Store): HoldingEvent[] => s.getState().holdingEvents.filter((e) => e.type === "valuation");
+  const refreshed = async (s: Store, day: string, price: number): Promise<string> => {
+    await s.addValuations([ev(`auto-h-${day}`, { date: day, type: "valuation", amount: 10 * price, price, note: AUTO_VALUATION_NOTE })], day);
+    return values(s).map((e) => `${e.date} ${e.amount}`).sort().join(", ");
+  };
+  for (const [how, saved] of Object.entries(ways)) {
+    const s = await start(live);
+    const now = Date.now();
+    await saved(s, { ...values(s)[0]!, amount: 60 });
+    const e = values(s)[0]!;
+    eq(`${e.id}|${e.amount}|${e.note}|${e.price}|${e.createdAt}|${Date.parse(e.editedAt ?? "") >= now}`, `${id}|60|undefined|undefined|${at(DAY)}|true`, `${how}: 60 over the live 77 has no mark, no price a unit, and the time of the edit`);
+    // Read as the live price it was, it would be 10 units x 7.70.
+    eq(currentHoldingValue(s.getState().holdingEvents), 60, `${how}: the holding is worth 60`);
+    eq([await refreshed(s, DAY, 7.8), await refreshed(s, NEXT, 8.1)].join(" | "), `${DAY} 60 | ${DAY} 60, ${NEXT} 81`, `${how}: a refresh later that day leaves the 60, and the next day's writes 10 x 8.10 for its own day`);
+  }
+  // Moved to another day: today is free again, and the 60 stays on the day it was given.
+  const moved = await start(live);
+  await moved.saveHoldingEvent({ ...live, amount: 60, date: "2026-05-15" });
+  eq(await refreshed(moved, DAY, 7.8), "2026-05-15 60", "with another date it isn't pulled back to today");
+  // Saved without a change, it is confirmed: the next refresh of that day leaves it.
+  const same = await start(live);
+  await same.saveHoldingEvent(values(same)[0]!);
+  eq(`${await refreshed(same, DAY, 7.8)}|${values(same)[0]!.note}`, `${DAY} 77|undefined`, "saved as it is, 77 stays for the day");
+  // A wallet's value, and an answer about a wallet. What they were read from stays, as it is still about that.
+  const [wallet, answer] = [`${WALLET_VALUATION_NOTE} · 10 SOL at $100`, "auto: wallet · you kept this value: the wallet isn't read any more"];
+  for (const [key, note] of [[id, wallet], [`keep-unread-h-${DAY}`, answer]] as const) {
+    const s = await start(ev(key, { date: DAY, type: "valuation", amount: 1000, note, readFrom: "tag", keptWith: ["other"], createdAt: at(DAY) }));
+    await s.saveHoldingEvent({ ...values(s)[0]!, amount: 900 });
+    const e = values(s)[0]!;
+    eq(`${e.id}|${e.amount}|${e.note}|${e.readFrom}|${e.keptWith}|${e.editedAt !== undefined}`, `${key}|900|undefined|tag|other|true`, `${note}: corrected to 900`);
+    eq(JSON.stringify(refreshTarget(s.getState().holdingEvents, H, DAY)), JSON.stringify({ reason: key === id ? EDITED_TODAY : ENTERED_TODAY }), "and no refresh of that day writes over it");
+  }
+  // Into a buy: the price typed for it stays.
+  const buys = await start(live);
+  await buys.saveHoldingEvent({ ...live, type: "buy", amount: undefined, units: 2, price: 7 });
+  const b = buys.getState().holdingEvents.find((e) => e.id === id)!;
+  eq(`${b.type}|${b.units}|${b.price}|${b.note}`, "buy|2|7|undefined", "made into a buy of 2 at 7");
+  // Any other note is a person's or a file's.
+  const noted = await start(ev("v", { date: DAY, type: "valuation", amount: 70, note: "From the statement", createdAt: at(DAY) }));
+  await noted.saveHoldingEvent({ ...values(noted)[0]!, amount: 71 });
+  eq(`${values(noted)[0]!.amount}|${values(noted)[0]!.note}`, "71|From the statement", "another note stays");
+  // The other device deleted the live value before the 60 was typed here: a merge suggests to keep the 60, and
+  // that device is asked before it loads it. As the app's own value it was suggested to delete.
+  const typed = await start(live);
+  await typed.saveHoldingEvent({ ...live, amount: 60 });
+  const deleted = [{ collection: "holdingEvents", id, at: at(DAY, 11) }];
+  const sixty = values(typed)[0]!;
+  const kept = [...findDeletions({ holdingEvents: [sixty] }, { holdingEvents: [] }, { there: deleted }).values()];
+  eq(`${kept.map((d) => `${d.suggestion} ${d.reason}`)}|${madeAgain("holdingEvents", sixty, Date.parse(deleted[0]!.at))}`, "keep edited-after|false", "a merge doesn't take it for a value nobody touched");
+}
+
 section("[import] the preview reads the imported records as recorded last (review r4, LOW 1)");
 {
   // An opening of 1,000 with no units and 1,500 typed on 1 Dec; then a broker's buys of 60 and 40.
@@ -665,7 +734,7 @@ section("[auto refresh] holdings a refresh can't read don't keep it due (review 
   await store.saveHoldingEvent({ id: "s2", holdingId: "S", date: "2025-06-01", type: "sell", units: 10, price: 12 });
   // A Solana token whose account no longer has a wallet (BUG-21), last read in January.
   await store.saveHolding({ id: "W", name: "SOL", personId: "shared", assetClass: "crypto", currency: "USD", incomeMode: "accumulating", accountId: "WA", onchain: { kind: "token", mint: "m", symbol: "SOL" } });
-  await store.saveHoldingEvent({ id: "auto-W-2026-01-01", holdingId: "W", date: "2026-01-01", type: "valuation", amount: 50, note: `${WALLET_VALUATION_NOTE} · 1 SOL`, createdAt: "2026-01-01T10:00:00.000Z" });
+  await store.addValuations([{ id: "auto-W-2026-01-01", holdingId: "W", date: "2026-01-01", type: "valuation", amount: 50, note: `${WALLET_VALUATION_NOTE} · 1 SOL`, createdAt: "2026-01-01T10:00:00.000Z" }]);
   const s0 = store.getState();
   ok(!isHeld(s0.holdings.find((h) => h.id === "P")!, eventsByHoldingOn(s0, today).get("P") ?? []), "the target fund reads as paid out today");
   await autoRefresh(store, providers);
@@ -674,7 +743,7 @@ section("[auto refresh] holdings a refresh can't read don't keep it due (review 
   await store.saveHolding({ id: "L", name: "Live fund", ...fund, ticker: "L1" });
   await store.saveHoldingEvent({ id: "l1", holdingId: "L", date: "2025-01-01", type: "buy", units: 10, price: 100 });
   const old = daysAgo(40);
-  await store.saveHoldingEvent({ id: `auto-L-${old.slice(0, 10)}`, holdingId: "L", date: old.slice(0, 10), type: "valuation", amount: 1200, price: 120, note: AUTO_VALUATION_NOTE, createdAt: old });
+  await store.addValuations([{ id: `auto-L-${old.slice(0, 10)}`, holdingId: "L", date: old.slice(0, 10), type: "valuation", amount: 1200, price: 120, note: AUTO_VALUATION_NOTE, createdAt: old }]);
   await autoRefresh(store, providers);
   const rec = loadPriceChecks();
   eq(asked.join(), "L1", "due: only the fund still held is asked for, not the sold or paid-out ones");

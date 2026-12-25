@@ -126,30 +126,31 @@ section("[import] idempotent re-import: same rows against applied events → 0 n
   eq(p.duplicates, 2, "both rows recognised as duplicates (deterministic ids)");
 }
 
-section("[import] estimate-replace: a manual opening the import COVERS is superseded, NOT double-counted");
+section("[import] a manual opening the person lets the file replace is taken out, NOT double-counted");
 {
   const h: Holding = { id: "H1", name: "AAPL", personId: "shared", assetClass: "equity", currency: "USD", incomeMode: "accumulating", ticker: "AAPL" };
-  // Estimate dated AFTER the imported buys — the import re-delivers that money, so replace.
   const opening: HoldingEvent = { id: "o1", holdingId: "H1", date: "2024-06-01", type: "opening", amount: 1000 };
-  const plan = planImport([buy("AAPL", "2024-01-01", 10, 100)], ctxBase({ holdings: [h], events: [opening] }));
+  const plan = planImport([buy("AAPL", "2024-01-01", 10, 100)], ctxBase({ holdings: [h], events: [opening], mineChoices: { H1: "replace" } }));
   const p = plan.holdings[0];
   eq(p.existingHoldingId, "H1", "matched the existing holding");
-  eq(p.replacedOpeningIds.join(","), "o1", "the opening estimate is replaced");
+  eq(p.removedEventIds.join(","), "o1", "the opening estimate is replaced");
   eq(p.newEvents.length, 1, "the imported buy is added");
   near(p.before.invested, 1000, 1e-9, "before: the 1000 estimate");
   near(p.after.invested, 1000, 1e-9, "after: 1000 from the real buy — NOT 2000 (no double-count)");
   near(p.after.units ?? NaN, 10, 1e-9, "after units from the imported buy");
 }
 
-section("[import] M2: an opening that PREDATES the import is KEPT, not deleted (no lost cost)");
+section("[import] M2: an opening that PREDATES the import is only deleted when the person says so");
 {
   const h: Holding = { id: "H1", name: "AAPL", personId: "shared", assetClass: "equity", currency: "USD", incomeMode: "accumulating", ticker: "AAPL" };
   // Old estimate for a big pre-history position; the import only brings a later, small buy.
   const opening: HoldingEvent = { id: "o1", holdingId: "H1", date: "2015-01-01", type: "opening", amount: 1_000_000 };
   const p = planImport([buy("AAPL", "2024-01-01", 10, 100)], ctxBase({ holdings: [h], events: [opening] })).holdings[0];
-  eq(p.replacedOpeningIds.length, 0, "the 2015 estimate is NOT deleted (the 2024-only import doesn't cover it)");
-  near(p.after.invested, 1_001_000, 1e-9, "invested = 1,000,000 estimate + 1,000 imported buy (nothing lost)");
-  ok(p.warnings.some((w) => /predates the imported/i.test(w)), "warns that the estimate predates the import");
+  eq(p.removedEventIds.length, 0, "nothing is deleted before the question is answered");
+  eq(p.open.join(","), "mine", "it asks");
+  near(p.mine!.ifAdd.invested, 1_001_000, 1e-9, "added: 1,000,000 estimate + 1,000 imported buy (nothing lost)");
+  near(p.mine!.ifReplace.invested, 1000, 1e-9, "replaced: only the 1,000 buy");
+  ok(p.mine!.notes.some((w) => /before the file's first trade/.test(w)), "says that the estimate is dated before the file starts");
 }
 
 section("[import] estimate is NOT replaced when the import brings no buys (only dividends)");
@@ -158,7 +159,8 @@ section("[import] estimate is NOT replaced when the import brings no buys (only 
   const opening: HoldingEvent = { id: "o1", holdingId: "H1", date: "2023-01-01", type: "opening", amount: 1000 };
   const div: CanonicalRow = { date: "2024-01-01", action: "dividend", symbol: "AAPL", amount: 50 };
   const p = planImport([div], ctxBase({ holdings: [h], events: [opening] })).holdings[0];
-  eq(p.replacedOpeningIds.length, 0, "opening kept (no buys to replace the cost basis)");
+  eq(p.removedEventIds.length, 0, "opening kept (no buys to replace the cost basis)");
+  eq(p.mine, null, "and nothing to ask: a dividend carries no units or cost");
   near(p.after.invested, 1000, 1e-9, "invested unchanged");
 }
 
@@ -217,7 +219,7 @@ section("[store] applyImport replaces an opening estimate atomically (no double-
   await store.saveHolding({ id: "H1", name: "AAPL", personId: "shared", accountId: "BRK", assetClass: "equity", currency: "USD", incomeMode: "accumulating", ticker: "AAPL" });
   await store.saveHoldingEvent({ id: "o1", holdingId: "H1", date: "2024-06-01", type: "opening", amount: 1000 });
   const s0 = store.getState();
-  const plan = planImport([buy("AAPL", "2024-01-01", 10, 100)], ctxBase({ targetAccountId: "BRK", holdings: s0.holdings, events: s0.holdingEvents }));
+  const plan = planImport([buy("AAPL", "2024-01-01", 10, 100)], ctxBase({ targetAccountId: "BRK", holdings: s0.holdings, events: s0.holdingEvents, mineChoices: { H1: "replace" } }));
   await store.applyImport(plan);
   const ev = store.getState().holdingEvents.filter((e) => e.holdingId === "H1");
   ok(!ev.some((e) => e.id === "o1"), "the opening estimate was deleted");
@@ -266,14 +268,15 @@ section("[import] rows sharing a broker ref get DISTINCT ids (no collision / sil
   eq(p2.duplicates, 2, "both recognised as duplicates");
 }
 
-section("[import] a units-bearing opening (real pre-history baseline) is NOT deleted");
+section("[import] a units-bearing opening (real pre-history baseline) is NOT deleted by itself");
 {
   const h: Holding = { id: "H1", name: "AAPL", personId: "shared", assetClass: "equity", currency: "USD", incomeMode: "accumulating", ticker: "AAPL" };
   const opening: HoldingEvent = { id: "o1", holdingId: "H1", date: "2015-01-01", type: "opening", units: 100, price: 50 };
   const p = planImport([buy("AAPL", "2024-01-01", 10, 100)], ctxBase({ holdings: [h], events: [opening] })).holdings[0];
-  eq(p.replacedOpeningIds.length, 0, "the 100-unit baseline is preserved, not replaced");
-  near(p.after.units ?? NaN, 110, 1e-9, "baseline (100) + imported buy (10) = 110");
-  ok(p.warnings.some((w) => /starting quantity|baseline/i.test(w)), "warns to check for overlap");
+  eq(p.removedEventIds.length, 0, "the 100-unit baseline is preserved until the person says otherwise");
+  near(p.mine!.ifAdd.units ?? NaN, 110, 1e-9, "added: baseline (100) + imported buy (10) = 110");
+  near(p.mine!.ifReplace.units ?? NaN, 10, 1e-9, "replaced: the 10 bought");
+  eq(p.open.join(","), "mine", "it asks which");
 }
 
 section("[import] non-positive units/amount rows are skipped, not injected");
@@ -324,16 +327,16 @@ section("[import] a NEW holding takes the file's currency, not the import defaul
   eq((p.draft as Holding).currency, "INR", "the created draft stores INR, not the USD default");
 }
 
-section("[import] mixed row currencies for one symbol fall back to default + warn (F2)");
+section("[import] mixed row currencies for one new holding are asked about, never stored under a default (F2, BUG-45)");
 {
   const rows: CanonicalRow[] = [
     { date: "2024-01-01", action: "buy", symbol: "X", units: 1, price: 1, currency: "INR" },
     { date: "2024-02-01", action: "buy", symbol: "X", units: 1, price: 1, currency: "USD" },
   ];
   const p = planImport(rows, ctxBase({ defaultCurrency: "EUR" })).holdings[0];
-  eq(p.currency, "EUR", "mixed currencies → the default, not a wrong guess");
-  ok(p.warnings.some((w) => /mixed currenc/i.test(w)), "warns about the mixed currencies");
-  eq(p.warnings.filter((w) => /mixed currenc/i.test(w)).length, 1, "the mixed-currency warning is not duplicated per row");
+  eq(p.currency, null, "mixed currencies: not known, and not the default");
+  eq(p.currencyOptions.join(","), "INR,USD", "the two the file states are the choices");
+  eq(p.open.join(","), "currency", "it asks which");
 }
 
 section("[import] an EXISTING holding keeps its own currency (import default ignored)");
@@ -566,7 +569,7 @@ section("[import] N5: an exchange-prefixed stored ticker matches a raw file symb
   eq(p.existingHoldingId, "H1", "raw 'INFY' matches stored 'NSE:INFY' (exchange prefix ignored) — no bogus new holding");
 }
 
-section("[import] N7: existing buys + leftover opening estimate + import buys → double-count warning");
+section("[import] N7: existing typed buys + leftover opening estimate + import buys: one question about all of them");
 {
   const h: Holding = { id: "H1", name: "AAPL", personId: "shared", assetClass: "equity", currency: "USD", incomeMode: "accumulating", ticker: "AAPL" };
   const events: HoldingEvent[] = [
@@ -574,8 +577,9 @@ section("[import] N7: existing buys + leftover opening estimate + import buys �
     { id: "b1", holdingId: "H1", date: "2021-01-01", type: "buy", units: 10, price: 100 },
   ];
   const p = planImport([buy("AAPL", "2024-01-01", 5, 200)], ctxBase({ holdings: [h], events })).holdings[0];
-  eq(p.replacedOpeningIds.length, 0, "not auto-replaced (existing already has real buys)");
-  ok(p.warnings.some((w) => /double-count/i.test(w)), "warns the leftover estimate may double-count");
+  eq(p.removedEventIds.length, 0, "nothing replaced without an answer");
+  eq(p.mine!.entries.map((e) => e.id).join(","), "o1,b1", "it asks about the estimate and the buy together");
+  near(p.mine!.ifAdd.invested, 7000, 1e-9, "added: 5,000 + 1,000 + 1,000");
 }
 
 section("[import] N8: guessAssetClass order — SGB→gold, gilt→debt, equity-savings→equity");
@@ -687,7 +691,8 @@ section("[import] F2: a negative dividend (reversal) is skipped, not flipped int
 
 section("[import] F5: a negative fee (rebate) is dropped, not added as a charge");
 {
-  const table = parseCsvTable("Date,Type,Sym,Qty,Price,Fee\n01/01/2024,Buy,AAPL,10,100,-5\n");
+  // The other row's fee is above 0, so this one below it is money back.
+  const table = parseCsvTable("Date,Type,Sym,Qty,Price,Fee\n01/01/2024,Buy,AAPL,10,100,-5\n02/01/2024,Buy,MSFT,1,100,5\n");
   const { rows } = toCanonicalRows(table, { date: "Date", action: "Type", symbol: "Sym", units: "Qty", price: "Price", fee: "Fee" }, { buy: "buy" }, { dayFirst: true });
   eq(rows[0].fee, undefined, "negative fee dropped");
   const p = planImport(rows, ctxBase()).holdings[0];
@@ -782,7 +787,7 @@ section("[store] undo: a MERGE keeps the pre-existing holding + its events, and 
   await store.saveHolding({ id: "H1", name: "AAPL", personId: "shared", accountId: "BRK", assetClass: "equity", currency: "USD", incomeMode: "accumulating", ticker: "AAPL" });
   await store.saveHoldingEvent({ id: "o1", holdingId: "H1", date: "2024-06-01", type: "opening", amount: 1000 }); // estimate the import replaces
   const s0 = store.getState();
-  const plan = planImport([buy("AAPL", "2024-01-01", 10, 100)], ctxBase({ targetAccountId: "BRK", holdings: s0.holdings, events: s0.holdingEvents }));
+  const plan = planImport([buy("AAPL", "2024-01-01", 10, 100)], ctxBase({ targetAccountId: "BRK", holdings: s0.holdings, events: s0.holdingEvents, mineChoices: { H1: "replace" } }));
   const res = await store.applyImport(plan, { label: "merge.csv" });
   ok(!store.getState().holdingEvents.some((e) => e.id === "o1"), "opening estimate was replaced (deleted) on import");
   await store.undoImportBatch(res.batch!.id);
@@ -835,7 +840,7 @@ section("[store] undo: incremental import into a holding with PRIOR transactions
   // Now incrementally import 2026 transactions INTO that same holding (a merge, not a create).
   const plan = planImport(
     [buy("AAPL", "2026-01-01", 3, 100), buy("AAPL", "2026-02-01", 2, 110)],
-    ctxBase({ targetAccountId: "BRK", holdings: s0.holdings, events: s0.holdingEvents }),
+    ctxBase({ targetAccountId: "BRK", holdings: s0.holdings, events: s0.holdingEvents, mineChoices: { H1: "add" } }),
   );
   const res = await store.applyImport(plan, { label: "2026.csv" });
   eq(res.batch!.createdHoldingIds.length, 0, "no holding created — the import merged into the existing one");
@@ -858,7 +863,7 @@ section("[store] undo: an AUTO price-refresh valuation does not keep an import-c
   );
   const h = store.getState().holdings.find((x) => x.ticker === "AAPL")!;
   // A price refresh added an auto valuation (its "amount") — not user data.
-  await store.saveHoldingEvent({ id: `auto-${h.id}-2025-01-01`, holdingId: h.id, date: "2025-01-01", type: "valuation", amount: 1500, price: 150, note: "auto: live price" });
+  await store.addValuations([{ id: `auto-${h.id}-2025-01-01`, holdingId: h.id, date: "2025-01-01", type: "valuation", amount: 1500, price: 150, note: "auto: live price" }]);
   await store.undoImportBatch(res.batch!.id);
   ok(!store.getState().holdings.some((x) => x.id === h.id), "the created holding is removed despite the auto valuation");
   eq(store.getState().holdingEvents.filter((e) => e.holdingId === h.id).length, 0, "its auto valuation is cleaned up too (no orphan event)");
@@ -898,20 +903,19 @@ section("[store] undo twice → the second call returns null (already undone), n
   eq(store.getState().holdings.length, 0, "no resurrection or double-delete");
 }
 
-section("[store] undo log is count-bounded (keeps the most recent ~25 imports)");
+section("[store] undo log is count-bounded (BUG-63: the 100 most recent imports)");
 {
   const store = await createPortfolioStore(createMemoryStorage(SCHEMA));
   await store.saveAccount(bankUSD("BRK"));
-  for (let i = 0; i < 27; i++) {
+  for (let i = 0; i < 102; i++) {
     const s = store.getState();
     await store.applyImport(
-      planImport([buy(`SYM${i}`, "2024-01-01", 1, 100)], ctxBase({ targetAccountId: "BRK", holdings: s.holdings, events: s.holdingEvents })),
+      planImport([buy(`SYM${i}`, "2024-01-01", 1, 100 + i)], ctxBase({ targetAccountId: "BRK", holdings: s.holdings, events: s.holdingEvents })),
       { label: `f${i}.csv` },
     );
   }
   const list = await store.listImportBatches();
-  ok(list.length <= 25, `the log is capped (${list.length} ≤ 25), not unbounded`);
-  ok(list[0].label === "f26.csv", "the most recent import is retained");
+  eq(`${list.length}|${list[0].label}|${list[99].label}`, "100|f101.csv|f2.csv", "of 102 imports the last 100 can be undone: the first two are gone");
 }
 
 done();

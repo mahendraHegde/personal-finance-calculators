@@ -19,7 +19,7 @@ import {
   type Call,
 } from "../../../lib/evm/abi";
 import { EVM_CHAIN_LABEL, EVM_CHAINS, evmTokenOf, isReadableEvmToken, NATIVE } from "../domain/evm";
-import { emptyRead, evmTokenLinkKey, source, type WalletPart, type WalletPosition, type WalletRead } from "../domain/wallets";
+import { emptyRead, evmTokenLinkKey, linkKey, source, type WalletPart, type WalletPosition, type WalletRead } from "../domain/wallets";
 import type { EvmChain, EvmToken } from "../model/types";
 import { getJson, isRecord, sleep } from "../../../lib/util/http";
 import { fmtUnits, fmtUsd, positive, RPC_GAP_MS, rpcResult, type ReadOptions, type WalletTarget } from "./wallet-net";
@@ -270,7 +270,11 @@ export async function readEvmWallets(wallets: readonly WalletTarget[], tokens: r
       a.markets.flatMap((m, j) => (amounts[j]! > 0n ? [{ units: toUnits(amounts[j]!, m.decimals), symbol: m.symbol, price: priceOf(a.chain, m.asset) }] : []));
     const supplied = side(a.supplied);
     const borrowed = side(a.borrowed);
-    if (supplied.length === 0 && borrowed.length === 0) continue; // nothing in Aave on this chain
+    if (supplied.length === 0 && borrowed.length === 0) {
+      // Every balance was read, and all are 0: nothing in Aave on this chain.
+      out.get(a.accountId)!.empty.add(linkKey({ kind: "aave", chain: a.chain }));
+      continue;
+    }
     const all = [...supplied, ...borrowed];
     // One unpriced asset leaves the whole position unvalued: valuing the rest would overstate it
     // (an unpriced debt) or understate it (an unpriced deposit).

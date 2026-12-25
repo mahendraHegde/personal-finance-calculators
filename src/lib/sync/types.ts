@@ -21,6 +21,15 @@ export interface SnapshotMeta {
   appVersion?: string;
 }
 
+/** `v` as a version the app can go on counting from. Versions come from files and labels anyone can
+ *  edit, and v1.1.0 took any number and kept it (BUG-29). A fraction is rounded down, so that what a
+ *  device is said to have read is never more than it has, and one more is still above the fraction.
+ *  Undefined: not a number, or too large to count on from (1e300 + 1 is 1e300, so an edit would
+ *  never show). The limit is half of where whole numbers end, out of reach of any number of edits. */
+export function countable(v: number): number | undefined {
+  return v < 2 ** 52 ? Math.max(0, Math.floor(v)) : undefined;
+}
+
 /** Transport: where snapshots live (Google Drive, a local file, Dropbox, …). */
 export interface SyncProvider {
   /** Cheap metadata listing — no file bodies downloaded. */

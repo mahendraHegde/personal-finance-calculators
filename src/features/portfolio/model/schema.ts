@@ -46,9 +46,9 @@ export const SCHEMA: StorageSchema = {
 /** The `schemaVersion` a snapshot or backup carries once its data holds a balance correction of
  *  its own type (backlog B28), which copies before v1.1.0 don't read (they count it as money
  *  leaving). Such a copy then loads the snapshot only after the user reviews it, rather than
- *  quietly on start (`knownSchema` in the sync controller). Only the snapshot says it: the
- *  database on the device stays at `SCHEMA.version`, as raising that would stop an older copy
- *  in the same browser from opening its own data. */
+ *  quietly on start. (Copies after v1.1.0 refuse a version above their own: `readDocument`.) Only
+ *  the snapshot says it: the database on the device stays at `SCHEMA.version`, as raising that
+ *  would stop an older copy in the same browser from opening its own data. */
 export const CORRECTIONS_DOC_VERSION = 4;
 
 /** The newest `schemaVersion` this build reads. */

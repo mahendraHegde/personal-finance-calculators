@@ -63,6 +63,21 @@ export function isEncryptedFile(bytes: Uint8Array): boolean {
   return encryptedFormat(bytes) !== null;
 }
 
+/** The format a file of this app begins with, also when the rest of it is cut off. */
+export function namedFormat(bytes: Uint8Array): string | undefined {
+  return /^\{"format":"(pfdb-[^"]*)"/.exec(bytesToUtf8(bytes.subarray(0, 64)))?.[1];
+}
+
+/** A file of this app in a format this version doesn't know, so a newer one wrote it. */
+export function isNewerFormat(bytes: Uint8Array): boolean {
+  try {
+    const { format } = JSON.parse(bytesToUtf8(bytes)) as { format?: string };
+    return /^pfdb-/.test(format ?? "") && !["pfdb-v1", "pfdb-v2", "pfdb-plain-v1"].includes(format!);
+  } catch {
+    return false;
+  }
+}
+
 /** Envelope codec: seals/opens `pfdb-v2` files with the folder DEK. This is what
  *  v2 always WRITES. */
 export function createDekCodec<T>(dek: CryptoKey): Codec<T> {

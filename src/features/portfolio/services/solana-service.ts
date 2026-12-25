@@ -8,7 +8,7 @@
 
 import { associatedTokenAddress, TOKEN_2022_PROGRAM, TOKEN_PROGRAM } from "../../../lib/solana/address";
 import { isReadableSolanaToken, SOL_MINT, tokenOf } from "../domain/solana";
-import { emptyRead, solanaTokenKey, source, type WalletPart, type WalletPosition, type WalletRead } from "../domain/wallets";
+import { emptyRead, linkKey, solanaTokenKey, source, type WalletPart, type WalletPosition, type WalletRead } from "../domain/wallets";
 import type { OnchainLink, SolanaToken } from "../model/types";
 import { getJson, isRecord, sleep } from "../../../lib/util/http";
 import { createPacer, nextSlot, type Pacer } from "../../../lib/util/pacer";
@@ -50,17 +50,19 @@ const tokenUnits = (ta: Record<string, unknown>): number | null => {
   return ui !== null && Number.isFinite(ui) ? ui : raw;
 };
 
-/** Token balances (and SOL) for every wallet, from the accounts the app derives. */
+/** Token balances (and SOL) for every wallet, from the accounts the app derives, and the ones the node
+ *  has no account for. */
 async function readBalances(
   wallets: readonly WalletTarget[],
   tokens: readonly SolanaToken[],
   fetchImpl: typeof fetch,
   wait: (ms: number) => Promise<void>,
   out: Map<string, WalletRead>,
-): Promise<Map<string, Map<string, number>>> {
+): Promise<{ held: Map<string, Map<string, number>>; noAccount: Set<string> }> {
   // Every account to read: each wallet itself (its SOL) and its token account per token.
   const reads: { wallet: string; accountId: string; mint: string | null; address: string }[] = [];
   const failed = new Set<string>(); // "accountId|mint" whose read failed
+  const noAccount = new Set<string>(); // "accountId|mint" the node has no account for
   for (const w of wallets) {
     reads.push({ wallet: w.address, accountId: w.accountId, mint: null, address: w.address });
     // One bad address or token mint costs only its own reads, never anyone else's.
@@ -94,10 +96,15 @@ async function readBalances(
         return;
       }
       const acc = values[j];
-      let amount: number | null = 0; // no account = holds none
-      if (acc !== null && acc !== undefined) {
-        if (!isRecord(acc)) amount = null;
-        else if (r.mint === null) amount = finite(acc.lamports) !== null ? finite(acc.lamports)! / 1e9 : null;
+      if (acc === null || acc === undefined) {
+        // Holds none, or the node doesn't know: closed accounts and a node that is behind look the
+        // same (BUG-34). For SOL the wallet's own account decides, not the one of its wrapped SOL.
+        if (r.mint !== SOL_MINT) noAccount.add(k);
+        return;
+      }
+      let amount: number | null = null;
+      if (isRecord(acc)) {
+        if (r.mint === null) amount = finite(acc.lamports) !== null ? finite(acc.lamports)! / 1e9 : null;
         else {
           const info = isRecord(acc.data) && isRecord(acc.data.parsed) && isRecord(acc.data.parsed.info) ? acc.data.parsed.info : null;
           const ta = info && isRecord(info.tokenAmount) ? info.tokenAmount : null;
@@ -122,7 +129,7 @@ async function readBalances(
     if (unread.length === tokens.length) read.problems.push("Solana balances couldn't be read");
     else if (unread.length > 0) read.problems.push(`${unread.join(", ")} on Solana couldn't be read`);
   }
-  return held;
+  return { held, noAccount };
 }
 
 /** USD prices by mint from Jupiter; mints it doesn't price are left out. */
@@ -141,21 +148,26 @@ async function readPrices(mints: readonly string[], fetchImpl: typeof fetch, slo
 }
 
 /** What a Jupiter Lend product listed: the positions it could read, by owner, and how many rows
- *  it couldn't (any of those and the list isn't complete, so nothing in it is set to 0). */
+ *  it couldn't (any of those and the list isn't complete, so nothing is said to be missing in it).
+ *  `empty`: the rows with nothing in them, by the `linkKey` of their position. */
 export interface JupiterFound {
   found: { owner: string; position: WalletPosition }[];
+  empty: { owner: string; key: string }[];
   unreadable: number;
 }
 
 /** Jupiter Lend deposits: each receipt token held, valued as the deposit it can be redeemed for. */
 export function parseJupiterEarn(json: unknown): JupiterFound {
   if (!Array.isArray(json)) throw new Error("unexpected answer");
-  const out: JupiterFound = { found: [], unreadable: 0 };
+  const out: JupiterFound = { found: [], empty: [], unreadable: 0 };
   for (const p of json) {
     const shares = isRecord(p) ? rawDigits(p.shares) : null;
-    if (shares !== null && BigInt(shares) === 0n) continue; // withdrawn
     const owner = isRecord(p) ? str(p.ownerAddress) : undefined;
     const mint = isRecord(p) && isRecord(p.token) ? str(p.token.address) : undefined;
+    if (shares !== null && BigInt(shares) === 0n) {
+      if (owner && mint) out.empty.push({ owner, key: linkKey({ kind: "jupiter-earn", mint }) }); // withdrawn
+      continue;
+    }
     const asset = isRecord(p) && isRecord(p.token) && isRecord(p.token.asset) ? p.token.asset : null;
     const amount = isRecord(p) && asset ? units(p.underlyingAssets, asset.decimals) : null;
     if (!owner || !mint || shares === null || !asset || amount === null) {
@@ -181,7 +193,7 @@ export function parseJupiterEarn(json: unknown): JupiterFound {
 /** Jupiter Lend loans: collateral minus debt, each at the price the API quotes with it. */
 export function parseJupiterBorrow(json: unknown): JupiterFound {
   if (!Array.isArray(json)) throw new Error("unexpected answer");
-  const out: JupiterFound = { found: [], unreadable: 0 };
+  const out: JupiterFound = { found: [], empty: [], unreadable: 0 };
   for (const p of json) {
     const vault = isRecord(p) && isRecord(p.vault) ? p.vault : null;
     const s = vault && isRecord(vault.supplyToken) ? vault.supplyToken : null;
@@ -194,7 +206,10 @@ export function parseJupiterBorrow(json: unknown): JupiterFound {
       out.unreadable++;
       continue;
     }
-    if (supply === 0 && debt === 0) continue; // closed
+    if (supply === 0 && debt === 0) {
+      out.empty.push({ owner, key: linkKey({ kind: "jupiter-borrow", position: address }) }); // closed
+      continue;
+    }
     const sp = positive(s.price);
     const bp = positive(b.price);
     const ss = str(s.uiSymbol) ?? str(s.symbol) ?? "?";
@@ -227,7 +242,8 @@ export interface KaminoFound {
   positions: WalletPosition[];
   /** Sections Kamino indexed without errors and listed: their positions are believed. */
   answered: string[];
-  /** Of those, the sections with every entry readable: only these may set a missing one to 0. */
+  /** Of those, the sections with every entry readable: only in these is a missing one really not
+   *  listed. */
   complete: string[];
   unreadable: number;
   /** Sections not fully available (errors, not indexed yet), by name. */
@@ -319,7 +335,7 @@ export async function readSolanaWallets(
       if (!want(part)) return;
       await slot();
       try {
-        const { found, unreadable } = parse(await getJson(fetchImpl, `${JUPITER_API}/lend/v1/${path}?users=${users}`));
+        const { found, empty, unreadable } = parse(await getJson(fetchImpl, `${JUPITER_API}/lend/v1/${path}?users=${users}`));
         for (const r of out.values()) {
           r.answered.add(source.jupiter(part));
           // A row that couldn't be read may be anyone's position: no wallet's list is complete.
@@ -327,6 +343,7 @@ export async function readSolanaWallets(
           else r.problems.push(`${unreadable} ${label} position${unreadable === 1 ? "" : "s"} couldn't be read`);
         }
         for (const f of found) out.get(byOwner.get(f.owner) ?? "")?.positions.push(f.position);
+        for (const e of empty) out.get(byOwner.get(e.owner) ?? "")?.empty.add(e.key);
       } catch {
         for (const r of out.values()) r.problems.push(`${label} unavailable`);
       }
@@ -357,7 +374,7 @@ export async function readSolanaWallets(
 
   const usable = tokens.filter((t) => isReadableSolanaToken(t)).map(tokenOf);
   if (want("tokens") && usable.length > 0) {
-    const held = await readBalances(wallets, usable, fetchImpl, wait, out);
+    const { held, noAccount } = await readBalances(wallets, usable, fetchImpl, wait, out);
     const mints = [...new Set([...held.values()].flatMap((m) => [...m].filter(([, n]) => n > 0).map(([mint]) => mint)))];
     // Price calls take Jupiter slots too (after the Lend calls, which queued first).
     let prices: Map<string, number> | null = new Map();
@@ -373,6 +390,9 @@ export async function readSolanaWallets(
       const read = out.get(w.accountId)!;
       for (const t of usable) {
         const n = held.get(w.accountId)?.get(t.mint);
+        // The node has no account for it: not listed, so a value it had isn't set to 0 unasked. SOL
+        // held as wrapped SOL only is a position, but `partial`.
+        const none = noAccount.has(`${w.accountId}|${t.mint}`);
         if (n === undefined || !read.answered.has(source.solanaToken(t.mint))) continue;
         const price = prices?.get(t.mint);
         read.positions.push({
@@ -380,6 +400,7 @@ export async function readSolanaWallets(
           name: t.symbol,
           valueUsd: n === 0 ? 0 : price !== undefined ? n * price : null,
           detail: `${fmtUnits(n)} ${t.symbol}${n > 0 && price !== undefined ? ` at ${fmtUsd(price)}` : ""}`,
+          ...(none ? { partial: true } : {}),
         });
       }
     }

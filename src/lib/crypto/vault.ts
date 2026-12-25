@@ -83,6 +83,11 @@ export async function importDek(raw: Uint8Array): Promise<CryptoKey> {
   return subtle().importKey("raw", raw, { name: "AES-GCM" }, true, ["encrypt", "decrypt"]);
 }
 
+/** What tells one DEK from another without showing either. */
+export async function keyPrint(dek: CryptoKey): Promise<string> {
+  return bytesToB64(new Uint8Array(await subtle().digest("SHA-256", await subtle().exportKey("raw", dek))));
+}
+
 /** Wrap the DEK for storage in the keyring: export its raw bytes and AES-GCM
  *  them with the passphrase-derived KEK. Requires `dek` to be extractable. */
 export async function wrapDek(kek: CryptoKey, dek: CryptoKey): Promise<EncryptedBlob> {

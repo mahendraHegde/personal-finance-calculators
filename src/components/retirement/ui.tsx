@@ -1,6 +1,8 @@
 import { Info, Trash2 } from "lucide-react";
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { inputCls, labelCls, num, optNum, placeTooltip } from "./format";
+import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { ReportToDialog } from "../../features/portfolio/ui/number-fields";
+import { numberProblem, readNumber } from "../../lib/util/number";
+import { inputCls, labelCls, placeTooltip, stepped } from "./format";
 import { HELP } from "./help";
 
 // ⓘ button with a plain-language explanation.  Opens on hover, keyboard
@@ -156,6 +158,78 @@ export function Field({
   );
 }
 
+// A number as it is typed. Text that can't be read as one (a comma, above all) stays in the box with a
+// message under it, and the plan goes on with the last number that could be read. Empty means 0, or
+// nothing where the number is optional.
+export function NumberBox({
+  id,
+  name,
+  value,
+  empty,
+  onChange,
+  step,
+  min,
+  max,
+  placeholder,
+  className = inputCls,
+}: {
+  id: string;
+  /** What the box is called where it stands in the way of a button (`unreadableText`). */
+  name: string;
+  value: number | undefined;
+  empty: number | undefined;
+  onChange: (v: number | undefined) => void;
+  step?: string;
+  min?: number;
+  max?: number;
+  placeholder?: string;
+  className?: string;
+}) {
+  const [typed, setTyped] = useState({ text: value === undefined ? "" : String(value), value });
+  // Changed from elsewhere (an import, a reset): what was typed no longer stands for it.
+  if (!Object.is(typed.value, value)) setTyped({ text: value === undefined ? "" : String(value), value });
+  const [wholeKeyboard, setWholeKeyboard] = useState(false);
+  const problem = numberProblem(typed.text);
+  const toDialog = useContext(ReportToDialog);
+  useLayoutEffect(() => {
+    toDialog?.(id, problem === undefined ? undefined : name);
+    return () => toDialog?.(id, undefined);
+  }, [id, name, problem, toDialog]);
+  const type = (text: string): void => {
+    // The number keypad of some phones has a comma and no point: then the whole keyboard.
+    if (text.includes(",")) setWholeKeyboard(true);
+    const read = text.trim() === "" ? empty : readNumber(text);
+    if (read === null) return setTyped({ text, value: typed.value });
+    setTyped({ text, value: read });
+    if (!Object.is(read, value)) onChange(read);
+  };
+  return (
+    <>
+      <input
+        id={id}
+        type="text"
+        inputMode={wholeKeyboard ? "text" : "decimal"}
+        placeholder={placeholder}
+        value={typed.text}
+        aria-invalid={problem ? true : undefined}
+        aria-describedby={problem ? `${id}-problem` : undefined}
+        onChange={(e) => type(e.target.value)}
+        onKeyDown={(e) => {
+          if ((e.key !== "ArrowUp" && e.key !== "ArrowDown") || problem) return;
+          e.preventDefault();
+          type(stepped(typed.text, (e.key === "ArrowUp" ? 1 : -1) * Number(step ?? 1), min, max));
+        }}
+        className={problem ? className.replace("border-gray-300", "border-red-500") : className}
+      />
+      {problem && (
+        <p id={`${id}-problem`} role="alert" className="mt-1 text-xs text-red-700">
+          {problem}. Until then {value === undefined ? "it counts as empty" : `it counts as ${value}`}.
+        </p>
+      )}
+    </>
+  );
+}
+
 export function NumberField({
   label,
   help,
@@ -182,16 +256,16 @@ export function NumberField({
   return (
     <Field label={label} help={help} className={className} labelClassName={labelClassName}>
       {(id) => (
-        <input
+        <NumberBox
           id={id}
-          type="number"
+          name={typeof label === "string" ? label : ""}
           step={step}
           min={min}
           max={max}
           placeholder={placeholder}
           value={value}
-          onChange={(e) => onChange(num(e.target.value))}
-          className={inputCls}
+          empty={0}
+          onChange={(v) => onChange(v ?? 0)}
         />
       )}
     </Field>
@@ -221,14 +295,15 @@ export function OptionalNumberField({
   return (
     <Field label={label} help={help} className={className}>
       {(id) => (
-        <input
+        <NumberBox
           id={id}
-          type="number"
+          name={typeof label === "string" ? label : ""}
           step={step}
           min={min}
           placeholder={placeholder}
-          value={value ?? ""}
-          onChange={(e) => onChange(optNum(e.target.value))}
+          value={value}
+          empty={undefined}
+          onChange={onChange}
           className={`${inputCls} placeholder:text-gray-400`}
         />
       )}

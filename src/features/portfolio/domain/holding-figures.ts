@@ -6,15 +6,16 @@
 import { PRICES } from "../../../config";
 import { daysBetweenIso } from "../../../lib/util/date";
 import type { Account, Holding, HoldingEvent } from "../model/types";
-import { currentHoldingValue, FD_ACCRUAL_PREFIX, grossAmount, holdingPnl, latestValuation, netUnits, overtakenBy, unitsIncomplete } from "./holdings";
+import { currentHoldingValue, FD_ACCRUAL_PREFIX, grossAmount, holdingPnl, latestValuation, netUnits, overtakenBy, overtakenReading, unitsIncomplete } from "./holdings";
 import { formatDate } from "../../../lib/util/format";
-import { isPricedMark, WALLET_VALUATION_NOTE } from "./marks";
+import { isKeptMark, isPricedMark, isWalletMark, WALLET_VALUATION_NOTE, walletAnswerOf } from "./marks";
 import { OVERTAKEN_TODAY } from "./prices";
-import { walletReadsHolding } from "./wallets";
+import { restWithoutSale } from "./sale";
+import { COUNTED_IN, walletReadsHolding } from "./wallets";
 
-/** Where a value came from: a live price, a wallet read, typed by hand, or worked out by the app
- *  (a fixed deposit's interest to date). */
-export type ValueSource = "live" | "wallet" | "typed" | "computed";
+/** Where a value came from: a live price, a wallet read, a wallet's last value that the owner kept
+ *  (or set to 0), typed by hand, or worked out by the app (a fixed deposit's interest to date). */
+export type ValueSource = "live" | "wallet" | "kept" | "gone" | "typed" | "computed";
 
 export interface ValueAge {
   /** The date of the value shown. */
@@ -23,7 +24,8 @@ export interface ValueAge {
   /** A later day a refresh on this device found the same value (nothing was written then). */
   checked?: string;
   /** Older than the limit for its kind: PRICES.LIVE_OLD_DAYS for a holding a refresh can value
-   *  (`refreshCanValue`), PRICES.TYPED_OLD_DAYS otherwise. A worked-out value is never old. */
+   *  (`refreshCanValue`), PRICES.TYPED_OLD_DAYS otherwise (also for a value the owner kept: a refresh
+   *  has nothing to put in its place). A worked-out value is never old. */
   old: boolean;
   /** Whole days since the value (or the later check). */
   days: number;
@@ -84,14 +86,18 @@ export function valueAge(refreshable: boolean, events: HoldingEvent[], today: st
     ? "computed"
     : isPricedMark(v)
       ? "live"
-      : v.note?.startsWith(WALLET_VALUATION_NOTE) === true
-        ? "wallet"
-        : "typed";
+      : v.note?.startsWith(WALLET_VALUATION_NOTE) !== true
+        ? "typed" // also an answer whose amount was edited by hand
+        : isKeptMark(v)
+          ? "kept"
+          : walletAnswerOf(v) === "gone"
+            ? "gone"
+            : "wallet";
   const saved = [v.createdAt, v.editedAt].filter((t): t is string => t !== undefined).sort().pop();
   const day = checkedAt !== undefined && (saved === undefined || checkedAt > saved) ? localDay(checkedAt) : undefined;
   const later = day !== undefined && day > v.date ? day : undefined;
   const days = Math.max(0, daysBetweenIso(later ?? v.date, today));
-  const limit = refreshable ? PRICES.LIVE_OLD_DAYS : PRICES.TYPED_OLD_DAYS;
+  const limit = refreshable && source !== "kept" ? PRICES.LIVE_OLD_DAYS : PRICES.TYPED_OLD_DAYS;
   return { date: v.date, source, ...(later ? { checked: later } : {}), old: source !== "computed" && days > limit, days };
 }
 
@@ -157,7 +163,7 @@ export function holdingFigures(events: HoldingEvent[]): HoldingFigures {
 const TRADE_WORDS: Readonly<Record<string, string>> = {
   buy: "a buy",
   sell: "a sale",
-  opening: "an opening",
+  opening: "a starting position",
   dividend: "a dividend",
   adjustment: "an adjustment",
 };
@@ -169,4 +175,30 @@ export function overtakenText(events: HoldingEvent[]): string | undefined {
   const o = overtakenBy(events);
   if (!o) return undefined;
   return `The value of ${formatDate(o.value.date)} no longer counts: ${TRADE_WORDS[o.trade.type] ?? "a record"} was recorded after it. Add a new value`;
+}
+
+/** Said beside a value that was typed for what a sale left when that sale isn't here (`restWithoutSale`).
+ *  Undefined for any other. */
+export function lostSaleText(events: readonly HoldingEvent[]): string | undefined {
+  const rest = restWithoutSale(events);
+  return rest && `The value of ${formatDate(rest.date)} was typed for what was left after a sale, and that sale isn't here any more. Add a new value if it isn't what the whole holding is worth`;
+}
+
+/** Why a wallet holding's value is from before its latest record, and what that leaves out (BUG-35).
+ *  Undefined for any other value. */
+export function overtakenReadingText(events: readonly HoldingEvent[]): string | undefined {
+  const o = overtakenReading(events);
+  if (!o) return undefined;
+  return `The value is from ${formatDate(o.value.date)}, before ${TRADE_WORDS[o.record.type] ?? "a record"} dated ${formatDate(o.record.date)} was added. It counts until the wallet is read after it, or you add a new value, and the return isn't worked out until then`;
+}
+
+/** Said beside a wallet holding that shows 0 after a real value: what it was, and since when it is
+ *  gone (BUG-34). Undefined for any other value, and for a token that another position counts. */
+export function emptiedText(events: readonly HoldingEvent[], format: (amount: number) => string): string | undefined {
+  const now = latestValuation(events);
+  if (now?.amount !== 0 || !isWalletMark(now) || now.note?.includes(COUNTED_IN)) return undefined;
+  const was = latestValuation(events.filter((e) => e !== now && (e.amount ?? 0) !== 0));
+  if (was?.amount === undefined) return undefined;
+  const why = walletAnswerOf(now) === "gone" ? "you said it's gone, as the wallet didn't list it on" : "the wallet held none of it on";
+  return `It was ${format(was.amount)} on ${formatDate(was.date)}; ${why} ${formatDate(now.date)}`;
 }

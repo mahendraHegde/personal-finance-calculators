@@ -8,7 +8,7 @@ import {
   Sparkles,
   TrendingUp,
 } from "lucide-react";
-import { Component, useEffect, useMemo, useState, type ErrorInfo, type ReactNode } from "react";
+import { Component, useContext, useEffect, useMemo, useState, type ErrorInfo, type ReactNode } from "react";
 import type {
   InvestmentBucket,
   OneTimeExpense,
@@ -26,6 +26,7 @@ import {
   saveRetirementConfig,
   type RetirementCalculatorConfig,
 } from "../utils/storage";
+import { ReportToDialog, UnreadableFields, useProblems } from "../features/portfolio/ui/number-fields";
 import { PercentileBandChart } from "./retirement/PercentileBandChart";
 import { IncomeSection } from "./retirement/IncomeSection";
 import { PortfolioImportPanel, type ImportedBucket } from "./retirement/PortfolioImportPanel";
@@ -76,6 +77,7 @@ const RetirementCalculator = () => {
 
   // Autosave (debounced) to this browser.
   const [saveFailed, setSaveFailed] = useState(false);
+  const unread = useContext(UnreadableFields);
   useEffect(() => {
     const t = setTimeout(() => setSaveFailed(!saveRetirementConfig(config)), 400);
     return () => clearTimeout(t);
@@ -222,8 +224,8 @@ const RetirementCalculator = () => {
             help={HELP.basics}
             tone="bg-blue-50 text-blue-800"
             actions={
-              <span className={`flex items-center text-xs ${saveFailed ? "text-red-700" : "text-gray-500"}`}>
-                {saveFailed ? "Not saved (browser storage blocked)" : "Saved automatically"}
+              <span className={`flex items-center text-xs ${saveFailed || unread.size > 0 ? "text-red-700" : "text-gray-500"}`}>
+                {saveFailed ? "Not saved (browser storage blocked)" : unread.size > 0 ? "Saved, without the number marked red" : "Saved automatically"}
                 <InfoTip text={HELP.autosave} label="Saved automatically" />
               </span>
             }
@@ -1326,10 +1328,18 @@ class CalculatorErrorBoundary extends Component<{ children: ReactNode }, { error
   }
 }
 
-const RetirementCalculatorWithBoundary = () => (
-  <CalculatorErrorBoundary>
-    <RetirementCalculator />
-  </CalculatorErrorBoundary>
-);
+const RetirementCalculatorWithBoundary = () => {
+  // The boxes that hold text no number can be read from (NumberBox).
+  const [unread, reportUnread] = useProblems();
+  return (
+    <CalculatorErrorBoundary>
+      <ReportToDialog value={reportUnread}>
+        <UnreadableFields value={unread}>
+          <RetirementCalculator />
+        </UnreadableFields>
+      </ReportToDialog>
+    </CalculatorErrorBoundary>
+  );
+};
 
 export default RetirementCalculatorWithBoundary;

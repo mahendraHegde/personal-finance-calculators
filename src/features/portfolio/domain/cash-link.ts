@@ -6,6 +6,8 @@
 // maturity date, until the real payout is recorded (`autoPayoutOf`); nothing is stored for that
 // either.
 
+import { roundCents } from "../../../lib/money/currency";
+import { formatDate, formatMoneyExact } from "../../../lib/util/format";
 import type { Account, Holding, HoldingEvent, ID, Owner } from "../model/types";
 import {
   fdValueOn,
@@ -18,6 +20,7 @@ import {
   unitsIncomplete,
   withFdAccrual,
 } from "./holdings";
+import { entriesSaved } from "./sale";
 
 /** One movement on a linked account, in the account's currency (the holding's: only links in the
  *  same currency count). */
@@ -276,6 +279,54 @@ export function cashMovements(
     out.push({ accountId: l.account.id, holdingId: l.holding.id, eventId: e.id, personId: l.holding.personId, date: e.date, amount });
   }
   return out.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+}
+
+/** What saving a holding's entries changes in the money that its account gets at maturity (`autoPayoutOf`) or
+ *  gives for the starting position, in words, from the movements its balance is made of (`cashMovements`).
+ *  `now` and `then`: the entries before and after. `linked`: the holding after, when the save links it. What a
+ *  buy, a sale or a dividend moves by itself, its form says. Undefined when neither changes. */
+export function accountEffect(
+  holding: Holding,
+  now: readonly HoldingEvent[],
+  then: readonly HoldingEvent[],
+  accounts: readonly Account[],
+  asOf: string,
+  name: (a: Account) => string,
+  linked: Holding = holding,
+): string | undefined {
+  const texts = ([
+    ["gets", (e: HoldingEvent | undefined) => e === undefined, (day: string) => `from the payout on ${formatDate(day)}`],
+    ["pays", (e: HoldingEvent | undefined) => e?.type === "opening", () => "for the starting position"],
+  ] as const).flatMap(([verb, counts, what]) => {
+    const [a, b] = ([[holding, now], [linked, then]] as const).map(([h, events]) => {
+      const byId = new Map(events.map((e) => [e.id, e]));
+      // A payout is in no list of stored entries.
+      const own = cashMovements([h], events, accounts, asOf).filter((m) => counts(byId.get(m.eventId)));
+      const sum = roundCents(Math.abs(own.reduce((s, m) => s + m.amount, 0)));
+      if (sum === 0) return undefined;
+      const text = formatMoneyExact(sum, h.currency);
+      return { sum: text, says: `${name(accounts.find((x) => x.id === own[0]!.accountId)!)} ${verb} ${text} ${what(own[0]!.date)}` };
+    });
+    if (a?.sum === b?.sum) return [];
+    return [`${a ? `Now ${a.says}. ` : ""}Saved like this, ${!b ? "that no longer counts" : a ? `it ${verb} ${b.sum}` : b.says}.`];
+  });
+  return texts.join(" ") || undefined;
+}
+
+/** `accountEffect` of what one press of Save in the transaction form writes: `entry`, with it what is left after
+ *  a sale is worth (`rest`), and the account that the holding's cash goes through from a day on (`link`). `stored`:
+ *  the entries on record, of any holding. */
+export function savedEffect(
+  holding: Holding,
+  stored: readonly HoldingEvent[],
+  entry: HoldingEvent,
+  { rest, link }: { rest?: HoldingEvent; link?: { accountId: ID; from: string } },
+  accounts: readonly Account[],
+  asOf: string,
+  name: (a: Account) => string,
+): string | undefined {
+  const { after } = entriesSaved(stored, rest ? [entry, rest] : [entry], new Date().toISOString());
+  return accountEffect(holding, stored, after, accounts, asOf, name, link && { ...holding, cashAccountId: link.accountId, cashLinkFrom: link.from });
 }
 
 /** How many movements each account has, for "includes N investment movements". */

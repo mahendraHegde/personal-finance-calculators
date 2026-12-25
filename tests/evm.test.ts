@@ -16,7 +16,8 @@ import {
   SELECTOR,
 } from "../src/lib/evm/abi";
 import { DEFAULT_EVM_TOKENS, EVM_CHAINS, isEvmChain, isReadableEvmToken, NATIVE, trackedEvmTokens } from "../src/features/portfolio/domain/evm";
-import { linkKey, planWalletRefresh, source, walletAccounts, walletChainOf, walletHoldingId, walletKey, walletReaders, type WalletRead } from "../src/features/portfolio/domain/wallets";
+import { linkKey, planWalletRefresh, source, walletAccounts, walletChainOf, walletHoldingId, walletKey, walletReaders, walletTag, type WalletRead } from "../src/features/portfolio/domain/wallets";
+import { unreadHoldings } from "../src/features/portfolio/domain/wallet-watch";
 import { AAVE_POOL, CALLS_PER_REQUEST, EVM_RPC, lookupEvmToken, MULTICALL3, PRICE_API, PRICES_PER_REQUEST, readEvmWallets } from "../src/features/portfolio/services/evm-service";
 import { rawDigits, units } from "../src/features/portfolio/services/wallet-net";
 import { planWallets } from "../src/features/portfolio/services/wallet-service";
@@ -451,7 +452,7 @@ section("[evm] a deposit token isn't valued while a position that may count it c
   const DATE = "2026-12-05";
   const NOW = "2026-12-05T10:00:00.000Z";
   const H = (id: string, link: OnchainLink): Holding => ({ id, name: id, personId: "p1", accountId: "e1", assetClass: "crypto", currency: "USD", incomeMode: "accumulating", onchain: link });
-  const V = (id: string, amount: number): [string, HoldingEvent[]] => [id, [{ id: `v-${id}`, holdingId: id, date: "2026-12-04", type: "valuation", amount }]];
+  const V = (id: string, amount: number, over: Partial<HoldingEvent> = {}): [string, HoldingEvent[]] => [id, [{ id: `v-${id}`, holdingId: id, date: "2026-12-04", type: "valuation", amount, ...over }]];
   const aTok: EvmToken = { chain: "base", address: aWETH, symbol: "aBasWETH", decimals: 18 };
   const aTokLink: OnchainLink = { kind: "evm-token", ...aTok };
   const prices = { ...PRICES, [`base:${aWETH}`]: 2000 };
@@ -471,7 +472,7 @@ section("[evm] a deposit token isn't valued while a position that may count it c
   // Refreshing just the token's holding (after adding a transaction to it) reads Aave on its chain
   // too, so it knows the token is Aave's.
   const both = stubEvm({ chains: { base: aaveBase({ aWETH: 10n ** 18n }) }, prices });
-  const b1 = await planWallets({ accounts: [rabby()], holdings: [aaveH, tokH], eventsByHolding: new Map([V("aave", 2000), V("atok", 2000)]), evmTokens: [aTok], date: DATE, nowIso: NOW, holdingIds: ["atok"] }, both);
+  const b1 = await planWallets({ accounts: [rabby()], holdings: [aaveH, tokH], eventsByHolding: new Map([V("aave", 2000, { readFrom: walletTag(rabby().wallet) }), V("atok", 2000)]), evmTokens: [aTok], date: DATE, nowIso: NOW, holdingIds: ["atok"] }, both);
   const b1v = Object.fromEntries(b1!.plan.valuations.map((v) => [v.holdingId, v.amount]));
   ok(JSON.stringify(b1v) === JSON.stringify({ atok: 0 }) && b1!.plan.unchanged.includes("aave"),
     "refreshing only the deposit token's holding sets it to 0 (it is Aave's), never $2,000, and re-reads the Aave holding that counts it ($2,000, as shown, so not written again): the deposit counts once");
@@ -505,6 +506,7 @@ section("[evm] a deposit token isn't valued while a position that may count it c
     positions: [{ link: { kind: "aave", chain: "base" }, name: "Aave · Base", valueUsd: 2000, detail: "", receipts: [linkKey(aTokLink)] }, { link: aTokLink, name: "aBasWETH · Base", valueUsd: 2000, detail: "" }],
     answered: new Set([source.aave("base"), source.evmToken(aTok)]),
     complete: new Set([source.aave("base"), source.evmToken(aTok)]),
+    empty: new Set(),
     problems: [],
   };
   const stoppedPlan = planWalletRefresh([stoppedRead], [rabby()], [aaveH, { ...tokH, archived: true }], new Map([V("aave", 1500), V("atok", 2000)]), DATE, NOW, new Set(["atok"]));
@@ -527,6 +529,7 @@ section("[evm] a deposit token isn't valued while a position that may count it c
     ],
     answered,
     complete: new Set(answered),
+    empty: new Set(),
     problems: [],
   };
   const w22 = planWalletRefresh([read], [rabby()], [aaveH, tokH, ethH], new Map([V("aave", 2000), V("atok", 2000)]), DATE, NOW, new Set(["eth"]));
@@ -665,8 +668,9 @@ section("[evm] two wallets in one refresh, the account that reads, and refreshin
   // An account switched from Solana to EVM: its old Solana holdings aren't "unreadable this time".
   const solH: Holding = { id: "sol", name: "SOL · Rabby", personId: "p1", accountId: "e1", assetClass: "crypto", currency: "USD", incomeMode: "accumulating", onchain: { kind: "token", mint: "So11111111111111111111111111111111111111112", symbol: "SOL" } };
   const sw = await planWallets({ accounts: [rabby()], holdings: [solH], eventsByHolding: new Map([["sol", [{ id: "v", holdingId: "sol", date: "2026-12-04", type: "valuation", amount: 500 }]]]), date: DATE, nowIso: NOW }, net);
-  ok(!sw!.plan.skipped.some((x) => x.name === "SOL · Rabby") && sw!.plan.notes.some((n) => n.name === "Rabby" && n.reason.includes("earlier Solana address")),
-    "holdings from the account's earlier Solana address: one note that they aren't read any more (not 'couldn't be read this time')");
+  const kind = unreadHoldings([rabby()], [solH], new Map([["sol", [{ id: "v", holdingId: "sol", date: "2026-12-04", type: "valuation", amount: 500 }]]]));
+  ok(!sw!.plan.skipped.some((x) => x.name === "SOL · Rabby") && sw!.plan.notes.length === 0 && kind.length === 1 && kind[0]!.why === "other-kind" && kind[0]!.value === 500,
+    "holdings from the account's earlier Solana address: asked about on the screens as not read any more (not 'couldn't be read this time')");
 }
 
 section("[evm] the small readers at their edges");

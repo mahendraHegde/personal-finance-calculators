@@ -2,7 +2,7 @@
 // Snapshots are files in one shared folder; metadata lives in `appProperties`
 // so listing is cheap (no bodies downloaded) and "latest" is read from there.
 
-import type { SnapshotMeta, SyncProvider } from "../sync/types";
+import { countable, type SnapshotMeta, type SyncProvider } from "../sync/types";
 import { compareKeyringNewestFirst } from "../crypto/keyring";
 import { getJson, isRecord } from "../util/http";
 import { googleFetch, type TokenSource } from "./drive-auth";
@@ -80,7 +80,7 @@ function fileToMeta(f: DriveFile): SnapshotMeta {
   return {
     id: f.id,
     name: f.name,
-    version: finiteNum(p.version),
+    version: countable(Number(p.version)) ?? 0,
     author: p.author ?? "",
     // An untagged snapshot (manual upload, older/future build, edited
     // appProperties) gets a unique per-file sentinel — never "". This guarantees

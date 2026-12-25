@@ -9,9 +9,11 @@ import { xirr } from "../../../lib/money/xirr";
 import { tryConvert } from "../../../lib/money/currency";
 import type { CurrencyCode, FxTable } from "../../../lib/money/currency";
 import { compoundValue } from "../../../lib/money/interest";
+import { editTime } from "../../../lib/sync/merge";
 import { daysBetweenIso } from "../../../lib/util/date";
+import { readNumber } from "../../../lib/util/number";
 import type { AssetClass, DataQuality, FdTerms, Holding, HoldingEvent, ID } from "../model/types";
-import { isAutoMark, isPricedMark } from "./marks";
+import { isAutoMark, isKeptMark, isPricedMark, isWalletMark, WALLET_HOLDING_PREFIX } from "./marks";
 
 /** The id prefix of a deposit's worked-out value (`fdAccrualValuation`), made on every read. */
 export const FD_ACCRUAL_PREFIX = "fd-accrual:";
@@ -30,7 +32,8 @@ export function grossAmount(e: HoldingEvent): number {
  *  most-recently-recorded one (by `createdAt`, then `id`) — so re-entering
  *  today's value corrects it instead of the first entry sticking forever. */
 /** True if event `a` was recorded AFTER `b`: later `date`, then (same date)
- *  later `createdAt`, then higher `id`. The createdAt tiebreak is what makes
+ *  later `createdAt`, then of two values the one edited last (two devices can leave two copies of
+ *  one, corrected in one of them), then higher `id`. The createdAt tiebreak is what makes
  *  SAME-DAY ordering correct — e.g. a sell entered at 11:00 is "after" a
  *  valuation entered at 10:00 on the same calendar date. */
 function isAfter(a: HoldingEvent, b: HoldingEvent): boolean {
@@ -38,6 +41,10 @@ function isAfter(a: HoldingEvent, b: HoldingEvent): boolean {
   const ac = a.createdAt ?? "";
   const bc = b.createdAt ?? "";
   if (ac !== bc) return ac > bc;
+  if (a.type === "valuation" && b.type === "valuation") {
+    const [ae, be] = [editTime(a) ?? 0, editTime(b) ?? 0];
+    if (ae !== be) return ae > be;
+  }
   return a.id > b.id;
 }
 
@@ -49,15 +56,19 @@ export function eventsInOrder(events: readonly HoldingEvent[], newestFirst: bool
   return [...events].sort((a, b) => (newestFirst ? later(b, a) : later(a, b)));
 }
 
-/** The value that governs a holding: the latest by date, then by when it was recorded. */
+/** The value that governs a holding: the latest by date, then by when it was recorded. A deposit's
+ *  worked-out value goes before every other of its day: it is made from them. */
 export function latestValuation(events: readonly HoldingEvent[]): HoldingEvent | undefined {
   let latest: HoldingEvent | undefined;
   for (const e of events) {
     if (e.type !== "valuation") continue;
-    if (!latest || isAfter(e, latest)) latest = e;
+    if (!latest || (e.date === latest.date && isWorkedOut(e) !== isWorkedOut(latest) ? isWorkedOut(e) : isAfter(e, latest))) latest = e;
   }
   return latest;
 }
+
+/** A deposit's value as worked out on reading (`fdAccrualValuation`), not a stored one. */
+export const isWorkedOut = (e: Pick<HoldingEvent, "id">): boolean => e.id.startsWith(FD_ACCRUAL_PREFIX);
 
 /**
  * Current market value = the latest `valuation` amount — but only if it isn't
@@ -73,6 +84,10 @@ export function latestValuation(events: readonly HoldingEvent[]): HoldingEvent |
  * recorded after it, with or without units, leaves the holding needing a value: the saved amount
  * no longer matches it (`overtakenBy` names that record for the screens). An opening recorded
  * after a value entered by hand leaves it: see `lateTrade`.
+ *
+ * A wallet holding is the exception (BUG-35): its value is what the wallet held when it was read,
+ * and the buys and sales typed there only record what was paid. So a record added after the
+ * reading leaves the reading, as an old one (`overtakenReading`), until the wallet is read again.
  */
 export function currentHoldingValue(events: HoldingEvent[]): number | null {
   // A fully-closed position (units netted to 0 after a sell) holds NOTHING, so its
@@ -83,14 +98,37 @@ export function currentHoldingValue(events: HoldingEvent[]): number | null {
   if (isClosed(events)) return null;
   const v = latestValuation(events);
   if (!v || v.amount === undefined) return null;
-  if (events.some((e) => e.type !== "valuation" && invalidatesValuation(e, v))) return null;
+  if (overtaking(events, v)) return isWalletValued(events) ? v.amount : null;
   if (isPricedMark(v) && unitsPriceIt(events)) return netUnits(events)! * v.price;
-  if (lateTrade(events, v)) return null;
   return v.amount;
 }
 
+/** The record that overtook value `v`, the holding's latest, if any: one dated after it (or the same
+ *  day and recorded later), or a trade it can't account for (`lateTrade`). */
+const overtaking = (events: readonly HoldingEvent[], v: HoldingEvent): HoldingEvent | undefined =>
+  events.find((e) => e.type !== "valuation" && invalidatesValuation(e, v)) ?? lateTrade(events, v);
+
+/** Are these the records of a holding whose value is read from a wallet? By the values the wallet
+ *  refresh wrote, or by the id it gave the holding (its only value may have been edited by hand). */
+export const isWalletValued = (events: readonly HoldingEvent[]): boolean =>
+  events.some((e) => isWalletMark(e) || String(e.holdingId).startsWith(WALLET_HOLDING_PREFIX));
+
+/** A wallet holding's reading that still counts though a record was added after it (BUG-35), and that
+ *  record: the value is from before it. It stays in net worth, and out of the returns, which would
+ *  set a new buy's cost against a value that may not have it yet. A value the owner kept
+ *  (`isKeptMark`) was read before it was kept, so the reading before it decides. With `day`, only
+ *  when a value written for that day would put it right: no reading is newer than a record dated
+ *  after it. */
+export function overtakenReading(events: readonly HoldingEvent[], day?: string): { value: HoldingEvent; record: HoldingEvent } | undefined {
+  if (!isWalletValued(events) || isClosed(events)) return undefined;
+  const value = latestValuation(events.filter((e) => !isKeptMark(e)));
+  if (!value || value.amount === undefined) return undefined;
+  const record = overtaking(day === undefined ? events : events.filter((e) => e.type === "valuation" || e.date <= day), value);
+  return record && { value, record };
+}
+
 /** Every unit recorded, and some held: a refresh's price times them is the value. */
-const unitsPriceIt = (events: readonly HoldingEvent[]): boolean => {
+export const unitsPriceIt = (events: readonly HoldingEvent[]): boolean => {
   const units = netUnits(events);
   return units !== null && units > 0 && !unitsIncomplete(events);
 };
@@ -106,7 +144,7 @@ function lateTrade(events: readonly HoldingEvent[], v: HoldingEvent): HoldingEve
   const priced = isPricedMark(v);
   if (priced) {
     if (unitsPriceIt(events)) return undefined;
-  } else if (isAutoMark(v) || v.id.startsWith(FD_ACCRUAL_PREFIX) || netUnits(events) === null) return undefined;
+  } else if (isAutoMark(v) || isWorkedOut(v) || netUnits(events) === null) return undefined;
   let found: HoldingEvent | undefined;
   for (const e of events) {
     if (!priced && e.type === "opening") continue;
@@ -124,8 +162,9 @@ function lateTrade(events: readonly HoldingEvent[], v: HoldingEvent): HoldingEve
 export function overtakenBy(events: HoldingEvent[]): { value: HoldingEvent; trade: HoldingEvent } | undefined {
   if (isClosed(events)) return undefined;
   const v = latestValuation(events);
-  // A deposit's worked-out value comes back by itself the next day: "add a new value" would be wrong.
-  if (!v || v.amount === undefined || v.id.startsWith(FD_ACCRUAL_PREFIX)) return undefined;
+  // A deposit's worked-out value is only behind a record dated after today, and comes back by itself on
+  // that day: "add a new value" would be wrong. A wallet holding's reading still counts then (`overtakenReading`).
+  if (!v || v.amount === undefined || isWorkedOut(v) || isWalletValued(events)) return undefined;
   let sameDay: HoldingEvent | undefined;
   for (const e of events) {
     if (e.type === "valuation" || !invalidatesValuation(e, v)) continue;
@@ -153,9 +192,14 @@ function tradeRecordedAfter(e: HoldingEvent, v: HoldingEvent): boolean {
  * and possibly showing a fresh value for an already-sold position. (We don't use
  * `isAfter` here because its UUID tiebreak is fine for picking a winning
  * valuation but wrong for this safety decision.)
+ *
+ * A deposit's worked-out value is made from every deposit and typed value up to its day, whenever
+ * those were typed, so only a later date can make it stale. Its time isn't one to compare with (BUG-24): `createdAt` is
+ * in UTC and `date` is the owner's, so west of UTC a record typed in the evening is stamped the next
+ * day.
  */
 function invalidatesValuation(a: HoldingEvent, v: HoldingEvent): boolean {
-  if (a.date !== v.date) return a.date > v.date;
+  if (a.date !== v.date || isWorkedOut(v)) return a.date > v.date;
   if (a.createdAt !== undefined && v.createdAt !== undefined) return a.createdAt > v.createdAt;
   return true; // same date, can't order → conservatively stale
 }
@@ -185,6 +229,21 @@ export function netUnits(events: readonly HoldingEvent[]): number | null {
   return Math.abs(units) < 1e-9 ? 0 : units;
 }
 
+/** What a holding's openings come to together, for the window that makes one of them ("Set quantity
+ *  held"). `units`: missing when one has none, as the others alone would then pass for all of it.
+ *  `cost`: missing when none has one, fees left out; `costMissing`: when any hasn't. */
+export function openingsTogether(openings: readonly HoldingEvent[]): { units?: number; cost?: number; costMissing: boolean; fee: number; date?: string } {
+  const sum = (list: readonly number[]): number => (list.length === 1 ? list[0]! : Number(list.reduce((a, b) => a + b, 0).toPrecision(15)));
+  const costs = openings.filter((e) => e.amount !== undefined || (e.units !== undefined && e.price !== undefined)).map(grossAmount);
+  return {
+    units: openings.length > 0 && openings.every((e) => e.units !== undefined) ? sum(openings.map((e) => e.units!)) : undefined,
+    cost: costs.length > 0 ? sum(costs) : undefined,
+    costMissing: costs.length < openings.length,
+    fee: sum(openings.map((e) => e.fee ?? 0)),
+    date: openings.map((e) => e.date).sort()[0],
+  };
+}
+
 /** True when part of a unit-tracked position has no quantity: an opening, buy or sale that
  *  carries an amount but no units, next to events that do carry units. `netUnits` then counts
  *  only the units it can see, so units x price would value the holding as if the rest didn't
@@ -196,8 +255,8 @@ export function unitsIncomplete(events: readonly HoldingEvent[]): boolean {
 }
 
 /** A position is "closed" (fully realized) when units net to zero after a sell, or when
- *  a sale that ends it (`closes`, a settled fixed deposit) is on record with no deposit
- *  after it. Its return is then knowable from realized cashflows without a current value. */
+ *  a sale that ends it (`closes`: a settled fixed deposit, or the owner said it was
+ *  everything) is on record with no deposit after it. Its return is then knowable from realized cashflows without a current value. */
 export function isClosed(events: readonly HoldingEvent[]): boolean {
   if (!events.some((e) => e.type === "sell")) return false;
   if (netUnits(events) === 0) return true;
@@ -210,7 +269,7 @@ export function isHeld(holding: Pick<Holding, "archived">, events: readonly Hold
   return !holding.archived && !isClosed(events);
 }
 
-/** The sale that ended an amount-only position (a settled deposit): the latest sale marked
+/** The sale that ended an amount-only position (a settled deposit, a flat sold): the latest sale marked
  *  `closes`, provided no money went back in after it. Undefined when there is none. */
 export function closingSale(events: readonly HoldingEvent[]): HoldingEvent | undefined {
   let last: HoldingEvent | undefined;
@@ -369,8 +428,8 @@ export function autoPayoutToSave(shown: boolean, on: boolean, isFd: boolean, amo
  *  bond or bill (not a deposit, which is settled) no sale on record on or after its maturity
  *  date, which is how its payout is recorded. Only a sale counts: a coupon recorded as a
  *  dividend, or a valuation, on or after that day doesn't. One tracked by amount (entered
- *  without a quantity) never sells out, so for it that sale is the only way off the Dashboard's
- *  list and its card, short of clearing the date. */
+ *  without a quantity) is sold out only when the owner says that a sale was everything
+ *  (`closes`). */
 export function maturityOpen(h: Holding, events: readonly HoldingEvent[]): boolean {
   if (h.archived || isClosed(events)) return false;
   if (h.fd) return true;
@@ -458,8 +517,8 @@ export function validateFdInput(i: FdFormInput): FdFormErrors {
           : "Enter a tenure or maturity date so you're reminded when it matures";
   }
   if (i.tenure.trim() !== "") {
-    const n = Number(i.tenure);
-    if (!Number.isInteger(n) || n <= 0) errors.tenure = "Use a whole number, e.g. 12 months or 444 days";
+    const n = readNumber(i.tenure);
+    if (n === null || !Number.isInteger(n) || n <= 0) errors.tenure = "Use a whole number, e.g. 12 months or 444 days";
     else if (i.startDate && !i.maturityDate) errors.tenure = "That tenure runs past the year 9999";
   }
   if (i.maturityDate && i.maturityDate !== i.stored?.maturityDate) {
@@ -545,9 +604,9 @@ export function fdAccrualValuation(
     date: asOf,
     type: "valuation",
     amount,
-    // Late-in-day createdAt so this (freshest, computed-now) value wins the same-day
-    // tiebreak and a same-date deposit doesn't flag it stale — otherwise a
-    // just-created FD (deposit dated today) would read as "—" until the next day.
+    // The end of the day, for whatever lists records in order. No rule compares it: this value goes
+    // before every other of its day (`latestValuation`), and no record of that day makes it stale
+    // (`invalidatesValuation`).
     createdAt: `${asOf}T23:59:59.999Z`,
   };
 }
@@ -636,13 +695,14 @@ export function holdingCashflows(
  *   - the position is fully closed (realized return from buy/sell cashflows).
  * For an open position with a STALE/missing valuation, or just an
  * opening+adjustment with no value, we return null instead of a confident wrong
- * number — matching how currentHoldingValue / holdingPnl already show "—".
+ * number, as currentHoldingValue / holdingPnl already show a dash. The same for a
+ * wallet reading from before a later record (`overtakenReading`).
  */
 export function holdingXirr(
   events: HoldingEvent[],
   opts: { asOf?: string | number | Date } = {},
 ): number | null {
-  if (currentHoldingValue(events) === null && !isClosed(events)) return null;
+  if ((currentHoldingValue(events) === null && !isClosed(events)) || overtakenReading(events)) return null;
   return xirr(holdingCashflows(events, opts));
 }
 
@@ -677,7 +737,9 @@ export function holdingPnl(
   // a meaningful realized gain).
   const costKnown = invested > 0;
   let absoluteGain: number | null;
-  if (value !== null) absoluteGain = costKnown ? value + income - invested : null;
+  // A wallet reading from before a later buy or sale still counts as the value, but the gain
+  // would set the new record against it.
+  if (value !== null) absoluteGain = costKnown && !overtakenReading(events) ? value + income - invested : null;
   else if (closed) absoluteGain = costKnown ? income - invested : null;
   else absoluteGain = null;
   return { invested, value, income, absoluteGain };
@@ -787,8 +849,9 @@ export function holdingNativeFlows(
     // 0-day span (its own IRR is null), yet it's valid and its money + flows belong
     // in the portfolio: the single xirr() solves once ANY flow in the combined
     // series has a nonzero span. `invested > 0` excludes value-only holdings; the
-    // value-or-closed check excludes stale open positions.
-    if (!(holdingPnl(events).invested > 0 && (currentHoldingValue(events) !== null || isClosed(events)))) continue;
+    // value-or-closed check excludes stale open positions, and so does the last one: a wallet
+    // reading from before a later record.
+    if (!(holdingPnl(events).invested > 0 && (currentHoldingValue(events) !== null || isClosed(events)) && !overtakenReading(events))) continue;
     included.push({ holding: h, events, flows: holdingCashflows(events, { asOf }) });
   }
   return { included, total: withEvents.size, withEvents };

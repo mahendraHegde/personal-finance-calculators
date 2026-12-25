@@ -346,25 +346,30 @@ export function memoryStorage(): TokenStore & { entries: () => string[] } {
 }
 
 /** As much of IndexedDB as the app's vault key store uses: one store, put / get / delete, each
- *  answering a moment later through the callbacks the caller sets after the call. */
-function keyStore(): unknown {
+ *  answering a moment later through the callbacks the caller sets after the call. `rows`: what is
+ *  in it, for a test that looks, or puts there what another version of the app would. `write`: how a
+ *  write is carried out, for a test in which one goes wrong. */
+export interface KeyStore {
+  rows: Map<string, unknown>;
+  write: (act: () => void, after: (failed?: Error) => void) => void;
+  open: () => unknown;
+}
+export function keyStore(): KeyStore {
   const rows = new Map<string, unknown>();
   const soon = (callback: () => (() => void) | undefined): void => queueMicrotask(() => callback()?.());
   const db = {
     objectStoreNames: { contains: () => true },
     close: () => {},
     transaction: () => {
-      const tx: { oncomplete?: () => void; error: null; objectStore: () => unknown } = {
+      const after = (failed?: Error): void => {
+        tx.error = failed ?? null;
+        (failed ? tx.onerror : tx.oncomplete)?.();
+      };
+      const tx: { oncomplete?: () => void; onerror?: () => void; error: Error | null; objectStore: () => unknown } = {
         error: null,
         objectStore: () => ({
-          put: (row: { id: string }) => {
-            rows.set(row.id, row);
-            soon(() => tx.oncomplete);
-          },
-          delete: (id: string) => {
-            rows.delete(id);
-            soon(() => tx.oncomplete);
-          },
+          put: (row: { id: string }) => store.write(() => void rows.set(row.id, row), after),
+          delete: (id: string) => store.write(() => void rows.delete(id), after),
           get: (id: string) => {
             const req: { result: unknown; onsuccess?: () => void } = { result: rows.get(id) };
             soon(() => req.onsuccess);
@@ -375,13 +380,19 @@ function keyStore(): unknown {
       return tx;
     },
   };
-  return {
+  const store: KeyStore = {
+    rows,
+    write: (act, after) => {
+      act();
+      queueMicrotask(after);
+    },
     open: () => {
       const req: { result: unknown; onsuccess?: () => void } = { result: db };
       soon(() => req.onsuccess);
       return req;
     },
   };
+  return store;
 }
 
 /** A fresh pretend Google, put where the app looks for the real one: `fetch` (the Drive provider
@@ -450,6 +461,6 @@ export async function openAgain(google: FakeGoogle, d: Device): Promise<Device> 
 }
 
 /** Let work the app started without waiting for it (a look for a note, a tidy-up) finish. */
-export async function settle(): Promise<void> {
-  for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+export async function settle(turns = 5): Promise<void> {
+  for (let i = 0; i < turns; i++) await new Promise((r) => setTimeout(r, 0));
 }

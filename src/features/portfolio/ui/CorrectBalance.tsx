@@ -4,6 +4,7 @@
 
 import { useMemo, useState } from "react";
 import { newId } from "../../../lib/util/id";
+import { readNumber } from "../../../lib/util/number";
 import { formatMoneyExact, todayIso, withoutResidue } from "../../../lib/util/format";
 import { balanceChecks } from "../domain/balance-checks";
 import { cashMovements } from "../domain/cash-link";
@@ -12,9 +13,10 @@ import { balanceOn, correctionAmount, correctionEntry, CORRECTION_NOTE, laterOn 
 import { isValidIsoDate } from "../domain/holdings";
 import type { Account } from "../model/types";
 import { usePortfolio } from "../state/context";
-import { Button, Field, Modal, NumberInput, TextInput } from "./components";
+import { Button, Field, Modal, NumberInput, SaveError, TextInput } from "./components";
 import { displayFx, eventsByHoldingOn, makeFxAt } from "./helpers";
 import { heldByAccount } from "../domain/account-view";
+import { useSaving } from "./use-saving";
 
 export function CorrectBalanceModal({ account, onClose }: { account: Account; onClose: () => void }) {
   const { state, store } = usePortfolio();
@@ -24,10 +26,10 @@ export function CorrectBalanceModal({ account, onClose }: { account: Account; on
   const [note, setNote] = useState(CORRECTION_NOTE);
   // Phone keypads for decimals have no minus key, so an overdrawn figure is a tick, not a sign.
   const [overdrawn, setOverdrawn] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const { saving: busy, failed: err, save: write } = useSaving();
+  const [id] = useState(newId); // one while it is open: saved again after a failure, still one entry
   // Investments still held that are filed under this account (a broker's holdings): not in its balance.
   const filed = useMemo(() => heldByAccount(state.holdings, eventsByHoldingOn(state, today)).get(account.id)?.length ?? 0, [state, account.id, today]);
-  const [err, setErr] = useState<string | null>(null);
 
   const opened = account.openingBalanceDate && isValidIsoDate(account.openingBalanceDate) ? account.openingBalanceDate : undefined;
   const dateError = !isValidIsoDate(date)
@@ -42,10 +44,9 @@ export function CorrectBalanceModal({ account, onClose }: { account: Account; on
     return makeFxAt(state.fxRates, base, fx);
   }, [state]);
   const appBalance = useMemo(() => (dateError ? null : balanceOn(account, state, fxAt, date)), [account, state, fxAt, date, dateError]);
-  const typed = actualText.trim() === "" ? NaN : Number(actualText.replace(/,/g, ""));
+  const typed = readNumber(actualText) ?? NaN;
   const actual = overdrawn ? -Math.abs(typed) : typed;
   const later = useMemo(() => (dateError ? null : laterOn(account, state, fxAt, date, today)), [account, state, fxAt, date, today, dateError]);
-  const actualError = actualText.trim() !== "" && !Number.isFinite(actual) ? "Enter a number, like 125000.50" : undefined;
   const difference = appBalance === null || !Number.isFinite(actual) ? null : correctionAmount(appBalance, actual);
   const checks = useMemo(
     // Every account goes in, so a transfer to another account can be checked against a trade;
@@ -58,25 +59,17 @@ export function CorrectBalanceModal({ account, onClose }: { account: Account; on
   );
   const ccy = account.currency;
 
-  const save = async (): Promise<void> => {
+  const save = (): void => {
     if (difference === null || difference === 0 || dateError) return;
     // In the new form once the data has been converted (B28); before that, in the form older
     // copies read.
-    const entry = correctionEntry(account, difference, date, note, newId(), correctionsConverted(state.transactions));
+    const entry = correctionEntry(account, difference, date, note, id, correctionsConverted(state.transactions));
     if (!entry) return;
-    setBusy(true);
-    setErr(null);
-    try {
-      await store.saveTransaction(entry);
-      onClose();
-    } catch (e) {
-      setErr(e instanceof Error ? e.message : String(e));
-      setBusy(false);
-    }
+    write(() => store.saveTransaction(entry), onClose);
   };
 
   return (
-    <Modal title={`Correct the balance of ${account.name}`} onClose={onClose}>
+    <Modal title={`Correct the balance of ${account.name}`} onClose={onClose} leave={busy ? "busy" : undefined}>
       <div className="space-y-3">
         <p className="text-sm text-slate-500">
           Type what the bank shows. The app records one entry for the difference, dated that day. It moves the balance but stays
@@ -97,6 +90,8 @@ export function CorrectBalanceModal({ account, onClose }: { account: Account; on
               .map((c) =>
                 c.kind === "interest-entries"
                   ? `adds estimated interest and also has ${c.count === 1 ? "an entry that looks like an interest credit" : `${c.count} entries that look like interest credits`}`
+                  : c.kind === "file-rows"
+                    ? `has ${c.count === 1 ? "an entry that is" : `${c.count} entries that are`} there twice (Settings, Doubles from imports)`
                   : c.kind === "trade-entries"
                     ? `has ${c.count === 1 ? "an entry" : `${c.count} entries`} with the same amount as an investment trade that already moves it`
                     : `has ${[c.count > 0 ? (c.count === 1 ? "an entry" : `${c.count} entries`) : "", (c.trades ?? 0) > 0 ? ((c.trades ?? 0) === 1 ? "an investment trade" : `${c.trades} investment trades`) : ""].filter(Boolean).join(" and ")} dated before its opening balance's date`,
@@ -111,7 +106,6 @@ export function CorrectBalanceModal({ account, onClose }: { account: Account; on
           </Field>
           <Field
             label={`The bank shows (${ccy})`}
-            error={actualError}
             info="The balance on the bank's statement or app at the end of that day. For a broker, the cash it holds, not the value of your investments there. If the bank shows it overdrawn (a minus figure), type the amount and tick Overdrawn."
           >
             <NumberInput value={actualText} onChange={setActualText} placeholder="e.g. 125000.50" />
@@ -148,12 +142,12 @@ export function CorrectBalanceModal({ account, onClose }: { account: Account; on
         <Field label="Note">
           <TextInput value={note} onChange={setNote} />
         </Field>
-        {err && <p className="text-sm text-red-600">{err}</p>}
+        <SaveError text={err} />
         <div className="flex flex-wrap justify-end gap-2 pt-2">
-          <Button variant="ghost" className="min-h-11" onClick={onClose}>
+          <Button variant="ghost" className="min-h-11" onClick={onClose} disabled={busy}>
             Cancel
           </Button>
-          <Button className="min-h-11" onClick={() => void save()} disabled={busy || difference === null || difference === 0 || dateError !== undefined}>
+          <Button className="min-h-11" onClick={save} disabled={busy || difference === null || difference === 0 || dateError !== undefined}>
             Record the correction
           </Button>
         </div>

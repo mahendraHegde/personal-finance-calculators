@@ -5,10 +5,13 @@
 // and two of them (a banner pair that always co-occurred, a next step that dead-ended once the
 // vault re-locked) were live bugs in the rules themselves.
 
-import { leavesFolder, SYNC_TEXT, type StartupCheck, type SyncStatus, type SyncTarget } from "../state/sync-controller";
+import { isDiskFull, KeyNotThisFoldersError, leavesFolder, SYNC_TEXT, type StartupCheck, type SyncStatus, type SyncTarget } from "../state/sync-controller";
 import { SignInRequiredError } from "../../../lib/google/drive-auth";
 import { isNetworkFailure } from "../../../lib/util/http";
+import { errorWords, isFailedWrite } from "../state/failed-writes";
+import { FILE_PAYMENTS_FROM, type DeviceBehind } from "../domain/corrections";
 import type { BadgeTone } from "./components";
+import { savedAtText } from "./merge-labels";
 
 /** The three readings of `lastCheck`, for `syncSituation` below (which is what the components
  *  actually call). Separate and exported because the union's shape is the whole point — a failed
@@ -31,21 +34,47 @@ export function humanError(e: unknown): string {
   // Deliberately says nothing about WHICH service: this is the funnel for every failure in
   // Settings, including refreshing exchange rates and restoring a backup, and a `TypeError` from
   // `fetch` means "the request never left" whatever the subsystem.
-  if (isNetworkFailure(e))
+  // Not for a write to this device that failed: its reason can look the same ("AbortError").
+  if (isNetworkFailure(e) && !isFailedWrite(e))
     return "Couldn't reach the network just now: check your connection and try again.";
   if (e instanceof SignInRequiredError) return `${SYNC_TEXT.authExpired}. Reconnect Google to resume syncing.`;
+  if (isDiskFull(e)) return "Your browser has no room left on this device. Free some space, then try again.";
   // A file the password in use can't open: a snapshot in the shared folder, or a backup being
   // restored. Browsers give that failure no message at all (Chrome) or a developer's one, and an
   // empty box is the worst answer there is. The Backup password card has a field to type in only
   // while this device holds no password, and that can change while this message is on screen, so
   // the button that brings the field up is named as the fallback and not as the first step.
-  if (typeof e === "object" && e !== null && (e as { name?: unknown }).name === "OperationError")
+  if (isFailedDecryption(e))
     return "The password in use doesn't open that file. For a backup, type the password it was saved with. For the shared folder, its password may have been changed on another device: enter the current one under Backup password. If there is no box to type it in there, tap “Require password again” first.";
   // `e.message` for ANY Error: the class name is never part of it, so this covers every subclass.
-  // Stripping a literal "Error:" prefix only worked for the base class.
-  if (e instanceof Error) return e.message;
-  return String(e);
+  // Stripping a literal "Error:" prefix only worked for the base class. Never empty or "null".
+  return errorWords(e);
 }
+
+/** Which version a device's latest sync file came from, in words. */
+export const versionWords = (v: string | undefined): string =>
+  v === undefined ? "a version before 1.0.0" : v === "dev" ? "a development copy" : `v${v}`;
+
+/** What an import says of devices whose card auto-pay may change what it brings in
+ *  (`FILE_PAYMENTS_FROM`), or null when there are none. The time is a file property anyone with the
+ *  folder can edit: shown only when it reads as one. */
+export function olderDevicesText(devices: readonly DeviceBehind[]): string | null {
+  if (devices.length === 0) return null;
+  const list = devices.map(
+    (d) => `${d.author || "a device without a name"} (last synced ${savedAtText(d.savedAt) ?? "at an unknown time"} with ${versionWords(d.appVersion)})`,
+  );
+  return (
+    `May still run a version of the app before v${FILE_PAYMENTS_FROM}: ${list.join("; ")}. ` +
+    "Update the app there before you import: an older one can change or remove card payments that match the file. " +
+    "If that is done, or the device is no longer used, just go on."
+  );
+}
+
+const isFailedDecryption = (e: unknown): boolean => typeof e === "object" && e !== null && (e as { name?: unknown }).name === "OperationError";
+
+/** Does what `humanError` says of `e` ask for a password? Once one was typed and accepted, it is out
+ *  of date (BUG-58). */
+export const asksForPassword = (e: unknown): boolean => e instanceof KeyNotThisFoldersError || isFailedDecryption(e);
 
 /** A device with no key, on a folder that asks for one: files are waiting there, or a sync
  *  stopped because the folder is under another password. The password to type is the folder's,

@@ -1,27 +1,35 @@
 // Import past income/expense transactions from any CSV (bank statement, card export, a
-// spreadsheet you kept by hand). Four steps: pick the file → say which column is which →
-// say which bank/owner/category each value means → review exactly what will be written.
+// spreadsheet you kept by hand). Four steps: say which account and pick the file → say which
+// column is which and which way the money went → say which bank/owner/category each value means →
+// review exactly what will be written.
 //
 // This component is only the WIZARD: all parsing, matching and dedup logic is the pure
 // engine in domain/import/transactions, and the write is one atomic store commit
 // (undoable from Settings → Import history).
 
-import { useMemo, useState, type ReactNode } from "react";
-import { parseCsvTable, type CsvTable } from "../../../lib/util/csv";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { InfoTip } from "../../../components/retirement/ui";
+import { correctionContext, FILE_PAYMENTS_FROM, txnKind } from "../domain/corrections";
 import {
   bestNameMatch,
-  detectDayFirst,
   aliasKey,
-  guessColumn,
+  dateOrder,
+  hasDecimalComma,
   IGNORE_VALUE,
   isCreate,
+  isMadeFrom,
   namedFrom,
   NEW_ENTITY,
   norm,
+  onlyInMarked,
   parseImportNumber,
+  pick,
   SKIP_ROWS,
-  type SkippedImportRow,
+  tidyNumbers,
 } from "../domain/import/common";
+import { examples, guessTransactionColumns, type ImportFile } from "../domain/import/layout";
+import { chooseReading, guessReading, pastReading, proveByBalance, signByBalance, turnable, withKinds, type Reading } from "../domain/import/direction";
+import { answeredPlan, coveredByAutopay, NO_ANSWERS, reviewedPlan, withPlan, type ReviewState } from "../domain/import/review";
 import {
   distinctSubPairs,
   distinctValues,
@@ -29,21 +37,30 @@ import {
   subMapKey,
   toCanonicalTxnRows,
   type ImportedTxnKind,
-  type TxnAmountMode,
   type TxnColumnMap,
   type TxnTypeMap,
   type ValueMap,
 } from "../domain/import/transactions";
-import type { AccountType, Category, ID, Owner } from "../model/types";
-import { tradeTwins } from "../domain/balance-checks";
-import { cashMovements } from "../domain/cash-link";
-import { firstOwnAccount } from "../domain/lent";
+import type { Account, AccountType, AppSettings, Category, ID, Owner, Person } from "../model/types";
+import { isAssetAccount } from "../domain/networth";
 import { SHARED } from "../model/types";
 import { usePortfolio } from "../state/context";
-import { Badge, Button, Field, Modal, Select, Stepper } from "./components";
-import { ColumnMapGrid, SkippedRowsPanel, ValueMapRows, type ColumnSpec } from "./ImportShared";
-import { accountLabel, CURRENCY_CHOICES, ownerLabel, personOptions } from "./helpers";
-import { formatMoney, todayIso } from "../../../lib/util/format";
+import { AccountForm } from "./Accounts";
+import { Button, Field, Modal, Select, Stepper, type DialogHandle } from "./components";
+import { DateOrder, FileChoice, HeaderLine, NumberStyle, StatusChoice } from "./ImportFile";
+import { ImportDirection } from "./ImportDirection";
+import { ColumnMapGrid, UndoneLines, ValueMapRows, type ColumnSpec } from "./ImportShared";
+import { ImportTransactionsReview } from "./ImportTransactionsReview";
+import { accountLabel, CURRENCY_CHOICES, personOptions, plural } from "./helpers";
+import { firstOf, notSaved } from "./import-figures";
+import { failedText } from "./use-saving";
+import { layoutKey, recallLayout, rememberLayout, skippedStatuses, statusesToKeep, type Layout } from "./import-layouts";
+import { useNavigate } from "./navigation";
+import { UNDO_LIMITS, undoneText } from "./import-undo";
+import { olderDevicesText } from "./sync-readings";
+import { useBackButton } from "./use-back-button";
+import { useStepTop } from "./use-step-top";
+import { todayIso } from "../../../lib/util/format";
 
 type Step = "upload" | "map" | "values" | "review";
 type ColKey = keyof TxnColumnMap;
@@ -53,183 +70,354 @@ const COLUMN_SPECS: Array<ColumnSpec<ColKey>> = [
   { key: "amount", label: "Amount *", hint: "The money column (the money-OUT column when your file has two)." },
   { key: "credit", label: "Credit / money in", hint: "Only for files with separate debit and credit columns." },
   { key: "type", label: "Type / Dr-Cr", hint: "A column saying whether the row is money in or out (mapped below)." },
-  { key: "note", label: "Description / note", hint: "The narration or memo — kept as the transaction's note." },
+  { key: "balance", label: "Balance", hint: "The account's balance after each row. It isn't imported: it shows which way each row went." },
+  { key: "note", label: "Description / note", hint: "The narration or memo. Kept as the transaction's note." },
   { key: "category", label: "Category", hint: "Mapped to your categories in the next step (or created)." },
   { key: "subcategory", label: "Subcategory", hint: "Created under the matched category when present." },
   { key: "account", label: "Bank / account", hint: "Which account each row belongs to. Unmapped banks can be created." },
-  { key: "person", label: "Owner", hint: "Who the row belongs to. Defaults to the owner chosen on step 1." },
-  { key: "currency", label: "Currency", hint: "Only checked against the account's currency — never overrides it." },
+  { key: "person", label: "Owner", hint: "Who the row belongs to. Without it, the owner chosen on step 1." },
+  { key: "currency", label: "Currency", hint: "Only checked against the account's currency. It never overrides it." },
+  { key: "status", label: "Status", hint: "Whether a row is final. Pending and rejected ones are left out." },
 ];
 
-const AMOUNT_MODES: Array<{ value: TxnAmountMode; label: string }> = [
-  { value: "single", label: "One column, all the same kind" },
-  { value: "sign", label: "One column, +/− sign decides" },
-  { value: "debitCredit", label: "Separate debit & credit columns" },
-  { value: "typeColumn", label: "A type column says which" },
+const ABOUT =
+  "Reads the rows of a CSV file and adds them as transactions, so you don't type them. You see every row before anything is saved. Rows that are here already are left out, and rows that look like something you typed are asked about.";
+const NAMES =
+  "The names the file uses, and what each one is here. A name you have used before is matched by itself. What you choose is remembered, so the next file doesn't ask again.";
+
+const NEW_ACCOUNT_TYPES: Array<{ value: AccountType; label: string }> = [
+  { value: "bank", label: "Bank accounts" },
+  { value: "cash", label: "Cash" },
+  { value: "creditcard", label: "Credit cards" },
 ];
+const FILE_CURRENCIES = [{ value: "", label: "Choose…" }, ...CURRENCY_CHOICES.map((c) => ({ value: c, label: c }))];
+/** Not an account id: opens the form to add one. */
+const ADD_ACCOUNT = "__add__";
 
-const NEW_ACCOUNT_TYPES: AccountType[] = ["bank", "cash", "creditcard"];
+const NO_KINDS: ReadonlyMap<number, ImportedTxnKind> = new Map();
 
-/** Heuristic first guess for a type-column value, so common statements need no clicks. */
-function guessKind(v: string): ImportedTxnKind | "ignore" {
-  const s = v.trim().toLowerCase();
-  if (/^(dr|debit|withdrawal|withdraw|paid|payment|expense|purchase|spend|out)\b/.test(s)) return "expense";
-  if (/^(cr|credit|deposit|received|receipt|income|salary|refund|in)\b/.test(s)) return "income";
-  if (/transfer|reversal|contra/.test(s)) return "ignore";
-  return "expense";
+const NO_COLUMNS: Record<ColKey, string> = {
+  date: "", amount: "", credit: "", type: "", balance: "", note: "", category: "", subcategory: "", account: "", person: "", currency: "", status: "",
+};
+
+/** Did an import make this account, person or category from that name of a file? */
+const madeOf = (e: Account | Person | Category, name: string): boolean =>
+  "currency" in e
+    ? isMadeFrom(e.id, "acc", [norm(name), e.currency, e.personId])
+    : isMadeFrom(e.id, "per", [norm(name)]) || isMadeFrom(e.id, "cat", ["parentId" in e ? (e.parentId ?? "") : "", norm(name)]);
+
+/** Resolve a remembered alias to exactly one record, or nothing.
+ *
+ *  Never "the first one with that name": duplicate display names are legal here (two "IBKR"
+ *  accounts under different owners, a "Misc" subcategory under two parents), and silently
+ *  picking one changes which record a repeat import targets. For accounts that changes the
+ *  `imptxn:<accountId>` prefix, so the same statement imports again instead of deduping. */
+function resolveAlias<T extends { id: string; name: string }>(
+  alias: { id?: string; name: string; parent?: string } | undefined,
+  list: T[],
+  parentNameOf?: (rec: T) => string | undefined,
+): T | undefined {
+  if (!alias) return undefined;
+  if (alias.id) {
+    const byId = list.find((e) => e.id === alias.id);
+    if (byId) return byId; // exact identity, survives renames
+  }
+  const matches = list.filter(
+    (e) => norm(e.name) === norm(alias.name) && (!alias.parent || norm(parentNameOf?.(e) ?? "") === norm(alias.parent)),
+  );
+  return matches.length === 1 ? matches[0] : undefined; // ambiguous: fall back to matching
 }
 
-export function ImportTransactions({ onClose }: { onClose: () => void }) {
-  const { state, store } = usePortfolio();
+/** The heading of a group of names, with what the step is for. */
+function Names({ children }: { children: ReactNode }) {
+  return (
+    <p className="mb-1 flex items-center text-sm font-medium text-slate-600">
+      {children}
+      <InfoTip large label="Names in the file" text={NAMES} />
+    </p>
+  );
+}
+
+/** Pre-fill each value with the best existing match, else "create it": where it was filed last
+ *  time, then the exact name, then the record an earlier import made from that name and that was
+ *  renamed since, then a close one ("HDFC-BANK Ltd" for "HDFC Bank"). Only a suggestion: every
+ *  value is shown on step 3 and can be changed there. Two accounts of the exact name (one per
+ *  person): left empty, for the person to choose (BUG-15). `sure`: every name is a known one, so
+ *  nobody has to look at them. */
+function prefill<T extends Account | Person | Category>(
+  values: string[],
+  list: T[],
+  current: ValueMap,
+  kind: "account" | "person" | "category",
+  aliases: NonNullable<AppSettings["importAliases"]>,
+  /** What was chosen for the whole file. A column with one unknown value (a card number, the
+   *  cardholder's name) only says the same in the bank's words. */
+  chosen?: string,
+): { map: ValueMap; sure: boolean } {
+  const next = { ...current };
+  let sure = true;
+  for (const v of values) {
+    if (pick(next, v) !== undefined) continue;
+    const known = resolveAlias(aliases[aliasKey(kind, v)], list);
+    const named = list.filter((e) => norm(e.name) === norm(v));
+    if (!known && kind === "account" && named.length > 1) {
+      next[v] = "";
+      sure = false;
+      continue;
+    }
+    const made = list.filter((e) => madeOf(e, v));
+    const match = known ?? named[0] ?? (made.length === 1 ? made[0] : undefined);
+    const alike = match ? undefined : bestNameMatch(v, list, (e) => e.name);
+    next[v] = (match ?? alike)?.id ?? ((values.length === 1 && chosen) || NEW_ENTITY);
+    if (alike || next[v] === NEW_ENTITY) sure = false;
+  }
+  return { map: next, sure };
+}
+
+/** The rows just imported, for the ledger to show. */
+export interface ImportedRows {
+  accounts: ID[];
+  from: string;
+  to: string;
+}
+
+export function ImportTransactions({ onClose, onShow }: { onClose: () => void; onShow: (rows: ImportedRows) => void }) {
+  const { state, store, sync } = usePortfolio();
+  const navigate = useNavigate();
   const [step, setStep] = useState<Step>("upload");
+  /** About devices that can change what this import brings in. Looked up once, when it opens. */
+  const [older, setOlder] = useState<string | null>(null);
+  useEffect(() => {
+    void sync.olderDevices(FILE_PAYMENTS_FROM).then((devices) => setOlder(olderDevicesText(devices)));
+  }, [sync]);
+  const top = useRef<HTMLDivElement>(null);
+  const dialog = useRef<DialogHandle>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [table, setTable] = useState<CsvTable | null>(null);
-  const [fileName, setFileName] = useState("");
+  const [file, setFile] = useState<ImportFile | null>(null);
+  const [editColumns, setEditColumns] = useState(false);
   const [done, setDone] = useState<{
     transactions: number;
+    changed: number;
+    removed: number;
+    counted: boolean;
+    /** Where the rows landed. */
+    where: ImportedRows;
     accounts: number;
     categories: number;
     people: number;
     dropped: string[];
     batchId: string | null;
   } | null>(null);
-  const [showSkipped, setShowSkipped] = useState(false);
+  const [addingAccount, setAddingAccount] = useState(false);
 
-  // Step-1 defaults (used for rows whose file doesn't say).
-  const [defaultAccountId, setDefaultAccountId] = useState(firstOwnAccount(state.accounts)?.id ?? "");
-  // SHARED unless the file names an owner — a back-filled statement isn't implicitly
-  // "mine", and attributing years of history to one person skews every per-person figure.
-  const [defaultPersonId, setDefaultPersonId] = useState<Owner>(SHARED);
+  // Step 1: the account the file is for, and whose rows they are. Nothing is picked for the person
+  // unless there is only one account. The owner is the account's until another is chosen.
+  const [chosenAccountId, setChosenAccountId] = useState<string | null>(null);
+  const defaultAccountId = chosenAccountId ?? (state.accounts.length === 1 ? state.accounts[0]!.id : "");
+  const defaultAccount = state.accounts.find((a) => a.id === defaultAccountId);
+  const [chosenPersonId, setChosenPersonId] = useState<Owner | null>(null);
+  const defaultPersonId = chosenPersonId ?? defaultAccount?.personId ?? SHARED;
   const [newAccountType, setNewAccountType] = useState<AccountType>("bank");
-  /** Reporting-only (`excludeFromBalance`): counts in income/expense reports but does NOT
-   *  move balances or net worth. ON by default — importing past years into balances that
-   *  already reflect them would double-count and wreck net worth. */
-  const [reportingOnly, setReportingOnly] = useState(true);
   /** Currency of the whole file, for files with no currency column. "" = each account's own. */
   const [fileCurrency, setFileCurrency] = useState<string>("");
 
   // Step-2 column mapping + how to read the amount.
-  const [col, setCol] = useState<Record<ColKey, string>>({
-    date: "", amount: "", credit: "", type: "", note: "", category: "", subcategory: "", account: "", person: "", currency: "",
-  });
-  const [mode, setMode] = useState<TxnAmountMode>("single");
-  const [singleKind, setSingleKind] = useState<ImportedTxnKind>("expense");
-  const [expenseIsNegative, setExpenseIsNegative] = useState(true);
+  const [col, setCol] = useState(NO_COLUMNS);
+  /** How the person said the rows read, when the file didn't settle it or they changed it. */
+  const [said, setSaid] = useState<Reading | null>(null);
+  /** Meanings given by hand to values of the type column. */
   const [typeMap, setTypeMap] = useState<TxnTypeMap>({});
-  const [dayFirst, setDayFirst] = useState(true);
-  const [dayFirstTouched, setDayFirstTouched] = useState(false);
+  /** Said by the person: the day comes first, a comma is the decimal mark, statuses left out. */
+  const [saidDayFirst, setSaidDayFirst] = useState<boolean | null>(null);
+  const [saidComma, setSaidComma] = useState<boolean | null>(null);
+  const [saidStatus, setSaidStatus] = useState<ReadonlySet<string> | null>(null);
+  /** How this account's last file with these columns was read, on this device. */
+  const [last, setLast] = useState<Layout | null>(null);
+  /** Going on by itself, as far as nothing has to be asked: the file reads as the last one did. */
+  const [onward, setOnward] = useState(false);
+  /** And nobody has looked at how it is read since. */
+  const [asLast, setAsLast] = useState(false);
 
-  // Step-3 value mappings (raw file value → id / sentinel).
+  // Step-3 value mappings (raw file value → id / sentinel): only what was picked by hand. The
+  // rest is suggested below, so it follows the account and the records there are.
   const [accountMap, setAccountMap] = useState<ValueMap>({});
   const [personMap, setPersonMap] = useState<ValueMap>({});
   const [categoryMap, setCategoryMap] = useState<ValueMap>({});
   const [subcategoryMap, setSubcategoryMap] = useState<ValueMap>({});
 
-  const pick = async (file: File | undefined): Promise<void> => {
-    if (!file) return;
-    setError(null);
-    try {
-      const t = parseCsvTable(await file.text());
-      if (t.headers.length === 0 || t.rows.length === 0) {
-        setError("That file has no data rows.");
-        return;
-      }
-      setTable(t);
-      setFileName(file.name);
-      // Guess the columns from the header names — the user confirms on the next step.
-      const h = t.headers;
-      const dateCol = guessColumn(h, ["date", "txn date", "value date"]);
-      const debit = guessColumn(h, ["debit", "withdrawal", "paid out", "money out"]);
-      const credit = guessColumn(h, ["credit", "deposit", "paid in", "money in"]);
-      const amountCol = guessColumn(h, ["amount", "value", "total"]);
-      const typeCol = guessColumn(h, ["type", "dr / cr", "dr/cr", "drcr", "direction"]);
-      setCol({
-        date: dateCol,
-        amount: debit || amountCol,
-        credit: debit && credit ? credit : "",
-        type: typeCol,
-        note: guessColumn(h, [
-          "description", "narration", "note", "details", "particulars", "memo", "remark",
-          "summary", "comment", "purpose", "reason", "towards", "vendor", "payee", "merchant",
-        ]),
-        // "MainCategory" wins over "SubCategory" because guessColumn takes the FIRST header
-        // containing the keyword and main columns conventionally come first; the sub guess
-        // then explicitly looks for the sub-prefixed one.
-        category: guessColumn(h, ["maincategory", "main category", "category", "head", "group"]),
-        subcategory: guessColumn(h, ["subcategory", "sub category", "sub-category", "sub head", "subhead"]),
-        account: guessColumn(h, ["account", "bank", "card", "source", "wallet"]),
-        // NOT a bare "who": a real sheet had a "To Whom" column (the PAYEE), which that
-        // matched — turning shop names into family members. Owner columns say owner/person/
-        // member/paid-by, never "to whom".
-        person: guessColumn(h, ["owner", "person", "member", "paid by", "spent by", "user"]),
-        currency: guessColumn(h, ["currency", "ccy"]),
-      });
-      // Pick the amount mode that matches the file's shape. With no debit/credit pair and no
-      // type column, the sign only decides direction if the file ACTUALLY uses signs — a
-      // hand-kept expense sheet is all-positive, and guessing "sign" there would import
-      // every expense as income. So: negatives present → `sign`, else `single` (expense).
-      const amountUsed = debit || amountCol;
-      const hasNegative =
-        !!amountUsed &&
-        t.rows.some((r) => {
-          const n = parseImportNumber(r[amountUsed] ?? "");
-          return n !== null && n < 0;
-        });
-      setMode(debit && credit ? "debitCredit" : typeCol ? "typeColumn" : hasNegative ? "sign" : "single");
-      setSingleKind("expense");
-      if (dateCol && !dayFirstTouched) {
-        const d = detectDayFirst(t.rows.map((r) => r[dateCol] ?? ""));
-        if (d !== null) setDayFirst(d);
-      }
-      setStep("map");
-    } catch {
-      setError("Couldn't read that file. Is it a CSV?");
-    }
+  // Step 4: the answers and ticks on the review.
+  const [answers, setAnswers] = useState<ReviewState>(NO_ANSWERS);
+  /** What single rows are, by row number, where the person turned one round. */
+  const [rowKinds, setRowKinds] = useState<ReadonlyMap<number, ImportedTxnKind>>(NO_KINDS);
+
+  /** Read `f`, a file for the account `into`, as the last one like it was read, or by its own names. */
+  const read = (f: ImportFile, into: ID): typeof NO_COLUMNS => {
+    const { headers } = f.table;
+    const known = recallLayout(layoutKey("bank", into, headers), headers) ?? recallLayout(layoutKey("bank", "", headers), headers);
+    // The columns are the file's own, whatever the account.
+    const guessed = { ...NO_COLUMNS, ...(known?.col ?? (f === file ? col : guessTransactionColumns(f))) };
+    setLast(known ?? null);
+    setOnward(known !== undefined);
+    setAsLast(known !== undefined);
+    setCol(guessed);
+    setSaid(null);
+    setTypeMap({});
+    setSaidDayFirst(null);
+    setSaidComma(null);
+    setSaidStatus(null);
+    setAccountMap({});
+    return guessed;
+  };
+  const intoAccount = (id: ID): void => {
+    setChosenAccountId(id);
+    // Another account's last file was read its own way, and the names were matched for the one
+    // before. A file with a column for the account isn't read by the one picked here.
+    if (file && !col.account) read(file, id);
+    else setAccountMap({});
+  };
+  const open = (f: ImportFile): void => {
+    const guessed = read(f, defaultAccountId);
+    setFile(f);
+    setEditColumns(f.header < 0);
+    setPersonMap({});
+    setCategoryMap({});
+    setSubcategoryMap({});
+    setAnswers(NO_ANSWERS);
+    setRowKinds(NO_KINDS);
+    setFileCurrency("");
+    // Rows can't be read before the app knows which account they are for: a card file means the
+    // opposite of a bank file. A file with a column for it says so itself.
+    if (defaultAccountId || guessed.account) setStep("map");
   };
 
-  // Distinct values of the type column, seeded with guesses.
-  const typeValues = useMemo(() => (table ? distinctValues(table, col.type) : []), [table, col.type]);
-  const effectiveTypeMap = useMemo(() => {
-    const m: TxnTypeMap = { ...typeMap };
-    for (const v of typeValues) if (!(v in m)) m[v] = guessKind(v);
-    return m;
-  }, [typeMap, typeValues]);
+  // A year mistyped as 2205 instead of 2025 would otherwise import silently and skew every
+  // all-time chart. Anything more than a year out is reported in the skipped list, so the typo is
+  // visible and fixable instead of buried.
+  const today = todayIso();
+  const maxDate = `${Number(today.slice(0, 4)) + 1}${today.slice(4)}`;
 
-  const columnMap: TxnColumnMap | null = useMemo(() => {
+  const dates = useMemo(() => (file?.table.rows ?? []).map((r) => (r[col.date] ?? "").trim()).filter((v) => v !== ""), [file, col.date]);
+  const order = useMemo(() => dateOrder(dates, today), [dates, today]);
+  const dayFirst = saidDayFirst ?? (order.sure ? undefined : last?.dayFirst) ?? order.dayFirst;
+  /** Both ways of reading the dates make sense: the person has to say. */
+  const datesOpen = saidDayFirst === null && !order.sure && last?.dayFirst === undefined;
+
+  const numbers = useMemo(() => [col.amount, col.credit, col.balance].filter((c) => c !== ""), [col.amount, col.credit, col.balance]);
+  const commaFound = useMemo(() => !!file && hasDecimalComma(file.table, numbers), [file, numbers]);
+  /** The numbers of this file go first: the last one can have had none that say it. */
+  const commaKnown = saidComma ?? commaFound ?? last?.comma;
+  const comma = commaKnown ?? false;
+  /** The file with its numbers written the plain way. */
+  const tidy = useMemo(() => {
+    if (!file) return null;
+    const outUnmarked = !col.credit && col.amount && onlyInMarked(file.table, col.amount, last?.past?.marks === "in") ? col.amount : undefined;
+    return tidyNumbers(file.table, numbers, comma, outUnmarked);
+  }, [file, numbers, comma, col.credit, col.amount, last]);
+
+  const statuses = useMemo(() => (tidy ? distinctValues(tidy, col.status) : []), [tidy, col.status]);
+  const skipStatus = useMemo(() => saidStatus ?? skippedStatuses(statuses, last), [saidStatus, statuses, last]);
+
+  /** The columns as mapped, once there are enough of them to read a row. */
+  const columns: TxnColumnMap | null = useMemo(() => {
     if (!col.date || !col.amount) return null;
-    if (mode === "debitCredit" && !col.credit) return null;
-    if (mode === "typeColumn" && !col.type) return null;
+    const some = (v: string): string | undefined => v || undefined;
     return {
       date: col.date,
       amount: col.amount,
-      credit: col.credit || undefined,
-      type: col.type || undefined,
-      note: col.note || undefined,
-      category: col.category || undefined,
-      subcategory: col.subcategory || undefined,
-      account: col.account || undefined,
-      person: col.person || undefined,
-      currency: col.currency || undefined,
+      credit: some(col.credit),
+      type: some(col.type),
+      balance: some(col.balance),
+      note: some(col.note),
+      category: some(col.category),
+      subcategory: some(col.subcategory),
+      account: some(col.account),
+      person: some(col.person),
+      currency: some(col.currency),
+      status: some(col.status),
     };
-  }, [col, mode]);
+  }, [col]);
 
-  // Parse only from the value/review steps — a 10k-row file shouldn't re-parse on every
-  // dropdown change while mapping columns.
-  const parsed = useMemo(() => {
-    if (!table || !columnMap || step === "upload" || step === "map") return null;
-    return toCanonicalTxnRows(table, columnMap, {
-      mode,
-      singleKind,
-      expenseIsNegative,
-      typeMap: effectiveTypeMap,
-      dayFirst,
-      // A year mistyped as 2205 instead of 2025 would otherwise import silently and skew
-      // every all-time chart. Anything more than a year out is reported in the skipped
-      // list, so the typo is visible and fixable instead of buried.
-      maxDate: `${Number(todayIso().slice(0, 4)) + 1}${todayIso().slice(4)}`,
-    });
-  }, [table, columnMap, step, mode, singleKind, expenseIsNegative, effectiveTypeMap, dayFirst]);
+  const aliases = useMemo(() => state.settings.importAliases ?? {}, [state.settings.importAliases]);
+  /** Which account each of the file's banks is: what was picked on step 3, else the suggestion. */
+  const accountNames = useMemo(
+    () => prefill(tidy ? distinctValues(tidy, col.account) : [], state.accounts, accountMap, "account", aliases, defaultAccountId),
+    [tidy, col.account, state.accounts, accountMap, aliases, defaultAccountId],
+  );
+
+  const accountChoices = accountNames.map;
+  /** What was chosen for the accounts to be created. It says nothing about rows for one that is here. */
+  const givenCurrency = Object.values(accountChoices).some(isCreate) ? fileCurrency : "";
+
+  // Is the file about a card or loan? Its balance is then what is owed. Null when its accounts are
+  // of both kinds, or not known: the balance can't say which way the money went.
+  const debt = useMemo((): boolean | null => {
+    if (!col.account) return defaultAccount ? !isAssetAccount(defaultAccount) : null;
+    const kinds = new Set<boolean | null>();
+    for (const [raw, choice] of Object.entries(accountChoices)) {
+      if (choice === SKIP_ROWS) continue;
+      if (isCreate(choice)) kinds.add(newAccountType === "creditcard");
+      else {
+        // Not chosen yet: the accounts of that name may still all be of one kind.
+        const those = state.accounts.filter((x) => (choice === "" ? norm(x.name) === norm(raw) : x.id === choice));
+        if (those.length === 0) kinds.add(null);
+        for (const a of those) kinds.add(!isAssetAccount(a));
+      }
+    }
+    return kinds.size === 1 ? [...kinds][0]! : null;
+  }, [col.account, defaultAccount, accountChoices, newAccountType, state.accounts]);
+  const loan = useMemo(() => {
+    const ids = new Set(col.account ? Object.values(accountChoices) : [defaultAccountId]);
+    const used = state.accounts.filter((a) => ids.has(a.id));
+    return used.length > 0 && used.every((a) => a.type === "liability");
+  }, [col.account, accountChoices, defaultAccountId, state.accounts]);
+
+  const about = useMemo(() => ({ dayFirst, maxDate, skipStatus, debt, loan }), [dayFirst, maxDate, skipStatus, debt, loan]);
+  const guess = useMemo(() => (tidy && columns ? guessReading(tidy, columns, { ...about, last: last?.past?.reading }) : null), [tidy, columns, about, last]);
+  const chosen = useMemo(
+    () => (tidy && columns && guess ? chooseReading(tidy, columns, about, guess, said, typeMap, last?.past ?? null) : null),
+    [tidy, columns, about, guess, said, typeMap, last],
+  );
+  const reading = chosen?.reading ?? null;
+  const mode = reading?.mode ?? "single";
+  /** The file as it is read: a minus on a balance below zero that has none, and on the amounts when
+   *  only the balance tells the rows apart. */
+  const written = reading?.belowZero ? (guess?.signed ?? tidy) : tidy;
+  const table = useMemo(() => (written && columns && mode === "balance" ? signByBalance(written, columns, { dayFirst, maxDate }) : written), [written, columns, mode, dayFirst, maxDate]);
+  const typeValues = useMemo(() => {
+    const words = tidy ? distinctValues(tidy, col.type) : [];
+    // A row with nothing there can have a meaning too, in a column that marks one side only.
+    return pick(reading?.typeMap, "") && tidy?.rows.some((r) => (r[col.type] ?? "").trim() === "") ? [...words, ""] : words;
+  }, [tidy, col.type, reading]);
+  /** The mapping, once the columns the reading needs are there too. */
+  const columnMap = columns && (mode !== "debitCredit" || columns.credit) && (mode !== "typeColumn" || columns.type) ? columns : null;
+  const unsaidTypes = mode === "typeColumn" ? typeValues.filter((v) => !pick(reading?.typeMap, v)) : [];
+  /** The question about one row that settles how the file reads, while it has no answer. */
+  const asking = said === null && !chosen?.asLast ? guess?.ask : undefined;
+  /** Is it still open which way the money went? */
+  const unsettled = asking !== undefined || unsaidTypes.length > 0;
+  /** No row has an amount: another column has them. */
+  const noAmounts = !!table && !!columns && !table.rows.some((r) => [columns.amount, columns.credit ?? ""].some((c) => parseImportNumber(r[c] ?? "")));
+
+  const asRead = useMemo(
+    () => (table && columnMap && reading ? toCanonicalTxnRows(table, columnMap, { ...reading, dayFirst, maxDate, skipStatus }) : null),
+    [table, columnMap, reading, dayFirst, maxDate, skipStatus],
+  );
+  const proof = useMemo(
+    () => (table && columnMap && asRead && debt !== null ? proveByBalance(table, columnMap, asRead.rows, debt, chosen?.owed) : null),
+    [table, columnMap, asRead, debt, chosen],
+  );
+  const canTurn = useMemo(() => {
+    // A word that says nothing by itself, as "UPI", can have rows of both kinds. What the person said stays.
+    const shown = new Set(chosen?.asLast ? [] : [...(guess?.shown ?? []), ...(chosen?.filled ?? [])].filter((w) => !pick(typeMap, w)));
+    return turnable(proof, mode, (n) => shown.has((table?.rows[n - 1]?.[col.type] ?? "").trim()));
+  }, [proof, mode, chosen, guess, typeMap, table, col.type]);
+  /** The rows to import, with the ones the person turned round. */
+  const parsed = useMemo(() => asRead && { ...asRead, rows: withKinds(asRead.rows, rowKinds, canTurn) }, [asRead, rowKinds, canTurn]);
+  /** The rows that nothing in the file is sure about, and the person hasn't said. */
+  const unsure = useMemo(() => new Set(canTurn.filter((n) => !rowKinds.has(n))), [canTurn, rowKinds]);
+  /** Did the person say how the rows read, about this file? */
+  const saidReading = said !== null || Object.keys(typeMap).length > 0;
 
   // Distinct account / owner / category values + (category, subcategory) pairs, for mapping.
   const valueSets = useMemo(() => {
@@ -243,68 +431,37 @@ export function ImportTransactions({ onClose }: { onClose: () => void }) {
   }, [table, col.account, col.person, col.category, col.subcategory]);
   const counts = useMemo(() => {
     const tally = (column: string): Record<string, number> => {
-      const out: Record<string, number> = {};
+      const out = Object.create(null) as Record<string, number>; // a value can be "constructor"
       if (!table || !column) return out;
       for (const r of table.rows) {
         const v = (r[column] ?? "").trim();
-        if (v) out[v] = (out[v] ?? 0) + 1;
+        if (v || column === col.type) out[v] = (out[v] ?? 0) + 1;
       }
       return out;
     };
-    return { accounts: tally(col.account), people: tally(col.person), categories: tally(col.category), types: tally(col.type) };
-  }, [table, col.account, col.person, col.category, col.type]);
+    return { accounts: tally(col.account), people: tally(col.person), categories: tally(col.category), types: tally(col.type), statuses: tally(col.status) };
+  }, [table, col.account, col.person, col.category, col.type, col.status]);
 
-  // Pre-fill each value with the best existing match — EXACT name first, then fuzzy
-  // ("HDFC-BANK Ltd" → "HDFC Bank") — else "create it". Only a suggestion: every row is
-  // shown here and can be changed, so a wrong guess costs a click, never data.
-  /** Resolve a remembered alias to exactly one record, or nothing.
-   *
-   *  Never "the first one with that name": duplicate display names are legal here (two "IBKR"
-   *  accounts under different owners, a "Misc" subcategory under two parents), and silently
-   *  picking one changes which record a repeat import targets — for accounts that changes the
-   *  `imptxn:<accountId>` prefix, so the same statement imports again instead of deduping. */
-  const resolveAlias = <T extends { id: string; name: string }>(
-    alias: { id?: string; name: string; parent?: string } | undefined,
-    list: T[],
-    parentNameOf?: (rec: T) => string | undefined,
-  ): T | undefined => {
-    if (!alias) return undefined;
-    if (alias.id) {
-      const byId = list.find((e) => e.id === alias.id);
-      if (byId) return byId; // exact identity — survives renames
-    }
-    const matches = list.filter(
-      (e) =>
-        norm(e.name) === norm(alias.name) &&
-        (!alias.parent || norm(parentNameOf?.(e) ?? "") === norm(alias.parent)),
-    );
-    return matches.length === 1 ? matches[0] : undefined; // ambiguous → fall back to matching
-  };
-
-  const prefill = <T extends { id: string; name: string }>(
-    values: string[],
-    list: T[],
-    current: ValueMap,
-    kind?: "account" | "person" | "category",
-  ): ValueMap => {
-    const next = { ...current };
-    const aliases = state.settings.importAliases ?? {};
-    for (const v of values) {
-      if (v in next) continue;
-      // What you filed this spelling under LAST time beats re-guessing from the file's own text.
-      const aliased = kind ? resolveAlias(aliases[aliasKey(kind, v)], list) : undefined;
-      const exact = list.find((e) => norm(e.name) === norm(v));
-      const match = aliased ?? exact ?? bestNameMatch(v, list, (e) => e.name);
-      next[v] = match ? match.id : NEW_ENTITY;
-    }
-    return next;
-  };
+  const personNames = useMemo(
+    () => prefill(valueSets.people, state.people, personMap, "person", aliases, defaultPersonId),
+    [valueSets.people, state.people, personMap, aliases, defaultPersonId],
+  );
+  const personChoices = personNames.map;
+  const categoryNames = useMemo(() => {
+    // With no subcategory column, a category value can legitimately BE one of your
+    // subcategories, so match against both levels (top-level first — a value that names a
+    // parent should map to the parent, not to one of its children).
+    const tops = state.categories.filter((c) => !c.parentId);
+    const list = col.subcategory ? tops : [...tops, ...state.categories.filter((c) => c.parentId)];
+    return prefill(valueSets.categories, list, categoryMap, "category", aliases);
+  }, [valueSets.categories, state.categories, categoryMap, aliases, col.subcategory]);
+  const categoryChoices = categoryNames.map;
   /** Subcategories match within their mapped PARENT first (that's where they'll be
    *  created), then against any subcategory — so "Food › Dinning" finds "Food › Dining". */
-  const prefillSubs = (current: ValueMap, parentMap: ValueMap): ValueMap => {
-    const next = { ...current };
+  const subcategoryNames = useMemo(() => {
+    const next = { ...subcategoryMap };
+    let sure = true;
     const subs = state.categories.filter((c) => c.parentId);
-    const aliases = state.settings.importAliases ?? {};
     for (const p of valueSets.subPairs) {
       if (p.key in next) continue;
       const parentNameOf = (c: Category): string | undefined =>
@@ -314,101 +471,94 @@ export function ImportTransactions({ onClose }: { onClose: () => void }) {
         next[p.key] = aliased.id;
         continue;
       }
-      const parentId = p.category ? parentMap[p.category] : undefined;
+      const parentId = p.category ? pick(categoryChoices, p.category) : undefined;
       const parentIsExisting = !!parentId && parentId !== NEW_ENTITY && parentId !== IGNORE_VALUE && parentId !== SKIP_ROWS;
       const exact = (list: Category[]): Category | undefined =>
         list.find((c) => c.name.trim().toLowerCase() === p.subcategory.trim().toLowerCase());
       let match: Category | undefined;
+      let alike: Category | undefined;
       if (parentIsExisting) {
         // Search ONLY inside the mapped parent: that's where this sub belongs, and a global
         // search would happily suggest a same-named child of an unrelated parent
         // ("Weird Stuff › Misc" → "Food › Misc"), silently merging two different things.
         const inParent = subs.filter((c) => c.parentId === parentId);
-        match = exact(inParent) ?? bestNameMatch(p.subcategory, inParent, (c) => c.name);
+        match = exact(inParent);
+        alike = match ? undefined : bestNameMatch(p.subcategory, inParent, (c) => c.name);
       } else if (!p.category) {
         // No parent context at all (file has no category column) → any subcategory is fair game.
-        match = exact(subs) ?? bestNameMatch(p.subcategory, subs, (c) => c.name);
+        match = exact(subs);
+        alike = match ? undefined : bestNameMatch(p.subcategory, subs, (c) => c.name);
       }
       // Parent is being created / ignored / skipped → create the sub under it too.
-      next[p.key] = match ? match.id : NEW_ENTITY;
+      next[p.key] = (match ?? alike)?.id ?? NEW_ENTITY;
+      sure &&= match !== undefined;
     }
-    return next;
-  };
+    return { map: next, sure };
+  }, [valueSets.subPairs, state.categories, subcategoryMap, categoryChoices, aliases]);
+  const subcategoryChoices = subcategoryNames.map;
   const goToValues = (): void => {
-    const nextAccounts = prefill(valueSets.accounts, state.accounts, accountMap, "account");
-    // With no subcategory column, a category value can legitimately BE one of your
-    // subcategories, so match against both levels (top-level first — a value that names a
-    // parent should map to the parent, not to one of its children).
-    const categoryCandidates = col.subcategory
-      ? state.categories.filter((c) => !c.parentId)
-      : [...state.categories.filter((c) => !c.parentId), ...state.categories.filter((c) => c.parentId)];
-    const nextCategories = prefill(valueSets.categories, categoryCandidates, categoryMap, "category");
-    setAccountMap(nextAccounts);
-    setPersonMap((m) => prefill(valueSets.people, state.people, m, "person"));
-    setCategoryMap(nextCategories);
-    setSubcategoryMap((m) => prefillSubs(m, nextCategories));
-    const anythingToMap =
-      valueSets.accounts.length + valueSets.people.length + valueSets.categories.length + valueSets.subPairs.length > 0;
-    setStep(anythingToMap ? "values" : "review");
+    const names = [accountNames, personNames, categoryNames, subcategoryNames];
+    // Nothing to look at when the file reads as the last one did and every name is known.
+    setStep(names.every((n) => Object.keys(n.map).length === 0) || (onward && names.every((n) => n.sure)) ? "review" : "values");
+    setOnward(false);
+  };
+  /** The rows can change, so the questions about them are asked again. */
+  const askAgain = (): void => setAnswers((a) => ({ ...NO_ANSWERS, leaveOut: a.leaveOut }));
+  const leaveReview = (to: Step): void => {
+    askAgain();
+    setStep(to);
+  };
+  const turnRow = (row: number, kind: ImportedTxnKind): void => {
+    setRowKinds((m) => new Map(m).set(row, kind));
+    askAgain();
   };
 
   const plan = useMemo(() => {
     if (step !== "review" || !parsed) return null;
+    const corrections = correctionContext(state.accounts, state.holdingEvents);
     return planTransactionImport(parsed.rows, {
       defaultAccountId,
       defaultPersonId,
-      // Currency for accounts this import CREATES when neither the row nor the file states
-      // one. The DEFAULT ACCOUNT's currency — not the app's display currency — because the
-      // file is almost certainly denominated like the account the user picked for it.
-      // (Using the display currency wrote ₹ amounts into a USD account: an 83× error.)
-      defaultCurrency:
-        state.accounts.find((a) => a.id === defaultAccountId)?.currency ?? state.settings.displayCurrency,
+      // Only a placeholder while the file's currency isn't known: `needsFileCurrency` then keeps
+      // Import off until it is chosen.
+      defaultCurrency: defaultAccount?.currency ?? state.settings.displayCurrency,
       newAccountType,
       accounts: state.accounts,
       people: state.people,
       categories: state.categories,
       transactions: state.transactions,
-      accountMap,
-      personMap,
-      categoryMap,
-      subcategoryMap,
-      fileCurrency: fileCurrency || undefined,
-      reportingOnly,
+      accountMap: accountChoices,
+      personMap: personChoices,
+      categoryMap: categoryChoices,
+      subcategoryMap: subcategoryChoices,
+      fileCurrency: givenCurrency || undefined,
+      unsure,
+      deletions: state.settings.deletions,
+      isCorrection: (t) => txnKind(t, corrections) === "correction",
       parseSkipped: parsed.skipped,
     });
     // Depend on the SLICES the plan reads, not the whole state object: any unrelated emit (the
     // hourly FX cache, an autopay reconcile, an autosave) replaced `state` and re-planned the
     // entire file synchronously, which on a large CSV blocks the UI for no reason.
   }, [
-    step, parsed, defaultAccountId, defaultPersonId, newAccountType, accountMap, personMap, categoryMap,
-    subcategoryMap, fileCurrency, reportingOnly,
-    state.accounts, state.people, state.categories, state.transactions, state.settings.displayCurrency,
+    step, parsed, defaultAccountId, defaultAccount?.currency, defaultPersonId, newAccountType, accountChoices, personChoices, categoryChoices,
+    subcategoryChoices, givenCurrency, unsure,
+    state.accounts, state.people, state.categories, state.transactions, state.holdingEvents, state.settings.displayCurrency, state.settings.deletions,
   ]);
-  // Rows that look like the bank's line for a trade a linked holding already takes from or pays
-  // into the account (domain/balance-checks `tradeTwins`): imported to move the balance, that
-  // money would count twice. Warn only; the user decides.
-  const tradeLike = useMemo(() => {
-    if (!plan || plan.transactions.length === 0) return 0;
-    const moves = cashMovements(state.holdings, state.holdingEvents, state.accounts, todayIso());
-    if (moves.length === 0) return 0;
-    const planned = new Set(plan.transactions.map((t) => t.id));
-    const all = [...state.transactions, ...plan.transactions];
-    const ids = new Set<ID>(plan.transactions.flatMap((t) => [t.accountId, ...(t.transferToAccountId ? [t.transferToAccountId] : [])]));
-    let n = 0;
-    const accounts = [...state.accounts, ...plan.newAccounts];
-    for (const id of ids) n += tradeTwins(id, all, moves, accounts).filter((t) => planned.has(t.id)).length;
-    return n;
-  }, [plan, state.transactions, state.holdings, state.holdingEvents, state.accounts]);
-
+  /** The rows as the plan has them: one that is stored the other way round is read like it. */
+  const reviewed = useMemo(() => withKinds(parsed?.rows ?? [], plan?.readAs ?? NO_KINDS, [...(plan?.readAs.keys() ?? [])]), [parsed, plan]);
+  /** Several accounts have the name in the file: the person chooses. */
+  const unchosen = Object.values(accountChoices).includes("");
   const accountOpts = useMemo(
     () => [
+      ...(unchosen ? [{ value: "", label: "Choose an account…" }] : []),
       ...[...state.accounts]
         .sort((a, b) => a.name.localeCompare(b.name))
         .map((a) => ({ value: a.id, label: accountLabel(state, a, { currency: true }) })),
       { value: NEW_ENTITY, label: "➕ Create this account" },
       { value: SKIP_ROWS, label: "🚫 Skip these rows" },
     ],
-    [state],
+    [state, unchosen],
   );
   const personOpts = useMemo(
     // `includeArchived` — the prefill matches against ALL people, so an archived one must be
@@ -440,7 +590,7 @@ export function ImportTransactions({ onClose }: { onClose: () => void }) {
      *  subcategory, or skipping the row entirely. */
     const catTarget = (raw: string | undefined): { kind: "existing" | "create" | "ignore" | "skip" | "none"; name?: string; isSub?: boolean } => {
       if (!raw) return { kind: "none" };
-      const choice = categoryMap[raw];
+      const choice = pick(categoryChoices, raw);
       if (choice === SKIP_ROWS) return { kind: "skip" };
       if (choice === IGNORE_VALUE) return { kind: "ignore" };
       if (isCreate(choice)) return { kind: "create", name: namedFrom(choice) ?? raw };
@@ -452,7 +602,7 @@ export function ImportTransactions({ onClose }: { onClose: () => void }) {
     const catDriven = new Set<string>();
     const catUsed = new Set<string>();
     for (const p of valueSets.subPairs) {
-      const choice = subcategoryMap[p.key];
+      const choice = subcategoryChoices[p.key];
       const cat = catTarget(p.category || undefined);
       const existing = choice && !isCreate(choice) && choice !== IGNORE_VALUE && choice !== SKIP_ROWS
         ? byId.get(choice)
@@ -539,7 +689,7 @@ export function ImportTransactions({ onClose }: { onClose: () => void }) {
       [...catDriven].filter((c) => !catUsed.has(c) && !withBlankSub.has(c)),
     );
     return { hints, unused };
-  }, [state.categories, valueSets.subPairs, subcategoryMap, categoryMap, table, col.category, col.subcategory]);
+  }, [state.categories, valueSets.subPairs, subcategoryChoices, categoryChoices, table, col.category, col.subcategory]);
 
   const categoryHints = useMemo(() => {
     const out: Record<string, ReactNode> = {};
@@ -606,53 +756,28 @@ export function ImportTransactions({ onClose }: { onClose: () => void }) {
   }, [table, col.subcategory, col.category]);
 
   const runImport = async (): Promise<void> => {
-    if (!plan) return;
+    if (!ready) return;
     setBusy(true);
     setError(null);
     try {
-      const res = await store.applyTransactionImport(plan, { label: fileName });
-      // Remember how each of the file's own spellings was filed. Names, not ids, so an alias
-      // survives a later merge/rename and just falls back to a suggestion if it stops resolving.
-      const aliases: Record<string, { id?: string; name: string; parent?: string }> = {};
-      const catById = new Map(state.categories.map((c) => [c.id, c]));
-      const remember = (
-        kind: "account" | "person" | "category" | "sub",
-        raw: string,
-        choice: string | undefined,
-        fallbackName: string,
-        byId: Map<string, string>,
-        parent?: string,
-      ): void => {
-        if (!raw || !choice) return;
-        // An existing pick keeps its ID (exact identity); a create can only be remembered by the
-        // name it was given, resolved uniquely next time or not at all.
-        if (isCreate(choice)) {
-          const name = namedFrom(choice) ?? fallbackName;
-          if (name && norm(name) !== norm(raw)) aliases[aliasKey(kind, raw)] = { name, parent };
-          return;
-        }
-        const name = byId.get(choice);
-        if (name) aliases[aliasKey(kind, raw)] = { id: choice, name, parent };
-      };
-      const accountNames = new Map(state.accounts.map((a) => [a.id, a.name]));
-      const personNames = new Map(state.people.map((p) => [p.id, p.name]));
-      const categoryNames = new Map(state.categories.map((c) => [c.id, c.name]));
-      for (const raw of valueSets.accounts) remember("account", raw, accountMap[raw], raw, accountNames);
-      for (const raw of valueSets.people) remember("person", raw, personMap[raw], raw, personNames);
-      for (const raw of valueSets.categories) remember("category", raw, categoryMap[raw], raw, categoryNames);
-      for (const p of valueSets.subPairs) {
-        const choice = subcategoryMap[p.key];
-        // The parent a subcategory alias belongs to: its own parent when an existing sub was
-        // chosen, otherwise the category this pair maps to (that's where a create would land).
-        const chosen = choice && !isCreate(choice) ? catById.get(choice) : undefined;
-        const parentName = chosen
-          ? catById.get(chosen.parentId ?? "")?.name
-          : catById.get(p.category ? (categoryMap[p.category] ?? "") : "")?.name;
-        remember("sub", p.key, choice, p.subcategory, categoryNames, parentName);
+      const res = await store.applyTransactionImport(ready, { label: file?.name ?? "" });
+      if (file && tidy && columns && guess && chosen) {
+        rememberLayout(layoutKey("bank", col.account ? "" : defaultAccountId, file.table.headers), {
+          col,
+          comma: commaKnown,
+          past: pastReading(file.table, tidy, columns, guess, chosen, said, typeMap, last?.past ?? null),
+          status: statusesToKeep(statuses, skipStatus, last),
+          dayFirst: order.sure ? last?.dayFirst : dayFirst,
+        });
       }
-      if (Object.keys(aliases).length > 0) await store.saveSettings({ importAliases: aliases });
+      const landed = [...ready.transactions, ...(ready.changes ?? []).map((c) => c.stored)];
+      const days = landed.map((t) => t.date).sort();
       setDone({
         transactions: res.transactions,
+        changed: res.changed,
+        removed: res.removed,
+        counted: answers.count !== "no",
+        where: { accounts: [...new Set(landed.map((t) => t.accountId))], from: days[0] ?? "", to: days[days.length - 1] ?? "" },
         accounts: res.accounts,
         categories: res.categories,
         people: res.people,
@@ -661,81 +786,165 @@ export function ImportTransactions({ onClose }: { onClose: () => void }) {
       });
       setStep("review");
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(notSaved(e));
+      top.current?.scrollIntoView({ block: "start" });
     } finally {
       setBusy(false);
     }
   };
 
+  /** What the undo did, and what stayed and why. */
+  const [undone, setUndone] = useState<string[] | null>(null);
+  useStepTop(top, undone ? "undone" : done ? "done" : step);
   const undo = async (): Promise<void> => {
     if (!done?.batchId) return;
     setBusy(true);
+    setError(null);
     try {
-      await store.undoImportBatch(done.batchId);
-      onClose();
+      const result = await store.undoImportBatch(done.batchId);
+      setUndone(undoneText(result));
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(failedText(e, "The import wasn't undone"));
     } finally {
       setBusy(false);
     }
   };
-
-  const skipped: SkippedImportRow[] = plan?.skippedRows ?? parsed?.skipped ?? [];
 
   // A created account needs a currency, and NOTHING in the file states one: no currency
   // column, no file currency. Any value we pick would be a silent guess that RE-TAGS every
   // amount (₹94,000 stored as US$94,000 — no conversion happens). So refuse to proceed and
   // make the user state it. This is the one place the import can corrupt money invisibly.
-  const currencyUnstated = !col.currency && !fileCurrency;
-  const needsFileCurrency = !!plan && plan.newAccounts.length > 0 && currencyUnstated;
+  const currencyUnstated = !fileCurrency && !!parsed && parsed.rows.some((x) => x.currencies?.length !== 1);
+  const covered = useMemo(
+    () => (plan ? coveredByAutopay(state, { ...withPlan(state, reviewedPlan(plan, answers)), fx: state.fx }, today) : new Map()),
+    [plan, answers, state, today],
+  );
+  const answered = useMemo(() => (plan ? answeredPlan(plan, answers, covered) : null), [plan, answers, covered]);
+  const needsFileCurrency = !!plan && (answered ?? plan).newAccounts.some((a) => plan.assumedCurrency.has(a.id));
+  const toChange = (answered?.changes?.length ?? 0) + (answered?.remove?.length ?? 0);
+  const toWrite = (answered?.transactions.length ?? 0) + toChange;
+  /** What Import writes: null while something is still open. */
+  const ready = answered && toWrite > 0 && !needsFileCurrency && !unsettled ? answered : null;
 
-  if (state.accounts.length === 0) {
+  /** Is something about how to read the file still open? */
+  const readable = !!columnMap && !datesOpen && !unsettled && !noAmounts;
+  if (onward && step === "map") {
+    if (readable) goToValues();
+    else {
+      setOnward(false);
+      setAsLast(false);
+    }
+  }
+
+  const whichWay = tidy && columns && reading && guess && (
+    <ImportDirection
+      table={tidy}
+      columns={columns}
+      ready={columnMap !== null}
+      noAmounts={noAmounts}
+      rows={parsed?.rows ?? []}
+      reading={reading}
+      guess={guess}
+      said={said !== null || chosen?.asLast === true}
+      proof={proof}
+      debt={debt}
+      loan={loan}
+      dayFirst={dayFirst}
+      asking={asking}
+      unsettled={unsettled}
+      typeValues={typeValues}
+      typeCounts={counts.types}
+      onReading={setSaid}
+      onType={(raw, v) => setTypeMap((m) => ({ ...m, [raw]: v }))}
+    />
+  );
+
+  /** One step back: the Back button of a step, and the phone's own. */
+  const back = (): void => {
+    if (addingAccount) setAddingAccount(false);
+    else if (busy || done || step === "upload") dialog.current?.close();
+    else if (step === "map") setStep("upload");
+    else if (step === "values") setStep("map");
+    else leaveReview(valueSets.accounts.length + valueSets.people.length + valueSets.categories.length + valueSets.subPairs.length > 0 ? "values" : "map");
+  };
+  useBackButton(back);
+
+  if (state.accounts.length === 0 || addingAccount) {
+    // The wizard stays as it is under the form: the account just added is the one picked.
+    if (addingAccount) return <AccountForm onClose={() => setAddingAccount(false)} onSaved={(a) => intoAccount(a.id)} />;
     return (
-      <Modal title="No accounts yet" onClose={onClose}>
-        <p className="text-sm text-slate-600">
-          Add at least one account (Accounts tab) first — imported transactions have to post somewhere.
-        </p>
+      <Modal ref={dialog} title="Import a bank or card file" onClose={onClose}>
+        <div className="space-y-3">
+          <p className="text-sm text-slate-600">
+            First add the account the file is for: your bank account or card. The rows you import go into it.
+          </p>
+          <Button className="min-h-11" onClick={() => setAddingAccount(true)}>
+            Add an account
+          </Button>
+        </div>
       </Modal>
     );
   }
 
   return (
-    <Modal title="Import transactions from CSV" onClose={onClose} wide>
-      <div className="space-y-4">
+    <Modal
+      ref={dialog}
+      title="Import a bank or card file"
+      info={ABOUT}
+      onClose={onClose}
+      wide
+      leave={busy ? "busy" : table && !done ? "Leave this import? Nothing has been saved, and what you chose here is lost." : undefined}
+    >
+      <div ref={top} tabIndex={-1} className="scroll-mt-20 space-y-4 outline-none">
         {!done && (
           <Stepper
-            steps={["Choose file", "Match columns", "Match banks & people", "Review & import"]}
+            steps={["File", "Columns", "Names", "Review"]}
             current={step === "upload" ? 0 : step === "map" ? 1 : step === "values" ? 2 : 3}
           />
         )}
-        {error && <p className="rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}
+        {error && <p className="rounded-md bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">{error}</p>}
 
         {/* ---------- done ---------- */}
-        {done ? (
+        {undone ? (
           <div className="space-y-3">
-            {done.transactions === 0 ? (
+            <UndoneLines lines={undone} />
+            <div className="flex justify-end">
+              <Button className="min-h-11" onClick={onClose}>
+                Done
+              </Button>
+            </div>
+          </div>
+        ) : done ? (
+          <div className="space-y-3">
+            {done.transactions + done.changed + done.removed === 0 ? (
               <p className="rounded-lg bg-slate-50 p-3 text-sm text-slate-700">
                 {/* "already imported" is only true when nothing was DROPPED — otherwise this sat
                     directly above the list of rows that couldn't be written, telling the user
                     two different stories about the same import. */}
                 {done.dropped.length > 0
-                  ? "Nothing was added — none of the rows could be written. See why below."
-                  : "Nothing new to import — every row was already imported previously, so nothing was added or changed."}
+                  ? "Nothing was added: none of the rows could be written. See why below."
+                  : "Nothing was added: every row was already imported before."}
               </p>
             ) : (
               <p className="rounded-lg bg-green-50 p-3 text-sm text-green-800">
-                Imported <b>{done.transactions}</b> transaction{done.transactions === 1 ? "" : "s"}
+                {done.transactions > 0 && (
+                  <>
+                    Imported <b>{plural(done.transactions, "transaction")}</b>
+                  </>
+                )}
+                {done.changed > 0 && `${done.transactions > 0 ? ", changed" : "Changed"} ${done.changed} ${done.changed === 1 ? "entry" : "entries"} already here`}
+                {done.removed > 0 && `${done.transactions + done.changed > 0 ? ", took out" : "Took out"} ${done.removed}`}
                 {done.accounts > 0 ? `, created ${done.accounts} account${done.accounts === 1 ? "" : "s"}` : ""}
                 {done.categories > 0 ? `, ${done.categories} categor${done.categories === 1 ? "y" : "ies"}` : ""}
-                {done.people > 0 ? `, ${done.people} person/people` : ""}.
-                {reportingOnly ? " They count in reports but don't change your balances." : ""}
+                {done.people > 0 ? `, ${done.people} ${done.people === 1 ? "person" : "people"}` : ""}.
+                {done.transactions > 0 && !done.counted ? " They count in income and spending, and don't change your balances." : ""}
               </p>
             )}
             {done.dropped.length > 0 && (
               <div className="rounded-lg bg-amber-50 p-3 text-sm text-amber-800">
                 <p className="font-medium">
-                  {done.dropped.length} row{done.dropped.length === 1 ? "" : "s"} in the preview couldn't be written —
-                  something changed while the import was open:
+                  {done.dropped.length} row{done.dropped.length === 1 ? "" : "s"} couldn't be written, as something
+                  changed while the import was open:
                 </p>
                 <ul className="mt-1 max-h-32 list-disc overflow-y-auto pl-4 text-xs">
                   {done.dropped.slice(0, 20).map((d, i) => (
@@ -747,18 +956,23 @@ export function ImportTransactions({ onClose }: { onClose: () => void }) {
             )}
             {done.batchId && (
               <p className="text-xs text-slate-500">
-                Wrong? Undo it now, or later from Settings → Import history (kept for 30 days).
+                Wrong? Undo it now, or later on this device in Settings, Import history ({UNDO_LIMITS}).
               </p>
             )}
-            <div className="flex flex-col gap-2 sm:flex-row sm:justify-between">
-              {done.batchId ? (
-                <Button variant="danger" disabled={busy} onClick={() => void undo()}>
-                  Undo this import
+            <div className="flex flex-col gap-2 sm:flex-row sm:justify-end">
+              {done.batchId && (
+                <Button variant="danger" className="min-h-11 sm:mr-auto" disabled={busy} onClick={() => void undo()}>
+                  {busy ? "Undoing…" : "Undo this import"}
                 </Button>
-              ) : (
-                <span />
               )}
-              <Button onClick={onClose}>Done</Button>
+              {done.batchId && done.where.from !== "" && (
+                <Button variant="ghost" className="min-h-11" disabled={busy} onClick={() => onShow(done.where)}>
+                  Show them
+                </Button>
+              )}
+              <Button className="min-h-11" disabled={busy} onClick={onClose}>
+                Done
+              </Button>
             </div>
           </div>
         ) : (
@@ -767,198 +981,151 @@ export function ImportTransactions({ onClose }: { onClose: () => void }) {
             {step === "upload" && (
               <div className="space-y-3">
                 <p className="text-sm text-slate-600">
-                  Any CSV works — a bank or card statement, or your own spreadsheet. Everything stays on this
-                  device. Rows are matched so re-importing the same file won't duplicate anything.
+                  Bring in the rows of a CSV file: a statement downloaded from your bank or card, or your own sheet saved
+                  as CSV. The file is read on this device. What you import is saved with the rest of your data, so with
+                  sync on it also goes to your own Google Drive.
                 </p>
-                <input
-                  type="file"
-                  accept=".csv,text/csv"
-                  onChange={(e) => void pick(e.target.files?.[0])}
-                  className="block w-full rounded-lg border border-slate-300 p-2 text-sm"
-                />
-                <div className="grid gap-3 sm:grid-cols-3">
-                  <Field label="Default account" hint="Used for rows whose bank isn't in the file.">
+                {older && <p className="rounded-lg bg-amber-50 p-3 text-xs text-amber-800 [overflow-wrap:anywhere]">{older}</p>}
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <Field label="Which account is the file for?" info="The rows go into this account. It also tells the app how to read the file: a bank writes money out with a minus, and many cards do the opposite." hint="If the file names several banks, you match them on a later step.">
                     <Select
                       value={defaultAccountId}
                       onChange={(v) => {
-                        setDefaultAccountId(v);
-                        const acc = state.accounts.find((a) => a.id === v);
-                        if (acc) setDefaultPersonId(acc.personId);
+                        if (v === ADD_ACCOUNT) setAddingAccount(true);
+                        else intoAccount(v);
                       }}
-                      options={[...state.accounts]
-                        .sort((a, b) => a.name.localeCompare(b.name))
-                        .map((a) => ({ value: a.id, label: accountLabel(state, a, { currency: true }) }))}
-                    />
-                  </Field>
-                  <Field label="Default owner" hint="Used for rows with no owner column.">
-                    <Select value={defaultPersonId} onChange={(v) => setDefaultPersonId(v)} options={personOptions(state, true, defaultPersonId)} />
-                  </Field>
-                  <Field label="New accounts are" hint="Type given to banks this import creates.">
-                    <Select
-                      value={newAccountType}
-                      onChange={(v) => setNewAccountType(v as AccountType)}
-                      options={NEW_ACCOUNT_TYPES.map((t) => ({ value: t, label: t }))}
-                    />
-                  </Field>
-                  <Field
-                    label="Currency of this file"
-                    hint="For files with no currency column: it's checked against each row's account (a mismatch is skipped, never converted) and sets the currency of any account this import creates."
-                  >
-                    <Select
-                      value={fileCurrency}
-                      onChange={setFileCurrency}
                       options={[
-                        { value: "", label: "Each account's own currency" },
-                        ...CURRENCY_CHOICES.map((c) => ({ value: c, label: c })),
+                        { value: "", label: "Choose an account…" },
+                        ...[...state.accounts]
+                          .sort((a, b) => a.name.localeCompare(b.name))
+                          .map((a) => ({ value: a.id, label: accountLabel(state, a, { currency: true }) })),
+                        { value: ADD_ACCOUNT, label: "➕ Add an account" },
                       ]}
                     />
                   </Field>
+                  <Field label="Whose transactions are they?" info="Each transaction belongs to a person, or is shared. That is what the lists and reports by person go by." hint="The account's owner, unless you pick someone else.">
+                    <Select value={defaultPersonId} onChange={setChosenPersonId} options={personOptions(state, true, defaultPersonId)} />
+                  </Field>
                 </div>
-                <label className="flex cursor-pointer items-start gap-2 rounded-lg bg-slate-50 p-3">
-                  <input
-                    type="checkbox"
-                    checked={reportingOnly}
-                    onChange={(e) => setReportingOnly(e.target.checked)}
-                    className="mt-0.5 h-4 w-4 shrink-0"
-                  />
-                  <span className="text-sm text-slate-700">
-                    Reporting only — don't change account balances
-                    <span className="mt-0.5 block text-xs text-slate-500">
-                      Recommended for past years: the rows count in your income/expense reports and charts, but leave
-                      balances and net worth alone (your current balances already reflect this history). Untick if you're
-                      importing from the very beginning and want balances built from these rows.
-                    </span>
-                  </span>
-                </label>
-                {/* A forward control matters: coming BACK here from the review (to fix the
-                    file currency or the reporting-only choice) must not force re-picking the
-                    file, which would discard the column mapping. */}
+                <details className="rounded-lg border border-slate-200 px-3 text-sm text-slate-600">
+                  <summary className="flex min-h-11 cursor-pointer items-center text-blue-600">Where do I get this file?</summary>
+                  <p className="pb-3 text-xs">
+                    On the website of your bank or card (its phone app often can't do it), open the account and look for Statements, Transactions or Export. Choose the dates and download
+                    them as <b>CSV</b>. If it only offers Excel, open that file and save it as CSV, or copy its cells and paste them below. A PDF can't be read.
+                  </p>
+                </details>
+                <FileChoice file={file} onFile={open} />
+                {/* Not with a file open: going there closes the import. */}
+                {!table && (
+                  <p className="text-xs text-slate-500">
+                    Did an earlier import go wrong?{" "}
+                    <button type="button" className="min-h-11 text-blue-600" onClick={() => navigate("settings")}>
+                      Undo it in Settings
+                    </button>
+                    , under Import history: {UNDO_LIMITS}, on the device you imported on.
+                  </p>
+                )}
+                {table && !defaultAccountId && !col.account && (
+                  <p className="rounded-lg bg-amber-50 p-3 text-xs text-amber-800">
+                    Choose the account first. A card file is read the other way round from a bank file, so the app has to know which one it is.
+                  </p>
+                )}
+                {/* Coming back here from a later step must not force picking the file again, which
+                    would discard the column mapping. */}
                 {table && (
                   <div className="flex justify-end">
-                    <Button onClick={() => setStep("map")}>Next</Button>
+                    <Button className="min-h-11" disabled={!defaultAccountId && !col.account} onClick={() => setStep("map")}>
+                      Next
+                    </Button>
                   </div>
                 )}
               </div>
             )}
 
             {/* ---------- 2. columns ---------- */}
-            {step === "map" && table && (
+            {step === "map" && file && table && (
               <div className="space-y-3">
-                <div className="rounded-lg bg-blue-50 p-3 text-sm text-slate-600">
-                  <p className="font-medium text-slate-700">Tell us which column in your file is which.</p>
-                  <p className="mt-1 text-xs text-slate-500">
-                    We've guessed from the header names — check the required ones (<b>*</b>). Leave anything your
-                    file doesn't have as “none”.
-                  </p>
-                </div>
-                <ColumnMapGrid
-                  specs={COLUMN_SPECS}
-                  headers={table.headers}
-                  value={col}
-                  onChange={(key, v) => {
-                    setCol((c) => ({ ...c, [key]: v }));
-                    if (key === "type") setTypeMap({});
-                    // Changing which column feeds a mapping invalidates that mapping's keys.
-                    // Critically: mapping a category onto one of YOUR SUBcategories is only
-                    // offered while the file has NO subcategory column — once one is mapped,
-                    // that choice is no longer a valid option, so the dropdown would show a
-                    // different category than the one still applied (and the file's own
-                    // subcategory value would be silently dropped by the two-level guard).
-                    if (key === "category") {
-                      setCategoryMap({});
-                      setSubcategoryMap({});
-                    }
-                    if (key === "subcategory") {
-                      setSubcategoryMap({});
-                      const subIds = new Set(state.categories.filter((c) => c.parentId).map((c) => c.id));
-                      setCategoryMap((m) => Object.fromEntries(Object.entries(m).filter(([, id]) => !subIds.has(id))));
-                    }
-                    if (key === "account") setAccountMap({});
-                    if (key === "person") setPersonMap({});
-                    if (key === "date" && v && !dayFirstTouched) {
-                      const d = detectDayFirst(table.rows.map((r) => r[v] ?? ""));
-                      if (d !== null) setDayFirst(d);
-                    }
-                  }}
-                />
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <Field label="How is money in vs out marked?" hint="Pick what matches your file.">
-                    <Select value={mode} onChange={(v) => setMode(v as TxnAmountMode)} options={AMOUNT_MODES} />
-                  </Field>
-                  {mode === "single" && (
-                    <Field label="Every row is" hint="A negative value still flips to the other kind.">
-                      <Select
-                        value={singleKind}
-                        onChange={(v) => setSingleKind(v as ImportedTxnKind)}
-                        options={[
-                          { value: "expense", label: "An expense" },
-                          { value: "income", label: "Income" },
-                        ]}
-                      />
-                    </Field>
-                  )}
-                  {mode === "sign" && (
-                    <Field label="A negative amount means">
-                      <Select
-                        value={expenseIsNegative ? "expense" : "income"}
-                        onChange={(v) => setExpenseIsNegative(v === "expense")}
-                        options={[
-                          { value: "expense", label: "Money out (expense)" },
-                          { value: "income", label: "Money in (income)" },
-                        ]}
-                      />
-                    </Field>
-                  )}
-                  <Field label="Numeric dates read as" hint="Auto-detected when the file makes it obvious.">
-                    <Select
-                      value={dayFirst ? "dmy" : "mdy"}
-                      onChange={(v) => {
-                        setDayFirst(v === "dmy");
-                        setDayFirstTouched(true);
-                      }}
-                      options={[
-                        { value: "dmy", label: "DD/MM/YYYY" },
-                        { value: "mdy", label: "MM/DD/YYYY" },
-                      ]}
-                    />
-                  </Field>
-                </div>
-                {mode === "debitCredit" && (
-                  <p className="text-xs text-slate-500">
-                    A column with a minus sign on every amount is read without the sign. In a column that mixes signs, a minus is a
-                    reversal: a minus debit is money in, and a minus credit is money out.
-                  </p>
-                )}
-                {mode === "typeColumn" && (
-                  <div>
-                    <p className="mb-1 text-sm font-medium text-slate-600">What does each type mean?</p>
-                    <ValueMapRows
-                      values={typeValues}
-                      counts={counts.types}
-                      options={[
-                        { value: "expense", label: "Money out (expense)" },
-                        { value: "income", label: "Money in (income)" },
-                        { value: "ignore", label: "🚫 Skip these rows" },
-                      ]}
-                      value={effectiveTypeMap}
-                      onChange={(raw, v) => setTypeMap((m) => ({ ...m, [raw]: v as ImportedTxnKind | "ignore" }))}
-                      emptyLabel="That column has no values — pick a different column."
-                    />
+                {columns && !editColumns ? (
+                  <div className="rounded-lg bg-slate-50 p-3 text-sm">
+                    <p className="font-medium text-slate-700">Your file's columns{file.header > 0 ? `, named on line ${file.header + 1}` : ", going by their names"}</p>
+                    <dl className="mt-1 space-y-0.5 text-xs text-slate-500 [overflow-wrap:anywhere]">
+                      {COLUMN_SPECS.filter((c) => col[c.key]).map((c) => (
+                        <div key={c.key} className="flex gap-2">
+                          <dt className="w-28 shrink-0">{c.label.replace(" *", "")}</dt>
+                          <dd className="min-w-0">
+                            <span className="text-slate-700">{col[c.key]}</span>: {examples(file.table, col[c.key])}
+                          </dd>
+                        </div>
+                      ))}
+                    </dl>
+                    {(() => {
+                      const unused = file.table.headers.filter((h) => !Object.values(col).includes(h));
+                      return unused.length > 0 && <p className="mt-1 text-xs text-slate-500 [overflow-wrap:anywhere]">Not used: {unused.join(", ")}</p>;
+                    })()}
+                    <button type="button" className="min-h-11 text-sm text-blue-600" onClick={() => setEditColumns(true)}>
+                      Change the columns
+                    </button>
                   </div>
+                ) : (
+                  <>
+                    <div className="rounded-lg bg-blue-50 p-3 text-sm text-slate-600">
+                      <p className="font-medium text-slate-700">Which column in your file is which?</p>
+                      <p className="mt-1 text-xs text-slate-500">
+                        These are guesses. Check the ones with a <b>*</b>, and leave anything your file doesn't have as “none”.
+                      </p>
+                    </div>
+                    <HeaderLine file={file} onFile={open} />
+                    <ColumnMapGrid
+                      specs={COLUMN_SPECS}
+                      table={file.table}
+                      value={col}
+                      onChange={(key, v) => {
+                        setCol((c) => ({ ...c, [key]: v }));
+                        setAsLast(false);
+                        if (key === "type") setTypeMap({});
+                        // How the rows read was said about these columns.
+                        if (key === "type" || key === "amount" || key === "credit") setSaid(null);
+                        // Changing which column feeds a mapping invalidates that mapping's keys.
+                        // Critically: mapping a category onto one of YOUR SUBcategories is only
+                        // offered while the file has NO subcategory column — once one is mapped,
+                        // that choice is no longer a valid option, so the dropdown would show a
+                        // different category than the one still applied (and the file's own
+                        // subcategory value would be silently dropped by the two-level guard).
+                        if (key === "category") {
+                          setCategoryMap({});
+                          setSubcategoryMap({});
+                        }
+                        if (key === "subcategory") {
+                          setSubcategoryMap({});
+                          const subIds = new Set(state.categories.filter((c) => c.parentId).map((c) => c.id));
+                          setCategoryMap((m) => Object.fromEntries(Object.entries(m).filter(([, id]) => !subIds.has(id))));
+                        }
+                        if (key === "account") setAccountMap({});
+                        if (key === "person") setPersonMap({});
+                        if (key === "date") setSaidDayFirst(null);
+                        if (key === "status") setSaidStatus(null);
+                      }}
+                    />
+                  </>
                 )}
+                {datesOpen && <DateOrder samples={dates} dayFirst={null} onChange={setSaidDayFirst} />}
+                <div className="grid gap-3 sm:grid-cols-2">
+                  {!datesOpen && <DateOrder samples={dates} dayFirst={dayFirst} onChange={setSaidDayFirst} />}
+                  {col.amount && tidy && <NumberStyle file={file.table} read={tidy} column={col.amount} comma={comma} onChange={setSaidComma} />}
+                </div>
+                {statuses.length > 0 && <StatusChoice counts={counts.statuses} skipped={skipStatus} onChange={setSaidStatus} />}
+                {whichWay}
                 {!columnMap && (
                   <p className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-700">
-                    To continue, map <b>Date</b> and <b>Amount</b>
-                    {mode === "debitCredit" ? " and the Credit column" : ""}
-                    {mode === "typeColumn" ? " and the Type column" : ""}.
+                    To go on, choose the column for {[!col.date && "the date", !col.amount && "the amount", mode === "debitCredit" && !col.credit && "the money in", mode === "typeColumn" && !col.type && "the type"].filter(Boolean).join(" and ")}.
                   </p>
                 )}
-                <div className="flex justify-between">
-                  <Button variant="ghost" onClick={() => setStep("upload")}>
+                <div className="flex items-center justify-between gap-3">
+                  <Button variant="ghost" className="min-h-11" onClick={back}>
                     Back
                   </Button>
-                  <Button disabled={!columnMap} onClick={goToValues}>
-                    Next
+                  <Button className="min-h-11" disabled={!readable} onClick={goToValues}>
+                    {columnMap && noAmounts ? "Choose the amount first" : columnMap && !readable ? "Answer the question first" : "Next"}
                   </Button>
                 </div>
               </div>
@@ -970,32 +1137,48 @@ export function ImportTransactions({ onClose }: { onClose: () => void }) {
                 <div className="rounded-lg bg-blue-50 p-3 text-sm text-slate-600">
                   <p className="font-medium text-slate-700">Match the names in your file to your records.</p>
                   <p className="mt-1 text-xs text-slate-500">
-                    Anything that doesn't exist yet can be created as part of this import — undo removes it again.
+                    Anything that doesn't exist yet can be created as part of this import. Undoing the import removes it again, unless you changed it since.
                   </p>
                 </div>
                 {valueSets.accounts.length > 0 && (
                   <div>
-                    <p className="mb-1 text-sm font-medium text-slate-600">Banks / accounts</p>
-                    <ValueMapRows values={valueSets.accounts} counts={counts.accounts} options={accountOpts} value={accountMap} allowRename onChange={(raw, v) => setAccountMap((m) => ({ ...m, [raw]: v }))} />
+                    <Names>Banks / accounts</Names>
+                    <ValueMapRows values={valueSets.accounts} counts={counts.accounts} options={accountOpts} value={accountChoices} allowRename onChange={(raw, v) => setAccountMap((m) => ({ ...m, [raw]: v }))} />
+                    {valueSets.accounts.some((v) => isCreate(pick(accountChoices, v))) && (
+                      <div className="mt-2 grid gap-3 sm:grid-cols-2">
+                        <Field label="The new accounts are" info="The type sets how the balance is read. On a card, spending raises what you owe; on a bank or cash account, it lowers what you have." hint="On a card, the file's balance is what you owe, or the credit you have left.">
+                          <Select
+                            value={newAccountType}
+                            onChange={(v) => setNewAccountType(v as AccountType)}
+                            options={NEW_ACCOUNT_TYPES.map((t) => ({ value: t.value, label: t.label }))}
+                          />
+                        </Field>
+                        {(currencyUnstated || fileCurrency !== "") && (
+                          <Field label="Currency of this file" info="Asked when the file has no currency on its rows. A new account needs one, and a wrong one would change what every amount is worth." hint="The new accounts get it. Amounts are never converted: a row for an account in another currency is skipped.">
+                            <Select value={fileCurrency} onChange={setFileCurrency} options={FILE_CURRENCIES} />
+                          </Field>
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
                 {valueSets.people.length > 0 && (
                   <div>
-                    <p className="mb-1 text-sm font-medium text-slate-600">Owners</p>
-                    <ValueMapRows values={valueSets.people} counts={counts.people} options={personOpts} value={personMap} allowRename onChange={(raw, v) => setPersonMap((m) => ({ ...m, [raw]: v }))} />
+                    <Names>Owners</Names>
+                    <ValueMapRows values={valueSets.people} counts={counts.people} options={personOpts} value={personChoices} allowRename onChange={(raw, v) => setPersonMap((m) => ({ ...m, [raw]: v }))} />
                   </div>
                 )}
                 {valueSets.subPairs.length > 0 && (
                   <div>
-                    <p className="mb-1 text-sm font-medium text-slate-600">
-                      Subcategories <span className="font-normal text-xs text-slate-400">— these decide where a row files</span>
-                    </p>
+                    <Names>
+                      Subcategories <span className="ml-1 text-xs font-normal text-slate-400">these decide where a row files</span>
+                    </Names>
                     <ValueMapRows
                       values={valueSets.subPairs.map((p) => p.key)}
                       labels={subLabels}
                       counts={subCounts}
                       options={subcategoryOpts}
-                      value={subcategoryMap}
+                      value={subcategoryChoices}
                       hints={subDestinations.hints}
                       allowRename
                       onChange={(key, v) => setSubcategoryMap((m) => ({ ...m, [key]: v }))}
@@ -1004,38 +1187,38 @@ export function ImportTransactions({ onClose }: { onClose: () => void }) {
                 )}
                 {valueSets.categories.length > 0 && (
                   <div>
-                    <p className="mb-1 text-sm font-medium text-slate-600">
-                      Categories{" "}
-                      <span className="font-normal text-xs text-slate-400">
-                        {valueSets.subPairs.length > 0
-                          ? "— the parent for subcategories being created, and the category for rows with no subcategory"
-                          : ""}
-                      </span>
-                    </p>
+                    <Names>
+                      Categories
+                      {valueSets.subPairs.length > 0 && (
+                        <span className="ml-1 min-w-0 text-xs font-normal text-slate-400">the parent for new subcategories, and the category of rows without one</span>
+                      )}
+                    </Names>
                     <ValueMapRows
                       values={valueSets.categories}
                       counts={counts.categories}
                       options={categoryOpts}
-                      value={categoryMap}
+                      value={categoryChoices}
                       hints={categoryHints}
                       allowRename
                       onChange={(raw, v) => {
                         setCategoryMap((m) => ({ ...m, [raw]: v }));
-                        // The parent changed → re-suggest its subcategories against the new parent.
+                        // The parent changed → its subcategories are suggested anew, under the new parent.
                         setSubcategoryMap((m) => {
                           const next = { ...m };
                           for (const p of valueSets.subPairs) if (p.category === raw) delete next[p.key];
-                          return prefillSubs(next, { ...categoryMap, [raw]: v });
+                          return next;
                         });
                       }}
                     />
                   </div>
                 )}
                 <div className="flex justify-between">
-                  <Button variant="ghost" onClick={() => setStep("map")}>
+                  <Button variant="ghost" className="min-h-11" onClick={back}>
                     Back
                   </Button>
-                  <Button onClick={() => setStep("review")}>Next</Button>
+                  <Button className="min-h-11" disabled={unchosen} onClick={() => setStep("review")}>
+                    {unchosen ? "Choose the account first" : "Next"}
+                  </Button>
                 </div>
               </div>
             )}
@@ -1043,141 +1226,53 @@ export function ImportTransactions({ onClose }: { onClose: () => void }) {
             {/* ---------- 4. review ---------- */}
             {step === "review" && plan && (
               <div className="space-y-3">
-                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                  {[
-                    ["To import", plan.totals.imported],
-                    ["Expenses", plan.totals.expense],
-                    ["Income", plan.totals.income],
-                    ["Already imported", plan.totals.duplicates],
-                  ].map(([label, n]) => (
-                    <div key={String(label)} className="rounded-lg bg-slate-50 p-2 text-center">
-                      <div className="text-xs text-slate-400">{label}</div>
-                      <div className="font-semibold text-slate-800">{n}</div>
+                {asLast && !saidReading && saidDayFirst === null && saidComma === null && saidStatus === null && (
+                  <p className="text-sm text-slate-600 [overflow-wrap:anywhere]">
+                    {chosen?.asLast ? "Read the same way as your last file like this:" : "The same columns as in your last file like this, and here its rows show which way the money went:"}{" "}
+                    {(["expense", "income"] as const)
+                      .flatMap((kind) => {
+                        const one = firstOf(reviewed, kind);
+                        return one ? [`“${one}” is money ${kind === "expense" ? "out" : "in"}`] : [];
+                      })
+                      .join(", ")}
+                    .{" "}
+                    <button type="button" className="min-h-11 text-blue-600" onClick={() => (leaveReview("map"), setAsLast(false))}>
+                      Read it another way
+                    </button>
+                  </p>
+                )}
+                <ImportTransactionsReview plan={plan} proof={proof} rows={reviewed} canTurn={canTurn} turned={rowKinds} onTurn={turnRow} answers={answers} onAnswers={setAnswers} covered={covered}>
+                  {/* A new account can turn out to be a card on the step before, which reads the file anew. */}
+                  {unsettled && whichWay}
+                  {needsFileCurrency && (
+                    <div className="rounded-lg bg-red-50 p-3 text-sm text-red-800">
+                      <p className="font-medium">Which currency is this file in?</p>
+                      <p className="mt-1 text-xs">
+                        This import creates {plan.newAccounts.length === 1 ? "an account" : `${plan.newAccounts.length} accounts`}, and nothing in the file says what
+                        currency its amounts are in. They are saved as they are, never converted.
+                      </p>
+                      <div className="mt-2 max-w-[12rem]">
+                        <Select value={fileCurrency} onChange={setFileCurrency} options={FILE_CURRENCIES} ariaLabel="Currency of this file" />
+                      </div>
                     </div>
-                  ))}
-                </div>
-                {(plan.newAccounts.length > 0 || plan.newCategories.length > 0 || plan.newPeople.length > 0) && (
-                  <div className="rounded-lg bg-amber-50 p-3 text-sm text-amber-800">
-                    <p className="font-medium">This import will also create:</p>
-                    <ul className="mt-1 space-y-0.5 text-xs">
-                      {plan.newAccounts.length > 0 && (
-                        <li>
-                          {plan.newAccounts.length} account{plan.newAccounts.length === 1 ? "" : "s"}:{" "}
-                          {/* Owner may be a person THIS import creates, so look it up in
-                              state + the plan's new people — otherwise it reads "Unknown". */}
-                          {plan.newAccounts
-                            .map((a) => {
-                              const created = plan.newPeople.find((p) => p.id === a.personId);
-                              return `${a.name} (${a.currency}, ${created ? created.name : ownerLabel(state, a.personId)})`;
-                            })
-                            .join(", ")}
-                        </li>
-                      )}
-                      {plan.newCategories.length > 0 && (
-                        <li>
-                          {plan.newCategories.length} categor{plan.newCategories.length === 1 ? "y" : "ies"}:{" "}
-                          {plan.newCategories.map((c) => c.name).join(", ")}
-                        </li>
-                      )}
-                      {plan.newPeople.length > 0 && <li>{plan.newPeople.length} person/people: {plan.newPeople.map((p) => p.name).join(", ")}</li>}
-                    </ul>
-                  </div>
-                )}
-                {needsFileCurrency && (
-                  <div className="rounded-lg bg-red-50 p-3 text-sm text-red-800">
-                    <p className="font-medium">Which currency is this file in?</p>
-                    <p className="mt-1 text-xs">
-                      This import would create {plan.newAccounts.length} new account
-                      {plan.newAccounts.length === 1 ? "" : "s"}, and the file doesn't say what currency its amounts
-                      are in. Amounts are recorded as-is — never converted — so guessing would silently mis-state
-                      them (₹94,000 stored as $94,000). Pick it below, then continue.
-                    </p>
-                    <div className="mt-2 max-w-[12rem]">
-                      <Select
-                        value={fileCurrency}
-                        onChange={setFileCurrency}
-                        options={[
-                          { value: "", label: "Select currency…" },
-                          ...CURRENCY_CHOICES.map((c) => ({ value: c, label: c })),
-                        ]}
-                      />
-                    </div>
-                  </div>
-                )}
-                {plan.totals.duplicates > 0 && (
-                  <p className="text-xs text-slate-500">
-                    {plan.totals.duplicates} row{plan.totals.duplicates === 1 ? "" : "s"} already imported previously — they'll be skipped, not duplicated.
-                  </p>
-                )}
-                {plan.totals.turned > 0 && (
-                  <p className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800">
-                    {plan.totals.turned === 1
-                      ? "1 of them was imported earlier the other way round (money in instead of out, or the reverse), so it isn't imported again. Check which direction is right, and change the stored one by hand if it's wrong."
-                      : `${plan.totals.turned} of them were imported earlier the other way round (money in instead of out, or the reverse), so they aren't imported again. Check which direction is right, and change the stored ones by hand if they're wrong.`}
-                  </p>
-                )}
-                {tradeLike > 0 && (
-                  <p className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800">
-                    {tradeLike === 1 ? "1 row has" : `${tradeLike} rows have`} the same amount as an investment trade that already
-                    moves the account {tradeLike === 1 ? "it goes" : "they go"} into (through a holding's cash link), within a few days
-                    of it. If {tradeLike === 1 ? "it is the bank's line for that trade" : "they are the bank's lines for those trades"},
-                    importing {tradeLike === 1 ? "it" : "them"} to move the balance counts that money twice. Go back and tick
-                    "Reporting only", or after the import mark {tradeLike === 1 ? "that entry" : "those entries"} "For reporting
-                    only". The Dashboard lists {tradeLike === 1 ? "it" : "them"} too.
-                  </p>
-                )}
-                <SkippedRowsPanel rows={skipped} open={showSkipped} onToggle={() => setShowSkipped((s) => !s)} />
-                {plan.transactions.length > 0 && (
-                  <div className="rounded-lg border border-slate-200">
-                    <p className="border-b border-slate-100 p-2 text-xs text-slate-500">
-                      First {Math.min(10, plan.transactions.length)} of {plan.transactions.length}:
-                    </p>
-                    <ul className="divide-y divide-slate-100 text-xs">
-                      {plan.transactions.slice(0, 10).map((t) => {
-                        const acc = [...state.accounts, ...plan.newAccounts].find((a) => a.id === t.accountId);
-                        const cat = [...state.categories, ...plan.newCategories].find((c) => c.id === t.categoryId);
-                        return (
-                          <li key={t.id} className="flex items-center justify-between gap-2 p-2">
-                            {/* min-w-0 on the FLEX ITEM + a block-level truncate: `truncate` on an
-                                inline span sets nowrap but can't clip, so a long UPI narration
-                                overran the row and collided with the amount on a phone. */}
-                            <span className="flex min-w-0 items-center gap-1">
-                              <Badge tone={t.type === "income" ? "green" : "red"}>{t.type}</Badge>
-                              <span className="shrink-0 text-slate-400">{t.date}</span>
-                              <span className="block min-w-0 truncate text-slate-700">{t.note ?? cat?.name ?? ""}</span>
-                            </span>
-                            <span className="shrink-0 text-slate-700">
-                              {formatMoney(t.amount, t.currency)}
-                              <span className="ml-1 text-slate-400">{acc?.name ?? ""}</span>
-                            </span>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  </div>
-                )}
-                <div className="flex justify-between">
-                  <Button
-                    variant="ghost"
-                    onClick={() =>
-                      setStep(
-                        valueSets.accounts.length + valueSets.people.length + valueSets.categories.length + valueSets.subPairs.length > 0
-                          ? "values"
-                          : "map",
-                      )
-                    }
-                  >
+                  )}
+                </ImportTransactionsReview>
+                <div className="flex items-center justify-between gap-3">
+                  <Button variant="ghost" className="min-h-11" disabled={busy} onClick={back}>
                     Back
                   </Button>
-                  <Button
-                    disabled={busy || plan.totals.imported === 0 || needsFileCurrency}
-                    onClick={() => void runImport()}
-                  >
+                  <Button className="min-h-11" disabled={busy || !ready} onClick={() => void runImport()}>
                     {busy
                       ? "Importing…"
                       : needsFileCurrency
                         ? "Choose the file's currency first"
-                        : `Import ${plan.totals.imported} transaction${plan.totals.imported === 1 ? "" : "s"}`}
+                        : !answered || unsettled
+                          ? "Answer the question first"
+                          : toWrite === 0
+                            ? "Nothing to import"
+                            : answered.transactions.length === 0
+                              ? `Save ${plural(toWrite, "change")}`
+                              : `Import ${plural(answered.transactions.length, "transaction")}`}
                   </Button>
                 </div>
               </div>

@@ -2,8 +2,9 @@
 // valuation), and per-holding event management.
 
 import { useDeferredValue, useMemo, useRef, useState } from "react";
-import { formatCompactMoney, formatDate, formatMoney, formatPercent, formatSmallMoney, todayIso } from "../../../lib/util/format";
+import { formatCompactMoney, formatDate, formatMoney, formatMoneyExact, formatPercent, formatSmallMoney, todayIso } from "../../../lib/util/format";
 import { newId } from "../../../lib/util/id";
+import { readNumber } from "../../../lib/util/number";
 import {
   currentHoldingValue,
   dataQuality,
@@ -16,6 +17,7 @@ import {
   holdingPnl,
   holdingXirr,
   closingSale,
+  grossAmount,
   countsInReturns,
   isHeld,
   isFdDueSoon,
@@ -27,6 +29,7 @@ import {
   autoPayoutToSave,
   offersMaturityDate,
   validateFdInput,
+  openingsTogether,
   withFdAccrual,
   holdingMaturityDate,
   type FdFormErrors,
@@ -36,11 +39,14 @@ import { addTenureIso, type TenureUnit } from "../../../lib/util/date";
 import { PRICES, UI } from "../../../config";
 import { tryConvert } from "../../../lib/money/currency";
 import { usePortfolio, useSyncStatus } from "../state/context";
+import type { PortfolioState, PortfolioStore } from "../state/store";
 import { useNavigate } from "./navigation";
 import { createPriceProviders } from "../services/price-service";
 import { keepRun, readPrices as readLivePrices } from "./price-refresh";
 import { beginRun, dismissAutoNews, usePriceNews, type AutoNews } from "./price-news";
-import { holdingFigures, overtakenText, refreshCanValue, shownFailure, stillFailing, valueAge, type HoldingFigures, type ValueAge } from "../domain/holding-figures";
+import { deleteQuestion, type DeleteQuestion } from "../domain/delete-question";
+import { quantityEffect, quantitySet } from "../domain/set-quantity";
+import { emptiedText, holdingFigures, lostSaleText, overtakenReadingText, overtakenText, refreshCanValue, shownFailure, stillFailing, valueAge, type HoldingFigures, type ValueAge } from "../domain/holding-figures";
 import { InfoTip } from "../../../components/retirement/ui";
 import { lookupTreasuryMaturity } from "../services/treasury-maturity";
 import type {
@@ -58,7 +64,9 @@ import type {
 } from "../model/types";
 import { SOL_MINT } from "../domain/solana";
 import { EVM_CHAIN_LABEL, isEvmChain, NATIVE } from "../domain/evm";
-import { linkFamily, walletAccounts } from "../domain/wallets";
+import { walletAnswerOf } from "../domain/marks";
+import { isStillRead, keptWalletFields, twinsIfCounted, type UnlistedAnswer, type UnlistedHolding, type UnreadHolding } from "../domain/wallet-watch";
+import { stoppedUnread, walletAccounts, walletReadsHolding } from "../domain/wallets";
 import { SHARED } from "../model/types";
 import {
   compileHoldingFilter,
@@ -82,30 +90,40 @@ import {
   MultiSelect,
   type MultiOption,
   NumberInput,
+  SaveError,
   Select,
   StatCard,
   TextInput,
 } from "./components";
+import { BelowZeroNotice } from "./BelowZeroNotice";
+import { DeleteHoldingQuestion } from "./DeleteHoldingQuestion";
+import { useSaleForm } from "./use-sale-form";
+import { reportFailedWrite } from "../state/failed-writes";
+import { failedText, useSaving } from "./use-saving";
 import { FdRepairNotice, SettleFdModal } from "./SettleFd";
 import { repairCandidates } from "../domain/fd-settle";
 import {
+  accountEffect,
   alsoLinkedFrom,
   autoPayoutOf,
   autoPayoutState,
   buyPayers,
   buySource,
   cashLinkError,
-  cashMovements,
   dividendMarked,
   linkedAccountOn,
+  savedEffect,
   withPayoutOrAccrual,
 } from "../domain/cash-link";
-import { balanceBeforeBuy } from "../domain/balance-correction";
+import { balanceBeforeBuy, balanceEffect } from "../domain/balance-correction";
 import { firstOwnAccount } from "../domain/lent";
+import { isImportedEvent } from "../domain/import/holdings";
+import { amountOfSale, belowZero, plainUnits, restsOf, theRests } from "../domain/sale";
 import { isAssetAccount } from "../domain/networth";
 import {
   accountFilterChoices,
   accountLabel,
+  accountNameIn,
   canHoldHoldings,
   accountLabelById,
   approxSub,
@@ -127,6 +145,10 @@ import {
 import { createLatestOnly } from "../../../lib/util/latest";
 import { humanError } from "./sync-readings";
 import {
+  answerUnlisted,
+  answerUnread,
+  movedMoney,
+  NO_WALLET_NEWS,
   deleteHolding,
   hasWalletNews,
   toggleTracking,
@@ -135,7 +157,10 @@ import {
   type WalletLine,
   type WalletReport,
 } from "./wallet-refresh";
+import { behindText, capital, doubtOf, sentText, together, twiceText, unreadBecause, useWalletDoubts, type WalletDoubts } from "./wallet-doubts";
+import { TwinLines, WalletQuestions } from "./WalletQuestions";
 import { ImportHoldings } from "./ImportHoldings";
+import { entryText } from "./holdings-review";
 import { returnsFx, useRateHistory } from "./useRateHistory";
 import { holdingRatePoints } from "../domain/fx-history";
 import { HOLDINGS_LIST_KEYS, useKeptState } from "./screen-memory";
@@ -254,13 +279,13 @@ const EVENT_TYPE_LABELS: Record<HoldingEventType, string> = {
   dividend: "Dividend received",
   valuation: "Update current value",
   adjustment: "Adjustment",
-  opening: "Opening (cost basis)",
+  opening: "Starting position",
 };
 
-export function Investments() {
+export function Investments({ startImport = false }: { startImport?: boolean }) {
   const { state, store, sync } = usePortfolio();
   const [showHoldingForm, setShowHoldingForm] = useState(false);
-  const [showImport, setShowImport] = useState(false);
+  const [showImport, setShowImport] = useState(startImport);
   const [detailId, setDetailId] = useState<string | null>(null);
   const [addFor, setAddFor] = useState<string | null>(null); // quick "add transaction" target
 
@@ -337,18 +362,25 @@ export function Investments() {
       new Map(
         state.holdings.map((h) => {
           const row = rows.get(h.id);
-          if (!row || row.archived) return [h.id, { age: null, failure: undefined, overtaken: undefined }] as const;
+          if (!row || row.archived) return [h.id, { age: null, failure: undefined, overtaken: undefined, emptied: undefined, short: false }] as const;
           const events = withFdAccrual(h, figures.get(h.id) ?? [], today);
           const age = row.paidOut ? null : valueAge(refreshCanValue(h, events, readers), events, today, checks.checked[h.id]);
           // No value shown because a trade recorded after the value overtook it (BUG-22): say so.
-          const overtaken = row.value === null && !row.inactive ? overtakenText(events) : undefined;
+          // A wallet's last reading still counts then (BUG-35), as an older one.
+          // Below 0 units (BUG-23) a new value isn't what is missing: the sale is wrong.
+          const short = belowZero(h, events) !== null;
+          const overtaken = row.inactive || short ? undefined : row.value === null ? overtakenText(events) : (overtakenReadingText(events) ?? lostSaleText(events));
+          const emptied = h.onchain && row.value === 0 ? emptiedText(events, (n) => formatMoney(n, h.currency)) : undefined;
           // Sold out or paid out: nothing to read, so an older reason no longer applies.
           const failure = row.inactive ? undefined : shownFailure(stillFailing(checks.failed?.[h.id], events), overtaken);
-          return [h.id, { age, failure, overtaken }] as const;
+          return [h.id, { age, failure, overtaken, emptied, short }] as const;
         }),
       ),
     [state.holdings, rows, figures, today, checks, readers],
   );
+
+  // Wallet holdings whose money is in doubt: not read any more, or not found in their wallet.
+  const doubts = useWalletDoubts(state, checks.missing);
 
   // Settled deposits with no sale on record (settled before settling recorded one), each with
   // the sale to suggest: the user adds them one by one from the notice under the summary.
@@ -510,9 +542,9 @@ export function Investments() {
         skipped: run.tickers.skipped,
         found: created,
       });
-      tellWallets(walletReport(run.wallets.wallets));
+      tellWallets(walletReport(run.wallets.wallets, run.wallets.done));
     } catch (e) {
-      setPriceResult({ error: String(e) });
+      setPriceResult({ error: humanError(e) });
     } finally {
       end();
       setRefreshing(false);
@@ -521,11 +553,15 @@ export function Investments() {
 
   // Re-value holdings right after their own records change (a transaction added, edited or
   // removed), so the user never has to hit the global button. Quiet: the value updating in place
-  // IS the feedback, and a read that fails leaves its reason on the holding (price-news).
+  // IS the feedback, and a read that fails leaves its reason on the holding (price-news). Only money
+  // that a wallet read takes out of net worth or puts back in is said, after what the banner says.
   const revalue = (ids: string[]): Promise<void> =>
     readPrices(ids).then(
-      () => undefined,
-      () => undefined,
+      (run) => {
+        const moved = run ? movedMoney(run.wallets.wallets, run.wallets.done) : [];
+        if (moved.length > 0) setWalletNews((news) => ({ ...(news ?? NO_WALLET_NEWS), notes: [...(news?.notes ?? []), ...moved] }));
+      },
+      (e: unknown) => reportFailedWrite(e, "The refreshed prices weren't saved"),
     );
 
   // After Track again / Stop tracking / deleting a wallet holding. What counts has changed, so the
@@ -534,7 +570,7 @@ export function Investments() {
   // money would then be counted twice, or nowhere, with nothing saying so).
   const settleTracking = async (ids: string[]): Promise<WalletReport> => {
     const tellWallets = newsDesk.begin();
-    const report = await readPrices(ids).then((run) => walletReport(run?.wallets.wallets ?? null), walletsUnread);
+    const report = await readPrices(ids).then((run) => walletReport(run?.wallets.wallets ?? null, run?.wallets.done), walletsUnread);
     tellWallets(report);
     return report;
   };
@@ -561,8 +597,16 @@ export function Investments() {
         }}
       />
 
+      {/* Made anew by a refresh: what an earlier answer said may not be so any more. */}
+      <WalletQuestions key={refreshing ? "refreshing" : "still"} doubts={doubts} refresh={settleTracking} />
+
       {state.holdings.length === 0 ? (
-        <EmptyState>No holdings yet. Add your existing investments with their cost basis.</EmptyState>
+        <EmptyState>
+          <p>No holdings yet. Add your investments with what they cost, or bring in their whole history from a file of your broker or fund.</p>
+          <Button variant="ghost" className="mt-3 min-h-11" onClick={() => setShowImport(true)}>
+            Import a broker or fund file
+          </Button>
+        </EmptyState>
       ) : (
         <>
           {/* Portfolio summary — money-weighted (XIRR) blend, in your display currency. Reflects
@@ -731,10 +775,10 @@ export function Investments() {
                 </button>
               </EmptyState>
             ) : (
-              // Not filtered, yet nothing shows → every holding is closed (hidden by the
-              // default Active view). Offer the way out rather than blaming filters.
+              // Not filtered, yet nothing shows → every holding is closed or, from a wallet, not counted
+              // (hidden by the default Active view). Offer the way out rather than blaming filters.
               <EmptyState>
-                All {state.holdings.length} holding{state.holdings.length === 1 ? " is" : "s are"} closed (sold, matured or settled).{" "}
+                All {state.holdings.length} holding{state.holdings.length === 1 ? " is" : "s are"} closed (sold, matured or settled){state.holdings.some((h) => h.onchain && h.archived) && " or not counted"}.{" "}
                 <button className="font-medium text-blue-600 hover:underline" onClick={() => setStatusFilter("all")}>
                   Show all
                 </button>
@@ -745,6 +789,7 @@ export function Investments() {
               {visible.map((h) => {
                 const m = rows.get(h.id);
                 const notes = valueNotes.get(h.id);
+                const doubt = walletDoubtText(state, doubts, h.id);
                 const value = m?.value ?? null;
                 const xirr = m?.xirr ?? null;
                 const quality = m?.quality ?? "value-only";
@@ -756,7 +801,7 @@ export function Investments() {
                 return (
                   <Card key={h.id} className="hover:border-blue-300">
                     <div className="cursor-pointer" onClick={() => setDetailId(h.id)}>
-                      <div className="flex items-start justify-between">
+                      <div className="flex items-start justify-between gap-2">
                         <div>
                           <div className="font-medium text-slate-800">{h.name}</div>
                           <div className="text-xs text-slate-400">
@@ -771,7 +816,11 @@ export function Investments() {
                           )}
                         </div>
                         {m?.archived ? (
-                          <Badge tone="slate">{h.onchain ? "not tracked" : "settled"}</Badge>
+                          <Badge tone="slate">{!h.onchain ? "settled" : stoppedUnread(h) ? "not counted" : "not tracked"}</Badge>
+                        ) : doubt ? (
+                          <span className="shrink-0 whitespace-nowrap">
+                            <Badge tone="amber">{doubt.badge}</Badge>
+                          </span>
                         ) : m?.paidOut ? (
                           <Badge tone="slate">paid out</Badge>
                         ) : (
@@ -790,7 +839,10 @@ export function Investments() {
                         <div className="text-sm text-slate-500">XIRR {formatPercent(xirr)}</div>
                       </div>
                       {notes?.age && <ValueAgeLine age={notes.age} />}
+                      {doubt && <div className="mt-1 text-xs text-amber-700">{doubt.text}</div>}
                       {notes?.overtaken && <div className="mt-1 text-xs text-amber-700">{notes.overtaken}.</div>}
+                      {notes?.short && <div className="mt-1 text-xs text-amber-700">More was sold than was held. Open it to put the sale right.</div>}
+                      {notes?.emptied && <div className="mt-1 text-xs text-slate-500">{notes.emptied}.</div>}
                       {notes?.failure && <div className="mt-1 text-xs text-amber-700">Last refresh: {notes.failure}.</div>}
                     </div>
                     <div className="mt-3 flex justify-between border-t border-slate-100 pt-2">
@@ -830,6 +882,8 @@ export function Investments() {
         <HoldingDetail
           holding={detail}
           events={byHolding.get(detail.id) ?? []}
+          unread={doubts.unread.get(detail.id)}
+          unlisted={doubts.unlisted.get(detail.id)}
           onClose={() => setDetailId(null)}
           onLivePriceSaved={() => void revalue([detail.id])}
           onTrackingChanged={settleTracking}
@@ -848,10 +902,10 @@ export function Investments() {
           incomeMode={addForHolding.incomeMode}
           holding={addForHolding}
           onClose={() => setAddFor(null)}
-          onSave={async (ev, link) => {
+          onSave={async (ev, and) => {
             // Once the write has persisted, refetch just that holding's price. A refused save
             // throws, and the form stays open to say why.
-            await (link ? store.saveHoldingEventWithLink(ev, link) : store.saveHoldingEvent(ev));
+            await saveEvent(store, ev, and);
             setAddFor(null);
             void revalue([addForHolding.id]);
           }}
@@ -859,6 +913,19 @@ export function Investments() {
       )}
     </div>
   );
+}
+
+/** What a transaction's Save writes with it: `link`, the holding's cash linked to that account from
+ *  the buy's day; `rest`, what is left after a sale is worth. */
+interface SavedWith {
+  link?: { accountId: string; from: string };
+  rest?: HoldingEvent;
+}
+
+/** Save a transaction and what goes with it, all in one write. */
+function saveEvent(store: PortfolioStore, e: HoldingEvent, { link, rest }: SavedWith): Promise<void> {
+  if (link) return store.saveHoldingEventWithLink(e, link);
+  return rest ? store.saveTogether({ holdingEvents: [e, rest] }) : store.saveHoldingEvent(e);
 }
 
 function HoldingForm({
@@ -960,10 +1027,7 @@ function HoldingForm({
     if (v !== "debt") setFdEnabled(false);
   };
 
-  const num = (s: string): number | null => {
-    const n = Number(s);
-    return s.trim() !== "" && Number.isFinite(n) ? n : null;
-  };
+  const num = readNumber;
 
   // Asset accounts a holding can sit in (bank / FD / real estate / brokerage /
   // crypto / cash) — but ALWAYS include the holding's CURRENT account even if it
@@ -1006,7 +1070,7 @@ function HoldingForm({
   // Recompute the maturity from the tenure whenever either end of it changes.
   const applyTenure = (start: string, n: string, unit: TenureUnit): void => {
     if (n.trim() === "") return;
-    const end = start ? addTenureIso(start, Number(n), unit) : null;
+    const end = start ? addTenureIso(start, readNumber(n) ?? NaN, unit) : null;
     setFdMaturity(end ?? "");
   };
   const changeTenure = (n: string): void => {
@@ -1077,8 +1141,6 @@ function HoldingForm({
       ? "The linked account no longer exists. Choose another account, or Not linked."
       : (cashLinkError({ currency, onchain: initial?.onchain }, state.accounts.find((a) => a.id === cashAccountId)) ??
         (isValidIsoDate(cashLinkFrom) ? undefined : "Enter the date the link starts (dd/mm/yyyy)"));
-  // A fixed deposit's opening counts as money out of the linked account; a plain holding's doesn't.
-  const fdSwitchMovesCash = Boolean(initial?.cashAccountId && cashAccountId && Boolean(initial?.fd) !== fdEnabled);
 
   // Any holding of a class that matures (a bond, a treasury bill, a gold bond) can have a date,
   // except a deposit (it has its own above) and a wallet holding.
@@ -1178,43 +1240,55 @@ function HoldingForm({
     return autoPayoutState(holdingDraft(id), events, state.accounts, todayIso());
   })();
 
-  const save = async (): Promise<void> => {
-    if (!name.trim() || cashLinkProblem) return;
+  // The terms, the link and the switch change balances, also by entries of years back.
+  const accountMoved = ((): string | undefined => {
+    if (!initial || cashLinkProblem || maturityError || autoPayError || Object.keys(fdErrors).length > 0) return undefined;
+    const { fx, base } = displayFx(state);
+    return balanceEffect(holdingDraft(initial.id), state, makeFxAt(state.fxRates, base, fx), todayIso(), accountNameIn(state));
+  })();
+
+  // A quantity, cost or value the form shows but couldn't store says so, instead of being left out.
+  const minus = (text: string): boolean => (num(text) ?? 0) < 0;
+  const qtyError = !initial && !isFd && showLivePricing && quantity.trim() !== "" && num(quantity) !== null && !(num(quantity)! > 0) ? "Must be above 0" : undefined;
+  const costError = !initial && !isFd && minus(invested) ? "Can't be below 0" : undefined;
+  const valueError = !initial && !isFd && !livePriced && minus(currentValue) ? "Can't be below 0" : undefined;
+
+  const { saving, failed, save: write } = useSaving();
+  // One set of ids while the form is open, so saving again after a failure can't add a second one.
+  const [ids] = useState(() => ({ holding: initial?.id ?? newId(), first: newId(), value: newId() }));
+  const save = (): void => {
+    if (!name.trim() || cashLinkProblem || qtyError || costError || valueError) return;
     if (Object.keys(fdErrors).length > 0 || maturityError || autoPayError) {
       setTriedSave(true);
       return;
     }
-    const holding = holdingDraft(initial?.id ?? newId());
-    await store.saveHolding(holding);
+    const holding = holdingDraft(ids.holding);
+    const done = (): void => onSaved(livePriced);
 
     // Editing an existing holding only updates its properties; its lots/events
     // are managed in the detail view, so skip the onboarding-event creation.
     if (initial) {
-      onSaved(livePriced);
+      write(() => store.saveHolding(holding), done);
       return;
     }
 
-    const first = firstEvent(holding.id, newId());
-    if (first) await store.saveHoldingEvent(first);
+    // The holding with what it starts with, in one write: all of it is saved, or nothing.
+    const start: HoldingEvent[] = [];
+    const first = firstEvent(holding.id, ids.first);
+    if (first) start.push(first);
     // A manual current value only makes sense when there's no live source to
     // fetch it; otherwise the refresh provides it (units × live price). A new FD is
     // valued by its interest, so the field is hidden and any value typed before
     // ticking "fixed deposit" is ignored (it would override the accrual from day one).
     const valueNum = num(currentValue);
     if (!livePriced && !isFd && valueNum !== null && valueNum >= 0) {
-      await store.saveHoldingEvent({
-        id: newId(),
-        holdingId: holding.id,
-        date: todayIso(),
-        type: "valuation",
-        amount: valueNum,
-      });
+      start.push({ id: ids.value, holdingId: holding.id, date: todayIso(), type: "valuation", amount: valueNum });
     }
-    onSaved(livePriced);
+    write(() => store.saveTogether({ holdings: [holding], holdingEvents: start }), done);
   };
 
   return (
-    <Modal title={initial ? "Edit holding" : "Add holding"} onClose={onClose} wide>
+    <Modal title={initial ? "Edit holding" : "Add holding"} onClose={onClose} leave={saving ? "busy" : undefined} wide>
       <div className="space-y-3">
         <Field label="Name">
           <TextInput value={name} onChange={setName} placeholder="e.g. Nifty 50 Index Fund" />
@@ -1386,7 +1460,7 @@ function HoldingForm({
                 error={triedSave ? maturityError : undefined}
                 info={
                   `The day it pays back. The holding shows it, and the Dashboard lists it from ${UI.FD_MATURITY_SOON_DAYS} days before until you record its payout: a sale dated on or after that day. ` +
-                  "One entered with a quantity also goes once all of it is sold. If you sell one entered without a quantity before then, clear this date. " +
+                  "It also goes once all of it is sold: for one entered without a quantity, say so in the sale (Everything). " +
                   "Nothing is calculated from it unless you link an account under Cash and tick Pay it into ... at maturity: then the app counts the payout into that account from this day, and the Dashboard stops listing it. " +
                   (assetClass === "debt"
                     ? "A US Treasury bill, note or bond can be looked up below; for others, Indian ones included, type it in from your statement."
@@ -1451,18 +1525,18 @@ function HoldingForm({
             </div>
             <div className="grid grid-cols-2 gap-2">
               {showLivePricing && (
-                <Field label="Quantity (units held)">
+                <Field label="Quantity (units held)" error={qtyError}>
                   <NumberInput value={quantity} onChange={setQuantity} placeholder="e.g. 0.085" />
                 </Field>
               )}
-              <Field label="Total cost (what you paid)">
+              <Field label="Total cost (what you paid)" error={costError}>
                 <NumberInput value={invested} onChange={setInvested} placeholder="cost basis" />
               </Field>
               <Field label="Since">
                 <TextInput value={startDate} onChange={changeStartDate} type="date" />
               </Field>
               {!livePriced && (
-                <Field label="Current value">
+                <Field label="Current value" error={valueError}>
                   <NumberInput value={currentValue} onChange={setCurrentValue} placeholder="value now" />
                 </Field>
               )}
@@ -1483,7 +1557,7 @@ function HoldingForm({
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <Field
                 label="Its money moves through"
-                info="Link the account this holding is bought from and paid back into (your broker's cash, or the bank account a fixed deposit comes from). Its balance then counts each buy and its fee as money out (except a buy you unticked under Paid from), each sale less its fee and each dividend or interest payout as money in, and a fixed deposit's opening as money out; with Pay it into ... at maturity ticked, also its payout from its maturity date on. Nothing is stored for each trade: it is worked out from this holding's history. Only an account in the same currency can be linked for now. Set it back to Not linked and the account goes back to its own entries alone. A device with an older version of the app ignores the link, so there the account still shows the money it spent."
+                info="Link the account this holding is bought from and paid back into (your broker's cash, or the bank account a fixed deposit comes from). Its balance then counts each buy and its fee as money out (except a buy you unticked under Paid from), each sale less its fee and each dividend or interest payout as money in, and a fixed deposit's starting position as money out; with Pay it into ... at maturity ticked, also its payout from its maturity date on. Nothing is stored for each trade: it is worked out from this holding's history. Only an account in the same currency can be linked for now. Set it back to Not linked and the account goes back to its own entries alone. A device with an older version of the app ignores the link, so there the account still shows the money it spent."
               >
                 <Select
                   value={cashAccountId}
@@ -1538,27 +1612,29 @@ function HoldingForm({
                 sinceEmpty={!initial && !isFd && !startDate && firstEvent("holding-being-entered", "event-being-entered") !== null}
               />
             )}
-            {fdSwitchMovesCash && (
-              <p className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800">
-                {fdEnabled
-                  ? "With fixed-deposit terms, this holding's opening counts as money out of the linked account, so its balance falls by that amount."
-                  : "Without fixed-deposit terms, this holding's opening no longer counts as money out of the linked account, so its balance rises by that amount."}
-              </p>
-            )}
+            {accountMoved && <p className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800">{accountMoved}</p>}
           </fieldset>
         )}
 
         {triedSave && Object.keys(fdErrors).length > 0 && (
           <p className="text-sm text-red-600">Fill in the highlighted fixed-deposit fields to save.</p>
         )}
+        {(qtyError || costError || valueError) && (
+          <p className="text-sm text-red-600">Correct the quantity, cost or value marked above to save.</p>
+        )}
 
+        <SaveError text={failed} />
         <div className="flex justify-end gap-2 pt-2">
-          <Button variant="ghost" onClick={onClose}>
+          <Button variant="ghost" className="min-h-11" onClick={onClose} disabled={saving}>
             Cancel
           </Button>
           {/* Not while a lookup runs: its answer would come after the save and be lost. */}
-          <Button onClick={() => void save()} disabled={!name.trim() || cashLinkProblem !== undefined || lookup.busy}>
-            Save
+          <Button
+            className="min-h-11"
+            onClick={save}
+            disabled={saving || !name.trim() || cashLinkProblem !== undefined || lookup.busy || Boolean(qtyError || costError || valueError)}
+          >
+            {saving ? "Saving…" : "Save"}
           </Button>
         </div>
       </div>
@@ -1567,7 +1643,7 @@ function HoldingForm({
 }
 
 const SOLD_BEFORE =
-  "a sale dated before its maturity date is recorded, and the app can't tell what is left: part of it was entered or sold as an amount, without a quantity, or more was sold than put in. If that sale wasn't the payout, record the payout as a sale";
+  "a sale dated before its maturity date is recorded, and the app can't tell what is left: part of it was entered or sold as an amount, without a quantity, or more was sold than put in. If that sale was of everything, open it and say so. If not, record the payout as a sale";
 
 /** The holding form's line under "Pay it into ... at maturity": what the app will count once the
  *  holding is saved, or why it won't, when its maturity date has come (`state` is
@@ -1694,15 +1770,25 @@ function walletSourceText(l: OnchainLink): string {
   }
 }
 
-/** The detail line for a wallet holding: whether Refresh prices reads it, and if not, why. `reader`
- *  is its account when that account's wallet is the one read. */
-function walletHoldingText(holding: Holding, link: OnchainLink, reader: Account | undefined): string {
-  if (holding.archived) return "Not tracked: Refresh prices leaves this holding alone and it doesn't count in your totals. Track again to resume.";
-  if (!reader) {
-    return "Not read any more: its account has no wallet address now (or is archived, or another account has the same address), so the value stays as last read and still counts. Add the address back to the account, or use Stop tracking.";
+/** On a card, a wallet holding whose money is in doubt: a badge, and why. One the owner kept shows it
+ *  in its value's line ("Kept by you"). */
+function walletDoubtText(state: PortfolioState, doubts: WalletDoubts, id: string): { badge: string; text: string } | undefined {
+  const unread = doubts.unread.get(id);
+  if (unread && !unread.kept) return { badge: isStillRead(unread.why) ? "to check" : "not read", text: `${capital(doubtOf(unread))}, as ${unreadBecause(unread)}. This last value still counts.${twiceText(state, [unread], "now")}` };
+  const unlisted = doubts.unlisted.get(id);
+  return unlisted && { badge: "not found", text: `Not found in the wallet. This last value still counts until you say it's gone.${twiceText(state, [unlisted], "now")}` };
+}
+
+/** The detail line for a wallet holding: whether Refresh prices reads it, and if not, why. `reads`: its
+ *  account's wallet is read for it. `account`: that account's name. */
+function walletHoldingText(state: PortfolioState, holding: Holding, link: OnchainLink, reads: boolean, unread: UnreadHolding | undefined, account: string | undefined): string {
+  if (stoppedUnread(holding)) {
+    return `Not counted since ${formatDate(holding.stoppedCountingOn!)}, when you stopped counting it. Its records are kept. It counts again with Count again, at its last value${account ? `, or by itself when ${account} reads the wallet and finds it. Another account that reads that wallet gets a holding of its own` : ""}.`;
   }
-  if (reader.wallet?.chain !== linkFamily(link)) {
-    return "Not read any more: its account's wallet address was changed to the other kind (Solana or EVM), so this holding from the earlier address isn't read. The value stays as last read and still counts. Put that address on its own account, or use Stop tracking.";
+  if (holding.archived) return "Not tracked: Refresh prices leaves this holding alone and it doesn't count in your totals. Track again to resume.";
+  if (unread && isStillRead(unread.why)) return `To check, as ${unreadBecause(unread)}. It counts in your totals.${twiceText(state, [unread], "now")} The next Refresh prices that reads the wallet gives it the value found there, or asks whether it is gone.`;
+  if (!reads || unread) {
+    return `Not read any more${unread ? `, as ${unreadBecause(unread)}` : ": no account reads its wallet"}. The value stays ${unread?.kept ? "as you kept it" : "as last read"} and counts in your totals.${unread ? twiceText(state, [unread], "now") : ""}${unread?.kept && unread.twins.length > 0 ? ` You kept ${unread.twins.length > 1 ? "them all" : "both"}.` : ""} Type a new value here when it changes, or use ${reads ? "Stop tracking" : `Stop counting${account ? `: it comes back by itself when ${account} reads the wallet and finds it` : ""}`}.`;
   }
   return `Value read from the wallet on each Refresh prices (${walletSourceText(link)}). Add buys here for your cost; the refresh only ever writes today's value. To stop following it, use Stop tracking: a deleted wallet holding comes back on the next refresh while the wallet still holds it.`;
 }
@@ -1719,6 +1805,8 @@ const perUnit = (n: number, currency: Holding["currency"]): string => formatSmal
 const VALUE_SOURCE: Record<ValueAge["source"], string> = {
   live: "live price",
   wallet: "read from the wallet",
+  kept: "the last value, kept by you",
+  gone: "gone from the wallet, as you said",
   typed: "typed by hand",
   computed: "worked out from the rate",
 };
@@ -1748,7 +1836,8 @@ function HoldingFiguresBlock({
   fig: HoldingFigures;
   age: ValueAge | null;
   lastFailure?: string;
-  /** Why no value shows: a trade recorded after it (`overtakenText`). */
+  /** Why no value shows: a trade recorded after it (`overtakenText`), or why a wallet's value is from
+   *  before one (`overtakenReadingText`). */
   overtaken?: string;
   settled: boolean;
   /** A refresh can value it (`refreshCanValue`): an old value then says to tap Refresh prices. */
@@ -1758,11 +1847,11 @@ function HoldingFiguresBlock({
   const ccy = holding.currency;
   const tip = [
     `Value as of: the date of the value shown and where it came from. It is marked old after ${PRICES.LIVE_OLD_DAYS} days for a holding the price refresh can value, ${PRICES.TYPED_OLD_DAYS} days for one you value by hand. A refresh that finds the same value saves nothing, and this device notes when it checked instead (another device doesn't see that note, and it no longer counts once the value is edited).`,
-    "Units held: units bought, including an opening quantity, minus units sold. When part of the holding was entered as an amount with no units, the units and the price per unit aren't known.",
+    "Units held: units bought, including the starting position, minus units sold. When part of the holding was entered as an amount with no units, the units and the price per unit aren't known.",
     "Price per unit: a live price as read, or else the value divided by the units held.",
-    "Average buy price: what you paid per unit over all buys and the opening quantity, fees included. Units entered without a cost are left out, and sales don't change it. It isn't shown when a buy or the opening has a cost but no units.",
+    "Average buy price: what you paid per unit over all buys and the starting position, fees included. Units entered without a cost are left out, and sales don't change it. It isn't shown when a buy or the starting position has a cost but no units.",
     "Gain: value now, plus money from sales and dividends, minus what you paid. Paid out is the dividends and interest paid to you; the rest is from the price, sales included (and any adjustment). With no cost recorded, or no value to date, the gain isn't known. A settled deposit with no sale on record, or a holding you stopped tracking, shows none.",
-    "Held since: the first buy or opening.",
+    "Held since: the first buy or starting position.",
   ].join(" ");
   const signed = (n: number): string => (n > 0 ? `+${formatMoney(n, ccy)}` : formatMoney(n, ccy));
   return (
@@ -1778,7 +1867,7 @@ function HoldingFiguresBlock({
             {age.checked && <span className="block text-xs text-slate-500">unchanged on {formatDate(age.checked)}</span>}
             {age.old && (
               <span className="block text-xs text-amber-700">
-                {age.days} days old{canRefresh ? ": tap Refresh prices" : ": add a new value"}
+                {age.days} days old{canRefresh && age.source !== "kept" ? ": tap Refresh prices" : ": add a new value"}
               </span>
             )}
           </Figure>
@@ -1812,6 +1901,8 @@ function HoldingFiguresBlock({
 const VALUE_FROM: Record<ValueAge["source"], string> = {
   live: "Price of",
   wallet: "Wallet read on",
+  kept: "Last value, kept by you on",
+  gone: "Gone from the wallet on",
   typed: "Value typed for",
   computed: "Interest worked out to",
 };
@@ -1940,6 +2031,8 @@ function RefreshBanner({
 function HoldingDetail({
   holding,
   events,
+  unread,
+  unlisted,
   onClose,
   onLivePriceSaved,
   onTrackingChanged,
@@ -1947,50 +2040,108 @@ function HoldingDetail({
 }: {
   holding: Holding;
   events: HoldingEvent[];
+  /** Its money is in doubt: no account reads it, or its wallet didn't list it. */
+  unread?: UnreadHolding;
+  unlisted?: UnlistedHolding;
   onClose: () => void;
   onLivePriceSaved: () => void;
   /** After Track again / Stop tracking: read these wallet holdings again (see toggleTracking), and
    *  say what that read couldn't do. */
   onTrackingChanged: (ids: string[]) => Promise<WalletReport>;
-  /** Delete this holding. Rejects when the delete wasn't saved. */
-  /** `cashChange`: the user confirmed that the linked account's balance changes. */
-  onDelete: (cashChange?: boolean) => Promise<void>;
+  /** Delete this holding. Rejects when the delete wasn't saved. `cashChange`: the user confirmed that the
+   *  linked account's balance changes. */
+  onDelete: (cashChange: boolean) => Promise<void>;
 }) {
   const { state, store } = usePortfolio();
+  const priceNews = usePriceNews();
+  const missing = priceNews.checks.missing;
   const [adding, setAdding] = useState(false);
   const [editEvent, setEditEvent] = useState<HoldingEvent | null>(null);
+  // Set to put right a sale that was typed in units of a holding that has none: the form starts it as
+  // an amount.
+  const [asAmount, setAsAmount] = useState(false);
+  const openEvent = (e: HoldingEvent, saleAsAmount = false): void => {
+    setAsAmount(saleAsAmount);
+    setEditEvent(e);
+  };
   const [showQuantity, setShowQuantity] = useState(false);
   const [newestFirst, setNewestFirst] = useState(true); // the history list's order
   const [editing, setEditing] = useState(false); // edit holding PROPERTIES via the form
   const [settling, setSettling] = useState(false); // FD settle/redeem flow
-  // What the last Track again / Stop tracking or Delete left to say: the change wasn't saved, or
-  // the wallet couldn't be read straight after it (the totals are then off until the next refresh).
+  // What the last Track again / Stop tracking left to say: the change wasn't saved, or the wallet
+  // couldn't be read straight after it (the totals are then off until the next refresh). Or that the
+  // question before a delete went, as the holding changed.
   const [trackingNote, setTrackingNote] = useState<string | null>(null);
-  // Deleting a holding whose cash is linked takes its movements out of the account too: say by
-  // how much and ask first (the store refuses it otherwise).
-  const [confirmCash, setConfirmCash] = useState(false);
-  const moved = cashMovements([holding], state.holdingEvents.filter((e) => e.holdingId === holding.id), state.accounts, todayIso());
-  const movedAccount = moved.length > 0 ? state.accounts.find((a) => a.id === moved[0].accountId) : undefined;
-  const movedNet = moved.reduce((s, m) => s + m.amount, 0);
-  const remove = (): void => {
-    setTrackingNote(null);
-    if (moved.length > 0 && !confirmCash) {
-      setConfirmCash(true);
-      return;
-    }
-    onDelete(moved.length > 0).catch((e: unknown) => setTrackingNote(`This holding wasn't deleted: ${humanError(e)}`));
+  // "Delete holding" always asks first. `asked`: what the open question is about (`DeleteQuestion.shown`). It
+  // goes when that is no longer so, after an edit here, a sync or another tab: only what was shown is deleted.
+  const [asked, setAsked] = useState<string | null>(null);
+  const questionIn = (s: PortfolioState): DeleteQuestion | null => deleteQuestion(s, holding.id, todayIso(), accountNameIn(s));
+  const question = asked === null ? null : questionIn(state);
+  if (asked !== null && question?.shown !== asked) {
+    setAsked(null);
+    setTrackingNote("This holding changed while the question was open, so nothing was deleted.");
+  }
+  const { saving: removing, failed: removeFailed, save: write, forget } = useSaving();
+  const remove = (): void =>
+    write(
+      async () => {
+        await store.reloadIfChangedElsewhere(); // another tab's writes aren't in this one's memory
+        const now = questionIn(store.getState());
+        if (now?.shown === asked) await onDelete(now.cashChange);
+      },
+      () => undefined,
+      "This holding wasn't deleted",
+    );
+  // One entry of the history. The line goes when the delete is through; one that failed says so.
+  const [deleting, setDeleting] = useState<string | null>(null);
+  const [removeNote, setRemoveNote] = useState<string | null>(null);
+  // A sale takes the values typed for what it left with it (`restsOf`): asked first, in the list.
+  const [askRemove, setAskRemove] = useState<string | null>(null);
+  const removeEvent = (e: HoldingEvent): void => {
+    if (deleting !== null) return;
+    setRemoveNote(null);
+    setAskRemove(null);
+    setDeleting(e.id);
+    store.deleteHoldingEvent(e.id).then(
+      () => {
+        setDeleting(null);
+        onLivePriceSaved();
+      },
+      (why: unknown) => {
+        setDeleting(null);
+        setRemoveNote(failedText(why, "That entry wasn't removed"));
+      },
+    );
   };
+  // What already counts for the same position as this stopped wallet holding: asked about before it
+  // counts again (BUG-21), as the money would then be in net worth twice.
+  const [confirmBoth, setConfirmBoth] = useState(false);
+  const twins = useMemo(
+    () => (holding.onchain && holding.archived ? twinsIfCounted(holding, state.accounts, state.holdings, eventsByHolding(state), missing) : []),
+    [holding, state, missing],
+  );
   const changeTracking = (): void => {
     setTrackingNote(null);
-    toggleTracking(store, holding, onTrackingChanged).then(
+    if (twins.length > 0 && !confirmBoth) {
+      setConfirmBoth(true);
+      return;
+    }
+    setConfirmBoth(false);
+    toggleTracking(store, holding, onTrackingChanged, twins.map((t) => t.holding.id)).then(
       (report) => {
         if (report.problems.length > 0) {
           setTrackingNote("Saved, but the wallet couldn't be read just now, so your totals may be off until the next Refresh prices.");
         }
       },
-      (e: unknown) => setTrackingNote(`That change wasn't saved: ${humanError(e)}`),
+      (e: unknown) => setTrackingNote(failedText(e, "That change wasn't saved")),
     );
   };
+  // The answers to the questions over the list, for this one holding.
+  const answered = (saved: Promise<void>): void => {
+    setTrackingNote(null);
+    saved.catch((e: unknown) => setTrackingNote(failedText(e, "Your answer wasn't saved")));
+  };
+  const answerMissing = (a: UnlistedAnswer): void => answered(answerUnlisted(store, [unlisted!], new Map([[holding.id, a]]), onTrackingChanged));
   // Accrue an FD to today for value/return, or read it as sold when it was paid into its account
   // at maturity automatically; the event LIST still shows raw events (the synthetic FD valuation
   // and payout are read-time figures, not real ledger entries).
@@ -2000,12 +2151,12 @@ function HoldingDetail({
   const pnl = holdingPnl(accrued);
   const xirr = holdingXirr(accrued);
   // B11: the figures beside the value, how old it is, and why the last refresh didn't read it.
-  const priceNews = usePriceNews();
   const fig = holdingFigures(accrued);
   const readers = walletAccounts(state.accounts, state.holdings);
   const canRefresh = refreshCanValue(holding, accrued, readers);
   const age = holding.archived || paidOut ? null : valueAge(canRefresh, accrued, todayIso(), priceNews.checks.checked[holding.id]);
-  const overtaken = holding.archived || !isHeld(holding, accrued) ? undefined : overtakenText(accrued);
+  const overtaken = holding.archived || !isHeld(holding, accrued) || belowZero(holding, events) ? undefined : (overtakenText(accrued) ?? overtakenReadingText(accrued) ?? lostSaleText(accrued));
+  const reads = holding.onchain !== undefined && walletReadsHolding(readers, holding);
   const lastFailure = isHeld(holding, accrued) ? shownFailure(stillFailing(priceNews.checks.failed?.[holding.id], accrued), overtaken) : undefined;
   // A settled (archived) holding has no ONGOING value: its worth was realized and now lives
   // in an account or new deposits, so its value shows "—" like a sold-out position's. Its
@@ -2014,11 +2165,18 @@ function HoldingDetail({
   // A settled deposit's closing sale: it takes no more transactions (one after it would reopen it).
   const settledSale = settled && holding.fd ? closingSale(events) : undefined;
   const sorted = eventsInOrder(events, newestFirst);
-  const existingOpening = events.find((e) => e.type === "opening");
 
   return (
-    <Modal title={holding.name} onClose={onClose} wide>
+    <Modal title={holding.name} onClose={onClose} leave={removing ? "busy" : undefined} wide>
       <div className="space-y-4">
+        <BelowZeroNotice
+          holding={holding}
+          events={events}
+          hasValue={pnl.value !== null}
+          onSale={openEvent}
+          onBuy={() => setAdding(true)}
+          onQuantity={() => setShowQuantity(true)}
+        />
         <div className="grid grid-cols-3 gap-2 text-center">
           <div className="rounded-lg bg-slate-50 p-2">
             <div className="text-xs text-slate-400">
@@ -2074,56 +2232,70 @@ function HoldingDetail({
               </Button>
             )}
           </div>
+          {removeNote && (
+            <p className="mb-2 rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800" role="status">
+              {removeNote}
+            </p>
+          )}
           <AutoPayoutNote holding={holding} events={events} state={payout} accounts={state.accounts} />
           {sorted.length === 0 ? (
             <EmptyState>No events yet.</EmptyState>
           ) : (
             <ul className="divide-y divide-slate-100 text-sm">
               {sorted.map((e) => (
-                <li
-                  key={e.id}
-                  // Click to edit. Openings represent the position/quantity, so
-                  // they're edited through the quantity form (pre-filled) instead.
-                  onClick={() => (e.type === "opening" ? setShowQuantity(true) : setEditEvent(e))}
-                  className="flex cursor-pointer items-center justify-between py-2 hover:bg-slate-50"
-                >
-                  <span>
-                    <Badge>{EVENT_TYPE_LABELS[e.type]}</Badge>{" "}
-                    <span className="ml-2 text-slate-400">{formatDate(e.date)}</span>
-                    {(() => {
-                      // A buy, sale or dividend the link would count but that is marked as on
-                      // record elsewhere (`cashElsewhere`): say so, or it looks like any other.
-                      if (!e.cashElsewhere || (e.type !== "buy" && e.type !== "sell" && e.type !== "dividend")) return null;
-                      const linked = linkedAccountOn(holding, state.accounts, e.date);
-                      if (!linked) return null;
-                      return (
-                        <span className="block text-xs text-slate-400">
-                          {e.type === "buy" ? `Not taken from ${linked.name}` : `Not paid into ${linked.name}`}
-                        </span>
-                      );
-                    })()}
-                  </span>
-                  <span className="flex items-center gap-3">
-                    <span className="text-right text-slate-700">
-                      {e.units !== undefined && e.price !== undefined
-                        ? `${e.units} × ${e.price}`
-                        : formatMoney(e.amount ?? 0, holding.currency)}
-                      {/* A refresh's value keeps its price: the value shown is the units held now
-                          times it (BUG-22), which can differ from the amount saved then. */}
-                      {e.type === "valuation" && e.units === undefined && e.price !== undefined && (
-                        <span className="block whitespace-nowrap text-xs text-slate-400">{perUnit(e.price, holding.currency)} a unit</span>
+                <li key={e.id}>
+                  <div
+                    // Click to edit. Openings represent the position/quantity, so
+                    // they're edited through the quantity form (pre-filled) instead.
+                    onClick={() => (e.type === "opening" ? setShowQuantity(true) : openEvent(e))}
+                    className="flex cursor-pointer items-center justify-between py-2 hover:bg-slate-50"
+                  >
+                    <span>
+                      <Badge>{EVENT_TYPE_LABELS[e.type]}</Badge>{" "}
+                      <span className="ml-2 text-slate-400">{formatDate(e.date)}</span>
+                      {walletAnswerOf(e) !== undefined && (
+                        <span className="block text-xs text-slate-400">{walletAnswerOf(e) === "gone" ? "You said it's gone" : "Last value, kept by you"}</span>
                       )}
+                      {(() => {
+                        // A buy, sale or dividend the link would count but that is marked as on
+                        // record elsewhere (`cashElsewhere`): say so, or it looks like any other.
+                        if (!e.cashElsewhere || (e.type !== "buy" && e.type !== "sell" && e.type !== "dividend")) return null;
+                        const linked = linkedAccountOn(holding, state.accounts, e.date);
+                        if (!linked) return null;
+                        return (
+                          <span className="block text-xs text-slate-400">
+                            {e.type === "buy" ? `Not taken from ${linked.name}` : `Not paid into ${linked.name}`}
+                          </span>
+                        );
+                      })()}
                     </span>
-                    <button
-                      onClick={(ev) => {
-                        ev.stopPropagation(); // don't open the editor
-                        void store.deleteHoldingEvent(e.id).then(onLivePriceSaved);
-                      }}
-                      className="text-xs text-red-500 hover:underline"
-                    >
-                      remove
-                    </button>
-                  </span>
+                    <span className="flex items-center gap-3">
+                      <span className="text-right text-slate-700">
+                        {e.units !== undefined && e.price !== undefined
+                          ? e.type === "buy" && e.price === 0
+                            ? `${e.units} at no cost`
+                            : `${e.units} × ${e.price}`
+                          : formatMoney(e.amount ?? 0, holding.currency)}
+                        {/* A refresh's value keeps its price: the value shown is the units held now
+                            times it (BUG-22), which can differ from the amount saved then. */}
+                        {e.type === "valuation" && e.units === undefined && e.price !== undefined && (
+                          <span className="block whitespace-nowrap text-xs text-slate-400">{perUnit(e.price, holding.currency)} a unit</span>
+                        )}
+                      </span>
+                      <button
+                        onClick={(ev) => {
+                          ev.stopPropagation(); // don't open the editor
+                          if (restsOf(events, e).length > 0) setAskRemove(askRemove === e.id ? null : e.id);
+                          else removeEvent(e);
+                        }}
+                        disabled={deleting !== null}
+                        className="text-xs text-red-500 hover:underline disabled:opacity-60"
+                      >
+                        {deleting === e.id ? "removing…" : "remove"}
+                      </button>
+                    </span>
+                  </div>
+                  {askRemove === e.id && <RemoveSale sale={e} rests={restsOf(events, e)} currency={holding.currency} onRemove={() => removeEvent(e)} onKeep={() => setAskRemove(null)} />}
                 </li>
               ))}
             </ul>
@@ -2139,7 +2311,7 @@ function HoldingDetail({
           <span className="ml-1">· {holding.currency}</span>
           {holding.onchain && (
             <p className="mt-1">
-              {walletHoldingText(holding, holding.onchain, walletAccounts(state.accounts, state.holdings).find((a) => a.id === holding.accountId))}
+              {walletHoldingText(state, holding, holding.onchain, reads, unread, state.accounts.find((a) => a.id === holding.accountId)?.name)}
             </p>
           )}
           {(() => {
@@ -2151,31 +2323,77 @@ function HoldingDetail({
           })()}
         </div>
 
+        {unread && !unread.kept && unread.twins.length > 0 && (
+          <div className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800">
+            <p>Another holding counts this position too. Keep both only if that is right:</p>
+            <TwinLines of={unread} />
+          </div>
+        )}
+        {confirmBoth && twins.length > 0 && (
+          <div className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800" role="status">
+            <p>This position counts already:</p>
+            <TwinLines of={{ twins, account: state.accounts.find((a) => a.id === holding.accountId) }} />
+            <p>
+              This holding would add {formatMoney(pnl.value ?? 0, holding.currency)}, its last value: together {together(state, [{ value: pnl.value ?? 0, currency: holding.currency }, ...twins.map((t) => ({ value: t.value, currency: t.holding.currency }))]).text} in net worth. If only this one should count, stop the other one first.
+            </p>
+            <div className="mt-2 flex flex-wrap gap-2">
+              <Button variant="ghost" className="min-h-11" onClick={changeTracking}>
+                Count both
+              </Button>
+              <Button variant="ghost" className="min-h-11" onClick={() => setConfirmBoth(false)}>
+                Leave it out
+              </Button>
+            </div>
+          </div>
+        )}
+        {unlisted && (
+          <div className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800">
+            <p>
+              {unlisted.again ? "You kept this value after the wallet didn't list it. Since then another holding counts the position too." : `Not found in the wallet on ${formatDate(unlisted.since)}. Its value of ${formatDate(unlisted.valueOn)} still counts.`}
+              {behindText(unlisted)} {sentText([unlisted])} If it's gone, it counts as 0 from {unlisted.again ? "then on" : "that day"}; kept, it stays at this value, and the app doesn't ask again while nothing changes.
+            </p>
+            <TwinLines of={unlisted} />
+            <div className="mt-2 flex flex-wrap gap-2">
+              <Button variant="ghost" className="min-h-11" onClick={() => answerMissing("gone")}>
+                It's gone
+              </Button>
+              <Button variant="ghost" className="min-h-11" onClick={() => answerMissing("keep")}>
+                Keep it at this value
+              </Button>
+            </div>
+          </div>
+        )}
         {trackingNote && (
           <p className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800" role="status">
             {trackingNote}
           </p>
         )}
-        {confirmCash && movedAccount && (
-          <p className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800" role="status">
-            {movedAccount.name}'s balance includes {moved.length === 1 ? "1 movement" : `${moved.length} movements`} from this
-            holding, together {formatMoney(movedNet, movedAccount.currency)}. Deleting the holding takes{" "}
-            {moved.length === 1 ? "it" : "them"} out, so the balance {Math.abs(movedNet) < 0.005 ? "stays the same" : `goes ${movedNet > 0 ? "down" : "up"} by ${formatMoney(Math.abs(movedNet), movedAccount.currency)}`}. If that money
-            really moved, keep the holding. Tap Delete holding again to delete it anyway.
-          </p>
-        )}
+        {question && <DeleteHoldingQuestion question={question} deleting={removing} failed={removeFailed} onDelete={remove} onKeep={() => setAsked(null)} />}
         <div className="flex flex-wrap justify-between gap-2 pt-2">
-          <Button variant="danger" onClick={remove}>
+          <Button
+            variant="danger"
+            disabled={question !== null}
+            onClick={() => {
+              setTrackingNote(null);
+              forget();
+              setAsked(questionIn(state)?.shown ?? null);
+            }}
+          >
             Delete holding
           </Button>
           <div className="flex flex-wrap items-center justify-end gap-2">
             {holding.onchain && (
               <Button variant="ghost" onClick={changeTracking}>
-                {holding.archived ? "Track again" : "Stop tracking"}
+                {holding.archived ? (stoppedUnread(holding) ? "Count again" : "Track again") : reads ? "Stop tracking" : "Stop counting"}
+              </Button>
+            )}
+            {unread && !unread.kept && (
+              <Button variant="ghost" onClick={() => answered(answerUnread(store, [unread], "keep"))}>
+                Keep at this value
               </Button>
             )}
             {holding.fd &&
-              (holding.archived ? (
+              (holding.archived || closingSale(events) ? (
                 <span className="text-xs text-slate-400">Settled</span>
               ) : (
                 <Button variant="ghost" onClick={() => setSettling(true)}>
@@ -2222,8 +2440,8 @@ function HoldingDetail({
           incomeMode={holding.incomeMode}
           holding={holding}
           onClose={() => setAdding(false)}
-          onSave={async (ev, link) => {
-            await (link ? store.saveHoldingEventWithLink(ev, link) : store.saveHoldingEvent(ev));
+          onSave={async (ev, and) => {
+            await saveEvent(store, ev, and);
             setAdding(false);
             onLivePriceSaved();
           }}
@@ -2236,22 +2454,24 @@ function HoldingDetail({
           incomeMode={holding.incomeMode}
           holding={holding}
           initial={editEvent}
+          saleAsAmount={asAmount}
           onClose={() => setEditEvent(null)}
-          onSave={async (ev, link) => {
-            await (link ? store.saveHoldingEventWithLink(ev, link) : store.saveHoldingEvent(ev));
+          onSave={async (ev, and) => {
+            await saveEvent(store, ev, and);
             setEditEvent(null);
             onLivePriceSaved();
           }}
-          onDelete={() => {
-            void store.deleteHoldingEvent(editEvent.id).then(onLivePriceSaved);
+          onDelete={async () => {
+            await store.deleteHoldingEvent(editEvent.id);
             setEditEvent(null);
+            onLivePriceSaved();
           }}
         />
       )}
       {showQuantity && (
         <QuantityForm
           holding={holding}
-          existingOpening={existingOpening}
+          events={events}
           onClose={() => setShowQuantity(false)}
           onSaved={() => {
             setShowQuantity(false);
@@ -2263,12 +2483,45 @@ function HoldingDetail({
   );
 }
 
+/** Asked in the history before a sale goes that has values typed for what it left: they go with it, also
+ *  one that was corrected since. */
+function RemoveSale({
+  sale,
+  rests,
+  currency,
+  onRemove,
+  onKeep,
+}: {
+  sale: HoldingEvent;
+  rests: HoldingEvent[];
+  currency: string;
+  onRemove: () => void;
+  onKeep: () => void;
+}) {
+  return (
+    <div className="mb-2 rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800" role="alert">
+      <p>
+        Remove the sale of {formatMoney(grossAmount(sale), currency)} on {formatDate(sale.date)}? With it {rests.length === 1 ? "goes" : "go"} {theRests(rests, currency)}, typed for what was left after this sale and not for the whole holding.
+      </p>
+      <div className="mt-2 flex flex-wrap gap-2">
+        <Button variant="danger" className="min-h-11" onClick={onRemove}>
+          Remove {rests.length === 1 ? "both" : `all ${rests.length + 1}`}
+        </Button>
+        <Button variant="ghost" className="min-h-11" onClick={onKeep}>
+          Keep {rests.length === 1 ? "both" : "them"}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 function EventForm({
   holdingId,
   currency,
   incomeMode,
   holding,
   initial,
+  saleAsAmount = false,
   onClose,
   onSave,
   onDelete,
@@ -2279,11 +2532,12 @@ function EventForm({
   /** For a buy: where its money comes from (the holding's cash link, see `buySource`). */
   holding?: Holding;
   initial?: HoldingEvent | null;
+  /** Start a sale stored in units as an amount (`BelowZeroNotice`). */
+  saleAsAmount?: boolean;
   onClose: () => void;
-  /** `link`: link the holding's cash to that account from the buy's day, in the same save. When
-   *  the save is refused it throws, and the form stays open with the reason. */
-  onSave: (e: HoldingEvent, link?: { accountId: string; from: string }) => Promise<void>;
-  onDelete?: () => void;
+  /** When the save is refused it throws, and the form stays open with the reason. */
+  onSave: (e: HoldingEvent, and: SavedWith) => Promise<void>;
+  onDelete?: () => Promise<void>;
 }) {
   const { state } = usePortfolio();
   const str = (n: number | undefined): string => (n !== undefined ? String(n) : "");
@@ -2297,21 +2551,29 @@ function EventForm({
   const [date, setDate] = useState(initial?.date ?? todayIso());
   const [units, setUnits] = useState(str(initial?.units));
   const [price, setPrice] = useState(str(initial?.price));
-  const [amount, setAmount] = useState(str(initial?.amount));
+  const [amount, setAmount] = useState(saleAsAmount && initial?.type === "sell" ? amountOfSale(initial) : str(initial?.amount));
   const [fee, setFee] = useState(str(initial?.fee));
 
-  const usesUnits = type === "buy" || type === "sell";
-  const fin = (v: string) => v.trim() !== "" && Number.isFinite(Number(v));
+  // One id while the form is open, so saving again after a failure can't add a second one. Editing
+  // keeps the entry's own.
+  const [id] = useState(() => initial?.id ?? newId());
+  const sale = useSaleForm({ id, holding, holdingId, currency, type, date, initial, asAmount: saleAsAmount, units, price, amount, fee, setUnits, setAmount });
+  // A sale of a holding that isn't tracked in units is typed as an amount (domain/sale).
+  const byAmount = type === "sell" && sale.way === "amount";
+  const usesUnits = type === "buy" || (type === "sell" && !byAmount);
+  const [nUnits, nPrice, nAmount, nFee] = [readNumber(units), readNumber(price), readNumber(amount), readNumber(fee)];
   // Validate per type so no sign-flipped/Infinity/zero-information event saves:
   //  buy/sell → units>0, price≥0; dividend → amount>0; valuation → amount≥0;
-  //  adjustment → finite, non-zero (it's a signed reconciliation plug).
+  //  adjustment → finite, non-zero (it's a signed reconciliation plug);
+  //  a sale as an amount → amount>0, or 0 when that was everything (a total loss).
   let canSave: boolean;
-  if (usesUnits) canSave = fin(units) && Number(units) > 0 && fin(price) && Number(price) >= 0;
-  else if (type === "adjustment") canSave = fin(amount) && Number(amount) !== 0;
-  else if (type === "dividend") canSave = fin(amount) && Number(amount) > 0;
-  else canSave = fin(amount) && Number(amount) >= 0; // valuation / opening
-  if (date === "") canSave = false; // an event must be dated (the date field can hold a partial)
-  const okFee = fee.trim() === "" || (Number.isFinite(Number(fee)) && Number(fee) >= 0);
+  if (usesUnits) canSave = nUnits !== null && nUnits > 0 && nPrice !== null && nPrice >= 0;
+  else if (type === "adjustment") canSave = nAmount !== null && nAmount !== 0;
+  else if (type === "dividend") canSave = nAmount !== null && nAmount > 0;
+  else if (byAmount) canSave = nAmount !== null && (nAmount > 0 || (nAmount === 0 && sale.closes === true));
+  else canSave = nAmount !== null && nAmount >= 0; // valuation / opening
+  if (date === "" || !sale.ok) canSave = false; // an event must be dated (the date field can hold a partial)
+  const okFee = fee.trim() === "" || (nFee !== null && nFee >= 0);
 
   // Paid from: a ticked buy takes its cost and fee out of the account the holding's cash is
   // linked to; an unticked one is marked `cashElsewhere` and moves nothing. With no link yet, a
@@ -2344,7 +2606,7 @@ function EventForm({
       setPayFrom(payers.find((a) => a.id === holding?.accountId)?.id ?? firstOwnAccount(payers)?.id ?? "");
     }
   };
-  const cost = type === "buy" && fin(units) && fin(price) && okFee ? Number(units) * Number(price) + (fee.trim() !== "" ? Number(fee) : 0) : null;
+  const cost = type === "buy" && nUnits !== null && nPrice !== null && okFee ? nUnits * nPrice + (nFee ?? 0) : null;
   const before = useMemo(() => {
     if (!payer || !isValidIsoDate(date)) return null;
     const { fx, base } = displayFx(state);
@@ -2364,10 +2626,12 @@ function EventForm({
   const [payTouched, setPayTouched] = useState(false);
   const alsoCounted = holding && source.kind === "open" && payer && isValidIsoDate(date) ? alsoLinkedFrom(holding, state.holdingEvents, date, initial?.id) : 0;
 
-  const [saveError, setSaveError] = useState<string | null>(null);
-  const save = async (): Promise<void> => {
-    if (!canSave || !okFee) return;
-    const link = source.kind === "open" && payer && isValidIsoDate(date) ? { accountId: payer.id, from: date } : undefined;
+  const deletedToo = initial ? restsOf(state.holdingEvents, initial) : [];
+  const { saving, failed, save: write } = useSaving();
+  const link = source.kind === "open" && payer && isValidIsoDate(date) ? { accountId: payer.id, from: date } : undefined;
+  const along: SavedWith = { link, rest: sale.rest };
+  /** The entry as Save writes it. */
+  const typed = (): HoldingEvent => {
     // An unticked buy is on record elsewhere (see `cashEffect`). On a linked holding the box shows
     // the stored state, so what it shows is saved, and so it is for a new buy wherever the box
     // shows. Elsewhere only the user's own untick marks the buy (a holding with no link yet
@@ -2385,31 +2649,36 @@ function EventForm({
       wasMarked: initial?.type === "dividend" && initial.cashElsewhere === true,
     });
     const elsewhere = type === "buy" ? (asShown ? (takeOut ? {} : mark) : kept) : type === "dividend" && dividendMark ? mark : {};
-    setSaveError(null);
-    try {
-      await onSave({
-        // Editing keeps the same id (upsert) and its original createdAt (so the
-        // same-day ordering of valuations doesn't shift on a correction).
-        id: initial?.id ?? newId(),
-        holdingId,
-        date,
-        type,
-        units: usesUnits ? Number(units) : undefined,
-        price: usesUnits ? Number(price) : undefined,
-        amount: !usesUnits ? Number(amount) : undefined,
-        fee: fee.trim() !== "" ? Number(fee) : undefined,
-        createdAt: initial?.createdAt,
-        // A settled deposit's closing sale stays one when corrected.
-        ...keptSaleFields(initial, type),
-        ...elsewhere,
-      }, link);
-    } catch (e) {
-      setSaveError(`Not saved: ${e instanceof Error ? e.message : String(e)}`);
-    }
+    return {
+      // Editing keeps the original createdAt (so the same-day ordering of valuations doesn't shift
+      // on a correction).
+      id,
+      holdingId,
+      date,
+      type,
+      units: usesUnits ? nUnits! : undefined,
+      price: usesUnits ? nPrice! : undefined,
+      amount: !usesUnits ? nAmount! : undefined,
+      fee: nFee ?? undefined,
+      note: initial?.note,
+      createdAt: initial?.createdAt,
+      importedAs: initial?.importedAs,
+      ...keptWalletFields(initial, type),
+      // A closing sale stays one when corrected, unless the form asked about it again.
+      ...keptSaleFields(initial, type),
+      ...(sale.closes === undefined ? {} : { closes: sale.closes || undefined }),
+      ...elsewhere,
+    };
   };
+  const save = (): void => {
+    if (!canSave || !okFee) return;
+    write(() => onSave(typed(), along), () => {});
+  };
+  // A payout at maturity is worked out from the other entries, so this one can change it.
+  const accountMoved = holding && canSave && okFee ? savedEffect(holding, state.holdingEvents, typed(), along, state.accounts, todayIso(), accountNameIn(state)) : undefined;
 
   return (
-    <Modal title={initial ? "Edit transaction" : "Add transaction"} onClose={onClose} wide>
+    <Modal title={initial ? "Edit transaction" : "Add transaction"} onClose={onClose} leave={saving ? "busy" : undefined} wide>
       <div className="space-y-3">
         <div className="grid grid-cols-2 gap-3">
           <Field label="Type">
@@ -2424,17 +2693,23 @@ function EventForm({
           </Field>
         </div>
         {isValidIsoDate(date) && date > todayIso() && (
-          // BUG-20: a date after today hides every value before it, and a refresh can't help.
+          // BUG-20: a date after today hides every value before it, and a refresh can't help. A record
+          // other than a value doesn't hide a wallet's (BUG-35).
           <p className="text-xs text-amber-700">
-            {type === "valuation"
+            {sale.closes
+              ? "This date is after today. The holding counts as closed from now on, not from that day."
+              : type === "valuation"
               ? "This date is after today. Until that day this value is the one shown, and Refresh prices won't replace it."
-              : "This date is after today. Until that day the holding shows no value (needs value), and Refresh prices can't fill one in."}
+              : holding?.onchain
+                ? "This date is after today. The wallet's value goes on counting, but the return isn't worked out until the wallet is read on or after that day."
+                : "This date is after today. Until that day the holding shows no value (needs value), and Refresh prices can't fill one in."}
           </p>
         )}
+        {sale.above}
         {usesUnits ? (
           <>
             <div className="grid grid-cols-2 gap-3">
-              <Field label="Units">
+              <Field label="Units" error={sale.unitsError}>
                 <NumberInput value={units} onChange={setUnits} />
               </Field>
               <Field label={`Price per unit (${currency})`}>
@@ -2443,14 +2718,16 @@ function EventForm({
             </div>
             {/* Spell out that price is per-unit (not the total paid) by showing
                 the running total — removes the most common data-entry mistake. */}
-            {fin(units) && fin(price) ? (
+            {nUnits !== null && nPrice !== null ? (
               <p className="-mt-1 text-xs text-slate-500">
-                {units} × {formatMoney(Number(price), currency)} ={" "}
-                <span className="font-medium">
-                  {formatMoney(Number(units) * Number(price), currency)}
-                </span>
-                {fee.trim() !== "" && okFee ? ` + ${formatMoney(Number(fee), currency)} fee` : ""}{" "}
-                total {type === "buy" ? "paid" : "received"}
+                {units.trim()} × {formatMoney(nPrice, currency)} ={" "}
+                <span className="font-medium">{formatMoney(nUnits * nPrice, currency)}</span>
+                {/* A fee adds to what a buy costs, and comes off what a sale brings in. */}
+                {type === "buy"
+                  ? `${nFee !== null && okFee ? ` + ${formatMoney(nFee, currency)} fee` : ""} total paid`
+                  : nFee !== null && okFee
+                    ? `, ${formatMoney(nUnits * nPrice - nFee, currency)} received after the fee`
+                    : " total received"}
               </p>
             ) : (
               <p className="-mt-1 text-xs text-slate-400">
@@ -2459,13 +2736,17 @@ function EventForm({
             )}
           </>
         ) : (
-          <Field label={`Amount (${currency})`}>
+          <Field
+            label={byAmount ? `What the sale brought in (${currency})` : `Amount (${currency})`}
+            hint={byAmount ? "Before the fee. This holding, or this part of it, has no quantity, so a sale is an amount." : undefined}
+          >
             <NumberInput value={amount} onChange={setAmount} />
           </Field>
         )}
-        <Field label="Fee (optional)">
+        <Field label="Fee (optional)" error={nFee !== null && nFee < 0 ? "Can't be below 0" : undefined}>
           <NumberInput value={fee} onChange={setFee} />
         </Field>
+        {sale.below}
         {(source.kind === "linked" || (source.kind === "open" && payers.length > 0)) && (
           <Field
             label="Paid from"
@@ -2550,21 +2831,28 @@ function EventForm({
             zero. Add the money you moved in, or correct the balance, if it's missing.
           </p>
         )}
-        {saveError && <p className="text-sm text-red-600">{saveError}</p>}
+        {accountMoved && <p className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800">{accountMoved}</p>}
+        {deletedToo.length > 0 && (
+          <p className="text-xs text-slate-500">
+            Delete takes out this sale and {theRests(deletedToo, currency)}, typed for what was left after it.
+          </p>
+        )}
+        {sale.whyOff && <p className="text-right text-sm text-amber-700">{sale.whyOff}</p>}
+        <SaveError text={failed} />
         <div className="flex items-center justify-between pt-2">
           {onDelete ? (
-            <Button variant="danger" onClick={onDelete}>
+            <Button variant="danger" className="min-h-11" onClick={() => write(onDelete, () => {}, "Not deleted")} disabled={saving}>
               Delete
             </Button>
           ) : (
             <span />
           )}
           <div className="flex gap-2">
-            <Button variant="ghost" onClick={onClose}>
+            <Button variant="ghost" className="min-h-11" onClick={onClose} disabled={saving}>
               Cancel
             </Button>
-            <Button onClick={() => void save()} disabled={!canSave || !okFee}>
-              Save
+            <Button className="min-h-11" onClick={save} disabled={!canSave || !okFee || saving}>
+              {saving ? "Saving…" : "Save"}
             </Button>
           </div>
         </div>
@@ -2575,64 +2863,110 @@ function EventForm({
 
 /** Reconcile a holding to a known quantity (writes a single units-bearing
  *  opening). Used to fix a holding that was onboarded as an amount, so live
- *  pricing can value it. Pre-fills from the existing opening when there is one. */
+ *  pricing can value it. Starts from what the openings come to together (`openingsTogether`). */
 function QuantityForm({
   holding,
-  existingOpening,
+  events,
   onClose,
   onSaved,
 }: {
   holding: Holding;
-  existingOpening: HoldingEvent | undefined;
+  events: HoldingEvent[];
   onClose: () => void;
   onSaved: () => void;
 }) {
-  const { store } = usePortfolio();
-  const [quantity, setQuantity] = useState(
-    existingOpening?.units !== undefined ? String(existingOpening.units) : "",
-  );
-  const [cost, setCost] = useState(
-    existingOpening?.amount !== undefined ? String(existingOpening.amount) : "",
-  );
-  const [date, setDate] = useState(existingOpening?.date ?? todayIso());
+  const { state, store } = usePortfolio();
+  // As they were when the window opened: the store refuses the save when they are others by then.
+  const [seen] = useState(() => events.filter((e) => e.type === "opening"));
+  const [start] = useState(() => openingsTogether(seen));
+  const [startUnits, startCost] = [start.units, start.cost].map((n) => (n === undefined ? "" : plainUnits(n)));
+  const [quantity, setQuantity] = useState(startUnits);
+  const [cost, setCost] = useState(startCost);
+  const [date, setDate] = useState(start.date ?? todayIso());
 
-  const qty = Number(quantity);
-  const costNum = Number(cost);
-  const canSave = quantity.trim() !== "" && Number.isFinite(qty) && qty > 0 && date !== "";
-  const save = async (): Promise<void> => {
-    if (!canSave) return;
-    await store.setOpeningPosition(holding.id, {
-      units: qty,
-      cost: cost.trim() !== "" && Number.isFinite(costNum) && costNum > 0 ? costNum : undefined,
-      date,
-    });
-    onSaved();
+  const qty = readNumber(quantity);
+  const costNum = readNumber(cost);
+  const costError = costNum !== null && costNum < 0 ? "Can't be below 0" : undefined;
+  // A cost that can't be read keeps Save off: left out, it would delete the stored one (BUG-27).
+  const canSave = qty !== null && qty > 0 && date !== "" && !costError && (cost.trim() === "" || costNum !== null);
+  // What wasn't typed anew is saved as it is on record, not as the field shows it.
+  const units = qty === readNumber(startUnits) ? start.units : (qty ?? undefined);
+  const paid = costNum === readNumber(startCost) ? start.cost : (costNum ?? undefined);
+  const typed = canSave ? { units: units!, cost: paid, date } : null;
+  // What the store will write, read by the rules the card and the detail use.
+  const set = typed && quantitySet(events, holding.id, typed, new Date().toISOString());
+  // Emptied on purpose, or 0: allowed, and said, as the gain is wrong or unknown then. The fees go with it.
+  const dropped = set && !paid ? [start.cost ? `${formatMoney(start.cost, holding.currency)} on record` : "", start.fee > 0 ? `${formatMoneyExact(start.fee, holding.currency)} of fees` : ""].filter(Boolean) : [];
+  const read = (list: HoldingEvent[]): HoldingEvent[] => withPayoutOrAccrual(holding, list, state.accounts, todayIso());
+  const stored = set && [...events.filter((e) => e.type !== "opening"), { ...set.entry, id: set.entry.id ?? "" }];
+  const then = stored && read(stored);
+  const effect = [
+    then && !holding.archived
+      ? quantityEffect(read(events), then, refreshCanValue(holding, then, walletAccounts(state.accounts, state.holdings)), (n) => formatMoney(n, holding.currency))
+      : undefined,
+    stored ? accountEffect(holding, events, stored, state.accounts, todayIso(), accountNameIn(state)) : undefined,
+  ]
+    .filter(Boolean)
+    .join(" ");
+  const { saving, failed, save: write } = useSaving();
+  const save = (): void => {
+    if (!typed) return;
+    if (!set) return onClose(); // nothing changed: nothing to write
+    write(() => store.setOpeningPosition(holding.id, typed, seen), onSaved);
   };
 
   return (
-    <Modal title="Set quantity held" onClose={onClose}>
+    <Modal title="Set quantity held" onClose={onClose} leave={saving ? "busy" : undefined}>
       <div className="space-y-3">
         <p className="text-xs text-slate-500">
-          Sets your starting position in units (replacing any earlier cost-basis entry). Buys and
-          sells you record still add to or subtract from this.
+          Sets your starting position in units, in place of the one there is. Buys and sells you record still add
+          to it or subtract from it.
         </p>
+        {seen.length > 1 && (
+          <div className="space-y-1 rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800">
+            <p>
+              There are {seen.length} starting positions here. The quantity, the cost and the date below are what they come to together. When you change one of these and save, they are made into one entry. Saved without a change, they stay as they are.
+            </p>
+            <ul className="list-disc pl-4">
+              {eventsInOrder(seen, false).map((e) => (
+                <li key={e.id} className="break-words">
+                  {entryText(e, holding.currency)}
+                </li>
+              ))}
+            </ul>
+            {start.units === undefined && <p>Not every one has a quantity, so type how many units they are together.</p>}
+            {start.costMissing && start.cost !== undefined && <p>Not every one has a cost: the total below leaves that out, so the gain would be too high.</p>}
+            <p>
+              Made into one, the yearly return counts all of it from the one date.{start.fee > 0 && dropped.length === 0 ? ` Their fees, ${formatMoneyExact(start.fee, holding.currency)} together, stay on the entry and count as paid.` : ""}
+              {seen.some((e) => e.note) ? " Their notes are kept, one after the other." : ""}
+              {seen.some((e) => isImportedEvent(e) || e.importedAs) ? " The rows of the files they came from stay known, so importing those again adds nothing. Undoing such an import no longer takes its part out." : ""}
+            </p>
+          </div>
+        )}
         <div className="grid grid-cols-2 gap-3">
           <Field label="Quantity (units held)">
             <NumberInput value={quantity} onChange={setQuantity} placeholder="e.g. 0.085" />
           </Field>
-          <Field label="Total cost (optional)">
+          <Field label="Total cost (optional)" error={costError}>
             <NumberInput value={cost} onChange={setCost} placeholder="what you paid" />
           </Field>
         </div>
+        {dropped.length > 0 && (
+          <p className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800">
+            Saved {costNum === 0 ? "with a cost of 0" : "without a cost"}, the {dropped.join(" and the ")} {dropped.length > 1 ? "go" : "goes"}, and the gain {stored && holdingPnl(stored).invested > 0 ? "counts these units as if they had cost nothing" : "can't be worked out any more"}.
+          </p>
+        )}
         <Field label="Since">
           <TextInput value={date} onChange={setDate} type="date" />
         </Field>
+        {effect && <p className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800">{effect}</p>}
+        <SaveError text={failed} />
         <div className="flex justify-end gap-2 pt-2">
-          <Button variant="ghost" onClick={onClose}>
+          <Button variant="ghost" className="min-h-11" onClick={onClose} disabled={saving}>
             Cancel
           </Button>
-          <Button onClick={() => void save()} disabled={!canSave}>
-            Save
+          <Button className="min-h-11" onClick={save} disabled={!canSave || saving}>
+            {saving ? "Saving…" : "Save"}
           </Button>
         </div>
       </div>

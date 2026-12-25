@@ -11,12 +11,15 @@
 
 import { cashMovements } from "../src/features/portfolio/domain/cash-link";
 import { correctionEntry } from "../src/features/portfolio/domain/balance-correction";
-import { correctionsConverted } from "../src/features/portfolio/domain/corrections";
-import { closingSale } from "../src/features/portfolio/domain/holdings";
+import { CORRECTIONS_FROM, correctionsConverted } from "../src/features/portfolio/domain/corrections";
+import { closingSale, currentHoldingValue } from "../src/features/portfolio/domain/holdings";
 import { AUTO_VALUATION_NOTE, autoValuationId } from "../src/features/portfolio/domain/prices";
 import { nextInterestHistory, storedSchedule } from "../src/features/portfolio/domain/interest-terms";
 import { accountBalances } from "../src/features/portfolio/domain/networth";
-import type { Account, Holding, HoldingEvent, Transaction } from "../src/features/portfolio/model/types";
+import { SOL_MINT } from "../src/features/portfolio/domain/solana";
+import { unreadHoldings, type UnreadAnswer } from "../src/features/portfolio/domain/wallet-watch";
+import { linkKey, planWalletRefresh } from "../src/features/portfolio/domain/wallets";
+import type { Account, Holding, HoldingEvent, OnchainLink, Transaction } from "../src/features/portfolio/model/types";
 import { SCHEMA } from "../src/features/portfolio/model/schema";
 import type { PortfolioState } from "../src/features/portfolio/state/store";
 import type { SyncStatus } from "../src/features/portfolio/state/sync-controller";
@@ -25,7 +28,10 @@ import type { GoogleAccount } from "../src/lib/google/drive-identity";
 import { conflictKey, newerHere, planMerge, type ConflictChoice, type MergeConflict } from "../src/lib/sync/merge";
 import { createPortfolioStore, recomputedFields } from "../src/features/portfolio/state/store";
 import { asksForFoldersPassword } from "../src/features/portfolio/ui/sync-readings";
+import { isUnsaid } from "../src/features/portfolio/domain/owed";
 import { figuresForMerge, figuresOf } from "../src/features/portfolio/ui/merge-figures";
+import { answerUnlisted, answerUnread } from "../src/features/portfolio/ui/wallet-refresh";
+import { base58Encode } from "../src/lib/solana/address";
 import { API_KEY, device, openAgain, pretendGoogle, settle, type Device, type FakeGoogle } from "./_fake-google";
 import { done, eq, near, ok, section } from "./_harness";
 
@@ -259,7 +265,7 @@ eq(bank(tablet), 154750, "…and on the tablet");
 section("[two devices] the tablet converts its corrections (B28): the phone gets the new type and the same balance, and records its own in the new form");
 {
   // The phone's sync files say "dev" here (the tests run no release), so the check names it.
-  const behind = await tablet.sync.devicesNotReadingCorrections();
+  const behind = await tablet.sync.devicesBefore(CORRECTIONS_FROM);
   eq(behind?.map((d) => `${d.author}:${d.appVersion}`).join(","), "me:dev", "the check before converting names the phone (it syncs as \"me\"), a development copy");
   const payouts = (d: Device): string =>
     d.store.getState().transactions.filter((t) => t.type === "income").map((t) => t.id).sort().join(",");
@@ -1752,5 +1758,187 @@ await withWebLocks(async () => {
   eq(JSON.stringify(inside), '{"kind":"skipped","why":"other-tab"}', "while the sync lock is held");
   eq((await tab.sync.lookOnReturn()).kind, "up-to-date", "and looks once it is let go");
 });
+
+section("[two devices] a card's 5,000 debt typed without its minus: both devices answer \"do you owe this?\", the same way or not (BUG-01)");
+{
+  // The card has 1,000 spent before May's statement (closed on the 10th, due on the 5th of June).
+  // As money, its 5,000 covered that, so no payment was recorded. As a debt, May's is 6,000.
+  const start = async (folder: string): Promise<[Device, Device]> => {
+    google.folder(folder, `Family ${folder}`, asha);
+    const phone = await connected(google, asha, folder);
+    await phone.store.savePerson({ id: "p1", name: "Asha" });
+    await phone.store.saveAccount({ id: "BANK", name: "Savings", type: "bank", currency: "INR", personId: "p1", openingBalance: 10000, openingBalanceDate: "2026-01-01" });
+    await phone.store.saveAccount({
+      id: "CARD", name: "Card", type: "creditcard", currency: "INR", personId: "p1", openingBalance: 5000, openingBalanceDate: "2026-05-01",
+      autopay: { fromAccountId: "BANK", statementDay: 10, dueDay: 5, since: "2026-05-01" },
+    });
+    await phone.store.saveTransaction({ ...expense("card-may", "2026-05-05", 1000), accountId: "CARD" });
+    await phone.store.reconcileAutopay("2026-06-06");
+    await syncs(phone);
+    return [phone, await connected(google, asha, folder)];
+  };
+  const answers = async (d: Device, owed: boolean): Promise<void> => {
+    ok(await d.store.answerOpening("CARD", 5000, owed), `(answered ${owed ? "yes" : "no"})`);
+    await d.store.reconcileAutopay("2026-06-06");
+    await tick();
+  };
+  const card = (d: Device): Account => d.store.getState().accounts.find((a) => a.id === "CARD")!;
+  const said = (d: Device): string => `${card(d).openingBalance}|${card(d).openingInFavour}|${txn(d, "autopay:CARD:2026-05-10")?.amount}|${bank(d)}`;
+
+  const [phone, tablet] = await start("F41");
+  eq(said(tablet), "5000|undefined|undefined|10000", "(both start with the 5,000 as money and no payment)");
+  await answers(phone, true);
+  await answers(tablet, true);
+  await syncs(phone);
+  eq((await syncs(tablet)).conflicts.length, 0, "both said yes, each before seeing the other's: nothing to choose");
+  await syncs(phone);
+  eq([said(phone), said(tablet)].join(" "), "-5000|undefined|6000|4000 -5000|undefined|6000|4000", "one flip and one payment of 6,000 on both");
+
+  const [phone2, tablet2] = await start("F42");
+  await answers(phone2, true);
+  await answers(tablet2, false);
+  await syncs(phone2);
+  const remote = await tablet2.sync.checkRemote();
+  if (!remote) throw new Error("nothing to review");
+  const preview = await tablet2.sync.previewMerge(remote.doc, remote.fileId);
+  eq(preview.plan.conflicts.map((c) => `${c.id}:${c.changedFields.join("+")}:${c.suggestion}`).join(), "CARD:openingBalance+openingInFavour:mine", "yes on one and no on the other: the merge asks, starting on the later answer");
+  // Taking the phone's yes: its debt, its payment.
+  await tablet2.sync.commitMerge(preview, { [conflictKey(preview.plan.conflicts[0])]: "theirs" }, {});
+  await tablet2.store.reconcileAutopay("2026-06-06");
+  eq(said(tablet2), "-5000|undefined|6000|4000", "the yes taken: 5,000 owed, with its payment, and no mark left over");
+  await tablet2.sync.undoMerge();
+  await tablet2.store.reconcileAutopay("2026-06-06");
+  eq(said(tablet2), "5000|true|undefined|10000", "Undo merge: the tablet's own no is back, and its bank as it was");
+  // Merged again with the suggested choice, the later no.
+  eq((await syncs(tablet2)).pulled, "merged", "(merged again, with the suggested answer)");
+  await tablet2.store.reconcileAutopay("2026-06-06");
+  await syncs(tablet2);
+  await syncs(phone2);
+  await phone2.store.reconcileAutopay("2026-06-06");
+  eq([said(phone2), said(tablet2)].join(" "), "5000|true|undefined|10000 5000|true|undefined|10000", "the no taken: in your favour on both, and the payment made for the debt goes");
+
+  // A device that hasn't loaded the answer edits the account, later than the answer.
+  const [phone3, tablet3] = await start("F43");
+  await answers(phone3, true);
+  await syncs(phone3);
+  await tablet3.store.saveAccount({ ...card(tablet3), name: "Blue card" });
+  const third = await syncs(tablet3);
+  eq(third.conflicts.map((c) => c.changedFields.join("+")).join(), "name+openingBalance", "the merge asks, naming the opening balance");
+  await tablet3.store.reconcileAutopay("2026-06-06");
+  eq(isUnsaid(card(tablet3)), true, "if the copy without the answer is kept, the question comes back: the answer isn't lost unseen");
+}
+
+section("[two devices] wallet holdings no account reads any more (BUG-21), and ones not found in the wallet (BUG-34)");
+{
+  // A made-up wallet with SOL at $10,000 and a Kamino position at $25,000, read on 1 December.
+  const address = base58Encode(new Uint8Array(32).fill(7));
+  const SOL: OnchainLink = { kind: "token", mint: SOL_MINT, symbol: "SOL" };
+  const LOAN: OnchainLink = { kind: "kamino", section: "lending", key: "OB1" };
+  const wallet: Account = { id: "W", name: "Phantom", type: "crypto", currency: "USD", personId: "p1", wallet: { chain: "solana", address } };
+  const reads = async (d: Device, day: string, sol: number | null, loan: number | null, accountId = "W"): Promise<void> => {
+    const st = d.store.getState();
+    const sources = new Set([linkKey(SOL), "kamino:lending"]);
+    const positions = ([[SOL, sol, "SOL"], [LOAN, loan, "Kamino"]] as const).flatMap(([link, valueUsd, name]) => (valueUsd === null ? [] : [{ link, name, valueUsd, detail: "" }]));
+    const events = new Map(st.holdings.map((h) => [h.id, st.holdingEvents.filter((e) => e.holdingId === h.id)]));
+    const plan = planWalletRefresh([{ accountId, positions, answered: sources, complete: sources, empty: new Set(), problems: [] }], st.accounts, st.holdings, events, day, new Date().toISOString());
+    await d.store.applyWalletRefresh(plan);
+    await tick();
+  };
+  const start = async (folder: string): Promise<[Device, Device]> => {
+    google.folder(folder, `Wallets ${folder}`, asha);
+    const phone = await connected(google, asha, folder);
+    await phone.store.savePerson({ id: "p1", name: "Asha" });
+    await phone.store.saveAccount(wallet);
+    await reads(phone, "2026-12-01", 10000, 25000);
+    await syncs(phone);
+    return [phone, await connected(google, asha, folder)];
+  };
+  /** What the totals count, how many holdings there are, and how many need the owner's word. */
+  const said = (d: Device): string => {
+    const st = d.store.getState();
+    const events = new Map(st.holdings.map((h) => [h.id, st.holdingEvents.filter((e) => e.holdingId === h.id)]));
+    const sum = st.holdings.filter((h) => !h.archived).reduce((t, h) => t + (currentHoldingValue(events.get(h.id)!) ?? 0), 0);
+    return `${sum}|${st.holdings.length}|${unreadHoldings(st.accounts, st.holdings, events).filter((u) => !u.kept).length}`;
+  };
+  const answerAll = (d: Device, a: UnreadAnswer, after: Account): Promise<void> => answerUnread(d.store, d.store.getState().holdings.map((holding) => ({ holding, twins: [] })), a, after);
+
+  const [phone, tablet] = await start("W1");
+  eq(said(tablet), "35000|2|0", "(both start with $35,000 in two holdings)");
+  await answerAll(phone, "stop", { ...wallet, wallet: undefined });
+  await syncs(phone);
+  await syncs(tablet);
+  eq(`${said(phone)} ${said(tablet)}`, "0|2|0 0|2|0", "the phone removes the address and stops counting: the tablet follows, with nothing to ask");
+
+  const [phone2, tablet2] = await start("W2");
+  await answerAll(phone2, "stop", { ...wallet, archived: true });
+  await syncs(phone2);
+  await reads(tablet2, "2026-12-02", 11000, 25000);
+  const merged = await syncs(tablet2);
+  eq(merged.pulled, "merged", "the tablet read the wallet before it heard of that: a merge");
+  await syncs(phone2);
+  eq(`${said(phone2)} ${said(tablet2)}`, "0|2|0 0|2|0", "stopped on both, with the tablet's $11,000 reading kept in the history");
+  eq(phone2.store.getState().holdingEvents.length, 3, "(the two readings of 1 December and the one of the 2nd)");
+  await phone2.store.saveAccount(wallet);
+  await reads(phone2, "2026-12-03", 12000, 26000);
+  await syncs(phone2);
+  await syncs(tablet2);
+  eq(`${said(phone2)} ${said(tablet2)}`, "38000|2|0 38000|2|0", "unarchived and read again on the phone: both count $38,000 in the same two holdings");
+
+  const [phone3, tablet3] = await start("W3");
+  await answerAll(phone3, "keep", { ...wallet, wallet: undefined });
+  await syncs(phone3);
+  await tick();
+  await answerAll(tablet3, "stop", { ...wallet, wallet: undefined });
+  const asks = await syncs(tablet3);
+  await syncs(phone3);
+  ok(asks.conflicts.every((c) => c.collection !== "holdingEvents") && said(phone3) === said(tablet3), `kept on the phone and stopped later on the tablet: both end the same (${said(phone3)})`);
+  eq(said(phone3).split("|")[0], "0", "…with the later answer, stop, as the merge suggests");
+
+  const [phone4, tablet4] = await start("W4");
+  // Not found on the phone on the 2nd, and called gone there; the tablet reads it on the 3rd.
+  const st4 = phone4.store.getState();
+  const loan = st4.holdings.find((h) => h.onchain!.kind === "kamino")!;
+  await answerUnlisted(phone4.store, [{ holding: loan, value: 25000, valueOn: "2026-12-01", since: "2026-12-02", twins: [] }], new Map([[loan.id, "gone"]]), () => {});
+  eq(said(phone4), "10000|2|0", "(gone on the phone: $10,000 left)");
+  await reads(tablet4, "2026-12-03", 10000, 24000);
+  await syncs(phone4);
+  await syncs(tablet4);
+  await syncs(phone4);
+  eq(`${said(phone4)} ${said(tablet4)}`, "34000|2|0 34000|2|0", "the tablet found it a day later: its reading counts on both");
+
+  // The address moves to another account with the first one's holdings kept: the money counts twice.
+  const twice = async (folder: string): Promise<[Device, Device]> => {
+    const [a, b] = await start(folder);
+    await answerAll(a, "keep", { ...wallet, wallet: undefined });
+    await a.store.saveAccount({ ...wallet, id: "V", name: "Ledger" });
+    await reads(a, "2026-12-02", 10000, 25000, "V");
+    await syncs(a);
+    await syncs(b);
+    return [a, b];
+  };
+  /** Answer what is asked, as the screen shows it. */
+  const says = async (d: Device, a: UnreadAnswer): Promise<void> => {
+    const st = d.store.getState();
+    const list = unreadHoldings(st.accounts, st.holdings, new Map(st.holdings.map((h) => [h.id, st.holdingEvents.filter((e) => e.holdingId === h.id)])));
+    await answerUnread(d.store, list.filter((u) => !u.kept), a);
+    await tick();
+  };
+  const [phone5, tablet5] = await twice("W5");
+  eq(`${said(phone5)} ${said(tablet5)}`, "70000|4|2 70000|4|2", "both devices ask about the two holdings that count twice");
+  await says(phone5, "keep");
+  await syncs(phone5);
+  await syncs(tablet5);
+  eq(`${said(phone5)} ${said(tablet5)}`, "70000|4|0 70000|4|0", "kept beside the others on the phone: the tablet doesn't ask either");
+
+  const [phone6, tablet6] = await twice("W6");
+  await says(phone6, "keep");
+  await syncs(phone6);
+  await says(tablet6, "stop");
+  const both = await syncs(tablet6);
+  await syncs(phone6);
+  eq(both.pulled, "merged", "(kept on the phone, stopped on the tablet before it heard of that)");
+  eq(both.conflicts.filter((c) => c.collection === "holdingEvents").length, 0, "nothing is asked about the records of the answers");
+  eq(`${said(phone6)} ${said(tablet6)}`, "35000|4|0 35000|4|0", "both end with the money counted once, and nothing to ask");
+}
 
 done();

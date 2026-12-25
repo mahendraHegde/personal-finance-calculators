@@ -1,8 +1,10 @@
 // The "paid in another currency" fields of the transaction form, as a pure function: the paid
 // amount, the rate and the account's charge, where the user may fix EITHER the rate or the
-// charge (a bank rarely charges exactly the live rate) and the other follows.
+// charge (a bank rarely charges exactly the live rate) and the other follows. And the same for a
+// transfer between accounts in two currencies: what was sent, the rate, and what arrived.
 
 import { roundCents } from "../../../lib/money/currency";
+import { readNumber } from "../../../lib/util/number";
 
 /** 2 dp, as money is shown and stored. */
 export const roundMoney = (n: number): string => String(roundCents(n));
@@ -38,10 +40,23 @@ export interface FxEntry {
 }
 
 const positive = (s: string | null): number | null => {
-  if (s === null || s.trim() === "") return null;
-  const n = Number(s);
-  return Number.isFinite(n) && n > 0 ? n : null;
+  const n = s === null ? null : readNumber(s);
+  return n !== null && n > 0 ? n : null;
 };
+
+/** Whether a rate the user typed (or typed an amount for) is far from the live one: "inverted"
+ *  when it looks like the rate the other way round. */
+function rateWarning(used: number | null, liveRate: number | null): "inverted" | "far" | null {
+  if (used === null || liveRate === null || !(liveRate > 0)) return null;
+  const ratio = used / liveRate;
+  // Inverted is checked on its own, not only once the rate is far off: for a pair trading
+  // near 1:1 (EUR/USD at 1.08) the inverse is within 25% of the real rate. It must be close
+  // to 1/live (within 5%, a bank's spread) AND clearly not the real rate (over 10% off it).
+  // Within about 5% of parity the inverse is itself under 10% off, indistinguishable from a
+  // bank's spread, so it is deliberately NOT flagged there: a spread must never read as an error.
+  if (Math.abs(used * liveRate - 1) < 0.05 && Math.abs(ratio - 1) > 0.1) return "inverted";
+  return ratio > 1.25 || ratio < 0.8 ? "far" : null;
+}
 
 export function fxEntry({ amount, rateOverride, chargedOverride, liveRate }: FxEntryInput): FxEntry {
   const paid = positive(amount);
@@ -67,18 +82,93 @@ export function fxEntry({ amount, rateOverride, chargedOverride, liveRate }: FxE
         : "");
   // Only judge what the user typed; the live rate can't disagree with itself.
   const used = rateOverride !== null ? typedRate : chargedOverride !== null && charged !== null && paid !== null ? charged / paid : null;
-  let warning: FxEntry["warning"] = null;
-  if (used !== null && liveRate !== null && liveRate > 0) {
-    const ratio = used / liveRate;
-    // Inverted is checked on its own, not only once the rate is far off: for a pair trading
-    // near 1:1 (EUR/USD at 1.08) the inverse is within 25% of the real rate. It must be close
-    // to 1/live (within 5%, a bank's spread) AND clearly not the real rate (over 10% off it).
-    // Within about 5% of parity the inverse is itself under 10% off, indistinguishable from a
-    // bank's spread, so it is deliberately NOT flagged there: a spread must never read as an error.
-    if (Math.abs(used * liveRate - 1) < 0.05 && Math.abs(ratio - 1) > 0.1) warning = "inverted";
-    else if (ratio > 1.25 || ratio < 0.8) warning = "far";
+  return { shownCharge, shownRate, charged, warning: rateWarning(used, liveRate) };
+}
+
+/** A transfer as it is stored: the currencies of its two accounts, what was sent, and what arrived
+ *  (undefined when only the app's rate of that day says it, as for one an import joined). */
+export interface StoredTransfer {
+  from: string;
+  to: string;
+  sent: number;
+  received: number | undefined;
+}
+
+export interface TransferEntryInput {
+  /** The amount sent, as typed. */
+  amount: string;
+  /** The currencies of the accounts picked now. */
+  from: string;
+  to: string;
+  /** The rate and the amount received as typed, or null when the user typed none. At most one of
+   *  the two is set: typing one gives up the other. */
+  rateTyped: string | null;
+  receivedTyped: string | null;
+  /** The transfer being edited. */
+  stored?: StoredTransfer;
+  /** 1 sent unit = ? received units: today, and on the transfer's own day. Null: no rate known. */
+  liveRate: number | null;
+  dayRate: number | null;
+}
+
+export interface TransferEntry {
+  shownRate: string;
+  shownReceived: string;
+  /** What to save as the amount received. Undefined with `ok`: saved without one, as it was. */
+  received: number | undefined;
+  /** False while the amount received isn't known: the form can't be saved then. */
+  ok: boolean;
+  /** Where the amount received comes from, for the words under the field. "none": the transfer has
+   *  none stored, and keeps none. */
+  by: "typed" | "rate" | "stored" | "none" | "live";
+  warning: "inverted" | "far" | null;
+}
+
+/** The rate and amount received of a transfer between two currencies. A stored transfer keeps its
+ *  own rate: changing what was sent changes what arrived by it, to the cent, and leaving it alone
+ *  leaves the stored figure alone, never worked out again (BUG-26). That goes for the pair of
+ *  currencies it was saved in, whichever accounts are picked, so another account and back again
+ *  brings it back; another pair starts from the live rate, as a new transfer does. */
+export function transferEntry({ amount, from, to, rateTyped, receivedTyped, stored, liveRate, dayRate }: TransferEntryInput): TransferEntry {
+  const sent = positive(amount);
+  const times = (rate: number): number | null => (sent !== null ? roundCents(sent * rate) : null);
+  const text = (n: number | null): string => (n === null ? "" : String(n));
+  const own = stored !== undefined && stored.from === from && stored.to === to ? stored : undefined;
+  if (receivedTyped !== null) {
+    const received = positive(receivedTyped);
+    const rate = received !== null && sent !== null ? received / sent : null;
+    return {
+      shownRate: rate !== null ? formatRate(rate) : "",
+      shownReceived: receivedTyped,
+      received: received ?? undefined,
+      ok: received !== null,
+      by: "typed",
+      warning: from === to ? null : rateWarning(rate, liveRate),
+    };
   }
-  return { shownCharge, shownRate, charged, warning };
+  if (rateTyped !== null) {
+    const rate = positive(rateTyped);
+    const received = rate !== null ? times(rate) : null;
+    return { shownRate: rateTyped, shownReceived: text(received), received: received ?? undefined, ok: received !== null && received > 0, by: "rate", warning: rateWarning(rate, liveRate) };
+  }
+  if (own && own.received === undefined) {
+    const rate = dayRate ?? liveRate;
+    return { shownRate: rate !== null ? formatRate(rate) : "", shownReceived: text(rate !== null ? times(rate) : null), received: undefined, ok: true, by: "none", warning: null };
+  }
+  if (own && own.received !== undefined) {
+    const { received: was } = own;
+    const received = sent === own.sent ? was : own.sent > 0 ? times(was / own.sent) : null;
+    return {
+      shownRate: own.sent > 0 ? formatRate(was / own.sent) : "",
+      shownReceived: text(received),
+      received: received ?? undefined,
+      ok: received !== null && (received > 0 || sent === own.sent),
+      by: "stored",
+      warning: null,
+    };
+  }
+  const received = liveRate !== null ? times(liveRate) : null;
+  return { shownRate: liveRate !== null ? formatRate(liveRate) : "", shownReceived: text(received), received: received ?? undefined, ok: received !== null && received > 0, by: "live", warning: null };
 }
 
 /** The money fields a transaction is SAVED with. `amount`/`currency` are always the account's

@@ -13,6 +13,7 @@ import {
   dataQuality,
   holdingCashflows,
   holdingPnl,
+  overtakenReading,
   usedFallbackRate,
 } from "../features/portfolio/domain/holdings";
 import { rateIsExact, snapshotDates, withRateHistory, type RateHistory } from "../features/portfolio/domain/fx-history";
@@ -347,8 +348,9 @@ export function buildImportPreview(
     addTo(key, label(h.name, h.personId), inr, fdRate);
     // A market holding with a known cost adds its flows to the group's actual
     // return; one with none (a wallet tracked by value) leaves that part of
-    // the group uncovered.
-    if (GROUP_INFO[key].short !== undefined && holdingPnl(events).invested > 0) {
+    // the group uncovered, and so does a wallet's reading from before a later
+    // buy or sale.
+    if (GROUP_INFO[key].short !== undefined && holdingPnl(events).invested > 0 && !overtakenReading(events)) {
       const flows: Cashflow[] = [];
       for (const cf of holdingCashflows(events, { asOf })) {
         const date = String(cf.date);

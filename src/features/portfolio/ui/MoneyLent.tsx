@@ -4,6 +4,7 @@
 
 import { useMemo, useState } from "react";
 import { newId } from "../../../lib/util/id";
+import { readNumber } from "../../../lib/util/number";
 import { formatMoney, todayIso } from "../../../lib/util/format";
 import { balanceOn, laterOn } from "../domain/balance-correction";
 import { isValidIsoDate } from "../domain/holdings";
@@ -11,8 +12,9 @@ import { isLentAccount, isRecordOnly, lentEffect, lentEntry, UNTRACKED_CASH, typ
 import { isAssetAccount } from "../domain/networth";
 import type { Account } from "../model/types";
 import { usePortfolio } from "../state/context";
-import { Button, Field, Modal, NumberInput, Select, TextInput } from "./components";
+import { Button, Field, Modal, NumberInput, SaveError, Select, TextInput } from "./components";
 import { accountLabel, categoryOptions, displayFx, makeFxAt } from "./helpers";
+import { useSaving } from "./use-saving";
 
 const ACTIONS: Array<{ value: LentAction; label: string }> = [
   { value: "repay", label: "Paid back" },
@@ -45,10 +47,11 @@ export function LentDialog({ account, onClose }: { account: Account; onClose: ()
   const [note, setNote] = useState("");
   const [archive, setArchive] = useState(true);
   const [triedSave, setTriedSave] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  // Set before the first await: Save and Cancel are disabled while saving, so a second tap (or
-  // Enter, which clicks only an enabled Save) records nothing more.
-  const [busy, setBusy] = useState(false);
+  // Save and Cancel are disabled while saving, so a second tap (or Enter, which clicks only an
+  // enabled Save) records nothing more; and one id while the dialog is open, so saving again after
+  // a failure can't record the money twice.
+  const { saving: busy, failed: error, save: write } = useSaving();
+  const [id] = useState(newId);
 
   const fxAt = useMemo(() => {
     const { fx, base } = displayFx(state);
@@ -75,7 +78,7 @@ export function LentDialog({ account, onClose }: { account: Account; onClose: ()
     () => (action !== "forgive" || dateError ? null : date === today ? afterToday : laterOn(account, state, fxAt, date, today)),
     [action, account, state, fxAt, date, today, afterToday, dateError],
   );
-  const typed = amountText.trim() === "" ? NaN : Number(amountText.replace(/,/g, ""));
+  const typed = readNumber(amountText) ?? NaN;
   const amount = action === "forgive" ? (owedThen ?? NaN) : typed;
   const amountError =
     action === "forgive"
@@ -101,27 +104,19 @@ export function LentDialog({ account, onClose }: { account: Account; onClose: ()
 
   // Archiving is offered only when nothing would be left, as net worth counts it.
   const canArchive = action === "forgive" && after === 0;
-  const save = async (): Promise<void> => {
+  const save = (): void => {
     setTriedSave(true);
     if (dateError || amountError || !other) return;
-    const entry = lentEntry({ action, lent: account, other, amount, date, note, id: newId(), categoryId: categoryId || undefined });
+    const entry = lentEntry({ action, lent: account, other, amount, date, note, id, categoryId: categoryId || undefined });
     if (!entry) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await store.saveTransaction(entry);
-      // The account as stored now, so a change synced in while the dialog was open is kept.
-      const current = state.accounts.find((a) => a.id === account.id) ?? account;
-      if (canArchive && archive) await store.saveAccount({ ...current, archived: true });
-      onClose();
-    } catch (e) {
-      setBusy(false);
-      setError(String(e));
-    }
+    // The account as stored now, so a change synced in while the dialog was open is kept. In one
+    // write with the entry: both are there, or neither.
+    const current = state.accounts.find((a) => a.id === account.id) ?? account;
+    write(() => store.saveTogether({ transactions: [entry], ...(canArchive && archive ? { accounts: [{ ...current, archived: true }] } : {}) }), onClose);
   };
 
   return (
-    <Modal title={`Money lent to ${who}`} onClose={onClose}>
+    <Modal title={`Money lent to ${who}`} onClose={onClose} leave={busy ? "busy" : undefined}>
       <div className="space-y-3">
         <p className="text-sm text-slate-700">
           {owes(owedNow, true)}
@@ -206,13 +201,13 @@ export function LentDialog({ account, onClose }: { account: Account; onClose: ()
         </Field>
         {what && <p className="rounded-md bg-slate-50 px-3 py-2 text-xs text-slate-600">{what}</p>}
         {after !== null && <p className="text-xs text-slate-500">After this, {owes(after, false)}.</p>}
-        {error && <p className="text-sm text-red-600">{error}</p>}
+        <SaveError text={error} />
         <div className="flex justify-end gap-2 pt-2">
           <Button variant="ghost" className="min-h-11" onClick={onClose} disabled={busy}>
             Cancel
           </Button>
-          <Button className="min-h-11" onClick={() => void save()} disabled={busy}>
-            Save
+          <Button className="min-h-11" onClick={save} disabled={busy}>
+            {busy ? "Saving…" : "Save"}
           </Button>
         </div>
       </div>

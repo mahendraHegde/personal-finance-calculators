@@ -3,7 +3,8 @@
 import { useDeferredValue, useMemo, useState } from "react";
 import type { BadgeTone } from "./components";
 import { formatDate, formatMoney, todayIso, withoutResidue } from "../../../lib/util/format";
-import { tryConvert } from "../../../lib/money/currency";
+import { tryConvert, type FxTable } from "../../../lib/money/currency";
+import { readNumber } from "../../../lib/util/number";
 import { newId } from "../../../lib/util/id";
 import { accountExtraRows, extraRowsShown, ledgerAccount, ledgerFacts, listNarrowedBy, transferDirection, yearChoices, type AccountExtraRow } from "../domain/account-view";
 import { InfoTip } from "../../../components/retirement/ui";
@@ -20,7 +21,7 @@ import {
   type TxnSort,
 } from "../domain/transactions";
 import { NO_CATEGORY, paidCurrency, sharedMembers } from "../domain/choice";
-import { formatRate, fxEntry, postedAmounts } from "../domain/fx-entry";
+import { formatRate, fxEntry, postedAmounts, transferEntry, type TransferEntry } from "../domain/fx-entry";
 import { isAutopayTransaction } from "../domain/autopay";
 import { correctionContext, txnKind } from "../domain/corrections";
 import { firstOwnAccount, isRecordOnly } from "../domain/lent";
@@ -39,6 +40,7 @@ import {
   MultiSelect,
   type MultiOption,
   NumberInput,
+  SaveError,
   Select,
   TextInput,
 } from "./components";
@@ -53,6 +55,7 @@ import {
   CURRENCY_CHOICES,
   displayFx,
   ledgerOrderNote,
+  makeFxAt,
   peopleChoices,
   scanBalances,
   shownBalance,
@@ -60,6 +63,7 @@ import {
   txnOwnerLabel,
 } from "./helpers";
 import { useKeptState } from "./screen-memory";
+import { useSaving } from "./use-saving";
 
 const PAGE = 25;
 /** Owner-select value for "split between some people" (never a person id). */
@@ -88,7 +92,7 @@ const MONTH_OPTIONS: { value: string; label: string }[] = [
   ["09", "September"], ["10", "October"], ["11", "November"], ["12", "December"],
 ].map(([value, label]) => ({ value, label }));
 
-export function Expenses() {
+export function Expenses({ startImport = false }: { startImport?: boolean }) {
   const { state, store } = usePortfolio();
   const [filter, setFilter] = useKeptState<TxnFilter>("expenses.filter", {});
   // Default to the current year; "" = all years; CUSTOM = the From/To range below.
@@ -103,7 +107,7 @@ export function Expenses() {
   const [limit, setLimit] = useState(PAGE);
   const [editing, setEditing] = useState<Transaction | null>(null);
   const [showForm, setShowForm] = useState(false);
-  const [showImport, setShowImport] = useState(false);
+  const [showImport, setShowImport] = useState(startImport);
 
   // Currencies PAID in across the ledger (the merchant's when it differs from the account's).
   const currencies = useMemo(
@@ -475,6 +479,7 @@ export function Expenses() {
           {(sole.openingBalance ?? 0) !== 0 && (
             <p className="text-xs text-slate-500">
               It starts from an opening balance of {formatMoney(sole.openingBalance ?? 0, sole.currency)}
+              {shownBalance(sole, sole.openingBalance ?? 0).word}
               {sole.openingBalanceDate ? ` on ${formatDate(sole.openingBalanceDate)}` : ""}, which is not in the list.
             </p>
           )}
@@ -554,7 +559,16 @@ export function Expenses() {
       )}
 
       {visible.length === 0 ? (
-        <EmptyState>No transactions match. Add one to get started.</EmptyState>
+        state.transactions.length === 0 ? (
+          <EmptyState>
+            <p>No transactions yet. Add one by hand, or bring in many at once from a file of your bank or card.</p>
+            <Button variant="ghost" className="mt-3 min-h-11" onClick={() => setShowImport(true)}>
+              Import a bank or card file
+            </Button>
+          </EmptyState>
+        ) : (
+          <EmptyState>No transactions match. Change the filters or the dates to see others.</EmptyState>
+        )
       ) : (
         <Card className="p-0">
           <ul className="divide-y divide-slate-100">
@@ -645,24 +659,27 @@ export function Expenses() {
         </div>
       )}
 
-      {showImport && <ImportTransactions onClose={() => setShowImport(false)} />}
+      {showImport && (
+        <ImportTransactions
+          onClose={() => setShowImport(false)}
+          onShow={(rows) => {
+            // Their accounts and dates and nothing else, so no filter left on hides one.
+            setFilter({ accounts: { except: false, values: rows.accounts } });
+            setYear(CUSTOM);
+            setRangeFrom(rows.from);
+            setRangeTo(rows.to);
+            setLimit(PAGE);
+            setShowImport(false);
+          }}
+        />
+      )}
 
       {showForm && (
         <TransactionForm
           initial={editing}
           onClose={() => setShowForm(false)}
-          onSave={(t) => {
-            void store.saveTransaction(t);
-            setShowForm(false);
-          }}
-          onDelete={
-            editing
-              ? () => {
-                  void store.deleteTransaction(editing.id);
-                  setShowForm(false);
-                }
-              : undefined
-          }
+          onSave={(t) => store.saveTransaction(t)}
+          onDelete={editing ? () => store.deleteTransaction(editing.id) : undefined}
         />
       )}
     </div>
@@ -719,6 +736,31 @@ function ExtraRow({ row, holdingName }: { row: AccountExtraRow; holdingName?: st
   );
 }
 
+/** A typed rate, or the amount it follows from, that is far from today's. */
+function RateWarning({ kind, from, to, liveRate }: { kind: "inverted" | "far"; from: string; to: string; liveRate: number }) {
+  return (
+    <p className="mt-1 rounded-md bg-amber-50 px-2 py-1 text-xs text-amber-800" role="status">
+      {kind === "inverted"
+        ? `This looks like the rate the other way round (${from} per ${to}). Here 1 ${from} is about ${formatRate(liveRate)} ${to}.`
+        : `This is far from today's rate (1 ${from} ≈ ${formatRate(liveRate)} ${to}). Check it before saving.`}
+    </p>
+  );
+}
+
+/** Where a transfer's amount received comes from, and what changing the amount sent does to it. */
+function transferHint(t: TransferEntry, twoCurrencies: boolean): string {
+  if (t.by === "none") {
+    return t.shownRate === ""
+      ? "No amount received is saved, and no rate is known for that day, so balances leave this transfer out. Type what arrived."
+      : "No amount received is saved: balances use the rate of that day, as shown. Type what arrived to save it.";
+  }
+  if (!twoCurrencies) return "What arrived, as saved with this transfer. It changes with the amount sent.";
+  if (t.by === "stored") return "The rate this transfer was saved with. Change the amount sent and what arrived follows. Or edit the rate or the amount received; the other follows.";
+  if (t.by === "live" && t.shownRate === "") return "No live rate for these two currencies: type the rate, or what arrived.";
+  if (t.by === "live") return "From the live rate. Banks usually differ a little: type your bank's rate, or what arrived.";
+  return "Edit the rate or the amount received; the other follows.";
+}
+
 function TransactionForm({
   initial,
   onClose,
@@ -727,10 +769,14 @@ function TransactionForm({
 }: {
   initial: Transaction | null;
   onClose: () => void;
-  onSave: (t: Transaction) => void;
-  onDelete?: () => void;
+  onSave: (t: Transaction) => Promise<void>;
+  onDelete?: () => Promise<void>;
 }) {
   const { state } = usePortfolio();
+  const { saving, failed, save: write } = useSaving();
+  // One id for the whole time the form is open, so saving again after a failure can't add a second
+  // entry (BUG-33).
+  const [id] = useState(() => initial?.id ?? newId());
   const firstAccount = firstOwnAccount(state.accounts);
   const [type, setType] = useState<TxnType>(initial?.type ?? "expense");
   // Income and expenses have a category, a person and a paid-in currency; transfers and balance
@@ -759,7 +805,8 @@ function TransactionForm({
   // currencies. Paying in another currency (AED at a merchant on a USD card) is recorded on top:
   // the paid currency + amount, and the charged amount in the account's currency.
   const account = state.accounts.find((a) => a.id === accountId);
-  const currency = account?.currency ?? firstAccount?.currency ?? state.settings.displayCurrency;
+  const currency =
+    account?.currency ?? (initial && accountId === initial.accountId ? initial.currency : undefined) ?? firstAccount?.currency ?? state.settings.displayCurrency;
   // "" = paid in the account's own currency (follows the account when it changes).
   const [payCcy, setPayCcy] = useState<string>(foreignInitial ? initial!.originalCurrency! : "");
   // A bank rarely charges exactly the live rate, so the user can fix EITHER the rate or the charged
@@ -774,12 +821,15 @@ function TransactionForm({
   );
   const [subCat, setSubCat] = useState(initialCat?.parentId ? initialCat.id : "");
   const [transferTo, setTransferTo] = useState(initial?.transferToAccountId ?? "");
-  // Cross-currency transfer: the destination amount, "" = follow the FX-suggested value.
-  // Both the Rate and Target-amount fields write through to it; reset when either account
-  // changes so the suggestion re-derives in the new destination currency.
-  const [destOverride, setDestOverride] = useState<string | null>(
-    initial?.transferToAmount !== undefined ? String(initial.transferToAmount) : null,
-  );
+  // Transfer between two currencies: the rate or the amount received as typed (null = not typed;
+  // only one is held at a time). With neither, `transferEntry` follows the stored transfer, or the
+  // live rate for a new one. Given up when an account in another currency is picked.
+  const [transferRate, setTransferRate] = useState<string | null>(null);
+  const [received, setReceived] = useState<string | null>(null);
+  const forgetReceived = (): void => {
+    setTransferRate(null);
+    setReceived(null);
+  };
   const [note, setNote] = useState(initial?.note ?? "");
   const [excludeFromBalance, setExcludeFromBalance] = useState(initial?.excludeFromBalance ?? false);
 
@@ -791,10 +841,10 @@ function TransactionForm({
     const acc = state.accounts.find((a) => a.id === id);
     // Default the owner to the account's, but never undo a split the user has set up.
     if (acc && personId !== SPLIT) setPersonId(acc.personId);
-    setDestOverride(null); // the source currency may have changed → re-suggest the target
     // A typed rate or statement charge stays valid on another account in the SAME currency
     // (moving a payment between two USD cards); only a different currency re-suggests it.
     if (acc?.currency !== currency) {
+      forgetReceived();
       setChargedOverride(null);
       setRateOverride(null);
     }
@@ -816,8 +866,7 @@ function TransactionForm({
     .sort((a, b) => a.name.localeCompare(b.name))
     .map((a) => ({ value: a.id, label: accountLabel(state, a, { currency: true }) }));
 
-  const amountNum = Number(amount);
-  const round = (n: number, dp: number): string => String(Math.round(n * 10 ** dp) / 10 ** dp);
+  const amountNum = readNumber(amount) ?? Number.NaN;
 
   // --- Paid in another currency (income/expense only; transfers have their own target amount) ---
   const paidIn = flow && payCcy ? payCcy : currency;
@@ -843,22 +892,34 @@ function TransactionForm({
     ...peopleChoices(state, personId === SPLIT ? undefined : personId),
     ...(people.length >= 2 || isSplit ? [{ value: SPLIT, label: "Split between…" }] : []),
   ];
-  // --- Cross-currency transfer: destination amount + conversion rate, prefilled from FX ---
+  // --- Transfer between two currencies: the rate and the amount received (see transferEntry) ---
   const dest = state.accounts.find((a) => a.id === transferTo);
   const isCrossCurrency = type === "transfer" && !!dest && dest.currency !== currency;
-  // Live rate: 1 source-unit = ? dest-units (null when no rate is available).
-  const fxRate = isCrossCurrency && dest ? tryConvert({ amount: 1, currency }, dest.currency, state.fx) : null;
-  // While the user hasn't overridden it, the target is source × the live rate.
-  const suggestedDest =
-    isCrossCurrency && fxRate !== null && Number.isFinite(amountNum) && amountNum > 0 ? amountNum * fxRate : null;
-  const shownDest = destOverride ?? (suggestedDest !== null ? round(suggestedDest, 2) : "");
-  const destNum = Number(shownDest);
-  const shownRate =
-    Number.isFinite(amountNum) && amountNum > 0 && Number.isFinite(destNum) && destNum > 0
-      ? round(destNum / amountNum, 6)
-      : fxRate !== null
-        ? round(fxRate, 6)
-        : "";
+  const storedTo = state.accounts.find((a) => a.id === initial?.transferToAccountId)?.currency;
+  const storedTransfer =
+    initial?.type === "transfer" && storedTo !== undefined
+      ? { from: initial.currency, to: storedTo, sent: initial.amount, received: initial.transferToAmount }
+      : undefined;
+  // One currency on both sides needs no amount received, unless this transfer has one stored: it is
+  // what the account it went to was credited, so it is shown, and kept.
+  const sameWithReceived =
+    type === "transfer" && !!dest && dest.currency === currency && storedTransfer?.received !== undefined && storedTransfer.from === currency && storedTransfer.to === currency;
+  const rateOn = (table: FxTable): number | null => (dest ? tryConvert({ amount: 1, currency }, dest.currency, table) : null);
+  const { fx: shownFx, base: shownBase } = displayFx(state);
+  const transferLive = rateOn(state.fx);
+  const transfer =
+    dest && (isCrossCurrency || sameWithReceived)
+      ? transferEntry({
+          amount,
+          from: currency,
+          to: dest.currency,
+          rateTyped: transferRate,
+          receivedTyped: received,
+          stored: storedTransfer,
+          liveRate: transferLive,
+          dayRate: rateOn(makeFxAt(state.fxRates, shownBase, shownFx)(date)),
+        })
+      : null;
   const canSave =
     accountId !== "" &&
     date !== "" && // a transaction must be dated (the date field holds a partial silently)
@@ -866,8 +927,8 @@ function TransactionForm({
     Number.isFinite(amountNum) && // rejects "", Infinity, NaN ("1e999", "1.2.3")
     amountNum > 0 &&
     (type !== "transfer" || (transferTo !== "" && transferTo !== accountId)) &&
-    // A cross-currency transfer must have a positive destination amount.
-    (!isCrossCurrency || (Number.isFinite(destNum) && destNum > 0)) &&
+    // A transfer between two currencies must say what arrived (one stored without it may stay so).
+    (transfer === null || transfer.ok) &&
     // Paid in another currency: the account's charge is what moves its balance, so it's required.
     posted !== null &&
     // A split needs at least two people (one person is just an owner).
@@ -880,8 +941,8 @@ function TransactionForm({
   const paidKept = stays && posted !== null && posted.amount === kept.amount && posted.currency === kept.currency;
   const save = (): void => {
     if (!canSave || !posted) return;
-    onSave({
-      id: initial?.id ?? newId(),
+    const entry: Transaction = {
+      id,
       date,
       type,
       accountId,
@@ -894,12 +955,14 @@ function TransactionForm({
       ...(paidKept ? { originalAmount: kept.originalAmount, originalCurrency: kept.originalCurrency } : {}),
       categoryId: kept ? kept.categoryId : flow ? leafCategoryId : undefined,
       transferToAccountId: type === "transfer" ? transferTo || undefined : undefined,
-      // Cross-currency: store the exact destination amount so the credit bypasses FX.
-      transferToAmount: isCrossCurrency ? destNum : undefined,
+      // Between two currencies: the exact amount that arrived, so the credit bypasses FX. Kept as it
+      // is while the account it went to isn't on this device (any more).
+      transferToAmount: transfer ? transfer.received : type === "transfer" && !dest && transferTo === initial?.transferToAccountId ? initial.transferToAmount : undefined,
       note: note || undefined,
-      // Reporting-only (historical) transactions don't move account balances.
-      // Not applicable to transfers.
-      excludeFromBalance: flow && excludeFromBalance ? true : undefined,
+      // Reporting-only (historical) transactions don't move account balances. A transfer has no
+      // choice for it: one an import made from two such rows keeps its mark.
+      excludeFromBalance: (flow || initial?.type === "transfer") && excludeFromBalance ? true : undefined,
+      importedAs: initial?.importedAs,
       lowersBalance: type === "correction" && lowers ? true : undefined,
       // The MIRROR flag (in balance, out of income/expense reports) is set
       // programmatically by FD settlement and has NO form field — preserve it on
@@ -909,7 +972,8 @@ function TransactionForm({
       // Set by the Record dialog of a money-lent account, with no form field: kept the same way.
       lentCash: (flow && initial?.lentCash) || undefined,
       updatedAt: new Date().toISOString(),
-    });
+    };
+    write(() => onSave(entry), onClose);
   };
 
   if (state.accounts.length === 0) {
@@ -921,7 +985,7 @@ function TransactionForm({
   }
 
   return (
-    <Modal title={initial ? "Edit transaction" : "Add transaction"} onClose={onClose} wide>
+    <Modal title={initial ? "Edit transaction" : "Add transaction"} onClose={onClose} leave={saving ? "busy" : undefined} wide>
       <div className="space-y-3">
         <Field label="Type">
           <Select
@@ -995,13 +1059,7 @@ function TransactionForm({
                     placeholder="amount charged"
                   />
                 </Field>
-                {fx.warning && liveRate !== null && (
-                  <p className="mt-1 rounded-md bg-amber-50 px-2 py-1 text-xs text-amber-800" role="status">
-                    {fx.warning === "inverted"
-                      ? `This looks like the rate the other way round (${paidIn} per ${currency}). Here 1 ${paidIn} is about ${formatRate(liveRate)} ${currency}.`
-                      : `This is far from today's rate (1 ${paidIn} ≈ ${formatRate(liveRate)} ${currency}). Check it before saving.`}
-                  </p>
-                )}
+                {fx.warning && liveRate !== null && <RateWarning kind={fx.warning} from={paidIn} to={currency} liveRate={liveRate} />}
               </div>
             )}
           </div>
@@ -1013,30 +1071,42 @@ function TransactionForm({
                 value={transferTo}
                 onChange={(v) => {
                   setTransferTo(v);
-                  setDestOverride(null); // re-suggest the target in the new destination currency
+                  // Another currency: what was typed is about the old one.
+                  if (state.accounts.find((a) => a.id === v)?.currency !== dest?.currency) forgetReceived();
                 }}
                 options={[{ value: "", label: "Select destination…" }, ...transferTargets]}
               />
             </Field>
-            {isCrossCurrency && dest && (
-              <div className="grid grid-cols-2 gap-3">
-                <Field label={`Rate (1 ${currency} = ? ${dest.currency})`} hint="Prefilled from live FX; edit either field.">
-                  <NumberInput
-                    value={shownRate}
-                    onChange={(v) => {
-                      const r = Number(v);
-                      setDestOverride(
-                        v.trim() !== "" && Number.isFinite(r) && Number.isFinite(amountNum) && amountNum > 0
-                          ? round(amountNum * r, 2)
-                          : "",
-                      );
-                    }}
-                    placeholder="rate"
-                  />
-                </Field>
-                <Field label={`Target amount (${dest.currency})`}>
-                  <NumberInput value={shownDest} onChange={setDestOverride} placeholder="amount received" />
-                </Field>
+            {transfer && dest && (
+              <div>
+                <div className="grid grid-cols-2 gap-3">
+                  {isCrossCurrency && (
+                    <Field label={`Rate (1 ${currency} = ? ${dest.currency})`}>
+                      <NumberInput
+                        value={transfer.shownRate}
+                        onChange={(v) => {
+                          setTransferRate(v);
+                          setReceived(null); // the amount received now follows the rate
+                        }}
+                        placeholder="rate"
+                      />
+                    </Field>
+                  )}
+                  <Field label={`Amount received (${dest.currency})`}>
+                    <NumberInput
+                      value={transfer.shownReceived}
+                      onChange={(v) => {
+                        setReceived(v);
+                        setTransferRate(null); // the rate now follows the amount received
+                      }}
+                      placeholder="amount received"
+                    />
+                  </Field>
+                </div>
+                <p className="mt-1 text-xs text-slate-400">{transferHint(transfer, isCrossCurrency)}</p>
+                {transfer.warning && transferLive !== null && (
+                  <RateWarning kind={transfer.warning} from={currency} to={dest.currency} liveRate={transferLive} />
+                )}
               </div>
             )}
           </>
@@ -1129,20 +1199,21 @@ function TransactionForm({
             </span>
           </label>
         )}
+        <SaveError text={failed} />
         <div className="flex items-center justify-between pt-2">
           {onDelete ? (
-            <Button variant="danger" onClick={onDelete}>
+            <Button variant="danger" className="min-h-11" onClick={() => write(onDelete, onClose, "Not deleted")} disabled={saving}>
               Delete
             </Button>
           ) : (
             <span />
           )}
           <div className="flex gap-2">
-            <Button variant="ghost" onClick={onClose}>
+            <Button variant="ghost" className="min-h-11" onClick={onClose} disabled={saving}>
               Cancel
             </Button>
-            <Button onClick={save} disabled={!canSave}>
-              Save
+            <Button className="min-h-11" onClick={save} disabled={!canSave || saving}>
+              {saving ? "Saving…" : "Save"}
             </Button>
           </div>
         </div>

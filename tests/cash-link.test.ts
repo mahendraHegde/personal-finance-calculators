@@ -2,7 +2,9 @@
 // its account. Expected figures are worked out by hand in the comments, never taken from the
 // code's output. Run with tsx (see package.json).
 
+import { readFileSync } from "node:fs";
 import {
+  accountEffect,
   alsoLinkedFrom,
   autoPayoutOf,
   autoPayoutSale,
@@ -16,6 +18,7 @@ import {
   isAutoPayout,
   linkedAccountOn,
   movementCounts,
+  savedEffect,
   withAutoPayout,
   withAutoPayouts,
   withPayoutOrAccrual,
@@ -31,10 +34,14 @@ import {
   type SettleContext,
 } from "../src/features/portfolio/domain/fd-settle";
 import { autoPayoutToSave, currentHoldingValue, fdValueOn, holdingPnl, isClosed, isHeld, keptSaleFields, maturityOpen } from "../src/features/portfolio/domain/holdings";
-import { balanceBeforeBuy, balanceOn, laterOn } from "../src/features/portfolio/domain/balance-correction";
+import { balanceBeforeBuy, balanceEffect, balanceOn, laterOn } from "../src/features/portfolio/domain/balance-correction";
 import { accountBalances, accountBalancesByPerson, totalReturn } from "../src/features/portfolio/domain/networth";
 import type { Account, Holding, HoldingEvent, Transaction } from "../src/features/portfolio/model/types";
 import type { FxTable } from "../src/lib/money/currency";
+import { formatDate, formatMoneyExact } from "../src/lib/util/format";
+import { accountNameIn } from "../src/features/portfolio/ui/helpers";
+import type { PortfolioState } from "../src/features/portfolio/state/store";
+import { entriesSaved, newRestId } from "../src/features/portfolio/domain/sale";
 import { done, eq, near, ok, section } from "./_harness";
 
 const INR: FxTable = { base: "INR", rates: { INR: 1, USD: 1 / 85 } };
@@ -596,6 +603,113 @@ section("[cash-link] what the holding form saves for the at-maturity switch");
   eq(autoPayoutToSave(true, true, false, 0), undefined, "an amount of 0: nothing");
   eq(autoPayoutToSave(true, true, false, null), undefined, "no amount: nothing");
   eq(autoPayoutToSave(true, true, false, Number.POSITIVE_INFINITY), undefined, "a broken amount: nothing");
+}
+
+section("[cash] a save that changes what the account gets at maturity, or pays for the starting position, says so");
+{
+  const TODAY = "2026-12-24";
+  const at = (day: string, hour = 10): string => `${day}T${hour}:00:00.000Z`;
+  const river: Account = { ...broker, id: "R", name: "River Bank", type: "bank", openingBalance: 500000 };
+  const lake: Account = { ...river, id: "L", name: "Lake Bank" };
+  // 7% a year, compounded quarterly, one year: x 1.0175^4 = 1.071859031.
+  const fd = (over: Partial<Holding> = {}): Holding => ({
+    ...stock({ id: "D", assetClass: "debt", incomeMode: "accumulating", fd: { ratePct: 7, compounding: "quarterly", maturityDate: "2026-08-01" }, autoPayout: {}, cashAccountId: "R", cashLinkFrom: "2026-01-01" }), ...over,
+  });
+  const first = (amount: number): HoldingEvent => ({ id: "o", holdingId: "D", type: "opening", date: "2025-08-01", amount, createdAt: at("2025-08-01") });
+  const more = (date: string, over: Partial<HoldingEvent> = {}): HoldingEvent => ({ id: "b", holdingId: "D", type: "buy", date, units: 1, price: 50000, createdAt: at(date), ...over });
+  const name = (a: Account): string => a.name;
+  const says = (h: Holding, e: HoldingEvent[], e2: HoldingEvent[], linked?: Holding): string | undefined => accountEffect(h, e, e2, [river, lake], TODAY, name, linked);
+  const day = formatDate("2026-08-01");
+  const [one, two] = [[first(100000)], [first(200000)]];
+  const now = `Now River Bank gets ₹1,07,185.90 from the payout on ${day}.`;
+  eq(says(fd(), one, two), `${now} Saved like this, it gets ₹2,14,371.81.`, "another cost: 100,000 and 200,000 x 1.071859031");
+  eq(says(fd(), one, [{ ...one[0]!, note: "x" }]), undefined, "nothing of it changed: nothing to say");
+  eq(says(fd(), one, [...one, more("2025-08-01")]), `${now} Saved like this, it gets ₹1,60,778.85.`, "50,000 added on the first day: 150,000 x 1.071859031");
+  eq(says(fd(), one, [...one, more("2026-09-01")]), `${now} Saved like this, that no longer counts.`, "money added after the day: the app no longer pays it out");
+  eq(says(fd(), [...one, more("2026-09-01")], one), `Saved like this, River Bank gets ₹1,07,185.90 from the payout on ${day}.`, "and taken back: it does again");
+  // The start is counted too when the link is older than it.
+  const all = fd({ cashLinkFrom: "2025-01-01" });
+  eq(says(all, one, two), `${now} Saved like this, it gets ₹2,14,371.81. Now River Bank pays ₹1,00,000 for the starting position. Saved like this, it pays ₹2,00,000.`, "linked from before the start: what it paid as well");
+  const alone = { ...all, autoPayout: undefined, cashAccountId: undefined, cashLinkFrom: undefined };
+  eq(says(alone, one, [...one, more("2025-08-01")], { ...alone, cashAccountId: "L", cashLinkFrom: "2025-08-01" }), "Saved like this, Lake Bank pays ₹1,00,000 for the starting position.", "a buy that links the holding from its day: the start of that day counts as well");
+  // A bond pays what was typed: its cost doesn't change that.
+  eq(says(fd({ fd: undefined, maturityDate: "2026-08-01", autoPayout: { amount: 105000 } }), one, two), undefined, "the cost of a bond: the payout is the one typed");
+
+  // It matures today: a part of 40,000 out, and 67,000 typed for the rest. One press of Save gives both one time.
+  const due = fd({ cashLinkFrom: "2025-01-01", fd: { ratePct: 7, compounding: "quarterly", maturityDate: TODAY } });
+  const start: HoldingEvent = { ...first(100000), date: "2025-12-24", createdAt: at("2025-12-24") };
+  const part: HoldingEvent = { id: "s", holdingId: "D", type: "sell", date: TODAY, amount: 40000 };
+  const rest: HoldingEvent = { id: newRestId("s"), holdingId: "D", type: "valuation", date: TODAY, amount: 67000 };
+  const { after } = entriesSaved([start], [part, rest], at(TODAY, 12));
+  eq(autoPayoutOf(due, after, [river], TODAY)?.amount, 67000, "the rest is what is paid out");
+  eq(accountEffect(due, [start], after, [river], TODAY, name), `Now River Bank gets ₹1,07,185.90 from the payout on ${formatDate(TODAY)}. Saved like this, it gets ₹67,000.`, "and the form says that");
+  // The transaction form's line, from what its Save writes with the entry.
+  const others: HoldingEvent = { ...first(500000), id: "z", holdingId: "O" };
+  eq(savedEffect(due, [start, others], part, { rest }, [river], TODAY, name), `Now River Bank gets ₹1,07,185.90 from the payout on ${formatDate(TODAY)}. Saved like this, it gets ₹67,000.`, "with the value typed for the rest");
+  eq(savedEffect(due, [start, others], part, {}, [river], TODAY, name), `Now River Bank gets ₹1,07,185.90 from the payout on ${formatDate(TODAY)}. Saved like this, that no longer counts.`, "without one nobody knows what is left to pay out");
+  const loose = fd({ cashAccountId: undefined, cashLinkFrom: undefined });
+  const topUp: HoldingEvent = { id: "t", holdingId: "D", type: "buy", date: "2025-08-01", units: 1, price: 50000 };
+  // 100,000 + 50,000 from 1 Aug 2025, paid out on 1 Aug 2026: 150,000 x 1.071859031 = 160,778.85.
+  eq(savedEffect(loose, [first(100000)], topUp, { link: { accountId: "R", from: "2025-08-01" } }, [river], TODAY, name), `Saved like this, River Bank gets ₹1,60,778.85 from the payout on ${formatDate("2026-08-01")}. Saved like this, River Bank pays ₹1,00,000 for the starting position.`, "a buy that links the holding: with the account it is linked to by that");
+  eq(savedEffect(loose, [first(100000)], topUp, {}, [river], TODAY, name), undefined, "not linked: no account gets anything");
+  const form = readFileSync(new URL("../src/features/portfolio/ui/Investments.tsx", import.meta.url), "utf8");
+  ok(form.includes("const along: SavedWith = { link, rest: sale.rest };") && form.includes("onSave(typed(), along)"), "the form saves the entry with its rest and its link");
+  ok(form.includes("savedEffect(holding, state.holdingEvents, typed(), along, "), "and its line is worked out from the same");
+}
+
+section("[cash] an account's name in these sentences: with its owner when another one has the same name");
+{
+  const at = (id: string, name: string, personId: string): Account => ({ id, name, personId, type: "bank", currency: "INR" });
+  const accounts = [at("S1", "Savings", "p1"), at("S2", "Savings", "p2"), at("R", "River Bank", "p1")];
+  const named = accountNameIn({ accounts, people: [{ id: "p1", name: "Asha" }, { id: "p2", name: "Ravi" }] } as unknown as PortfolioState);
+  eq(accounts.map(named).join("|"), "Savings · Asha|Savings · Ravi|River Bank", "whose it is, only where the name doesn't tell");
+}
+
+section("[cash] another link, or other terms: by how much each account's balance goes up or down");
+{
+  const TODAY = "2026-12-24";
+  const at = (day: string): string => `${day}T10:00:00.000Z`;
+  const bank = (id: string, called: string, over: Partial<Account> = {}): Account => ({ ...broker, id, name: called, type: "bank", openingBalance: 500000, ...over });
+  const accounts = [bank("R", "River Bank"), bank("L", "Lake Bank"), bank("S1", "Savings"), bank("S2", "Savings", { personId: "p2" })];
+  const name = (a: Account): string => (a.name === "Savings" ? `${a.name} of ${a.personId}` : a.name);
+  const fd = (over: Partial<Holding> = {}): Holding => ({
+    ...stock({ id: "D", assetClass: "debt", incomeMode: "accumulating", fd: { ratePct: 7, compounding: "quarterly", maturityDate: "2026-08-01" }, autoPayout: {}, cashAccountId: "R", cashLinkFrom: "2025-01-01" }), ...over,
+  });
+  const events: HoldingEvent[] = [
+    { id: "o", holdingId: "D", type: "opening", date: "2025-08-01", amount: 100000, createdAt: at("2025-08-01") },
+    { id: "b", holdingId: "D", type: "buy", date: "2025-08-01", units: 1, price: 50000, createdAt: at("2025-08-01") },
+    { id: "x", holdingId: "O", type: "buy", date: "2026-02-01", units: 1, price: 777, createdAt: at("2026-02-01") },
+    { id: "y", holdingId: "O", type: "sell", date: "2025-03-01", amount: 400000, createdAt: at("2025-03-01") },
+  ];
+  const other = stock({ id: "O", cashAccountId: "R", cashLinkFrom: "2025-01-01" });
+  /** The words, and that every account's balance moves by just what they say. */
+  const says = (h: Holding, next: Holding, list = accounts): string | undefined => {
+    const text = balanceEffect(next, { accounts: list, transactions: [], holdings: [h, other], holdingEvents: events }, inrAt, TODAY, name);
+    const bal = (x: Holding): Map<string, number> => accountBalances(list, [], inrAt, TODAY, cashMovements([x, other], events, list, TODAY));
+    const [was, is] = [bal(h), bal(next)];
+    const moves = list.flatMap((a) => {
+      const by = Math.round((is.get(a.id)! - was.get(a.id)!) * 100) / 100;
+      return by === 0 ? [] : [`the balance of ${name(a)} goes ${by > 0 ? "up" : "down"} by ${formatMoneyExact(Math.abs(by), "INR")}`];
+    });
+    eq(text ?? "", moves.length === 0 ? "" : `Saved like this, ${moves.join(" and ")}.`, "(just what the balances do)");
+    return text;
+  };
+  const open = fd({ autoPayout: undefined, fd: { ratePct: 7, compounding: "quarterly", maturityDate: "2027-08-01" } });
+  eq(says(open, open), undefined, "nothing changed: nothing to say");
+  eq(says(open, { ...open, cashAccountId: "L" }), "Saved like this, the balance of River Bank goes up by ₹1,50,000 and the balance of Lake Bank goes down by ₹1,50,000.", "to another account: the start and the top-up, 100,000 + 50,000");
+  eq(says({ ...open, cashAccountId: "S1" }, { ...open, cashAccountId: "S2" }), "Saved like this, the balance of Savings of p1 goes up by ₹1,50,000 and the balance of Savings of p2 goes down by ₹1,50,000.", "between two accounts with one name");
+  const plain = { ...open, fd: undefined };
+  eq(says(plain, { ...plain, cashAccountId: undefined, cashLinkFrom: undefined }), "Saved like this, the balance of River Bank goes up by ₹50,000.", "a plain fund no longer linked: its buys");
+  eq(says(plain, open), "Saved like this, the balance of River Bank goes down by ₹1,00,000.", "made a deposit: its start counts from now on");
+  // 150,000 x 1.071859031 = 160,778.85; at 8%, x 1.02^4 = 1.08243216: 162,364.82.
+  eq(says(fd(), fd({ fd: { ratePct: 8, compounding: "quarterly", maturityDate: "2026-08-01" } })), "Saved like this, the balance of River Bank goes up by ₹1,585.97.", "another rate on a deposit that is paid out");
+  eq(says(fd(), fd({ autoPayout: undefined })), "Saved like this, the balance of River Bank goes down by ₹1,60,778.85.", "its payout switched off");
+  // 10% a year on the account, credited yearly: the interest it estimates moves too.
+  const earning = [bank("R", "River Bank", { interest: { ratePct: 10, frequency: "annually" } }), ...accounts.slice(1)];
+  const interest = says(open, { ...open, cashAccountId: undefined, cashLinkFrom: undefined }, earning);
+  const other0 = [{ ...earning[0]!, openingBalance: 0 }, ...earning.slice(1)];
+  eq(says(open, { ...open, cashAccountId: undefined, cashLinkFrom: undefined }, other0), interest, "the same with money that came from another holding");
+  ok(interest !== undefined && interest !== "Saved like this, the balance of River Bank goes up by ₹1,50,000.", "an account that earns interest: with what that adds");
 }
 
 done();

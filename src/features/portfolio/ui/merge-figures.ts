@@ -90,7 +90,7 @@ const AUTOPAY_PASSES = 10;
  *  longer owes (a refund that came with the other device's records), and the next pass can then
  *  record another (under card terms the merge changed). The figures are of the data once that has
  *  settled, which is what the dashboard then shows. */
-function afterAutopay(state: PortfolioState, asOf: string): PortfolioState {
+export function afterAutopay(state: PortfolioState, asOf: string): PortfolioState {
   let s = state;
   for (let pass = 0; pass < AUTOPAY_PASSES; pass++) {
     const desired = desiredAutopayTransfers(s.accounts, s.transactions, asOf, s.fx);
@@ -116,6 +116,8 @@ function afterAutopay(state: PortfolioState, asOf: string): PortfolioState {
 export interface Figures {
   total: number;
   balances: Map<string, number>;
+  /** The interest estimate inside each balance. */
+  interest: ReadonlyMap<string, number>;
   /** The investments net worth leaves out because their value isn't known (none saved, or a trade
    *  after the last one), by id, with their names. One fully sold holds nothing, and isn't here. */
   unvalued: Map<string, string>;
@@ -150,7 +152,7 @@ export function figuresOf(state: PortfolioState, today: string): Figures {
     if ((v !== null && v !== undefined && Number.isFinite(v)) || isClosed(scan.byHolding.get(h.id) ?? [])) valued.add(h.id);
     else unvalued.set(h.id, h.name);
   }
-  return { total: nw.total, balances: scan.balances, unvalued, valued, movements: scan.movements, byHolding: scan.byHolding, lines: new Map() };
+  return { total: nw.total, balances: scan.balances, interest: scan.interestByAccount, unvalued, valued, movements: scan.movements, byHolding: scan.byHolding, lines: new Map() };
 }
 
 /** For each of `ids`, a text of all the money that holding moves on its way into or out of an

@@ -6,9 +6,12 @@ import { createContext, useContext } from "react";
 
 export type TabId = "dashboard" | "expenses" | "investments" | "accounts" | "settings";
 
-export const NavContext = createContext<(tab: TabId) => void>(() => undefined);
+/** `open`: also open the tab's import. */
+type Navigate = (tab: TabId, open?: "import") => void;
+
+export const NavContext = createContext<Navigate>(() => undefined);
 
 /** Switch the active top-level tab. */
-export function useNavigate(): (tab: TabId) => void {
+export function useNavigate(): Navigate {
   return useContext(NavContext);
 }

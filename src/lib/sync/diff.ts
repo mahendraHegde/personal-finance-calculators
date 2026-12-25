@@ -46,8 +46,15 @@ function stable(value: unknown): string {
  *  merge share this set. A row that differs only in these is the same row: counting it as changed
  *  showed a review with nothing in it, kept a pure addition from loading by itself, and in the
  *  merge manufactured dozens of "conflicts" whose two options rendered identically (two devices
- *  each writing the same autopay transfer, which has a fixed id). */
-export const BOOKKEEPING: ReadonlySet<string> = new Set(["updatedAt", "editedAt", "author"]);
+ *  each writing the same autopay transfer, which has a fixed id). So does the same trade file
+ *  imported on two devices: each entry has a fixed id and its own `createdAt` (BUG-86). */
+export const BOOKKEEPING: ReadonlySet<string> = new Set(["updatedAt", "editedAt", "createdAt", "author"]);
+
+/** Which rows of files a record stands for, and the names files use for it: a merge gives both copies the
+ *  marks of either. And what a wallet value says of its amount (the wallet it is from, the holdings it was
+ *  kept beside): that stays with the copy that is kept. So they are never a choice there. The review lists
+ *  them: loading takes them over. */
+export const MARKS: ReadonlySet<string> = new Set(["importedAs", "importSymbols", "readFrom", "keptWith"]);
 
 /** `false` and "field absent" mean the same thing for the app's optional on/off fields
  *  (`archived`, `excludeFromBalance`, and the rest: none of them means "on" when absent). One code
@@ -56,14 +63,18 @@ export const BOOKKEEPING: ReadonlySet<string> = new Set(["updatedAt", "editedAt"
  *  review listed as changed a record the merge then called identical.
  *  It goes by the value, for every top-level field of every record (nested values are compared as
  *  they are). So a new top-level on/off field must also mean "off" when absent: one meaning "on"
- *  would have its change to `false` hidden from the review, the merge and the start-up auto-load. */
-export const sameEmptiness = (a: unknown, b: unknown): boolean =>
-  (a === undefined || a === false) && (b === undefined || b === false);
+ *  would have its change to `false` hidden from the review, the merge and the start-up auto-load.
+ *
+ *  An empty `note` is no note (BUG-32): nothing goes by the difference (the import lists only leave
+ *  out their "No note" for it). Only that field: an empty name is a value, and undoing an import
+ *  tells other empty text from a missing field. */
+export const sameEmptiness = (field: string, a: unknown, b: unknown): boolean => isUnset(field, a) && isUnset(field, b);
+const isUnset = (field: string, v: unknown): boolean => v === undefined || v === false || (field === "note" && v === "");
 
 function content(rec: Keyed): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(rec as unknown as Record<string, unknown>)) {
-    if (BOOKKEEPING.has(k) || sameEmptiness(v, undefined)) continue;
+    if (BOOKKEEPING.has(k) || isUnset(k, v)) continue;
     out[k] = v;
   }
   return out;
@@ -76,7 +87,7 @@ function changedFields(before: Keyed, after: Keyed): string[] {
     if (BOOKKEEPING.has(k)) continue;
     const a = (before as unknown as Record<string, unknown>)[k];
     const b = (after as unknown as Record<string, unknown>)[k];
-    if (sameEmptiness(a, b)) continue;
+    if (sameEmptiness(k, a, b)) continue;
     if (stable(a) !== stable(b)) out.push(k);
   }
   return out.sort();

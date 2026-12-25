@@ -7,15 +7,21 @@ import { CORRECTIONS_DOC_VERSION, docSchemaVersion, KNOWN_DOC_VERSION, SCHEMA } 
 import { createPortfolioStore, isUndoGone } from "../src/features/portfolio/state/store";
 import { SyncController } from "../src/features/portfolio/state/sync-controller";
 import { memoryUndoKeeper } from "../src/features/portfolio/state/merge-undo";
+import { editTime } from "../src/lib/sync/merge";
 import type { SnapshotMeta } from "../src/lib/sync/types";
+import { savedAtText } from "../src/features/portfolio/ui/merge-labels";
+import { olderDevicesText } from "../src/features/portfolio/ui/sync-readings";
+import { API_KEY, device, pretendGoogle, type Device } from "./_fake-google";
 import {
   asCorrection,
+  CORRECTIONS_FROM,
   correctionContext,
   correctionsConverted,
   devicesBehind,
+  FILE_PAYMENTS_FROM,
+  isFrom,
   isOldCorrection,
   oldCorrections,
-  readsCorrections,
   txnKind,
   withCorrectionsConverted,
 } from "../src/features/portfolio/domain/corrections";
@@ -201,7 +207,7 @@ section("[corrections] which versions read the new type");
     ["1.1", false],
     [undefined, false],
   ] as const) {
-    eq(readsCorrections(v), want, `${v ?? "no version recorded"}: ${want ? "reads it" : "doesn't, or isn't known to"}`);
+    eq(isFrom(v, CORRECTIONS_FROM), want, `${v ?? "no version recorded"}: ${want ? "reads it" : "doesn't, or isn't known to"}`);
   }
 }
 
@@ -218,18 +224,79 @@ section("[corrections] the devices that must update first");
     f("__untagged:a1", 1, "2026-01-01T09:00:00Z", ""),
     f("__untagged:a2", 2, "2026-02-01T09:00:00Z", ""),
   ];
-  const behind = devicesBehind(files, "me");
+  const behind = devicesBehind(files, "me", CORRECTIONS_FROM);
   eq(
     behind.map((d) => `${d.author || "?"}@${d.savedAt.slice(0, 10)}:${d.appVersion ?? "-"}`).join(" "),
     "?@2026-02-01:- Asha@2026-10-01:- Asha@2026-12-15:1.0.0",
     "this device is skipped; the phone's latest file is v1.1.0, so it isn't listed; the tablet's highest version is v1.0.0 even though a later-dated file says v1.1.0; the laptop recorded none; the untagged files are one entry, their latest; oldest first",
   );
-  eq(devicesBehind(files.filter((x) => x.deviceId === "phone" || x.deviceId === "me"), "me").length, 0, "only this device and an updated one: none");
-  eq(devicesBehind([], "me").length, 0, "an empty folder: none");
+  eq(devicesBehind(files.filter((x) => x.deviceId === "phone" || x.deviceId === "me"), "me", CORRECTIONS_FROM).length, 0, "only this device and an updated one: none");
+  eq(devicesBehind([], "me", CORRECTIONS_FROM).length, 0, "an empty folder: none");
   // Two files of one version (a re-upload): the later save is the device's latest.
   const tie = [f("pad", 5, "2026-12-01T09:00:00Z", "Asha", "1.0.0"), f("pad", 5, "2026-12-02T09:00:00Z", "Asha", "1.1.0")];
-  eq(devicesBehind(tie, "me").length, 0, "the same version twice: the later save (v1.1.0) counts");
-  eq(devicesBehind([...tie].reverse(), "me").length, 0, "…in either order");
+  eq(devicesBehind(tie, "me", CORRECTIONS_FROM).length, 0, "the same version twice: the later save (v1.1.0) counts");
+  eq(devicesBehind([...tie].reverse(), "me", CORRECTIONS_FROM).length, 0, "…in either order");
+}
+
+section("[import] before a bank or card file comes in: the devices whose card auto-pay can change it");
+{
+  const f = (deviceId: string, appVersion?: string) => ({ deviceId, version: 1, savedAt: "2026-12-20T09:00:00.000Z", author: deviceId, ...(appVersion ? { appVersion } : {}) });
+  const files = [f("me", "1.1.0"), f("asha", "1.1.0"), f("ravi", "1.2.0"), f("mira", "1.10.0"), f("dev", "dev"), f("old")];
+  eq(devicesBehind(files, "me", FILE_PAYMENTS_FROM).map((d) => d.author).join(), "asha,dev,old", "v1.1.0 is too old for this, v1.2.0 and later aren't; this device isn't named");
+  eq(devicesBehind(files, "me", CORRECTIONS_FROM).map((d) => d.author).join(), "dev,old", "…and v1.1.0 is new enough to read corrections");
+}
+{
+  const at = "2026-12-20T09:00:00.000Z";
+  const when = savedAtText(at);
+  const then = "Update the app there before you import: an older one can change or remove card payments that match the file. If that is done, or the device is no longer used, just go on.";
+  eq(olderDevicesText([]), null, "none: no line");
+  eq(
+    olderDevicesText([{ author: "Asha", savedAt: at, appVersion: "1.1.0" }]),
+    `May still run a version of the app before v1.2.0: Asha (last synced ${when} with v1.1.0). ${then}`,
+    "one: who, when, which version, and what to do",
+  );
+  eq(
+    olderDevicesText([{ author: "", savedAt: at }, { author: "Ravi", savedAt: "yesterday", appVersion: "dev" }]),
+    `May still run a version of the app before v1.2.0: a device without a name (last synced ${when} with a version before 1.0.0); Ravi (last synced at an unknown time with a development copy). ${then}`,
+    "two, with what isn't known said",
+  );
+}
+{
+  const google = pretendGoogle();
+  const a = google.account("a@example.com");
+  google.folder("F1", "Family", a);
+  const looks = async (d: Device, want: string, requests: number, name: string): Promise<void> => {
+    const mark = google.requests.length;
+    const found = await d.sync.olderDevices(FILE_PAYMENTS_FROM).then((l) => l.map((x) => `${x.author} v${x.appVersion}`).join(), String);
+    eq(found, want, name);
+    eq(google.requests.length - mark, requests, `…with ${requests} request${requests === 1 ? "" : "s"}`);
+  };
+  const file = (deviceId: string, appVersion: string): void =>
+    void google.drop("F1", { name: deviceId, appProperties: { pfApp: "portfolio", version: "1", deviceId, author: deviceId, savedAt: "2026-12-20T09:00:00.000Z", appVersion }, body: new Uint8Array() });
+  const me = await device(google);
+  await looks(me, "", 0, "no folder: nothing to say");
+  me.window.signsIn(a);
+  me.picker.picks("F1");
+  await me.sync.connectFolder(API_KEY);
+  await looks(me, "", 1, "an empty folder: nothing to say");
+  file("Asha", "1.1.0");
+  file("Ravi", "1.2.0");
+  await looks(me, "Asha v1.1.0", 1, "the device that is behind is found");
+  const nav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  Object.defineProperty(globalThis, "navigator", { value: { onLine: false }, configurable: true });
+  await looks(me, "", 0, "offline: nothing, and nobody is asked");
+  if (nav) Object.defineProperty(globalThis, "navigator", nav);
+  const real = globalThis.fetch;
+  let asked = 0;
+  globalThis.fetch = (async () => {
+    asked++;
+    throw new TypeError("fetch failed");
+  }) as typeof fetch;
+  await looks(me, "", 0, "Google doesn't answer: nothing, and no error");
+  eq(asked, 1, "…after one try");
+  globalThis.fetch = real;
+  google.now += 2 * 60 * 60 * 1000; // a sign-in lasts an hour
+  await looks(me, "", 0, "signed out: nothing, and nobody is asked");
 }
 
 section("[corrections] the Type filter leaves corrections out unless one account is shown");
@@ -301,7 +368,7 @@ section("[corrections] converting a list as a merge writes it");
   const mixed = [...converted, entry({ id: "c8", type: "expense", amount: 60, note: CORRECTION_NOTE, excludeFromReports: true })];
   const out = withCorrectionsConverted(mixed, ctx, stamp);
   const c8 = out.find((t) => t.id === "c8");
-  eq(`${c8?.type}|${c8?.lowersBalance}|${c8?.amount}|${c8?.updatedAt}|${c8?.author}`, "correction|true|60|2026-12-22T10:00:00.000Z|Asha", "converted: the old one c8 becomes a lowering correction, stamped");
+  eq(`${c8?.type}|${c8?.lowersBalance}|${c8?.amount}|${c8?.updatedAt}|${editTime(c8!)}`, "correction|true|60|2026-12-22T10:00:00.000Z|undefined", "converted: the old one c8 becomes a lowering correction, written then, and edited by no one");
   eq(out.filter((t, i) => t !== mixed[i]).map((t) => t.id).join(","), "c8", "…and nothing else changes");
   eq(withCorrectionsConverted(converted, ctx, stamp), converted, "nothing old left: the same list");
 }
@@ -381,12 +448,13 @@ section("[corrections] the store converts, and a second time finds nothing");
   eq((await store.exportDocument()).schemaVersion, 3, "the snapshot says 3 before");
   const version = store.getState().version;
   const started = new Date().toISOString();
+  const edited = new Map(store.getState().transactions.map((t) => [t.id, t.updatedAt]));
   eq(await store.convertCorrections(), 3, "three converted (c1, c2, lx)");
   eq(store.getState().version, version + 1, "in one write");
   const now = store.getState().transactions;
   eq(now.filter((t) => t.type === "correction").map((t) => t.id).sort().join(","), "c1,c2,lx", "the three have the new type");
   eq(now.find((t) => t.id === "c2")?.lowersBalance, true, "c2 lowers");
-  eq(now.filter((t) => t.type === "correction").every((t) => t.author === store.getState().settings.author), true, "each converted entry carries this device's name");
+  eq(now.filter((t) => t.type === "correction").every((t) => editTime(t) === Date.parse(edited.get(t.id)!)), true, "each converted entry keeps the time of its last edit: an edit on another device isn't older than that");
   // A fresh edit time, so a merge against a copy still holding the old form suggests the new one.
   eq(now.filter((t) => t.type === "correction").every((t) => (t.updatedAt ?? "") >= started), true, "each converted entry has a new edit time");
   eq(now.find((t) => t.id === "lc")?.type, "income", "money lent in cash is untouched");
@@ -413,7 +481,9 @@ section("[corrections] the release that carries them");
   // The check for older devices reads 1.1.0 as the first version that knows corrections, so this
   // code must not be released under a lower number: every updated device would be named as behind.
   const version = (JSON.parse(readFileSync("package.json", "utf8")) as { version: string }).version;
-  ok(version === "1.0.0" || readsCorrections(version), `package.json says ${version}: 1.0.0 (not released yet), or a release the check counts as up to date`);
+  ok(version === "1.0.0" || isFrom(version, CORRECTIONS_FROM), `package.json says ${version}: 1.0.0 (not released yet), or a release the check counts as up to date`);
+  // The same for card payments that stand for a row of a file, first released in 1.2.0.
+  ok(version === "1.1.0" || isFrom(version, FILE_PAYMENTS_FROM), `package.json says ${version}: 1.1.0 (not released yet), or a release the import counts as up to date`);
 }
 
 done();

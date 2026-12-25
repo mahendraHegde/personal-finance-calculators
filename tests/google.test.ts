@@ -10,12 +10,18 @@ import { GoogleAuth, googleFetch, SignInRequiredError } from "../src/lib/google/
 import { accountOf, canOpen, WrongAccountError, type GoogleAccount } from "../src/lib/google/drive-identity";
 import { folderHasSyncData, parseMoveNotice } from "../src/lib/google/drive-provider";
 import { SCHEMA } from "../src/features/portfolio/model/schema";
+import { planImport } from "../src/features/portfolio/domain/import/holdings";
+import { NO_ANSWERS, reviewedPlan } from "../src/features/portfolio/domain/import/review";
+import { planTransactionImport, toCanonicalTxnRows } from "../src/features/portfolio/domain/import/transactions";
+import { AUTO_VALUATION_NOTE } from "../src/features/portfolio/domain/marks";
 import type { Transaction } from "../src/features/portfolio/model/types";
 import { createPortfolioStore, SyncTargetChangedError } from "../src/features/portfolio/state/store";
 import type { StartupCheck } from "../src/features/portfolio/state/sync-controller";
 import { accountSwitchPlan, accountSwitchSummary, asksForFoldersPassword, humanError, syncSituation } from "../src/features/portfolio/ui/sync-readings";
 import { SyncEngine, type SyncEngineOptions } from "../src/lib/sync/engine";
+import { DELETION_CAP } from "../src/lib/sync/deletions";
 import { conflictKey } from "../src/lib/sync/merge";
+import { parseCsvTable } from "../src/lib/util/csv";
 import { isNetworkFailure } from "../src/lib/util/http";
 import { API_KEY, CLIENT_ID, FakeWindow, device, memoryStorage, openAgain, pretendGoogle, settle, type Device, type FakeGoogle, type FileKind, type TokenStore } from "./_fake-google";
 import { done, eq, ok, section } from "./_harness";
@@ -1367,17 +1373,18 @@ section("[google/switch] is this device settled with its current folder?");
   ok(/aren't saved/.test(await asked), "a change made while the last save was on its way: not settled");
 
   // A sync that stopped without failing outright: this device's key no longer opens what the
-  // folder holds. Nothing is waiting to be published and nothing is unread, and it is still not
-  // a state to walk away from.
+  // folder holds, and no password file says the key is right. Nothing is waiting to be published
+  // and nothing is unread, and it is still not a state to walk away from.
   google.folder("F7", "Family 2024", b);
   google.folder("F8", "Someone else's", b);
   await connected(google, b, "F8", ["x1"], "another password");
   const odd = await connected(google, b, "F7", ["o1"]);
   google.files("F7", "portfolio")[0].body = google.files("F8", "portfolio")[0].body;
+  google.discard("F7", "portfolio-keyring");
   const reopened = await openAgain(google, odd);
   ok(!reopened.store.getState().dirty, "(a device with nothing of its own to publish)");
   const stuck = await why(reopened);
-  ok(/Vault doesn't match/.test(stuck), `a sync that stopped on a problem: not settled, and it says which: "${stuck}"`);
+  ok(/can't open the newest data/.test(stuck), `a sync that stopped on a problem: not settled, and it says which: "${stuck}"`);
 }
 
 /** Point a device at another folder, the way the folder picker does. */
@@ -3931,6 +3938,402 @@ section("[google/deletions] BUG-04: a device that doesn't know the deletions bri
   );
 }
 
+section("[google/deletions] BUG-70: in another folder too, what a device had deleted comes back only when asked");
+{
+  const SHOP = "imptxn:shop";
+  const pause = (): Promise<void> => new Promise((r) => setTimeout(r, 3));
+  type Case = { had?: Partial<Transaction>; make?: (d: Device) => Promise<void>; gone?: (d: Device) => Promise<unknown>; meanwhile?: (phone: Device, google: FakeGoogle, b: GoogleAccount) => Promise<void>; by?: string[] };
+  /** Laptop and phone share F1. The laptop deletes a row of a file (or does `gone`) and moves to F2 (or goes through
+   *  `by`); the phone, which never heard of that, does `meanwhile`, moves to F2 too and merges. Back on the laptop. */
+  const bothMoved = async ({ had = { id: SHOP }, make, gone = (d) => d.store.deleteTransaction(had.id!), meanwhile = async () => {}, by = ["F2"] }: Case = {}) => {
+    const google = pretendGoogle();
+    const b = google.account("b@example.com");
+    for (const f of ["F1", "F2", "F3"]) google.folder(f, `Family ${f}`, b);
+    const laptop = await connected(google, b, "F1", ["rent"]);
+    await laptop.store.saveTransaction({ ...row("shop"), ...had });
+    await make?.(laptop);
+    await laptop.sync.syncNow();
+    const phone = await connected(google, b, "F1");
+    await pause();
+    await gone(laptop);
+    await laptop.sync.syncNow();
+    for (const f of by) {
+      await pause();
+      await pointAt(laptop, f);
+      if ((await laptop.sync.startupCheck()).kind === "review") await reviewAndMerge(laptop);
+      else await laptop.sync.syncNow();
+    }
+    await meanwhile(phone, google, b);
+    await pointAt(phone, "F2");
+    await reviewAndMerge(phone);
+    return { google, laptop, phone };
+  };
+  const { google, laptop, phone } = await bothMoved();
+  eq(await comeBack(laptop), "review", "the laptop, back in sight, asks, as in the folder where it was deleted");
+  await pause();
+  eq((await laptop.sync.startupCheck()).kind, "review", "so it does when it is opened");
+  const second = await openAgain(google, laptop);
+  eq((await second.sync.startupCheck()).kind, "review", "and in a second tab");
+  eq(rows(laptop), "rent", "nothing was loaded");
+  const remote = (await laptop.sync.checkRemote())!;
+  eq(`${[...remote.rowsBack]}|${deletedSeen(remote)}`, `transactions:${SHOP}|`, "Pull latest: the review knows which record it is, and suggests no deletion");
+  const preview = await laptop.sync.previewMerge(remote.doc, remote.fileId);
+  eq(`${preview.plan.deletions.length}|${preview.plan.merged.transactions!.length}`, "0|2", "nor does the merge, which keeps the row");
+  await reviewAndReplace(laptop);
+  eq(`${rows(laptop)}|${laptop.store.getState().settings.deletions?.length ?? 0}`, `${SHOP},rent|0`, "loaded on purpose: it is back, and no longer known as deleted");
+  eq((await laptop.sync.startupCheck()).kind, "up-to-date", "and that was asked once");
+  await add(phone, "tea");
+  await phone.sync.syncNow();
+  eq((await laptop.sync.startupCheck()).kind, "applied", "the phone's next row loads by itself");
+
+  const typed = await bothMoved({ had: { id: "mine", importedAs: [SHOP] } });
+  eq((await typed.laptop.sync.startupCheck()).kind, "review", "a typed entry that stands for the row: the same");
+  eq([...(await typed.laptop.sync.checkRemote())!.rowsBack].join(), "transactions:mine", "and it is the one");
+  const edited = await bothMoved({ meanwhile: (phone) => phone.store.saveTransaction({ ...row(SHOP), amount: 120 }) });
+  eq((await edited.laptop.sync.startupCheck()).kind, "review", "edited there after it was deleted here: the same, as an edit doesn't make it a new entry (BUG-108)");
+  eq(rows(edited.laptop), "rent", "(nothing was loaded)");
+
+  /** What the laptop says when it is opened: the look, and the records that the review marks. */
+  const opened = async (d: Device): Promise<string> => {
+    const had = JSON.stringify(d.store.getState().transactions);
+    const { kind } = await d.sync.startupCheck();
+    const back = kind === "review" ? await d.sync.checkRemote() : null;
+    return `${kind}${JSON.stringify(d.store.getState().transactions) === had ? "" : ", changed"}: ${[...(back?.rowsBack ?? [])].sort().join()}${deletedSeen(back)}`;
+  };
+  const cases: [string, Case, string][] = [
+    ["a typed entry", { had: { id: "typed" } }, "transactions:typed"],
+    ["an account, a person and a category", {
+      make: async (d) => {
+        await d.store.savePerson({ id: "p2", name: "Asha" });
+        await d.store.saveAccount({ id: "A2", name: "Lake", type: "bank", currency: "INR", personId: "p1" });
+        await d.store.saveCategory({ id: "c1", name: "Food", kind: "expense" });
+      },
+      gone: async (d) => { await d.store.deletePerson("p2"); await d.store.deleteAccount("A2"); await d.store.deleteCategory("c1"); },
+    }, "accounts:A2,categories:c1,people:p2"],
+    ["a holding with its entry", {
+      make: async (d) => {
+        await d.store.saveHolding({ id: "H", name: "INFY", accountId: "A1", personId: "p1", assetClass: "equity", currency: "INR", incomeMode: "payout" });
+        await d.store.saveHoldingEvent({ id: "buy", holdingId: "H", type: "buy", date: "2026-01-01", units: 1, price: 10 });
+      },
+      gone: (d) => d.store.deleteHolding("H"),
+    }, "holdingEvents:buy,holdings:H"],
+    ["what a restore took out", { make: (d) => add(d, "typed"), gone: (d) => restoreKeeping(d, "rent") }, `transactions:${SHOP},transactions:typed`],
+    ["by way of a third folder", { had: { id: "typed" }, by: ["F3", "F2"] }, "transactions:typed"],
+    ["back to the first folder and away again", { had: { id: "typed" }, by: ["F2", "F1", "F2"] }, "transactions:typed"],
+  ];
+  for (const [what, given, marked] of cases) eq(await opened((await bothMoved(given)).laptop), `review: ${marked}`, what);
+
+  // A device that joined the new folder before the phone did hears of it from the laptop's snapshot, and asks too.
+  let tablet: Device | undefined;
+  const three = await bothMoved({ had: { id: "typed" }, meanwhile: async (_phone, google, b) => { tablet = await connected(google, b, "F2"); } });
+  eq(await opened(tablet!), "review: transactions:typed", "another device of the new folder");
+  // It says "Not now". The laptop takes the entry back and deletes it again, there: now it is a deletion of that folder.
+  await reviewAndReplace(three.laptop);
+  await pause();
+  await three.laptop.store.deleteTransaction("typed");
+  await three.laptop.sync.syncNow();
+  if ((await tablet!.sync.startupCheck()).kind === "review") await reviewAndReplace(tablet!);
+  await add(three.phone, "tea");
+  const old = (await three.phone.sync.checkRemote())!;
+  await three.phone.sync.commitMerge(await three.phone.sync.previewMerge({ ...old.doc, deletions: undefined }, old.fileId), {});
+  await three.phone.sync.syncNow();
+  eq(await opened(tablet!), "review: typed:here:delete", "brought back once more: asked about as that, and only once");
+  // The list was cut in the first folder: then the review says that it may have been deleted.
+  const learned = Array.from({ length: DELETION_CAP - 1 }, (_, i) => ({ collection: "transactions", id: `old${i}`, at: new Date(Date.now() + 60_000 + i).toISOString() }));
+  const cut = await bothMoved({ had: { id: "typed" }, gone: async (d) => {
+    await d.store.deleteTransaction("typed");
+    await pause();
+    await d.store.deleteTransaction("rent");
+    await d.store.applyDocument(await d.store.exportDocument(), { dirty: true, learnDeletions: learned });
+  } });
+  eq(await opened(cut.laptop), "review: transactions:rent", "one that the list still had, and an earlier one that it had no room for: asked about");
+  const check = (await cut.laptop.sync.checkRemote())!;
+  eq(`${check.forgotten?.added}|${check.rowsBack.size}`, "1|1", "the second as one that may have been deleted, and each once");
+  eq((await cut.laptop.sync.previewMerge(check.doc, check.fileId)).plan.maybeDeleted.length, 0, "which the merge says nothing of: the folder never forgot one");
+}
+
+section("[google/deletions] BUG-108: a record this device deleted and another device kept is loaded only when asked");
+{
+  const pause = (): Promise<void> => new Promise((r) => setTimeout(r, 3));
+  type Kept = (phone: Device, gone: () => Promise<void>) => Promise<void>;
+  const SHOP = "imptxn:shop";
+  /** Laptop, phone and tablet have the rent. The laptop deletes it, the tablet loads that, and the phone keeps it. */
+  const kept = async (how: Kept, id = "rent", x: Partial<Transaction> = {}) => {
+    const google = pretendGoogle();
+    const b = google.account("b@example.com");
+    for (const f of ["F1", "F2"]) google.folder(f, `Family ${f}`, b);
+    const laptop = await connected(google, b, "F1", ["shop"]);
+    await laptop.store.saveTransaction({ ...row(id), amount: 300, ...x });
+    await laptop.sync.syncNow();
+    const [phone, tablet] = [await connected(google, b, "F1"), await connected(google, b, "F1")];
+    await how(phone, async () => {
+      await pause();
+      await laptop.store.deleteTransaction(id);
+      await laptop.sync.syncNow();
+      await reviewAndReplace(tablet);
+      await pause();
+    });
+    await phone.sync.syncNow();
+    return { google, laptop, phone, tablet };
+  };
+  /** Does opening any of them ask something? And what they hold. */
+  const quiet = async (...all: Device[]): Promise<string> => {
+    const asks: string[] = [];
+    for (const d of [...all, ...all]) asks.push((await d.sync.startupCheck()).kind);
+    return `${asks.includes("review") ? "asks" : "quiet"} ${all.map(rows).join("|")}`;
+  };
+  const mergeKeeping = async (d: Device, choice: "keep" | "delete" | undefined = undefined): Promise<void> => {
+    const remote = (await d.sync.checkRemote())!;
+    const preview = await d.sync.previewMerge(remote.doc, remote.fileId);
+    await d.sync.commitMerge(preview, {}, choice === undefined ? {} : Object.fromEntries(preview.plan.deletions.map((r) => [conflictKey(r), choice])));
+    await d.sync.syncNow();
+  };
+  const byChoice: Kept = async (phone, gone) => {
+    await gone();
+    await mergeKeeping(phone, "keep");
+  };
+  const ways: [string, Kept, string?, Partial<Transaction>?][] = [
+    ["kept in a merge", byChoice],
+    ["kept in the merge of a device that has just joined the folder", async (phone, gone) => {
+      await pointAt(phone, "F2");
+      await phone.sync.syncNow();
+      await gone();
+      await pointAt(phone, "F1");
+      await mergeKeeping(phone);
+    }],
+    ["edited there after it was deleted", async (phone, gone) => {
+      await gone();
+      await phone.store.saveTransaction({ ...row("rent"), amount: 310 });
+      await mergeKeeping(phone);
+    }],
+    ["brought back by a restore there", async (phone, gone) => {
+      const backup = await phone.store.exportDocument();
+      await gone();
+      await reviewAndReplace(phone);
+      await phone.store.applyDocument(backup, { dirty: true, recordRemoved: true });
+    }],
+    ["a row of a file, kept in a merge", byChoice, SHOP],
+    ["an entry that stands for a row of a file, kept in a merge", byChoice, "mine", { importedAs: [SHOP] }],
+  ];
+  for (const [name, how, id = "rent", x] of ways) {
+    const { google, laptop, phone, tablet } = await kept(how, id, x);
+    const both = [id, "shop"].sort().join();
+    eq(rows(phone), both, `(${name}: the phone has it)`);
+    const looks = [await comeBack(laptop), (await laptop.sync.startupCheck()).kind, (await (await openAgain(google, laptop)).sync.startupCheck()).kind];
+    eq(`${looks.join()}|${rows(laptop)}`, "review,review,review|shop", `${name}: the laptop asks when it comes back, is opened, or has a second tab, and nothing is loaded`);
+    const remote = (await laptop.sync.checkRemote())!;
+    eq(`${[...remote.rowsBack].join()}|${remote.deletions.map((d) => `${d.id}:${d.suggestion}`).join()}`, `transactions:${id}|${id}:keep`, "…the review marks it, and what a merge suggests is as it was");
+    await reviewAndReplace(laptop);
+    eq(rows(laptop), both, "…loaded on purpose: it is back");
+    eq(`${(await laptop.sync.startupCheck()).kind} ${(await phone.sync.startupCheck()).kind}`, "up-to-date up-to-date", "…asked once, and not on the phone");
+    eq((await tablet.sync.startupCheck()).kind, "review", "…the tablet, which knows of the deletion too, asks for itself");
+    await reviewAndReplace(tablet);
+    // It is deleted again, on the laptop.
+    await pause();
+    await laptop.store.deleteTransaction(id);
+    await laptop.sync.syncNow();
+    eq((await phone.sync.startupCheck()).kind, "review", "…deleted again on the laptop: the phone is asked");
+    eq(deletedSeen(await phone.sync.checkRemote()), `${id}:there:delete`, "…and told to delete it");
+    await mergeKeeping(phone);
+    eq(rows(phone), "shop", "…which a merge does");
+    await reviewAndReplace(tablet);
+    eq(await quiet(laptop, tablet, phone), "quiet shop|shop|shop", "…and nobody asks again");
+  }
+
+  // Merge in place of loading.
+  for (const [choice, stays] of [[undefined, true], ["delete", false]] as const) {
+    const { laptop, phone, tablet } = await kept(byChoice);
+    await mergeKeeping(laptop, choice);
+    eq(rows(laptop), stays ? "rent,shop" : "shop", `merged on the laptop, ${stays ? "as suggested: it is back" : "with delete chosen: it stays out"}`);
+    eq((await phone.sync.startupCheck()).kind === "review", !stays, stays ? "…the phone isn't asked" : "…the phone is asked");
+    if (!stays) {
+      eq(deletedSeen(await phone.sync.checkRemote()), "rent:there:delete", "…and told to delete it, not to keep it once more");
+      await mergeKeeping(phone);
+    }
+    eq((await tablet.sync.startupCheck()).kind === "review", stays, stays ? "…the tablet, which knows of the deletion, is" : "…the tablet, which has it no more, has nothing to answer");
+    if (stays) await reviewAndReplace(tablet);
+    const at = stays ? "rent,shop" : "shop";
+    eq(await quiet(laptop, phone, tablet), `quiet ${at}|${at}|${at}`, "…and all three agree, with nothing more to ask");
+  }
+
+  // However it was deleted, and whenever the other device made its copy: before that, or after it.
+  const bank = async (d: Device, bring: number[] = [], into = "A1"): Promise<void> => {
+    const { rows: read } = toCanonicalTxnRows(parseCsvTable("Date,Note,Amount\n2026-05-01,Rent,-300\n2026-05-02,Food,-50\n"), { date: "Date", note: "Note", amount: "Amount" } as never, { dayFirst: true, mode: "sign", expenseIsNegative: true });
+    const { accounts, people, categories, transactions, settings } = d.store.getState();
+    const plan = planTransactionImport(read, { defaultAccountId: into, defaultPersonId: "p1", defaultCurrency: "INR", newAccountType: "bank", accounts, people, categories, transactions, deletions: settings.deletions });
+    await d.store.applyTransactionImport(reviewedPlan(plan, { ...NO_ANSWERS, count: "yes", bring: new Set(bring) }), { label: "may.csv" });
+  };
+  const trades = async (d: Device): Promise<void> => {
+    const { holdings, holdingEvents, settings } = d.store.getState();
+    await d.store.applyImport(planImport([{ action: "buy", symbol: "FUND", date: "2026-02-01", units: 1, price: 12, currency: "INR" }], { targetAccountId: "A1", targetPersonId: "p1", defaultAssetClass: "equity", defaultCurrency: "INR", holdings, events: holdingEvents, deletions: settings.deletions, asOf: "2026-12-23" }), { label: "trades.csv" });
+  };
+  const quantity = (d: Device): Promise<void> => d.store.setOpeningPosition("H1", { date: "2026-02-01", units: 4, price: 10 });
+  const undo = async (d: Device): Promise<void> => void (await d.store.undoImportBatch((await d.store.importBatches())[0]!.id));
+  const deleted: [string, (d: Device) => Promise<void>, (d: Device) => Promise<void>, number][] = [
+    ["a holding with its trades", trades, (d) => d.store.deleteHolding(d.store.getState().holdings.find((h) => h.id !== "H1")!.id), 2],
+    ["an account with its entries", (d) => bank(d, [], "A2"), async (d) => {
+      for (const t of d.store.getState().transactions.filter((x) => x.accountId === "A2")) {
+        await d.store.deleteTransaction(t.id);
+        await pause();
+      }
+      await d.store.deleteAccount("A2");
+    }, 3],
+    ["an undone import of a bank's file", bank, undo, 2],
+    ["an undone import of a broker's file", trades, undo, 2],
+    ["a first quantity", quantity, (d) => d.store.deleteHoldingEvent("opening-H1"), 1],
+  ];
+  const held = (d: Device): string => {
+    const { accounts, transactions, holdings, holdingEvents } = d.store.getState();
+    return [accounts, transactions, holdings, holdingEvents].map((l) => l.length).join(" ");
+  };
+  for (const [name, make, remove, n] of deleted) {
+    for (const when of ["before", "after"] as const) {
+      const google = pretendGoogle();
+      const b = google.account("b@example.com");
+      google.folder("F1", "Family", b);
+      const laptop = await connected(google, b, "F1", ["shop"]);
+      await laptop.store.saveAccount({ id: "A2", name: "Old", type: "bank", currency: "INR", personId: "p1" });
+      await laptop.store.saveHolding({ id: "H1", name: "Gold", personId: "p1", assetClass: "commodity", currency: "INR", incomeMode: "accumulating" });
+      await laptop.sync.syncNow();
+      const phone = await connected(google, b, "F1");
+      if (when === "before") await make(phone);
+      await pause();
+      await make(laptop);
+      const full = held(laptop);
+      await laptop.sync.syncNow(); // (an import undone before it was sent leaves nothing to know: BUG-100)
+      await pause();
+      await remove(laptop);
+      await laptop.sync.syncNow();
+      const without = held(laptop);
+      await pause();
+      if (when === "after") await make(phone);
+      await mergeKeeping(phone, "keep");
+      eq(held(phone), full, `(${name}, made on the phone ${when} the laptop deleted it: the phone has it)`);
+      const looks = [await comeBack(laptop), (await laptop.sync.startupCheck()).kind, (await (await openAgain(google, laptop)).sync.startupCheck()).kind];
+      eq(`${looks.join()}|${held(laptop)}|${(await laptop.sync.checkRemote())!.rowsBack.size}`, `review,review,review|${without}|${n}`, `${name}, made on the phone ${when} the laptop deleted it: the laptop asks about each record, and nothing is loaded`);
+      await reviewAndReplace(laptop);
+      eq(await quiet(laptop, phone).then((x) => x.split(" ")[0]), "quiet", "…loaded on purpose, it isn't asked again");
+      eq(held(laptop), full, "…and it is back");
+    }
+  }
+
+  // Deleted by hand: a row that another device's import makes afterwards isn't an answer to that.
+  {
+    const amounts = (d: Device): string => d.store.getState().transactions.map((t) => t.amount).sort((x, y) => x - y).join();
+    const rent = (d: Device): string => d.store.getState().transactions.find((t) => t.amount === 300 && t.id.startsWith("imptxn:"))!.id;
+    /** The laptop imports the file and deletes the rent. `phone`: what the phone did before it heard of that, and after. */
+    const deletedHere = async (tick: "hasn't heard of it" | "ticks it again" | "is with it in another folder now") => {
+      const google = pretendGoogle();
+      const b = google.account("b@example.com");
+      for (const f of ["F1", "F2"]) google.folder(f, `Family ${f}`, b);
+      const laptop = await connected(google, b, "F1", ["shop"]);
+      const phone = await connected(google, b, "F1");
+      const tablet = await connected(google, b, "F1");
+      await bank(laptop);
+      const id = rent(laptop);
+      await laptop.sync.syncNow();
+      await pause();
+      await laptop.store.deleteTransaction(id);
+      await laptop.sync.syncNow();
+      if (tick === "is with it in another folder now") {
+        await pointAt(laptop, "F2");
+        await laptop.sync.syncNow();
+        await pointAt(phone, "F2");
+      }
+      if (tick === "ticks it again") {
+        await reviewAndReplace(phone);
+        await bank(phone);
+        eq(amounts(phone), "50,100", "(the phone, which knows of it, leaves the row out)");
+      }
+      await pause();
+      await bank(phone, tick === "ticks it again" ? [1] : []);
+      if (tick === "ticks it again") await phone.sync.syncNow();
+      else await mergeKeeping(phone);
+      return { google, laptop, phone, tablet, id };
+    };
+    for (const how of ["hasn't heard of it", "ticks it again", "is with it in another folder now"] as const) {
+      const { google, laptop, phone, tablet, id } = await deletedHere(how);
+      const was = amounts(laptop);
+      eq(`${was}|${amounts(phone)}`, "50,100|50,100,300", `(${how}: the phone has the row, the laptop doesn't)`);
+      const looks = [await comeBack(laptop), (await laptop.sync.startupCheck()).kind, (await (await openAgain(google, laptop)).sync.startupCheck()).kind];
+      eq(`${looks.join()}|${amounts(laptop)}|${[...(await laptop.sync.checkRemote())!.rowsBack].join()}`, `review,review,review|${was}|transactions:${id}`, `a row that was deleted by hand on the laptop, and imported on the phone, which ${how}: the laptop asks about that row, and nothing is loaded`);
+      await reviewAndReplace(laptop);
+      eq(`${amounts(laptop)} ${(await laptop.sync.startupCheck()).kind} ${(await phone.sync.startupCheck()).kind}`, "50,100,300 up-to-date up-to-date", "…loaded on purpose it is back, and that is the only question");
+      if (how !== "is with it in another folder now") {
+        // The tablet hasn't been opened since before the import: it knows of the deletion only once it reads of it.
+        eq(`${(await tablet.sync.startupCheck()).kind} ${amounts(tablet)}`, "applied 50,100,300", "…one that never heard of the deletion has nothing to ask");
+      }
+    }
+  }
+
+  // An undone import that another device kept a row of: delete chosen in the merge is no deletion by hand.
+  {
+    const google = pretendGoogle();
+    const b = google.account("b@example.com");
+    google.folder("F1", "Family", b);
+    const laptop = await connected(google, b, "F1", ["shop"]);
+    await bank(laptop);
+    await laptop.sync.syncNow();
+    const phone = await connected(google, b, "F1");
+    await pause();
+    await laptop.store.undoImportBatch((await laptop.store.importBatches())[0]!.id);
+    await laptop.sync.syncNow();
+    await pause();
+    await phone.store.deleteTransaction(phone.store.getState().transactions.find((t) => t.amount === 50 && t.id.startsWith("imptxn:"))!.id);
+    await mergeKeeping(phone, "keep");
+    await mergeKeeping(laptop, "delete");
+    eq(rows(laptop), "shop", "an undone import, one row of it kept on the phone, and delete chosen on the laptop: it is out");
+    await bank(laptop);
+    eq(laptop.store.getState().transactions.map((t) => t.amount).sort((x, y) => x - y).includes(300), true, "…and the file, imported again, brings it in");
+  }
+
+  // The day's price: what the next refresh of that day writes is new, and nobody typed it.
+  {
+    const id = "auto-H1-2026-12-23";
+    const price = (d: Device): Promise<number> => d.store.addValuations([{ id, holdingId: "H1", date: "2026-12-23", type: "valuation", amount: 50, price: 5, note: AUTO_VALUATION_NOTE, createdAt: new Date().toISOString() }], "2026-12-23");
+    for (const when of ["before", "after", "after hearing of"] as const) {
+      const google = pretendGoogle();
+      const b = google.account("b@example.com");
+      google.folder("F1", "Family", b);
+      const laptop = await connected(google, b, "F1", ["shop"]);
+      await laptop.store.saveHolding({ id: "H1", name: "Fund", ticker: "FUND", personId: "p1", assetClass: "equity", currency: "INR", incomeMode: "accumulating" });
+      await laptop.store.saveHoldingEvent({ id: "e1", holdingId: "H1", date: "2026-01-02", type: "buy", units: 10, price: 4 });
+      await laptop.sync.syncNow();
+      const phone = await connected(google, b, "F1");
+      if (when === "before") await price(phone);
+      await pause();
+      await price(laptop);
+      await pause();
+      await laptop.store.deleteHoldingEvent(id);
+      await laptop.sync.syncNow();
+      await pause();
+      if (when === "after hearing of") await reviewAndReplace(phone);
+      if (when !== "before") await price(phone);
+      if (when === "after hearing of") await phone.sync.syncNow();
+      else await mergeKeeping(phone, "keep");
+      eq(`${(await laptop.sync.startupCheck()).kind} ${laptop.store.getState().holdingEvents.length}`, when === "before" ? "review 1" : "applied 2", `the day's price, deleted on the laptop and fetched on the phone ${when} that: ${when === "before" ? "the laptop asks" : "it loads by itself"}`);
+    }
+  }
+
+  // A payment of a card in the payer's file: the deletion of one that each device records says nothing of it.
+  {
+    const id = "autopay:C1:2026-05-10";
+    const google = pretendGoogle();
+    const b = google.account("b@example.com");
+    google.folder("F1", "Family", b);
+    const laptop = await connected(google, b, "F1", ["shop"]);
+    await laptop.store.saveAccount({ id: "C1", name: "Card", type: "creditcard", currency: "INR", personId: "p1" });
+    await laptop.sync.syncNow();
+    const phone = await connected(google, b, "F1");
+    await pause();
+    await phone.store.saveTransaction({ ...row(id), type: "transfer", transferToAccountId: "C1", date: "2026-05-28", importedAs: ["imptxn:A1:pay"] });
+    await phone.sync.syncNow();
+    await laptop.store.applyDocument(await laptop.store.exportDocument(), { dirty: false, learnDeletions: [{ collection: "transactions", id, at: new Date().toISOString(), undone: true }] });
+    const knows = laptop.store.getState().settings.deletions?.map((d) => d.id).join();
+    eq(`${knows}|${(await laptop.sync.startupCheck()).kind}|${rows(laptop)}`, `${id}|applied|${id},shop`, "a card's payment that an undone import took out here, and that stands for another row of the payer's file there: loads by itself");
+  }
+}
+
 section("[google/deletions] BUG-03: a deletion reaches a device that merges; a record kept against it isn't asked about again");
 {
   const google = pretendGoogle();
@@ -3949,7 +4352,9 @@ section("[google/deletions] BUG-03: a deletion reaches a device that merges; a r
   await tablet.sync.commitMerge(preview, {}, { [conflictKey(x)]: "keep" });
   await tablet.sync.syncNow();
   eq(rows(tablet), "x,y,z", "w goes; x, kept by choice, stays");
-  eq((await phone.sync.startupCheck()).kind, "applied", "the phone loads x back by itself: keeping it was a decision made after the deletion");
+  eq((await phone.sync.startupCheck()).kind, "review", "the phone asks before it loads x back (BUG-108)");
+  eq(deletedSeen(await phone.sync.checkRemote()), "x:here:keep", "and suggests no deletion: keeping it was a decision made after that");
+  await reviewAndMerge(phone);
   eq(rows(phone), "x,y,z", "and both devices agree");
   eq(phone.store.getState().settings.deletions?.map((d) => d.id).join(","), "w", "x is off the phone's list now that it exists again");
 }
@@ -3981,7 +4386,8 @@ section("[google/deletions] r17 HIGH-1: an investment deleted on one device stay
   await tablet.sync.commitMerge(preview, {}, {});
   await tablet.sync.syncNow();
   eq(holdingsOf(tablet), "H1|e1->H1,e2->H1", "merged with the suggestions, the new buy still has its investment, and the investment is whole");
-  eq((await phone.sync.startupCheck()).kind, "applied", "the phone takes the investment back by itself: it was kept after the deletion");
+  eq((await phone.sync.startupCheck()).kind, "review", "the phone asks before it takes the investment back (BUG-108)");
+  await reviewAndMerge(phone);
   eq(holdingsOf(phone), "H1|e1->H1,e2->H1", "and both devices agree");
 }
 
@@ -4010,8 +4416,458 @@ section("[google/deletions] r17 MEDIUM-1: a restore that brings back deleted row
   await phone.sync.commitMerge(await phone.sync.previewMerge(back!.doc, back!.fileId), {}, {});
   await phone.sync.syncNow();
   eq(rows(phone), "t1,tt,x1,x2", "merged with the suggestions, the restore holds and the tablet's row arrives");
-  eq((await tablet.sync.startupCheck()).kind, "applied", "the tablet takes them back by itself: restoring them came after the deletion");
+  eq((await tablet.sync.startupCheck()).kind, "review", "the tablet, which knows of the deletions, asks before it takes them back (BUG-108)");
+  await reviewAndMerge(tablet);
   eq(rows(tablet), "t1,tt,x1,x2", "and both devices agree");
+}
+
+// ---------------------------------------------------------------------------
+// Snapshots that can't be used (BUG-29)
+// ---------------------------------------------------------------------------
+
+type AnyDoc = Record<string, unknown> & { data: Record<string, unknown> };
+/** Rewrite what `d` last published to `folder`, sealed with its own key, as another version of the
+ *  app (or a damaged device) would have written it: `label` goes over the file's label. A text in
+ *  place of a document is a whole file. */
+async function rewrite(google: FakeGoogle, folder: string, d: Device, change: (doc: AnyDoc) => unknown, label: Record<string, string> = {}): Promise<void> {
+  const file = google.files(folder, "portfolio").filter((f) => f.appProperties.deviceId === d.store.getState().settings.deviceId).at(-1)!;
+  const codec = (d.sync as unknown as { codec: { encode: (doc: unknown) => Promise<Uint8Array>; decode: (bytes: Uint8Array) => Promise<AnyDoc> } }).codec;
+  const changed = change(await codec.decode(file.body));
+  file.body = typeof changed === "string" ? new TextEncoder().encode(changed) : await codec.encode(changed);
+  Object.assign(file.appProperties, label);
+}
+/** How many snapshots have been downloaded since `mark`. */
+const downloads = (google: FakeGoogle, mark: number): number => google.requests.slice(mark).filter((r) => /GET \/files\/file-/.test(r)).length;
+/** Coming back to the app after a review was offered and left for later. */
+async function comeBack(d: Device): Promise<string> {
+  (d.sync as unknown as { deps: { reviewHoldMs?: number } }).deps.reviewHoldMs = 0;
+  await new Promise((done) => setTimeout(done, 2));
+  return (await d.sync.lookOnReturn()).kind;
+}
+const SAVE_AGAIN =
+  "so it wasn't loaded and nothing on this device was changed: open the app on the device that saved it, change something there so it syncs again, then try again here.";
+const NEWER_SNAPSHOT =
+  "A snapshot in the shared folder was made by a newer version of the app, so it wasn't loaded and nothing on this device was changed: update the app on this device first (close it and open it again), then try again.";
+const DAMAGED_SNAPSHOT = `A snapshot in the shared folder has damaged records in it, ${SAVE_AGAIN}`;
+const withRows = (change: (rows: Transaction[]) => unknown) => (doc: AnyDoc): AnyDoc => ({
+  ...doc,
+  data: { ...doc.data, transactions: change(doc.data.transactions as Transaction[]) },
+});
+
+section("[google/unusable] a snapshot this app can't use is not loaded, nothing is sent over it, and the message says what to do");
+{
+  const cases: [string, (doc: AnyDoc) => unknown, string][] = [
+    ["in a later format", () => '{"format":"pfdb-v3","iv":"AAAA","ciphertext":"AAAA"}', NEWER_SNAPSHOT],
+    ["from a newer version of the app", (doc) => ({ ...doc, schemaVersion: 5 }), NEWER_SNAPSHOT],
+    ["without a version", (doc) => ({ ...doc, version: undefined }), `A snapshot in the shared folder has no usable version number, ${SAVE_AGAIN}`],
+    ["with one record twice", withRows((all) => [...all, all[0]]), DAMAGED_SNAPSHOT],
+  ];
+  for (const [what, change, sentence] of cases) {
+    const google = pretendGoogle();
+    const b = google.account("b@example.com");
+    google.folder("F1", "Family", b);
+    const phone = await connected(google, b, "F1", ["p1"]);
+    const tablet = await connected(google, b, "F1");
+    await add(tablet, "t1");
+    await tablet.sync.syncNow();
+    await rewrite(google, "F1", tablet, change);
+    const record = JSON.stringify(await phone.store.persistedSyncState());
+
+    // The phone starts again, holding nothing unsent: a sound snapshot would load by itself.
+    const again = await openAgain(google, phone);
+    (again.sync as unknown as { deps: { reviewHoldMs?: number } }).deps.reviewHoldMs = 0;
+    eq((await again.sync.startupCheck()).kind, "review", `${what}: the start stops for the person`);
+    eq(again.sync.getStatus().problem?.text, sentence, "…and the notice says what is wrong and what to do");
+    let mark = google.requests.length;
+    eq(`${await comeBack(again)} ${await comeBack(again)} ${downloads(google, mark)}`, "review review 0", "coming back to the app twice doesn't download it again");
+    eq(again.sync.getStatus().problem?.text, sentence, "…and the notice still says what is wrong");
+    mark = google.requests.length;
+    eq(humanError(await failure(() => again.sync.checkRemote())), sentence, "Pull latest looks again, and says the same");
+    // A format it doesn't know is read once more, for its marker.
+    eq(downloads(google, mark), what === "in a later format" ? 2 : 1, "…having downloaded it");
+    eq(rows(again), "p1", "the phone's records are as they were");
+    eq(JSON.stringify(await again.store.persistedSyncState()), record, "…and so are its version and its sync record");
+
+    // Its own next change stays here. The key is the folder's, so no password is asked for.
+    await add(again, "p2");
+    const folder = snapshots(google, "F1");
+    await again.sync.syncNow();
+    eq(snapshots(google, "F1"), folder, "nothing is sent over the snapshot it couldn't read");
+    ok(/Pull latest/.test(again.sync.getStatus().message ?? ""), "…the phone says to pull it first");
+    eq(again.sync.hasVault(), true, "…and is not locked out: the password was never the matter");
+    eq(rows(again), "p1,p2", "its new record is kept");
+
+    // The way out the message gives: the tablet saves again, and the phone tries again.
+    await add(tablet, "t2");
+    await tablet.sync.syncNow();
+    await reviewAndMerge(again);
+    eq(rows(again), "p1,p2,t1,t2", "once the tablet has saved a good one, the two combine with nothing lost");
+  }
+}
+
+section("[google/unusable] a snapshot that doesn't open isn't said to be from a newer version");
+{
+  const google = pretendGoogle();
+  const b = google.account("b@example.com");
+  google.folder("F1", "Family", b);
+  const phone = await connected(google, b, "F1", ["p1"]);
+  const tablet = await connected(google, b, "F1");
+  await add(tablet, "t1");
+  await tablet.sync.syncNow();
+  await rewrite(google, "F1", tablet, () => '{"format":"pfdb-v2","iv":"AAAA","ciphertext":"AAAA"}');
+  const again = await openAgain(google, phone);
+  eq((await again.sync.startupCheck()).kind, "review", "the start stops for the person");
+  ok(/^Couldn't read the newest snapshot/.test(again.sync.getStatus().problem?.text ?? ""), "…and says it couldn't be read, not that an update would help");
+}
+
+section("[google/unusable] a folder from before password files isn't upgraded from a snapshot that can't be used");
+{
+  // The newest snapshot is what the phone would take over before it gives the folder its password.
+  const google = pretendGoogle();
+  const b = google.account("b@example.com");
+  google.folder("F1", "Family", b);
+  const old = await legacyFolder(google, b, "F1", ["old1"]);
+  const file = google.files("F1", "portfolio")[0]!;
+  const kdf = (JSON.parse(new TextDecoder().decode(file.body)) as { kdf: { salt: string; iterations: number } }).kdf;
+  const codec = createEncryptedCodec<AnyDoc>(await deriveKey(PASSWORD, kdf), kdf);
+  const sound = await codec.decode(file.body);
+  file.body = await codec.encode(withRows((all) => [...all, all[0]])(sound));
+  const phone = await device(google);
+  phone.window.signsIn(b);
+  phone.picker.picks("F1");
+  await phone.sync.connectFolder(API_KEY);
+  const before = `${snapshots(google, "F1")} ${fileIds(google, "F1")}`;
+  eq(text(await failure(() => phone.sync.setupVault(PASSWORD))), DAMAGED_SNAPSHOT, "the right password on a damaged snapshot: the snapshot is named, not the password");
+  ok(/Incorrect password/.test(text(await failure(() => phone.sync.setupVault("another password")))), "a wrong one is still said to be wrong");
+  eq(rows(phone), "", "nothing was loaded");
+  eq((await phone.store.persistedSyncState()).lastSyncedVersion, 0, "…or recorded as read");
+  eq(`${snapshots(google, "F1")} ${fileIds(google, "F1")}`, before, "…and nothing was written to the folder");
+
+  // The device that wrote it holds the data itself: it upgrades, and the phone joins.
+  await old.sync.setupVault(PASSWORD);
+  await phone.sync.setupVault(PASSWORD);
+  await phone.sync.startupCheck();
+  eq(rows(phone), "old1", "upgraded where it was written, the phone joins and has the data");
+}
+{
+  // A second snapshot at the newest one's version: read and combined before the upgrade.
+  const google = pretendGoogle();
+  const b = google.account("b@example.com");
+  google.folder("F1", "Family", b);
+  await legacyFolder(google, b, "F1", ["old1"], 9);
+  const newest = google.files("F1", "portfolio")[0]!;
+  const kdf = (JSON.parse(new TextDecoder().decode(newest.body)) as { kdf: { salt: string; iterations: number } }).kdf;
+  const codec = createEncryptedCodec<AnyDoc>(await deriveKey(PASSWORD, kdf), kdf);
+  const twin = withRows(() => [row("other1"), { amount: 5 }])(await codec.decode(newest.body));
+  google.drop("F1", { ...newest, appProperties: { ...newest.appProperties, deviceId: "another device", savedAt: "2020-01-01T00:00:00.000Z" }, body: await codec.encode(twin) });
+  const phone = await device(google);
+  phone.window.signsIn(b);
+  phone.picker.picks("F1");
+  await phone.sync.connectFolder(API_KEY);
+  const said = text(await failure(() => phone.sync.setupVault(PASSWORD)));
+  ok(/^One of the shared folder's files is damaged or can't be read, so the encryption upgrade was not started here\./.test(said), `a damaged one beside the newest stops the upgrade, and says so ("${said}")`);
+  eq(fileIds(google, "F1", "portfolio-keyring"), "", "the folder gets no password file");
+}
+
+section("[google/unusable] an old folder whose newest snapshot is in a later format isn't given a new password over it");
+{
+  const google = pretendGoogle();
+  const b = google.account("b@example.com");
+  google.folder("F1", "Family", b);
+  const old = await legacyFolder(google, b, "F1", ["old1"]);
+  const [file] = google.files("F1", "portfolio");
+  google.drop("F1", { ...file!, appProperties: { ...file!.appProperties, deviceId: "another device", version: "50" }, body: new TextEncoder().encode('{"format":"pfdb-v3"}') });
+  const before = `${snapshots(google, "F1")} ${fileIds(google, "F1")}`;
+  const phone = await device(google);
+  phone.window.signsIn(b);
+  phone.picker.picks("F1");
+  await phone.sync.connectFolder(API_KEY);
+  eq(text(await failure(() => phone.sync.setupVault(PASSWORD))), NEWER_SNAPSHOT, "a new device is told to update");
+  const { kdf } = JSON.parse(new TextDecoder().decode(file!.body)) as { kdf: { salt: string; iterations: number } };
+  await old.store.saveSettings({ vaultKdf: kdf }); // it kept its key's details, as the older versions did
+  eq(text(await failure(() => old.sync.setupVault(PASSWORD))), NEWER_SNAPSHOT, "…and so is the one that wrote the older snapshot");
+  eq(`${snapshots(google, "F1")} ${fileIds(google, "F1")}`, before, "nothing was written to the folder");
+}
+
+/** Put `stored` in the device's settings row behind the store's back, as nothing writes such a row
+ *  any more, and open the app again. */
+async function leftWith(google: FakeGoogle, d: Device, stored: Record<string, unknown>): Promise<Device> {
+  const settings = d.database.collection<{ id: string }>("settings");
+  await settings.put({ ...(await settings.getAll())[0]!, ...stored });
+  return openAgain(google, d);
+}
+const amount = (d: Device, id: string): number | undefined => d.store.getState().transactions.find((t) => t.id === id)?.amount;
+/** What v1.1.0 could leave a device with after a restore. It said "synced" with each of them. */
+const LEFT: [string, Record<string, number>][] = [
+  ["not up to which it had read", { localVersion: 9, lastSyncedVersion: NaN }],
+  ["no version", { localVersion: NaN, lastSyncedVersion: NaN }],
+  ["a version that can't grow", { localVersion: 1e300, lastSyncedVersion: 1e300 }],
+  ["the largest whole number", { localVersion: 9007199254740991, lastSyncedVersion: 9007199254740991 }],
+];
+
+section("[google/unusable] a device left with a version it can't count from has unsent changes, whatever the folder holds");
+for (const [what, stored] of LEFT) {
+  /** A phone that changed p1 to 99 and never sent it, beside a tablet. */
+  const family = async (): Promise<{ google: FakeGoogle; phone: Device; tablet: Device }> => {
+    const google = pretendGoogle();
+    const b = google.account("b@example.com");
+    google.folder("F1", "Family", b);
+    const phone = await connected(google, b, "F1", ["p1"]);
+    const tablet = await connected(google, b, "F1");
+    await phone.store.saveTransaction({ ...row("p1"), amount: 99, updatedAt: "2026-01-02T00:00:00.000Z" });
+    return { google, phone, tablet };
+  };
+  {
+    const { google, phone, tablet } = await family();
+    await tablet.store.saveTransaction({ ...row("p1"), amount: 55, updatedAt: "2026-01-03T00:00:00.000Z" });
+    await add(tablet, "t1");
+    await tablet.sync.syncNow();
+    const folder = snapshots(google, "F1");
+    const again = await leftWith(google, phone, stored);
+    eq((await again.sync.startupCheck()).kind, "review", `${what}, the folder ahead: the start asks`);
+    await again.sync.syncNow();
+    ok(/Pull latest/.test(again.sync.getStatus().message ?? ""), "Sync now doesn't say there is nothing to send");
+    eq(snapshots(google, "F1"), folder, "…and sends nothing over what it hasn't read");
+    const remote = await again.sync.checkRemote();
+    eq(remote!.hasLocalChanges, true, "the review warns of changes that haven't been sent, and offers the merge");
+    eq(`${rows(again)} ${amount(again, "p1")}`, "p1 99", "nothing has been replaced");
+    const preview = await again.sync.previewMerge(remote!.doc, remote!.fileId);
+    const [asked] = preview.plan.conflicts;
+    eq(preview.plan.conflicts.length, 1, "the merge asks about the record both changed");
+    await again.sync.commitMerge(preview, { [conflictKey(asked!)]: "mine" });
+    await again.sync.syncNow();
+    await reviewAndReplace(tablet);
+    eq(`${rows(again)} ${amount(again, "p1")} | ${rows(tablet)} ${amount(tablet, "p1")}`, "p1,t1 99 | p1,t1 99", "keeping this device's, both end with it and the tablet's new record");
+    const settled = await openAgain(google, again);
+    eq(`${(await settled.sync.startupCheck()).kind} ${settled.store.getState().dirty}`, "up-to-date false", "and the next start has nothing to ask or send");
+  }
+  {
+    // Alone, with its own older snapshot in the folder: that must not undo the change.
+    const { google, phone } = await family();
+    const again = await leftWith(google, phone, stored);
+    eq((await again.sync.startupCheck()).kind, "review", `${what}, only its own older snapshot in the folder: the start asks`);
+    eq((await again.sync.checkRemote())!.hasLocalChanges, true, "…and the review warns");
+    eq(amount(again, "p1"), 99, "…with nothing replaced");
+  }
+  {
+    const { google, phone, tablet } = await family();
+    google.folders.get("F1")!.files = google.files("F1").filter((f) => !google.files("F1", "portfolio").includes(f));
+    const again = await leftWith(google, phone, stored);
+    eq((await again.sync.startupCheck()).kind, "up-to-date", `${what}, an empty folder: nothing to review`);
+    await again.sync.syncNow();
+    eq(again.store.getState().dirty, false, "Sync now sends");
+    eq(`${(await tablet.sync.checkRemote())!.doc.data.transactions?.map((t) => (t as Transaction).amount)}`, "99", "…and the tablet gets the change");
+  }
+  {
+    const { google, phone } = await family();
+    google.trouble = { kind: "offline" };
+    const again = await leftWith(google, phone, stored);
+    eq((await again.sync.startupCheck()).kind, "unavailable", `${what}, the folder out of reach: the start says so`);
+    await failure(() => again.sync.syncNow());
+    eq(`${again.store.getState().dirty} ${amount(again, "p1")}`, "true 99", "the change is still there, still to be sent");
+    google.trouble = null;
+  }
+}
+{
+  // A fraction can be compared, so the device's own snapshot is known as its own: no question.
+  const google = pretendGoogle();
+  const b = google.account("b@example.com");
+  google.folder("F1", "Family", b);
+  const phone = await connected(google, b, "F1", ["p1"]);
+  await phone.store.saveTransaction({ ...row("p1"), amount: 99 });
+  const again = await leftWith(google, phone, { localVersion: 8.5, lastSyncedVersion: 8.5 });
+  eq((await again.sync.startupCheck()).kind, "up-to-date", "a fraction, with only its own older snapshot: nothing to review");
+  await again.sync.syncNow();
+  eq(`${google.files("F1", "portfolio").at(-1)!.appProperties.version} ${again.store.getState().dirty}`, "9 false", "Sync now sends the change, above the 8.5 an older version counts by");
+}
+
+/** What an older version sends from a device that lost count: the tablet's last snapshot, as saved
+ *  under `label`. */
+async function savedLost(google: FakeGoogle, d: Device, label: string): Promise<void> {
+  const lost = Number(label);
+  await rewrite(google, "F1", d, (doc) => ({ ...doc, version: lost, incorporated: { watermark: lost, seen: [] } }), { version: label });
+}
+
+section("[google/unusable] a device that lost count costs the healthy ones nothing, and is made right when it updates");
+for (const label of ["NaN", "1e+300", "Infinity", "9007199254740992"]) {
+  const google = pretendGoogle();
+  const b = google.account("b@example.com");
+  google.folder("F1", "Family", b);
+  const phone = await connected(google, b, "F1", ["p1", "p2", "p3"]); // at 5
+  const tablet = await connected(google, b, "F1");
+  const laptop = await connected(google, b, "F1");
+  await add(tablet, "t1");
+  await tablet.sync.syncNow();
+  await savedLost(google, tablet, label);
+
+  // The healthy two go on as if the tablet's weren't there, as v1.1.0 does.
+  eq(`${(await phone.sync.startupCheck()).kind} ${phone.store.getState().version}`, "up-to-date 5", `${label}: the phone keeps its own count`);
+  await add(laptop, "l1");
+  await laptop.sync.syncNow();
+  eq(`${(await phone.sync.startupCheck()).kind} ${rows(phone)}`, "applied l1,p1,p2,p3", "…and gets what the laptop sends after it");
+  await add(phone, "p4");
+  await phone.sync.syncNow();
+  eq(`${(await laptop.sync.startupCheck()).kind} ${rows(laptop)}`, "applied l1,p1,p2,p3,p4", "…and the laptop what the phone sends");
+
+  // The tablet updates: it is asked about what it hasn't read, and sends what it has.
+  const updated = await leftWith(google, tablet, { localVersion: Number(label), lastSyncedVersion: Number(label) });
+  eq((await updated.sync.startupCheck()).kind, "review", "updated, the tablet is asked to review");
+  for (let i = 0; i < 3 && updated.store.getState().dirty; i++) await reviewAndMerge(updated);
+  eq(`${(await phone.sync.startupCheck()).kind} ${rows(phone)}`, "applied l1,p1,p2,p3,p4,t1", "once it has synced, the phone gets its record");
+  eq(`${(await laptop.sync.startupCheck()).kind} ${rows(laptop)}`, "applied l1,p1,p2,p3,p4,t1", "…and so does the laptop");
+  eq(rows(updated), "l1,p1,p2,p3,p4,t1", "…and the tablet has theirs");
+}
+
+section("[google/unusable] a folder that holds only the snapshots of devices that lost count can be joined");
+for (const label of ["NaN", "1e+300"]) {
+  const google = pretendGoogle();
+  const b = google.account("b@example.com");
+  google.folder("F1", "Family", b);
+  const tablet = await connected(google, b, "F1", ["t1"]);
+  await tablet.store.deleteTransaction("t1"); // so that only the tablet's own file has what comes next
+  await tablet.sync.syncNow();
+  const laptop = await connected(google, b, "F1", ["l1"]);
+  await add(tablet, "t2");
+  await failure(() => tablet.sync.syncNow());
+  await rewrite(google, "F1", tablet, withRows(() => [row("t2")]));
+  await savedLost(google, tablet, label);
+  await savedLost(google, laptop, label); // each says that it has read everything
+  const phone = await connected(google, b, "F1");
+  for (let i = 0; i < 2 && rows(phone) !== "l1,t2"; i++) await reviewAndMerge(phone);
+  eq(rows(phone), "l1,t2", `${label}: a new device ends up with the records of both`);
+  await add(phone, "p1");
+  await phone.sync.syncNow();
+  const updated = await leftWith(google, tablet, { localVersion: Number(label), lastSyncedVersion: Number(label) });
+  await updated.sync.startupCheck();
+  for (let i = 0; i < 4 && updated.store.getState().dirty; i++) await reviewAndMerge(updated);
+  eq(rows(updated), "l1,p1,t2", "…and the tablet, once updated, with the new device's");
+}
+
+section("[google/unusable] a repaired device counts on from above every number another device may remember");
+{
+  // The phone's number was 5 and the tablet has read that. The phone lost count and saved over its
+  // own file, so the 5 is nowhere in the folder. Had it started again at 1, the tablet would take
+  // what it sends for read, and send its own over it.
+  const google = pretendGoogle();
+  const b = google.account("b@example.com");
+  google.folder("F1", "Family", b);
+  const phone = await connected(google, b, "F1", ["p1", "p2", "p3"]);
+  const tablet = await connected(google, b, "F1");
+  await savedLost(google, phone, "NaN");
+  const updated = await leftWith(google, phone, { localVersion: NaN, lastSyncedVersion: NaN });
+  await add(updated, "p4");
+  await reviewAndMerge(updated);
+  eq(updated.store.getState().dirty, false, "(updated, the phone has synced)");
+  eq(`${(await tablet.sync.startupCheck()).kind} ${rows(tablet)}`, "applied p1,p2,p3,p4", "the tablet gets what the phone sent");
+  await add(tablet, "t1");
+  await tablet.sync.syncNow();
+  eq(`${(await updated.sync.startupCheck()).kind} ${rows(updated)}`, "applied p1,p2,p3,p4,t1", "…and what the tablet sends holds it");
+}
+
+section("[google/unusable] a snapshot noted as read under an odd number doesn't keep a device from syncing");
+for (const [label, left] of [["8.5", { localVersion: 9.5, lastSyncedVersion: 8.5 }], ["1e+300", { localVersion: 1e300, lastSyncedVersion: 1e300 }]] as const) {
+  // The phone read the tablet's snapshot on v1.1.0, which noted the number as it was.
+  const google = pretendGoogle();
+  const b = google.account("b@example.com");
+  google.folder("F1", "Family", b);
+  const phone = await connected(google, b, "F1", ["p1"]);
+  const tablet = await connected(google, b, "F1");
+  await add(tablet, "t1");
+  await tablet.sync.syncNow();
+  await savedLost(google, tablet, label);
+  const file = google.files("F1", "portfolio").at(-1)!;
+  await add(phone, "p2");
+  const updated = await leftWith(google, phone, { ...left, seenSnapshots: [`${file.id}@${label}`] });
+  for (let i = 0; i < 2 && updated.store.getState().dirty; i++) await reviewAndMerge(updated); // its own older one too, where its number is lost
+  eq(`${rows(updated)} ${updated.store.getState().dirty}`, "p1,p2,t1 false", `${label}: once reviewed, the phone sends its own`);
+  eq((await updated.sync.startupCheck()).kind, "up-to-date", "…and isn't asked again");
+  const [row] = await updated.database.collection<{ id: string; lastSyncedVersion: number }>("settings").getAll();
+  ok(Number.isInteger(row!.lastSyncedVersion), "…and what it stores is a whole number");
+}
+
+section("[google/unusable] a number for an id, which v1.1.0 restored, goes through a merge, an import and a backup");
+for (const name of ["people", "accounts", "categories", "holdings"] as const) {
+  const id = <T extends string>(collection: string, text: T): T => (collection === name ? 5 : text) as T;
+  const google = pretendGoogle();
+  const b = google.account("b@example.com");
+  google.folder("F1", "Family", b);
+  const phone = await connected(google, b, "F1", ["x1"]);
+  const { doc } = await phone.sync.previewBackup(new TextEncoder().encode(JSON.stringify({
+    format: "pfdb-plain-v1",
+    data: {
+      schemaVersion: 3,
+      version: 7,
+      data: {
+        people: [{ id: id("people", "p1"), name: "Ravi" }],
+        accounts: [{ id: id("accounts", "A1"), name: "Bank", type: "bank", currency: "INR", personId: id("people", "p1") }],
+        categories: [{ id: id("categories", "c1"), name: "Food" }],
+        transactions: [{ ...row("t1"), accountId: id("accounts", "A1"), personId: id("people", "p1"), categoryId: id("categories", "c1") }],
+        holdings: [{ id: id("holdings", "h1"), name: "Fund", ticker: "FUND", assetClass: "equity", currency: "INR", incomeMode: "payout", personId: id("people", "p1"), accountId: id("accounts", "A1") }],
+        holdingEvents: [{ id: "e1", holdingId: id("holdings", "h1"), type: "buy", date: "2026-01-05", units: 2, price: 10 }],
+      },
+    },
+  })));
+  await phone.store.applyDocument(doc, { dirty: true, recordRemoved: true });
+  await phone.sync.syncNow();
+  const tablet = await connected(google, b, "F1");
+  const all = (d: Device): string => {
+    const s = d.store.getState();
+    return JSON.stringify([s.people, s.accounts, s.categories, s.holdings, s.holdingEvents, s.transactions].map((list) => [...list].map((r) => [r.id, "name" in r ? r.name : "", "accountId" in r ? r.accountId : "", "categoryId" in r ? r.categoryId : ""].map((v) => JSON.stringify(v)).join(":")).sort()));
+  };
+  eq(all(tablet), all(phone), `${name}: another device joins with the same records`);
+
+  // Both change things, the tablet the record with the number, and the phone merges.
+  await phone.store.saveTransaction({ ...phone.store.getState().transactions[0]!, amount: 7, updatedAt: new Date().toISOString() });
+  const was = tablet.store.getState();
+  if (name === "people") await tablet.store.savePerson({ ...was.people[0]!, name: "Renamed" });
+  if (name === "accounts") await tablet.store.saveAccount({ ...was.accounts[0]!, name: "Renamed" });
+  if (name === "categories") await tablet.store.saveCategory({ ...was.categories[0]!, name: "Renamed" });
+  if (name === "holdings") await tablet.store.saveHolding({ ...was.holdings[0]!, name: "Renamed" });
+  await tablet.sync.syncNow();
+  const remote = await phone.sync.checkRemote();
+  const preview = await phone.sync.previewMerge(remote!.doc, remote!.fileId);
+  await phone.sync.commitMerge(preview, Object.fromEntries(preview.plan.conflicts.map((c) => [conflictKey(c), c.collection === name ? "theirs" : "mine"])));
+  await phone.sync.syncNow();
+  eq(`${phone.store.getState()[name].map((r) => `${JSON.stringify(r.id)} ${r.name}`).join()} ${amount(phone, "t1")}`, "5 Renamed 7", "a merge keeps the record one record, with both changes");
+  await reviewAndReplace(tablet);
+  eq(all(tablet), all(phone), "…and both devices agree");
+
+  // An import into that account, and its undo.
+  const before = all(phone);
+  const s = phone.store.getState();
+  const plan = planImport([{ action: "buy", symbol: "FUND", date: "2026-02-01", units: 1, price: 12, currency: "INR" }], {
+    targetAccountId: s.accounts[0]!.id, targetPersonId: s.people[0]!.id, defaultAssetClass: "equity", defaultCurrency: "INR", holdings: s.holdings, events: s.holdingEvents, asOf: "2026-12-23", mineChoices: { [s.holdings[0]!.id]: "add" },
+  });
+  const { batch } = await phone.store.applyImport(plan, { label: "trades.csv" });
+  eq(phone.store.getState().holdingEvents.length, 2, "an import adds its trade");
+  await phone.store.undoImportBatch(batch!.id);
+  eq(all(phone), before, "…and its undo takes it back");
+
+  const fresh = await device(google);
+  const restored = await fresh.sync.previewBackup(await phone.sync.exportBackup(), PASSWORD);
+  await fresh.store.applyDocument(restored.doc, { dirty: true });
+  eq(all(fresh), before, "its backup opens on another device with the same records");
+}
+
+section("[google/unusable] a device on an older version that counts in fractions: each snapshot is seen once");
+{
+  const google = pretendGoogle();
+  const b = google.account("b@example.com");
+  google.folder("F1", "Family", b);
+  const phone = await connected(google, b, "F1", ["p1", "p2", "p3"]); // at 5
+  const tablet = await connected(google, b, "F1");
+  await add(tablet, "t1");
+  await tablet.sync.syncNow();
+  for (const [version, ids] of [["5.5", ["t1"]], ["6.5", ["t1", "t2"]], ["7.5", ["t1", "t2", "t3"]]] as const) {
+    await rewrite(google, "F1", tablet, (doc) => ({ ...withRows((all) => [...all.filter((t) => !t.id.startsWith("t")), ...ids.map(row)])(doc), version: Number(version), incorporated: undefined }), { version });
+    const again = await openAgain(google, phone);
+    eq(`${(await again.sync.startupCheck()).kind} ${rows(again)}`, `applied p1,p2,p3,${ids.join()}`, `at ${version}: loaded`);
+    eq((await (await openAgain(google, phone)).sync.startupCheck()).kind, "up-to-date", "…and not again");
+  }
+  const again = await openAgain(google, phone);
+  await add(again, "p4");
+  await again.sync.syncNow();
+  eq(google.files("F1", "portfolio").filter((f) => Number(f.appProperties.version) > 7.5).length, 1, "what the phone sends next is above the fraction, so the older version sees it");
 }
 
 done();

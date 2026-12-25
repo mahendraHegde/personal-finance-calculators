@@ -18,6 +18,7 @@ import {
 import { NavContext, type TabId } from "./navigation";
 import type { BadgeTone } from "./components";
 import { Dashboard } from "./Dashboard";
+import { FailedWriteNotice } from "./FailedWriteNotice";
 import { Expenses } from "./Expenses";
 import { Investments } from "./Investments";
 import { Accounts } from "./Accounts";
@@ -183,7 +184,8 @@ function NoEncryptionBanner({ onFix }: { onFix: () => void }) {
 }
 
 function Shell({ onGating }: { onGating?: (gating: boolean) => void }) {
-  const [tab, setTab] = useState<Tab>("dashboard");
+  const [{ tab, open }, setPlace] = useState<{ tab: Tab; open?: "import" }>({ tab: "dashboard" });
+  const setTab = useCallback((to: Tab, then?: "import"): void => setPlace({ tab: to, open: then }), []);
   const { sync, store } = usePortfolio();
   const status = useSyncStatus();
   const [inFlight, setInFlight] = useState(0);
@@ -250,7 +252,7 @@ function Shell({ onGating }: { onGating?: (gating: boolean) => void }) {
       // check would never run — and the overlay's `.finally` is the only thing that lifts `inert`.
       .catch(() => {})
       .finally(() => setInFlight((n) => Math.max(0, n - 1)));
-  }, [sync, status.phase, caughtUp]);
+  }, [sync, status.phase, caughtUp, setTab]);
 
   // Item I-2: when the app comes back after `SYNC.RETURN_LOOK_AFTER_MS` or more out of sight, the
   // same look as on start, on the same chain. The screen waits for it as on start, so nothing is
@@ -340,6 +342,7 @@ function Shell({ onGating }: { onGating?: (gating: boolean) => void }) {
     <NavContext.Provider value={setTab}>
     <>
       {overlay && <CheckingOverlay />}
+      <FailedWriteNotice />
       <div className="min-h-screen bg-slate-50 pb-20 sm:pb-0" inert={checking || undefined}>
       <header className="sticky top-0 z-10 border-b border-slate-200 bg-white">
         <div className="mx-auto flex max-w-4xl items-center justify-between px-4 py-3">
@@ -367,8 +370,8 @@ function Shell({ onGating }: { onGating?: (gating: boolean) => void }) {
 
       <main className="mx-auto max-w-4xl px-4 py-6">
         {tab === "dashboard" && <Dashboard />}
-        {tab === "expenses" && <Expenses />}
-        {tab === "investments" && <Investments />}
+        {tab === "expenses" && <Expenses startImport={open === "import"} />}
+        {tab === "investments" && <Investments startImport={open === "import"} />}
         {tab === "accounts" && <Accounts />}
         {tab === "settings" && (
           <Settings reviewRequest={reviewRequest} onReviewHandled={() => setReviewRequest(0)} onReconnect={reconnect} />

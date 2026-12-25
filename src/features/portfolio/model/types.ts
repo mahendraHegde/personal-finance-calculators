@@ -5,7 +5,7 @@ import type { CurrencyCode } from "../../../lib/money/currency";
 import type { Entity } from "../../../lib/storage/types";
 import type { Keyring } from "../../../lib/crypto/keyring";
 import type { GoogleAccount } from "../../../lib/google/drive-identity";
-import type { Deletion } from "../../../lib/sync/deletions";
+import type { Deletion, SentDeletion } from "../../../lib/sync/deletions";
 
 export type ID = string;
 
@@ -92,8 +92,14 @@ export interface Account {
   personId: Owner;
   /** Balance already in the account before your first tracked transaction (what it
    *  held when you started). Seeded into the account's balance — NOT a transaction,
-   *  so it never shows up as income in reports. */
+   *  so it never shows up as income in reports. On a card or loan, what you owe is
+   *  below 0, and money in your favour is above 0. */
   openingBalance?: number;
+  /** On a card or loan with an opening balance above 0: the owner has said that it really is money
+   *  in their favour (overpaid, or refunded), not a debt typed without its minus (BUG-01), so no
+   *  device asks again. Stored only with that answer. It changes no figure: the sign of
+   *  `openingBalance` decides those. An older copy ignores it and keeps it when it edits the account. */
+  openingInFavour?: boolean;
   /** ISO date the opening balance applies from — and where interest accrual starts.
    *  When absent, accrual anchors to the earliest transaction; with neither a date
    *  nor any activity there's nothing to anchor to, so no interest accrues (the
@@ -204,6 +210,12 @@ export interface Transaction {
    *  expenses that are already reflected in your current balance — recording them
    *  shouldn't double-deduct from net worth. */
   excludeFromBalance?: boolean;
+  /** Rows of imported files that this entry stands for: the ids they would have had as entries of
+   *  their own. Set when the person says that a row is this same entry, typed by hand or read from
+   *  another file, or the other side of this transfer. The next import of that file then knows the
+   *  row is here. Optional: an older copy ignores it, and drops it when the entry is edited there;
+   *  the next import then asks about the row again. */
+  importedAs?: ID[];
   /** The MIRROR of `excludeFromBalance`: when true this transaction DOES move the
    *  account balance / net worth but is EXCLUDED from income & expense reports
    *  (monthly trend, flow summary, category totals). For internal asset movements
@@ -221,6 +233,7 @@ export interface Transaction {
   lowersBalance?: boolean;
   /** ISO timestamp of last edit (for audit / future merge). */
   updatedAt: string;
+  /** Who saved it last, or that the app did by itself (`writtenByApp`, on the other kinds too). */
   author?: string;
 }
 
@@ -308,6 +321,12 @@ export interface Holding {
    *  only applies to unit-tracked holdings priced in `currency`. */
   ticker?: string;
   priceSource?: PriceSource;
+  /** The names files call this holding by (their symbol or fund name), upper case, set by the import.
+   *  The next file finds it by them after it was renamed, given its proper ticker, or archived. One
+   *  that the person said it is in the files of another account has that account's id in front:
+   *  "<account id>/ABC".
+   *  Optional: an older copy ignores it, and keeps it when it edits the holding. */
+  importSymbols?: string[];
   /** Fixed-deposit terms — when present, the value auto-accrues (see FdTerms). */
   fd?: FdTerms;
   /** ISO date a holding that isn't a fixed deposit matures on (a bond or treasury bill), typed in
@@ -327,6 +346,12 @@ export interface Holding {
   autoPayout?: { amount?: number };
   /** Set on holdings the wallet refresh created: its value comes from this link. */
   onchain?: OnchainLink;
+  /** The day (ISO) the owner stopped counting this wallet holding because no account reads its
+   *  wallet any more (BUG-21), stored together with `archived`, which takes it out of the totals.
+   *  When its wallet is read again and still holds it, the refresh takes both off. Missing on one
+   *  stopped by hand ("Stop tracking") while its wallet was read: that one stays stopped. Read only
+   *  beside `archived`. An older copy ignores it, and keeps it when it edits the holding. */
+  stoppedCountingOn?: string;
   archived?: boolean;
   /** The account this holding's money moves through (its broker cash, or the bank account an FD is
    *  paid from and back into). Its balance then counts this holding's buys, sales, dividends and
@@ -367,9 +392,15 @@ export interface HoldingEvent {
   /** ISO timestamp the event was recorded — breaks same-`date` ties so a later
    *  correction (e.g. a re-entered valuation for today) wins over the stale one. */
   createdAt?: string;
+  /** Rows of imported files that this entry stands for, as `Transaction.importedAs`: the person said
+   *  that they are the same trade. Optional: an older copy ignores it, and drops it when it edits the
+   *  entry. The next import then asks again. */
+  importedAs?: ID[];
   /** On a sale: it ends the position. Set when a fixed deposit is settled (withdrawn or
-   *  renewed), whose events carry money amounts and no units that could net to zero. A
-   *  unit-tracked sale never needs it. Optional: an older copy of the app ignores it. */
+   *  renewed), and when the owner says that a sale of a holding with no quantity was everything
+   *  (BUG-23): their events carry money amounts and no units that could net to zero. A
+   *  unit-tracked sale never needs it. Optional: an older copy of the app reads it, and drops it
+   *  when it edits the sale. */
   closes?: boolean;
   /** On a deposit's closing sale: the account entry the money arrived as, either created by
    *  settling or an existing credit the user picked. The sale stays if that entry is deleted. */
@@ -388,6 +419,16 @@ export interface HoldingEvent {
    *  import). Optional: an older copy ignores it (and the link), and editing the buy or dividend
    *  there drops the mark. */
   cashElsewhere?: boolean;
+  /** On a value a wallet refresh wrote, and on the owner's answer that carries it on: a short mark of
+   *  the wallet it was read from (`walletTag`; not the address). It tells whether two holdings of one
+   *  position hold the same money. Optional: missing on values saved before and by an older copy,
+   *  and then it isn't known. */
+  readFrom?: string;
+  /** On the owner's "keep it at this value": the ids of the other holdings of the same position that
+   *  counted then and were shown with the question, so the money of these is not asked about again
+   *  (domain/wallet-watch). Optional: an older copy ignores it, and drops it when it edits the value;
+   *  the app then asks once more. */
+  keptWith?: ID[];
   /** ISO time this record was last saved on a device running the current app, set by every
    *  save (BUG-05), so a merge can pre-select the newer copy. A different name from a
    *  transaction's `updatedAt` on purpose: an older copy keeps it unchanged when it edits the
@@ -399,12 +440,21 @@ export interface HoldingEvent {
 /** What a CSV import brought in — one undo record covers either kind. */
 export type ImportKind = "holdings" | "transactions";
 
-/** A record of one CSV import, kept DEVICE-LOCAL (never backed up or synced) so the import
- *  can be undone. Undo removes exactly what that import added:
- *   - holdings: delete `addedEventIds`, delete the `createdHoldingIds` with no other events
- *     left, and re-insert `replacedOpenings`;
- *   - transactions: delete `addedTransactionIds`, then delete the created accounts /
- *     categories / people that nothing surviving still references. */
+/** What an import changed in a stored record, field by field (null: the field was missing). Undo
+ *  puts back each field that still has the value the import gave it. */
+export interface ImportChange {
+  id: ID;
+  from: Record<string, unknown>;
+  to: Record<string, unknown>;
+  /** The edit time and author of an entry before the change, and the edit time the change gave it. Not
+   *  when it only got marks, or when it is the changes of two imports. */
+  edited?: { from: Pick<Transaction, "updatedAt" | "author">; at: string };
+}
+
+/** A record of one CSV import, kept DEVICE-LOCAL (never backed up or synced) so the import can be
+ *  undone (`domain/import/undo.ts`): what it added goes, what it changed or took out comes back, and
+ *  what it created goes unless a person changed it since or something else uses it. What a later
+ *  import has too is added to that one's record instead. It is stored as `toStored` there writes it. */
 export interface ImportBatch {
   id: ID;
   createdAt: string; // ISO
@@ -417,21 +467,56 @@ export interface ImportBatch {
   createdHoldingIds: ID[];
   /** Event ids the import INSERTED. */
   addedEventIds: ID[];
-  /** Full opening-estimate events the import DELETED (estimate-replace), to restore on undo. */
+  /** Every entry the import took out, in full, to put back on undo: the ones typed by hand that
+   *  the file replaced ("Replace mine with the file") and an earlier import's cancelled rows.
+   *  (Named for the only ones it used to replace.) */
   replacedOpenings: HoldingEvent[];
   /** Transaction ids a TRANSACTION import inserted. */
   addedTransactionIds?: ID[];
+  /** Stored transactions the import changed: turned round, made to count in the balance, made into a
+   *  transfer, or marked as the same as a row of the file (`Transaction.importedAs`). */
+  changedTransactions?: ImportChange[];
+  /** Stored holding entries the import marked as the same as a row of the file. */
+  changedEvents?: ImportChange[];
+  /** Stored holdings the import gave a name the file uses (`Holding.importSymbols`). */
+  changedHoldings?: ImportChange[];
+  /** Transactions the import took out, in full, because the person asked for it: a balance correction
+   *  the rows explain, or the bank's side of a payment that card auto-pay makes. */
+  removedTransactions?: Transaction[];
+  /** By id, the ones of `removedTransactions` taken out for a payment that card auto-pay records: that
+   *  payment, and when the entry first went out (`createdAt` of that import: an undo can leave it to a
+   *  later one). Missing in records made before this was noted. */
+  paidBy?: Record<ID, { payment: ID; since: string }>;
+  /** Payments that an entry was out for and that weren't there any more when this import was made, as when
+   *  the card had money ahead. Undoing this import isn't what ends them. */
+  unpaidBefore?: ID[];
+  /** Rows of the file that were already stored (transactions, or holding entries). Undoing the
+   *  import that brought one leaves it while this record holds it too (BUG-88). */
+  alreadyThere?: ID[];
+  /** The names this import remembered (`AppSettings.importAliases`): as they were before (null: not
+   *  remembered) and as it wrote them. Undo puts back each one that is still as it wrote it. */
+  previousAliases?: { from: Record<string, ImportAlias | null>; to: Record<string, ImportAlias> };
   /** Accounts / categories / people a TRANSACTION import created for unknown banks,
    *  categories and owners — removed again on undo when nothing else references them. */
   createdAccountIds?: ID[];
   createdCategoryIds?: ID[];
   createdPersonIds?: ID[];
-  /** For the history UI. `holdings`/`events` stay required so existing records read
-   *  unchanged; the transaction counts are optional. */
+  /** Every record the import created, as it wrote it: one that differs now was changed by a person,
+   *  and undo keeps it (BUG-41, BUG-101). Missing in records of older versions. */
+  createdRecords?: Entity[];
+  /** The version of the data this import wrote (`AppSettings.localVersion`), when none of what it
+   *  added can have been in a snapshot or a backup before. While that is above
+   *  `AppSettings.sharedVersion`, nothing it added has left this device, and undo doesn't list it
+   *  as deleted (BUG-100). Missing: not known, so it is listed. */
+  version?: number;
+  /** What the import wrote, by number. A later undo can leave more to this record: count the lists. */
   counts: {
     holdings: number;
     events: number;
     transactions?: number;
+    /** Stored transactions changed, and taken out, at the person's word. */
+    changed?: number;
+    removed?: number;
     accounts?: number;
     categories?: number;
     people?: number;
@@ -449,6 +534,13 @@ export interface FxRateSnapshot {
 /** Confidence in a holding's computed return. `needs-valuation` = an open
  *  position with no current/fresh value, so value and return can't be shown. */
 export type DataQuality = "complete" | "cost-estimate" | "value-only" | "needs-valuation";
+
+/** Where a file's own spelling was filed (`AppSettings.importAliases`). */
+export interface ImportAlias {
+  id?: string;
+  name: string;
+  parent?: string;
+}
 
 /** Single app-settings record (id is always "app"). */
 export interface AppSettings {
@@ -535,7 +627,7 @@ export interface AppSettings {
    *  subcategory under two parents. `parent` scopes a subcategory to its own branch. Resolution
    *  prefers the id, then a UNIQUE name match, and otherwise declines to guess and falls back to
    *  the normal suggestion. Device-local (settings are stripped from snapshots). */
-  importAliases?: Record<string, { id?: string; name: string; parent?: string }>;
+  importAliases?: Record<string, ImportAlias>;
   /** Individual remote snapshots this device has INCORPORATED, as `<fileId>@<version>`.
    *
    *  `lastSyncedVersion` alone is one high-water mark, but snapshot versions are only
@@ -554,14 +646,21 @@ export interface AppSettings {
    *  on this list instead of bringing it back, and start-up stops to ask instead of loading one.
    *  Never holds a record that exists here, newest first, capped (see `lib/sync/deletions`).
    *  Device-local like the rest of settings; a copy travels in each snapshot this device
-   *  publishes (`SnapshotDoc.deletions`). Emptied when the device moves to another folder. */
+   *  publishes (`SnapshotDoc.deletions`). When the device moves to another folder, what stays says
+   *  nothing to a merge: the rows of files that were deleted by hand (`ROW_DELETED`), and that these records
+   *  were deleted before (`DELETED_BEFORE`), so that the device asks before it loads one. */
   deletions?: Deletion[];
   /** Added 2026-12-18. The newest deletion time the cap has cut off `deletions`, here or on a device
    *  whose list this one learned: deletions made at or before it may no longer be listed, so a record
    *  coming in that was last changed by then (or never stamped) may be one that was deleted. Only
-   *  ever moves later. Travels in snapshots (`SnapshotDoc.deletionsForgottenBefore`); cleared with
-   *  `deletions` when the device moves to another folder. Older copies of the app don't know it. */
+   *  ever moves later. Travels in snapshots (`SnapshotDoc.deletionsForgottenBefore`); cleared when
+   *  the device moves to another folder, where the list keeps it for what was deleted before. Older copies of the app don't know it. */
   deletionsForgottenBefore?: string;
+  /** The newest version of this device's data that another device or a file may hold: put in a
+   *  snapshot to publish, saved as a backup, or taken from either. An undone import's rows written
+   *  after it are on no other device, so they aren't listed in `deletions` (BUG-100). Device-local
+   *  like the rest of settings. Missing: none since this field exists. */
+  sharedVersion?: number;
   /** Solana tokens the user added to the wallet check, on top of the built-in list.
    *  Device-local like the rest of settings; a token that already has a holding is checked on
    *  every device anyway, because the holding carries its mint. */
@@ -583,9 +682,10 @@ export interface SnapshotDoc {
    *  backups; a restore never reads it. */
   incorporated?: SnapshotProvenance;
   /** The author's deletion list (`AppSettings.deletions`) when it published this snapshot, cleaned
-   *  against `data`. Absent on older snapshots and on backups; older copies of the app ignore it.
-   *  Read as untrusted: `combineDeletions` drops anything not well formed. */
-  deletions?: Deletion[];
+   *  against `data`. Absent on older snapshots; older copies of the app ignore it. A backup has only
+   *  the rows of files that were deleted by hand (`ROW_DELETED`), when there are any, and a restore reads
+   *  no others. Read as untrusted: `combineDeletions` drops anything not well formed. */
+  deletions?: SentDeletion[];
   /** The author's `AppSettings.deletionsForgottenBefore` when it published this snapshot. Absent when
    *  its list was never cut, on older snapshots and on backups; older copies of the app ignore it.
    *  Read as untrusted (`laterForgotten`, `forgottenInstant`). */
