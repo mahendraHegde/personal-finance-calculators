@@ -6,7 +6,7 @@ import { useState, type ReactNode } from "react";
 import { formatDate, formatMoneyExact } from "../../../lib/util/format";
 import { isAutopayTransaction, parseAutopayId } from "../domain/autopay";
 import { autopays, importTxnIdPrefix } from "../domain/import/matches";
-import { joinable, olderAnswers, type Covered, type Group, type ReviewState } from "../domain/import/review";
+import { answerSame, itIsThisOne, joinable, lookAlikes, olderAnswers, sameGroup, type Covered, type Group, type ReviewState } from "../domain/import/review";
 import type { TxnImportPlan } from "../domain/import/transactions";
 import { isAssetAccount } from "../domain/networth";
 import type { Account, ID, Transaction } from "../model/types";
@@ -21,10 +21,12 @@ const FEW = 5;
 interface Item {
   n: number;
   lines: ReactNode[];
+  /** Shown under the lines, outside the tick. */
+  after?: ReactNode;
 }
 
 /** A question about a group of rows. With an answer in `perRow` and more than one row, each can be
- *  unticked. */
+ *  unticked. The last one left keeps its tick while it is unticked, as that still counts. */
 function GroupQuestion<T extends string>({
   title,
   intro,
@@ -48,7 +50,7 @@ function GroupQuestion<T extends string>({
 }) {
   const [all, setAll] = useState(false);
   const shown = all ? items : items.slice(0, FEW);
-  const exceptions = group.answer !== null && items.length > 1 ? perRow[group.answer] : undefined;
+  const exceptions = group.answer !== null && (items.length > 1 || items.some((i) => group.except.has(i.n))) ? perRow[group.answer] : undefined;
   const tick = (n: number, on: boolean): void => {
     const except = new Set(group.except);
     if (on) except.delete(n);
@@ -59,7 +61,7 @@ function GroupQuestion<T extends string>({
     <Question title={title} value={group.answer} onAnswer={(answer) => onChange({ ...group, answer })} answers={answers} after={children}>
       <p>{intro}</p>
       <ul className="divide-y divide-slate-200">
-        {shown.map(({ n, lines }) => {
+        {shown.map(({ n, lines, after }) => {
           const text = (
             <span className="min-w-0 flex-1">
               {lines.map((l, i) => (
@@ -79,6 +81,7 @@ function GroupQuestion<T extends string>({
                   {text}
                 </label>
               )}
+              {after}
             </li>
           );
         })}
@@ -130,23 +133,58 @@ const nameIn =
   (id: ID | undefined): string =>
     (id !== undefined && accounts.get(id)?.name) || "an account that is gone";
 
+/** The other rows of the file that could be an entry already here, the first few and all of them on a tap. */
+function OtherRows({ rows, line, onPick }: { rows: Transaction[]; line: (t: Transaction) => ReactNode; onPick: (t: Transaction) => void }) {
+  const [all, setAll] = useState(false);
+  const shown = all ? rows : rows.slice(0, 3);
+  return (
+    <div className="mb-2 rounded-md bg-slate-50 px-3 py-2">
+      <p>
+        {rows.length === 1 ? "Another row of the file could be your entry instead. If it is, tap “It is this one”, or it is added" : "Other rows of the file could be your entry instead. If one of them is, tap “It is this one”, or it is added"} as
+        a new entry.
+      </p>
+      <ul>
+        {shown.map((t) => (
+          <li key={t.id} className="flex items-center justify-between gap-3">
+            <span className="min-w-0 flex-1">{line(t)}</span>
+            <button type="button" className="min-h-11 shrink-0 font-medium text-blue-700" onClick={() => onPick(t)}>
+              It is this one
+            </button>
+          </li>
+        ))}
+      </ul>
+      {rows.length > shown.length && (
+        <button type="button" className="min-h-11 text-blue-700" onClick={() => setAll(true)}>
+          Show the other {rows.length - shown.length}
+        </button>
+      )}
+    </div>
+  );
+}
+
 /** "These rows look like entries you already have": typed by hand, or read from another file. */
 export function SameQuestion({ state, plan, answers, onAnswers, accounts }: Props) {
   const name = nameIn(accounts);
-  const rows = plan.same.filter((m) => !answers.leaveOut.has(plan.rowOf.get(m.row.id)!));
+  const rows = lookAlikes(plan, answers);
   const n = rows.length;
   const sameDay = rows.every((m) => m.row.date === m.stored.date);
+  /** The other rows that could be the same entry (BUG-128), each with a button that says it is that one. */
+  const orThese = ({ n: asked, others }: (typeof rows)[number]): ReactNode => {
+    if (others.length === 0) return undefined;
+    return <OtherRows rows={others} line={(t) => sentence(t, name)} onPick={(t) => onAnswers(itIsThisOne(plan, answers, asked, t))} />;
+  };
   return (
     <GroupQuestion<"same" | "different">
       title={n === 1 ? "1 row looks like an entry you already have. Is it the same one?" : `${n} rows look like entries you already have. Are they the same?`}
       intro={`The account, the amount and the direction are the same, and the days are ${sameDay ? "the same too" : "close"}.`}
-      items={rows.map(({ row, stored }) => ({
-        n: plan.rowOf.get(row.id)!,
-        lines: [<>In the file: {sentence(row, name)}</>, <>Already here: {sentence(stored, name)} ({origin(state, stored)})</>],
+      items={rows.map((m) => ({
+        n: m.n,
+        lines: [<>In the file: {sentence(m.row, name)}</>, <>Already here: {sentence(m.stored, name)} ({origin(state, m.stored)})</>],
+        after: orThese(m),
       }))}
-      group={answers.same}
-      perRow={{ same: "Untick one that is a different payment: it is imported too." }}
-      onChange={(same) => onAnswers({ ...answers, same })}
+      group={sameGroup(answers)}
+      perRow={{ same: "Untick one that is a different payment: it is imported too.", different: "Untick one that is the entry you have: it isn't added again." }}
+      onChange={(g) => onAnswers(answerSame(plan, answers, g))}
       answers={[
         {
           value: "same",

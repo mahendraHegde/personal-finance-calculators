@@ -4,7 +4,7 @@
 
 An audit of the Portfolio (investment) app at commit 3b065d6, the version that is deployed. The aim was to find and document problems, not to fix them. No source or test file was changed.
 
-There are 125 entries: 2 Critical, 25 High, 52 Medium and 46 Low. BUG-80 and BUG-81 were added on 2026-12-18 by a later review of sync, BUG-82 and BUG-83 on 2026-12-19, and BUG-84 on 2026-12-19 while measuring B22 on the large test data. BUG-85 to BUG-107 were added on 2026-12-23 by a second check of the CSV import, which also ran every open import entry again on v1.1.0. All of them still happened there. `docs/BACKLOG.md` groups them into B30 to B38, which fixed them the same day. BUG-108 and BUG-109 were added on 2026-12-24 by the last review of what a deletion leaves behind. BUG-110 to BUG-125 were added on 2026-12-25 and 2026-12-26 by the reviews of the changes planned as v1.2.0, and are open. The entries marked "Yes, soon" in the last column of the summary are the ones to start with. Several entries are small and share one cause, so the number of separate fixes is lower than 107.
+There are 129 entries: 3 Critical, 28 High, 52 Medium and 46 Low. BUG-80 and BUG-81 were added on 2026-12-18 by a later review of sync, BUG-82 and BUG-83 on 2026-12-19, and BUG-84 on 2026-12-19 while measuring B22 on the large test data. BUG-85 to BUG-107 were added on 2026-12-23 by a second check of the CSV import, which also ran every open import entry again on v1.1.0. All of them still happened there. `docs/BACKLOG.md` groups them into B30 to B38, which fixed them the same day. BUG-108 and BUG-109 were added on 2026-12-24 by the last review of what a deletion leaves behind. BUG-110 to BUG-125 were added on 2026-12-25 and 2026-12-26 by the reviews of the changes planned as v1.2.0, and are open. BUG-126 to BUG-129 were added on 2026-12-26 by the review before that release. The entries marked "Yes, soon" in the last column of the summary are the ones to start with. Several entries are small and share one cause, so the number of separate fixes is lower than 107.
 
 **In scope.** Everything under `src/features/portfolio/` and the libraries it uses (`src/lib/money`, `fx`, `prices`, `sync`, `storage`, `crypto`, `google`, `solana`, `evm`, `util`), and how `src/App.tsx` mounts it. The retirement calculator was out of scope.
 
@@ -152,6 +152,10 @@ There are 125 entries: 2 Critical, 25 High, 52 Medium and 46 Low. BUG-80 and BUG
 | BUG-123 | The first opening of v1.2.0 can change a bank's estimated interest, without a message | Accounts, card auto-pay, estimated interest | Low | Confirmed by probe | S | Low | Later |
 | BUG-124 | Undoing an import after a card's auto-pay was changed brings a payment back from the wrong account, or not at all | Import undo, card auto-pay | Medium | Confirmed by probe | M | High (three attempts each broke a rarer case) | Later |
 | BUG-125 | Undoing a card file can drop or move the payment for entries typed into that old statement since | Import undo, card auto-pay | Medium | Confirmed by probe | M | High (five attempts each broke a rarer case) | Later |
+| BUG-126 | A bank or broker file with one date after today is read month first, without a question | Import, dates | Critical | Confirmed by probe and in the browser | S | Low | Fixed |
+| BUG-127 | A value typed before a file came to that device counts for the units in the file after a sync | Investments, import, sync | High | Confirmed by probe | S | Medium (a rule that asks too often breaks BUG-86) | Fixed |
+| BUG-128 | "A different payment" about one row adds the row that is the typed entry, without a question | Import, duplicates | High | Confirmed by probe | S | Low | Fixed |
+| BUG-129 | A transfer matched to the bank's row and the card's own row are never listed as a double | Import, duplicates, transfers | High | Confirmed by probe | S | Low | Fixed |
 
 ## The bugs in detail
 
@@ -1792,7 +1796,7 @@ Area: Import, dates. Severity: Low. Confidence: Confirmed by probe. Effort: S. F
 
 **Stored data.** No repair. **Worth fixing.** Yes. A wrong month on a whole US-style file is silent.
 
-**Status. Fixed** (2026-12-23), with B34. The whole cell must be a date, with or without a time behind it. A date more than a year ahead is skipped with a reason in both imports, as a mistyped year. When both orders make sense for every date, the order of the rows decides (read the wrong way they jump back and forth, or lie in the future), and when that doesn't settle it, the columns step asks, with a real date as the example. A new file starts afresh. Two-digit years stay 1970 to 2069. Tests: "[file] dates" in `tests/import-files.test.ts`.
+**Status. Fixed** (2026-12-23), with B34. The whole cell must be a date, with or without a time behind it. A date more than a year ahead is skipped with a reason in both imports, as a mistyped year. When both orders make sense for every date, the order of the rows decides (read the wrong way they jump back and forth; a date after today decided too until BUG-126), and when that doesn't settle it, the columns step asks, with a real date as the example. A new file starts afresh. Two-digit years stay 1970 to 2069. Tests: "[file] dates" in `tests/import-files.test.ts`.
 
 ### BUG-65. Common ways of writing amounts are refused, so rows or whole files are skipped
 
@@ -2747,6 +2751,94 @@ Area: Import undo, card auto-pay. Severity: Medium. Confidence: Confirmed by pro
 **Suggested fix.** Work out again only the payments that the import itself wrote for a statement that auto-pay had left open before it, and leave every other one recorded. Tried on 2026-12-26 in several forms, all taken out again. What broke them: ids of payments noted on another import's record that later counted as recorded; a payment taken out by the undo of a file that had nothing to do with it, because a later import, an edit or auto-pay had made it; a statement that only owes what an open one before it carries, and was paid by force.
 
 **Stored data.** The entries themselves are right. Only auto-pay's payment is missing or on another statement.
+
+### BUG-126. A bank or broker file with one date after today is read month first, without a question
+
+Area: Import, dates. Severity: Critical. Confidence: Confirmed by probe and in the browser. Effort: S. Fix risk: Low. Worth fixing: Yes.
+
+**What happens.** When both orders make a date of every cell, the import looks at the order of the rows to tell them apart. It also took a reading with a date after today for the wrong one. A statement can have such a date, as a payment booked ahead or a trade that settles in two days. Read day first, that file then "lies in the future", so it was read month first, and nothing was asked. It came with the fix of BUG-64, after v1.1.0.
+
+**Steps.** On 5 December 2026, import a statement written day first with the dates 01/12/2026, 03/12/2026, 04/12/2026 and 07/12/2026.
+
+**Expected vs actual.** Expected: the columns step asks which way the dates are written. Actual: the rows were stored for 12 January, 12 March, 12 April and 12 July. Next month's file has the same rows and a 13th in it, is read day first, and brings them in a second time.
+
+**Where.** `dateOrder` in `P/domain/import/common.ts`.
+
+**Performance:** nothing measurable. **Storage:** none.
+
+**Stored data.** No repair: no released version did this.
+
+**Status. Fixed** (2026-12-26). A date after today no longer rules an order out. A number above 12 and the order of the rows still decide. But when the order of the rows only fits with a date after today, that isn't sure either. Whenever it isn't sure, the import asks, or goes by what was said for the last file like this one. A date more than a year ahead is still skipped with a reason. Left, as before: a short file in no order of days, such as trades listed by symbol, can look sorted when it is read the wrong way, and is then read so without a question. The columns step shows how a real date of the file is read, and it can be changed there. Tests: "[file] dates" in `tests/import-files.test.ts`.
+
+### BUG-127. A value typed before a file came to that device counts for the units in the file after a sync
+
+Area: Investments, import, sync. Severity: High. Confidence: Confirmed by probe. Effort: S. Fix risk: Medium (a rule that asks too often breaks BUG-86). Worth fixing: Yes.
+
+**What happens.** Two devices import the same broker file. On the second one a value was typed before that. It is the value of the holding without the file's units, so that device shows no value and asks for a new one. After the sync both copies of the file's trade got the earlier of their two times (BUG-86). The typed value then looked newer than the trade, and it counted on both devices for all units.
+
+**Steps.** Both devices have 10 units. The phone imports a file with 5 more. The laptop hasn't heard of them, and 1,100 is typed there for its 10 units. The laptop then imports the same file, and both sync.
+
+**Expected vs actual.** Expected: the holding still asks for a value of the 15 units. Actual: it showed 1,100 on both devices, and net worth counted it.
+
+**Where.** `withFirstTime` in `P/state/store.ts`, for a merge and for a load.
+
+**Performance:** the values are put in lists by holding once for each merge or load. Each trade that both devices have with two times then looks at the values of its own holding. **Storage:** none.
+
+**Stored data.** No new field. `docs/MIGRATION_HISTORY.md` says which of the two times is kept.
+
+**Status. Fixed** (2026-12-26). Both copies now get the later time when the holding's latest value is on the device that got the trade later, and was saved there before the trade came. The value is then from before the trade, and the holding asks for a new one. Not when the other device saved that value again later: it had the trade by then. The same goes for a price that a refresh wrote, when the trade has no units, as no refresh can write a new one then. A trade with units is priced with the others at once.
+
+**Measured.** 500 made-up histories, in which devices import parts of one file, type values, refresh and sync, each checked against what every value knew when it was typed. "Wrong" is a typed value that counts though it was typed without one of the trades.
+
+| | v1.1.0 | Before the fix | After it |
+|---|---|---|---|
+| Two devices: wrong | 88 | 111 | 89 |
+| Two devices: right values that show | 230 | 276 | 276 |
+| Three devices: wrong | 116 | 159 | 127 |
+| Three devices: right values that show | 181 | 226 | 225 |
+
+**Left.**
+- Most of the wrong ones that remain have one time only: a trade that one device entered or imported, and a value typed on another one that hadn't heard of it. That value counts after the sync, as in v1.1.0.
+- With three devices a value can also reach the merge from a device that isn't part of it. Nothing stored says which device knew of what.
+- While one device still runs v1.1.0: that version keeps the later time of a trade that both imported. A value typed on the updated device after its import then has to be typed once more. Before the fix it stayed, and v1.1.0 asks for it as well.
+
+Tests: "[marks] a value typed before the file came" in `tests/import-undo.test.ts`, "[doubles] a sync keeps a holding's names in files" in `tests/import-matches.test.ts`.
+
+### BUG-128. "A different payment" about one row adds the row that is the typed entry, without a question
+
+Area: Import, duplicates. Severity: High. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes.
+
+**What happens.** The review pairs each entry that was typed by hand with one row of the file, the one with the nearest day. When that row is another payment of the same amount, the right answer is "A different payment". The row that is the typed entry was not named anywhere, and came in as a second entry. v1.1.0 asks about no row at all, and adds both.
+
+**Steps.** Type a dinner of 500 for 14 November. Import a file with a metro ticket of 500 on the 14th and the dinner of 500 on the 16th. Answer "A different payment" about the metro.
+
+**Expected vs actual.** Expected: 1,000 spent. Actual: 1,500, as the dinner is there twice.
+
+**Where.** `sameEntries` in `P/domain/import/matches.ts`, `SameQuestion` in `P/ui/ImportMatches.tsx`.
+
+**Performance:** one more pass over the file's rows, and only when a row looks like an entry already there. **Storage:** none.
+
+**Stored data.** Nothing changes by itself. For a double that is there already, "Doubles from imports" in Settings doesn't help much: it lists each entry once, with the nearest one, and that is the metro here. Delete the second dinner in Transactions.
+
+**Status. Fixed** (2026-12-26). The question now names the other rows of the file that could be the entry, and says that they are added otherwise. "It is this one" takes that row for the entry. The app remembers that, as for any other match, and the row that was asked about first comes in as the new entry it is. It holds whichever answer the other rows of the question get, before or after it: under "Different payments" that row is unticked, as it isn't added again. Rows with such a choice come first in the question. Left: a row that the transfer or payment question is about isn't offered here. And when the row that was asked about is unticked in the list of rows, the question goes with it. Tests: "[same] a row of the same amount that isn't the entry" in `tests/import-matches.test.ts`.
+
+### BUG-129. A transfer matched to the bank's row and the card's own row are never listed as a double
+
+Area: Import, duplicates, transfers. Severity: High. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes.
+
+**What happens.** A card bill is typed as a transfer, and an import of the bank's file finds it: the transfer stands for the bank's row from then on. The card's own file is imported on another device that doesn't have the transfer yet. After the sync the card got the money twice. Settings, "Doubles from imports", didn't list the two. It took the transfer for an entry from a file on both of its sides, and two entries from files have to say the same on the same day.
+
+**Steps.** Type a transfer of 2,000 from the bank to the card, and match it to the bank's file. On another device, import the card's file with "Payment received", 2,000. Sync, and look for doubles in Settings.
+
+**Expected vs actual.** Expected: the pair is listed, and the card's row can be deleted. Actual: "None found", with 4,000 paid into the card.
+
+**Where.** `doubledTransactions` and `maybeOne` in `P/domain/import/doubles.ts`.
+
+**Performance:** the same number of comparisons. **Storage:** none.
+
+**Stored data.** Nothing changes until the person deletes one of the two. The transfer then stands for the card's row as well.
+
+**Status. Fixed** (2026-12-26). Each side of a transfer is now looked at by itself: a side that no row of that account's file stands for is like an entry typed by hand, a few days apart at most, whatever the text says. The list can now also name a transfer next to a refund of the same amount in the same few days: "Both are right" takes it off the list. The list is there when the person looks for doubles. The Home screen names only the ones that are sure. Tests: "[doubles] entries a past import put in twice" in `tests/import-matches.test.ts`.
 
 ## Already in the backlog, not repeated as bugs
 

@@ -22,6 +22,7 @@ import type {
   FxRateSnapshot,
   Holding,
   HoldingEvent,
+  ID,
   ImportBatch,
   ImportChange,
   Owner,
@@ -33,13 +34,13 @@ import type {
 import { createPortfolioRepo, type PortfolioRepo } from "../repo/portfolio-repo";
 import { alignMarks, sharedRows } from "../domain/balance-checks";
 import { cantGo, rowsPassedOn } from "../domain/import/doubles";
-import { isValidIsoDate, netUnits, unitsIncomplete } from "../domain/holdings";
+import { isValidIsoDate, lastSaved, latestValuation, netUnits, unitsIncomplete } from "../domain/holdings";
 import { isUnsaid, withAnswer } from "../domain/owed";
 import { buySource, cashLinkError, cashMovements, isAutoPayout } from "../domain/cash-link";
 import { asCorrection, correctionContext, oldCorrections } from "../domain/corrections";
 import { entriesSaved, movedRestId, restsOf } from "../domain/sale";
 import { planMarkSale, planRepairSale, planSettle, type RepairRequest, type SettleContext, type SettleRequest } from "../domain/fd-settle";
-import { walletAnswerOf } from "../domain/marks";
+import { isPricedMark, walletAnswerOf } from "../domain/marks";
 import { isAutoMark, refreshTarget } from "../domain/prices";
 import { alignWalletMarks, countAgain, foundAgain, withoutPairs, type WalletWrites } from "../domain/wallet-watch";
 import { stoppedUnread, type WalletPlan } from "../domain/wallets";
@@ -259,13 +260,17 @@ export function recomputedFields(collection: string, mine: Keyed, theirs: Keyed)
  *  for, the names that files use for a holding, and when an entry of a holding was first recorded. */
 export function alignFor(local: Record<string, Keyed[]>, remote: Record<string, Keyed[]>): NonNullable<MergeContext["align"]> {
   const by = new Map([Collections.transactions, Collections.holdingEvents].map((c) => [c as string, alignMarks(local[c] ?? [], remote[c] ?? [], isAutopayTransaction)]));
+  const [here, there] = [local, remote].map((side) => valuesOf((side[Collections.holdingEvents] ?? []) as HoldingEvent[])) as [Values, Values];
   return (collection, mine, theirs) => {
     if (collection === Collections.holdings) {
       const importSymbols = [...new Set([mine, theirs].flatMap((h) => (h as Holding).importSymbols ?? []))].sort();
       return importSymbols.length > 0 ? [{ ...mine, importSymbols }, { ...theirs, importSymbols }] : [mine, theirs];
     }
     const [a, b] = by.get(collection)?.(mine, theirs) ?? [mine, theirs];
-    if (collection === Collections.holdingEvents) return withFirstTime(...alignWalletMarks(a as HoldingEvent, b as HoldingEvent));
+    if (collection === Collections.holdingEvents) {
+      const [m, t] = alignWalletMarks(a as HoldingEvent, b as HoldingEvent);
+      return withFirstTime(m, t, here.get(m.holdingId), there.get(m.holdingId));
+    }
     // A payment that only one device knows from the bank's file was for the amount it has there (`inPayersFile`).
     const inFile = ([mine, theirs] as Transaction[]).filter((t) => inPayersFile(t) && isAutopayTransaction(t));
     if (inFile.length !== 1 || !inPayersFile(a as Transaction)) return [a, b];
@@ -274,12 +279,36 @@ export function alignFor(local: Record<string, Keyed[]>, remote: Record<string, 
   };
 }
 
+/** The values of each holding, typed or written by a refresh. */
+type Values = ReadonlyMap<ID, HoldingEvent[]>;
+function valuesOf(entries: readonly HoldingEvent[]): Values {
+  const by = new Map<ID, HoldingEvent[]>();
+  for (const e of entries) {
+    if (e.type !== "valuation") continue;
+    const list = by.get(e.holdingId);
+    if (list) list.push(e);
+    else by.set(e.holdingId, [e]);
+  }
+  return by;
+}
+
 /** Two copies of one entry of a holding that say the same: both with the earlier `createdAt`, as a value
- *  typed after that one took the entry into account (`tradeRecordedAfter`, BUG-86). Not of a value that a
- *  refresh wrote: it writes the same one again, and then it is about what is there by that time. */
-export function withFirstTime(a: HoldingEvent, b: HoldingEvent): [HoldingEvent, HoldingEvent] {
+ *  typed after that one took the entry into account (`tradeRecordedAfter`, BUG-86). With the later one
+ *  when the holding's latest value is on the device that got the entry later, and was saved before it did:
+ *  that value is of the holding without the entry (BUG-127). It can be on both devices, when it was synced
+ *  before the entry came. Saved again on the other device it knew the entry. Not a refresh's price when the entry has units, as
+ *  they are priced with it. `valuesA` and `valuesB`: the holding's values, as each copy's device has them.
+ *  Also the later one of a value that a refresh wrote: it writes the same one again, and then it is about
+ *  what is there by that time. */
+export function withFirstTime(a: HoldingEvent, b: HoldingEvent, valuesA: readonly HoldingEvent[] = [], valuesB: readonly HoldingEvent[] = []): [HoldingEvent, HoldingEvent] {
   if (a.createdAt === b.createdAt || !a.createdAt || !b.createdAt || diffCollections([a], [b]).modified.length > 0) return [a, b];
-  const createdAt = a.createdAt < b.createdAt !== isAutoMark(a) ? a.createdAt : b.createdAt;
+  const [first, last, atFirst, atLast] = a.createdAt < b.createdAt ? [a.createdAt, b.createdAt, valuesA, valuesB] : [b.createdAt, a.createdAt, valuesB, valuesA];
+  const shown = latestValuation([...atFirst, ...atLast]);
+  const without = shown !== undefined && !(isPricedMark(shown) && a.units !== undefined) && atLast.some((v) => {
+    const saved = lastSaved(v) ?? "";
+    return v.id === shown.id && saved > first && saved < last && !atFirst.some((x) => x.id === v.id && (lastSaved(x) ?? "") > saved);
+  });
+  const createdAt = isAutoMark(a) || without ? last : first;
   return [a, b].map((e) => (e.createdAt === createdAt ? e : { ...e, createdAt })) as [HoldingEvent, HoldingEvent];
 }
 
@@ -2403,6 +2432,8 @@ export class PortfolioStore {
         // merge does. It then has something to send, so that the other device gets that time too. The same for
         // a row that a file brought here later: an undo over there that comes before it isn't of this one.
         const own = new Map([...(await this.repo.transactions.getAll()), ...(await this.repo.holdingEvents.getAll())].map((r) => [r.id, r as Entity]));
+        const valuesHere = valuesOf([...own.values()].filter((e) => "holdingId" in e) as unknown as HoldingEvent[]);
+        const valuesThere = valuesOf((incoming[Collections.holdingEvents] ?? []) as unknown as HoldingEvent[]);
         const later = (mine: Entity, r: Entity): Entity => (IMPORTED_ROW.test(r.id) && (updatedAt(mine) ?? 0) > (updatedAt(r) ?? 0) && diffCollections([mine], [r]).modified.length === 0 ? mine : r);
         for (const c of [Collections.transactions, Collections.holdingEvents]) {
           const loaded = incoming[c] ?? [];
@@ -2410,7 +2441,10 @@ export class PortfolioStore {
             const mine = own.get(r.id);
             if (!mine) return r;
             const last = later(mine, r);
-            return c === Collections.holdingEvents ? withFirstTime((last === r ? mine : r) as HoldingEvent, last as HoldingEvent)[1] : last;
+            if (c !== Collections.holdingEvents) return last;
+            const { holdingId } = r as HoldingEvent;
+            const [m, t] = withFirstTime(mine as HoldingEvent, r as HoldingEvent, valuesHere.get(holdingId), valuesThere.get(holdingId));
+            return last === r ? t : m;
           });
           if (kept.every((r, i) => r === loaded[i])) continue;
           incoming[c] = kept;

@@ -1474,8 +1474,12 @@ came back with the next import (BUG-70).
 - In a merge, `importedAs`, `importSymbols` and `createdAt` are never a choice. Both copies get the marks
   of either, as long as they say the same money. A copy with another amount gets the mark only when that is
   the amount of the file's row. Both get the earlier `createdAt` when they say the same, or for a value that a
-  refresh wrote the later one. A load without a review keeps this device's earlier `createdAt`, and the device
-  then has a change to send. A mark that was taken off stays off until an import gives it again.
+  refresh wrote the later one. They also get the later one when the holding's latest value was saved between the
+  two times on the device with the later one: it is the value of the holding without the entry (BUG-127). Not when
+  the other device saved that value again later, nor for a refresh's price when the entry has units. A load
+  without a review goes by the same rules, and when that keeps this device's `createdAt`, the device then has a
+  change to send. v1.1.0 keeps the time of the copy it takes, which is the later one when it suggests it, and
+  reads either time as before. A mark that was taken off stays off until an import gives it again.
 - `author` can be `app <time> <last edit>` on every kind of record: the app wrote it at that time (a row or a
   record from a file, a converted correction, what an undo puts back). Nothing reads or shows `author` except
   the merge, which then goes by the last edit (`writtenByApp`, `editTime` in `src/lib/sync/merge.ts`). It is

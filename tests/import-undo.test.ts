@@ -2334,6 +2334,8 @@ for (const first of ["phone", "laptop"] as const) {
 }
 {
   // The other device runs v1.1.0, which keeps the later time. Its snapshot loads here without a review.
+  // Its times are the ones of a value typed there before the file came (BUG-127), so nothing tells the two apart:
+  // both ask for a value, as v1.1.0 does by itself.
   const [phone, laptop] = await devices(async (s) => {
     await s.savePerson({ id: "p1", name: "Asha" });
     await s.saveAccount(bank("A1", "Salary bank"));
@@ -2351,10 +2353,83 @@ for (const first of ["phone", "laptop"] as const) {
   eq(currentHoldingValue(laptop.store.getState().holdingEvents), null, "(the laptop has the later times, and a dash)");
   await syncs(laptop);
   eq((await phone.sync.startupCheck()).kind, "applied", "(only times and one more person: loaded by itself)");
-  eq(`${names(phone.store.getState().people)}|${currentHoldingValue(phone.store.getState().holdingEvents)}|${phone.store.getState().dirty}`, "Asha,Ravi|200000|true", "the phone keeps its own times and value, and has them to send");
+  eq(`${names(phone.store.getState().people)}|${currentHoldingValue(phone.store.getState().holdingEvents)}|${phone.store.getState().dirty}`, "Asha,Ravi|null|false", "the phone takes the later times, and asks for a value too");
+  await later();
+  await phone.store.saveHoldingEvent({ id: "v2", holdingId: "H", type: "valuation", date: TODAY, amount: 200000, createdAt: new Date().toISOString() });
   await phone.sync.syncNow();
   await syncs(laptop);
-  eq(`${currentHoldingValue(laptop.store.getState().holdingEvents)}|${laptop.store.getState().dirty}`, "200000|false", "the laptop takes them over, and that is the end of it");
+  eq([phone, laptop].map((d) => `${currentHoldingValue(d.store.getState().holdingEvents)} ${d.store.getState().dirty}`).join(), "200000 false,200000 false", "typed once more, it shows on both, and that is the end of it");
+}
+
+section("[marks] a value typed before the file came to that device isn't the value of what the file added (BUG-127)");
+for (const first of ["phone", "laptop"] as const) {
+  const [ten, five] = [buy("INFY", "2025-06-01", 10, 100), buy("INFY", "2025-12-01", 5, 100)];
+  // 10 units on both. The phone imports 5 more. The laptop, not knowing, gets 1,100 typed for its 10, and then the same file.
+  const [phone, laptop] = await devices(async (s) => {
+    await s.savePerson({ id: "p1", name: "Asha" });
+    await s.saveAccount(bank("A1", "Salary bank", { openingBalance: 100000, openingBalanceDate: "2025-12-31" }));
+    await s.saveHolding(infy);
+    await bringHoldings(s, "june.csv", [ten]);
+  });
+  await bringHoldings(phone.store, "december.csv", [ten, five]);
+  await later();
+  await laptop.store.saveHoldingEvent({ id: "v", holdingId: "H", type: "valuation", date: TODAY, amount: 1100, createdAt: new Date().toISOString() });
+  await later();
+  await bringHoldings(laptop.store, "december.csv", [ten, five]);
+  const value = (d: Device): string => String(currentHoldingValue(d.store.getState().holdingEvents));
+  eq(value(laptop), "null", "(the laptop asks for a new value: 1,100 was before the file)");
+  for (const d of first === "phone" ? [phone, laptop, phone] : [laptop, phone, laptop]) eq(await syncs(d), "", `${first} first: nothing to ask`);
+  eq([phone, laptop].map(value).join(), "null,null", "and it still does after the sync, on both");
+  await later();
+  await phone.store.saveHoldingEvent({ id: "v2", holdingId: "H", type: "valuation", date: TODAY, amount: 1650, createdAt: new Date().toISOString() });
+  await syncs(phone);
+  await syncs(laptop);
+  eq([phone, laptop].map(value).join(), "1650,1650", "a value typed now is the one of all units, on both");
+}
+{
+  // The same when a file is loaded, not merged: `held` is on the device that loads, `came` in the file.
+  const loaded = async (held: string, heldValue: string | null, came: string, cameValue: string | null, valued = "H"): Promise<string> => {
+    const at = (h: string): string => `2026-01-06T${h}:00:00.000Z`;
+    const events = (buy: string, value: string | null): HoldingEvent[] => [
+      { id: "ten", holdingId: "H", type: "buy", date: "2025-06-01", units: 10, amount: 1000, createdAt: "2025-06-01T10:00:00.000Z" },
+      { id: "five", holdingId: "H", type: "buy", date: "2025-12-01", units: 5, amount: 500, createdAt: at(buy) },
+      ...(value === null ? [] : [{ id: "v", holdingId: valued, type: "valuation" as const, date: "2026-01-06", amount: 1100, createdAt: at(value) }]),
+    ];
+    const store = await createPortfolioStore(createMemoryStorage(SCHEMA));
+    await store.savePerson({ id: "p1", name: "Asha" });
+    await store.saveHolding(infy);
+    for (const e of events(held, heldValue)) await store.saveHoldingEvent(e);
+    const { doc } = await store.exportWithFingerprint();
+    await store.applyDocument({ ...doc, data: { ...doc.data, holdingEvents: events(came, cameValue) } });
+    const now = store.getState();
+    return `${now.holdingEvents.find((e) => e.id === "five")!.createdAt!.slice(11, 13)} ${currentHoldingValue(now.holdingEvents)} ${now.dirty}`;
+  };
+  eq(await loaded("09", null, "11", "10"), "11 null false", "the file's later time stays: its value was typed before the 5 units came there");
+  eq(await loaded("09", null, "11", "12"), "09 1100 true", "typed after both: the earlier time, and the value shows");
+  eq(await loaded("09", "10", "11", "10"), "09 1100 true", "saved again here, where the 5 units already were: it is the value of all 15");
+  eq(await loaded("11", null, "09", "10"), "09 1100 false", "and so when the file has the earlier time");
+  eq((await loaded("09", null, "11", "10", "gold")).slice(0, 2), "09", "a value of another holding says nothing about this one");
+}
+
+{
+  // The laptop's value goes to Drive before the file comes to the laptop: the phone has it too then.
+  const [ten, five] = [buy("INFY", "2025-06-01", 10, 100), buy("INFY", "2025-12-01", 5, 100)];
+  const [phone, laptop] = await devices(async (s) => {
+    await s.savePerson({ id: "p1", name: "Asha" });
+    await s.saveAccount(bank("A1", "Salary bank", { openingBalance: 100000, openingBalanceDate: "2025-12-31" }));
+    await s.saveHolding(infy);
+    await bringHoldings(s, "june.csv", [ten]);
+  });
+  await bringHoldings(phone.store, "december.csv", [ten, five]);
+  await later();
+  await laptop.store.saveHoldingEvent({ id: "v", holdingId: "H", type: "valuation", date: TODAY, amount: 1100, createdAt: new Date().toISOString() });
+  await syncs(laptop);
+  await syncs(phone);
+  await later();
+  await bringHoldings(laptop.store, "december.csv", [ten, five]);
+  await syncs(laptop);
+  await syncs(phone);
+  eq([phone, laptop].map((d) => currentHoldingValue(d.store.getState().holdingEvents)).join(), ",", "synced before the file came: both ask for a value of the 15 units");
 }
 
 section("[marks] an entry deleted on one device while a file on the other one finds it: the row isn't lost");

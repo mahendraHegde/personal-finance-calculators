@@ -153,10 +153,11 @@ section("[file] dates (BUG-64)");
     ["2024-03-051", null], ["14/03/2024 junk", null], ["31/02/2024", null], ["12 constructor 2024", null], ["March 2024", null], ["240314", null],
   ];
   for (const [raw, iso] of dates) eq(parseImportDate(raw, true), iso, `"${raw}" is ${iso ?? "no date"}`);
-  const order = (...d: string[]): string => {
-    const o = dateOrder(d, TODAY);
+  const orderOn = (today: string, ...d: string[]): string => {
+    const o = dateOrder(d, today);
     return `${o.dayFirst ? "day" : "month"} first${o.sure ? "" : "?"}`;
   };
+  const order = (...d: string[]): string => orderOn(TODAY, ...d);
   eq(order("03/04/2024", "14/04/2024"), "day first", "a 14 can't be a month");
   eq(order("03/14/2024", "03/04/2024"), "month first", "nor here");
   eq(order("03/04/2024", "05/04/2024"), "day first?", "two dates that read both ways: the person says");
@@ -165,6 +166,13 @@ section("[file] dates (BUG-64)");
   eq(order("02/12/2025", "01/12/2025", "12/11/2025"), "day first", "newest first too");
   eq(order("12/11/2026", "12/12/2026", "12/10/2026"), "day first?", "in no order either way");
   eq(order("01/02/2027", "02/01/2026"), "day first?", "in the future both ways");
+  // BUG-126. Read on 5 December, with a payment booked for the 7th: day first, one date is still to come.
+  eq(orderOn("2026-12-05", "01/12/2026", "03/12/2026", "04/12/2026", "07/12/2026"), "day first?", "a date after today doesn't say which way they read");
+  eq(orderOn("2026-12-05", "01/12/2026", "13/12/2026"), "day first", "a 13 still does, also in days to come");
+  // Trades by symbol, not by day: 3 Feb, 5 Jan, 6 Feb. Month first they are 2 Mar, 1 May and 2 Jun, in order and all still to come.
+  eq(orderOn("2026-02-10", "03/02/2026", "05/01/2026", "06/02/2026"), "day first?", "an order that only fits in days to come isn't sure");
+  eq(orderOn("2026-06-02", "03/02/2026", "05/01/2026", "06/02/2026"), "month first", "it is once the last of them is today");
+  eq(orderOn("2026-02-10", "11/01/2026", "02/02/2026", "03/02/2026", "12/02/2026"), "day first?", "nor when the right way has one: 11 Jan, 2, 3 and 12 Feb");
   eq(order("2024-03-14", "5 May 2024", "05/05/2024"), "day first", "nothing to ask when every date reads one way");
 }
 

@@ -7,7 +7,7 @@ import { isAutopayTransaction } from "../autopay";
 import { rowIsIn, sureDoubles, TWIN_DAYS } from "../balance-checks";
 import { isValidIsoDate } from "../holdings";
 import type { Account, HoldingEvent, ID, Transaction } from "../../model/types";
-import { currencies, sidesOf } from "./matches";
+import { currencies, importTxnIdPrefix, sidesOf } from "./matches";
 
 /** Two entries that may be one. `first` is the one that isn't from a file, when one isn't, or the one
  *  that stands for the row the second is. */
@@ -23,6 +23,9 @@ interface Entry<T> {
   day: number;
   /** The ids of the file rows it stands for, without the number that tells equal rows apart. */
   rows: string[];
+  /** One of them is a row of this account's file. A transfer can be matched to the bank's file alone: its
+   *  other side is then like an entry typed by hand (BUG-129). */
+  here: boolean;
   note: string;
   /** When it was last written. Two rows of one file are written together. */
   at: string | undefined;
@@ -36,8 +39,9 @@ const alike = (a: string, b: string): boolean => a.includes(b) || b.includes(a);
 
 function maybeOne<T>(a: Entry<T>, b: Entry<T>): boolean {
   if (a.rows.length > 0 && b.rows.length > 0) {
-    // Both are in a file: the very same day, read two ways, and not two rows of one import.
-    return a.day === b.day && !(a.at !== undefined && a.at === b.at) && !a.rows.some((r) => b.rows.includes(r)) && alike(a.note, b.note);
+    // Both are in a file, and are not two rows of one import. In this account's file: the very same day, read two ways.
+    if ((a.at !== undefined && a.at === b.at) || a.rows.some((r) => b.rows.includes(r))) return false;
+    return a.here !== b.here || (a.day === b.day && alike(a.note, b.note));
   }
   return a.rows.length > 0 || b.rows.length > 0;
 }
@@ -85,7 +89,7 @@ function pairs<T extends { id: ID; importedAs?: ID[] }>(records: readonly T[], e
   for (const { a, b } of found) {
     if (used.has(a.record) || used.has(b.record)) continue;
     used.add(a.record).add(b.record);
-    const [first, second] = b.rows.length === 0 ? [b, a] : [a, b];
+    const [first, second] = b.rows.length === 0 || (a.here && !b.here) ? [b, a] : [a, b];
     out.push({ first: first.record, second: second.record, day: b.day });
   }
   return [...sure, ...out.sort((x, y) => y.day - x.day).map(({ first, second }) => ({ first, second }))];
@@ -95,9 +99,18 @@ function pairs<T extends { id: ID; importedAs?: ID[] }>(records: readonly T[], e
  *  same day when both come from files, a few days apart when one was typed. */
 export function doubledTransactions(transactions: readonly Transaction[], accounts: readonly Account[]): Double<Transaction>[] {
   const ccy = currencies(accounts);
-  return pairs(transactions, (t) =>
-    sidesOf(t, ccy).map((s) => ({ record: t, key: `${s.accountId}|${s.cents}`, day: s.day, rows: rowKeys(t), note: plain(t.note), at: t.updatedAt })),
-  );
+  return pairs(transactions, (t) => {
+    const rows = rowKeys(t);
+    return sidesOf(t, ccy).map((s) => ({
+      record: t,
+      key: `${s.accountId}|${s.cents}`,
+      day: s.day,
+      rows,
+      here: rows.some((id) => id.startsWith(importTxnIdPrefix(s.accountId))),
+      note: plain(t.note),
+      at: t.updatedAt,
+    }));
+  });
 }
 
 /** The same for the trades and dividends of an investment: the same kind, units and money. */
@@ -105,6 +118,7 @@ export function doubledEvents(events: readonly HoldingEvent[]): Double<HoldingEv
   return pairs(events, (e) => {
     if (e.type === "valuation" || !isValidIsoDate(e.date)) return [];
     const money = Math.round((e.amount ?? (e.units ?? 0) * (e.price ?? 0)) * 100);
-    return [{ record: e, key: `${e.holdingId}|${e.type}|${e.units ?? ""}|${money}`, day: Date.parse(e.date) / 86_400_000, rows: rowKeys(e), note: "", at: e.createdAt }];
+    const rows = rowKeys(e);
+    return [{ record: e, key: `${e.holdingId}|${e.type}|${e.units ?? ""}|${money}`, day: Date.parse(e.date) / 86_400_000, rows, here: rows.length > 0, note: "", at: e.createdAt }];
   });
 }

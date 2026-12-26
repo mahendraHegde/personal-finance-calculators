@@ -11,6 +11,9 @@ import type { Account, ID, Transaction } from "../../model/types";
 export interface LookAlike {
   row: Transaction;
   stored: Transaction;
+  /** Other new rows that could be `stored` just as well, and look like nothing else: the person can say that
+   *  it is one of these (`ReviewState.instead`, BUG-128). The nearest day first. */
+  also: Transaction[];
 }
 
 /** A new row, and an entry for the same amount the other way in another account. */
@@ -102,7 +105,24 @@ export function sameEntries(
   const ccy = currencies(accounts);
   const inFile = new Set(rows.map((t) => t.accountId));
   const others = stored.flatMap((t) => sidesOf(t, ccy)).filter((s) => inFile.has(s.accountId) && !here(s.t.id, s.accountId));
-  return nearest(rows.flatMap((t) => sidesOf(t, ccy)), others, sameAccount, sameAccount, () => true).map(([a, b]) => ({ row: a.t, stored: b.t }));
+  const sides = rows.flatMap((t) => sidesOf(t, ccy));
+  const found = nearest(sides, others, sameAccount, sameAccount, () => true);
+  if (found.length === 0) return [];
+  const taken = new Set(found.map(([a]) => a));
+  const free = new Map<string, Side[]>();
+  for (const s of sides) {
+    if (taken.has(s)) continue;
+    const key = `${sameAccount(s)}|${s.day}`;
+    const list = free.get(key);
+    if (list) list.push(s);
+    else free.set(key, [s]);
+  }
+  const on = (s: Side, day: number): Transaction[] => (free.get(`${sameAccount(s)}|${day}`) ?? []).map((x) => x.t);
+  return found.map(([a, b]) => {
+    const also = on(b, b.day);
+    if (!b.exact) for (let gap = 1; gap <= TWIN_DAYS; gap++) also.push(...on(b, b.day - gap), ...on(b, b.day + gap));
+    return { row: a.t, stored: b.t, also };
+  });
 }
 
 /** Finds what `entries` have for a payment into a card (a transfer): the nearest entry that moves the bank

@@ -127,8 +127,8 @@ export function ImportDoublesCard() {
     <Card>
       <SectionTitle>Doubles from imports</SectionTitle>
       <p className="mb-3 text-sm text-slate-500">
-        An import now asks about rows you already have. Older versions didn't, so an entry you typed that was also in a file, or a file read twice in two ways, can be there twice. This looks
-        for them. Nothing changes unless you delete one.
+        An import now asks about rows you already have. Older versions didn't, so an entry you typed that was also in a file, or a file read twice in two ways, can be there twice. So can a
+        payment that two of your devices know from different files. This looks for them. Nothing changes unless you delete one.
       </p>
       {error && <p className="mb-2 rounded-md bg-red-50 px-3 py-2 text-sm text-red-700">{error}</p>}
       {!open ? (

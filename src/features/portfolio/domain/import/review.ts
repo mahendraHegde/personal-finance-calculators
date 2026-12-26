@@ -4,7 +4,7 @@
 import type { FxTable } from "../../../../lib/money/currency";
 import { desiredAutopayTransfers, isAutopayTransaction, olderPayments, type AutopayHints } from "../autopay";
 import { SHARED, type Account, type Category, type ID, type ImportBatch, type Person, type Transaction } from "../../model/types";
-import { entriesFor, IMPORTED_TXN, type TransferPair } from "./matches";
+import { entriesFor, IMPORTED_TXN, type LookAlike, type TransferPair } from "./matches";
 import type { EntryChange, TxnImportPlan } from "./transactions";
 
 /** Entries for payments that auto-pay will record as well, each with the id of that payment. `older`: the
@@ -38,6 +38,12 @@ export interface ReviewState {
   turned: TurnedAnswer | null;
   /** `plan.same`: the entry there already, or another payment. */
   same: Group<"same" | "different">;
+  /** Another row that is the entry instead (one of `LookAlike.also`), by the number of the row that was asked
+   *  about first. That one is a new entry then. */
+  instead: ReadonlyMap<number, number>;
+  /** Rows said to be the entry by themselves, with "It is this one" or unticked under "different". That holds
+   *  whichever answer the other rows get. By the same number, and never one of `same.except`. */
+  known: ReadonlySet<number>;
   count: CountAnswer | null;
   /** `plan.pairs`: one transfer, or two entries. */
   pairs: Group<"transfer" | "separate">;
@@ -59,6 +65,8 @@ export const NO_ANSWERS: ReviewState = {
   bring: NONE,
   turned: null,
   same: { answer: null, except: NONE },
+  instead: new Map(),
+  known: NONE,
   count: null,
   pairs: { answer: null, except: NONE },
   payments: { answer: null, except: NONE, from: "" },
@@ -78,6 +86,47 @@ const asTransfer = (from: ID, to: ID): Partial<Transaction> => ({
   originalAmount: undefined,
   originalCurrency: undefined,
 });
+
+/** `plan.same` as the person has it: `row` is the one said to be the entry, `n` the number of the row asked
+ *  about first, which `ReviewState.same.except`, `instead` and `known` go by. `others`: the rows it could be instead.
+ *  Without those whose row is left out. */
+export function lookAlikes(plan: TxnImportPlan, r: ReviewState): { n: number; row: Transaction; stored: Transaction; others: Transaction[] }[] {
+  const num = (t: Transaction): number => plan.rowOf.get(t.id)!;
+  const taken = new Set(r.instead.values());
+  return plan.same.flatMap(({ row: first, stored, also }: LookAlike) => {
+    const n = num(first);
+    const row = also.find((t) => num(t) === r.instead.get(n)) ?? first;
+    if (r.leaveOut.has(num(row))) return [];
+    const others = [first, ...also].filter((t) => t !== row && !r.leaveOut.has(num(t)) && !taken.has(num(t)));
+    return [{ n, row, stored, others }];
+  });
+}
+
+const without = (from: ReadonlySet<number>, these: ReadonlySet<number>): ReadonlySet<number> => new Set([...from].filter((n) => !these.has(n)));
+
+/** "It is this one": `row` is the entry, not the row that `n` stands for so far. That says "the same" of this
+ *  one, before or after an answer for all of them, and nothing new of the others. Said of every one, it is the
+ *  answer. A row that is left out for now counts as one of the others: it can be ticked again. */
+export function itIsThisOne(plan: TxnImportPlan, r: ReviewState, n: number, row: Transaction): ReviewState {
+  const known = new Set(r.known).add(n);
+  const next = { ...r, instead: new Map(r.instead).set(n, plan.rowOf.get(row.id)!), known, same: { ...r.same, except: without(r.same.except, new Set([n])) } };
+  return plan.same.every((m) => known.has(plan.rowOf.get(m.row.id)!)) ? { ...next, same: { ...next.same, answer: "same" } } : next;
+}
+
+/** The answer about `plan.same` with the rows it doesn't go for, as the question shows them. */
+export const sameGroup = (r: ReviewState): ReviewState["same"] => (r.same.answer === "different" ? { answer: "different", except: r.known } : r.same);
+
+/** `sameGroup` changed by the person: another answer, or a row ticked or unticked. "Different" after each row
+ *  was said to be the entry takes that back, as there is no other row it could be about. */
+export function answerSame(plan: TxnImportPlan, r: ReviewState, g: ReviewState["same"]): ReviewState {
+  const tick = g.answer === r.same.answer;
+  if (g.answer === "different") {
+    const known = tick ? g.except : lookAlikes(plan, r).every((m) => r.known.has(m.n)) ? NONE : r.known;
+    return { ...r, known, same: { answer: "different", except: without(r.same.except, known) } };
+  }
+  const except = tick ? g.except : r.same.except;
+  return { ...r, known: without(r.known, except), same: { answer: g.answer, except } };
+}
 
 /** The stored entries that are here for reporting only and are a row of the file again: each once,
  *  also when it stands for two rows. */
@@ -119,9 +168,9 @@ export function reviewedPlan(plan: TxnImportPlan, r: ReviewState, covered: Cover
 
   if (r.turned === "turn") for (const { stored, row } of plan.turnedRows) change(stored, { type: row.type });
   if (r.makeCount) for (const stored of reportingOnly(plan)) change(stored, { excludeFromBalance: undefined });
-  if (r.same.answer === "same") {
-    for (const { row, stored } of plan.same) {
-      if (r.same.except.has(num(row)) || r.leaveOut.has(num(row))) continue;
+  if (r.same.answer !== null) {
+    for (const { n, row, stored } of lookAlikes(plan, r)) {
+      if (r.same.answer === "same" ? r.same.except.has(n) : !r.known.has(n)) continue;
       gone.add(row.id);
       standsFor(stored, row);
     }
@@ -223,7 +272,7 @@ export function questions(plan: TxnImportPlan, r: ReviewState, covered: Covered 
   const ticked = (t: Transaction): boolean => !r.leaveOut.has(plan.rowOf.get(t.id)!);
   const out = new Set<OpenQuestion>();
   if (plan.turnedRows.length > 0) out.add("turned");
-  if (plan.same.some((m) => ticked(m.row))) out.add("same");
+  if (lookAlikes(plan, r).length > 0) out.add("same");
   if (reviewedPlan(plan, r).transactions.length > 0) out.add("count");
   if (joinable(plan, r).some((p) => ticked(p.row))) out.add("pairs");
   if (plan.payments.some(ticked)) out.add("payments");

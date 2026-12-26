@@ -284,7 +284,8 @@ export function detectDayFirst(samples: string[]): boolean | null {
 
 /** Are the numeric dates of a file day first? `sure` is false when both readings make sense, so
  *  the person has to say. Besides a number above 12, a statement's own order tells: read the wrong
- *  way its dates jump back and forth, or lie in the future. */
+ *  way its dates jump back and forth. A date after today rules nothing out, as a statement can have a
+ *  payment that is booked ahead (BUG-126). But an order that only fits with such a date isn't sure. */
 export function dateOrder(samples: string[], today: string): { dayFirst: boolean; sure: boolean } {
   const sniffed = detectDayFirst(samples);
   if (sniffed !== null) return { dayFirst: sniffed, sure: true };
@@ -294,13 +295,14 @@ export function dateOrder(samples: string[], today: string): { dayFirst: boolean
   });
   if (both.length === 0) return { dayFirst: true, sure: true };
   const fits = (dates: Array<string | null>): boolean => {
-    if (dates.some((x) => x === null || x > today)) return false;
+    if (dates.some((x) => x === null)) return false;
     if (new Set(dates).size < 3) return true; // too few to have an order
     const steps = dates.slice(1).map((x, i) => (x! === dates[i]! ? 0 : x! > dates[i]! ? 1 : -1));
     return !(steps.some((x) => x > 0) && steps.some((x) => x < 0));
   };
   const [d, m] = [fits(both.map((x) => x.d)), fits(both.map((x) => x.m))];
-  return d === m ? { dayFirst: true, sure: false } : { dayFirst: d, sure: true };
+  if (d === m || both.some((x) => (d ? x.d : x.m)! > today)) return { dayFirst: true, sure: false };
+  return { dayFirst: d, sure: true };
 }
 
 // --- Fuzzy name matching --------------------------------------------------

@@ -915,12 +915,16 @@ export function planTransactionImport(rows: TxnCanonicalRow[], ctx: TxnImportCon
     else leftOut.push({ row: t, stored });
   }
 
-  const same = sameEntries(isNew, ctx.transactions, accounts, (id, accountId) => here.has(`${id}|${accountId}`));
-  const matched = new Set(same.flatMap((m) => [m.row.id, m.stored.id]));
+  const found = sameEntries(isNew, ctx.transactions, accounts, (id, accountId) => here.has(`${id}|${accountId}`));
+  const matched = new Set(found.flatMap((m) => [m.row.id, m.stored.id]));
   const rest = isNew.filter((t) => !matched.has(t.id));
   const pairs = transferPairs(rest, ctx.transactions.filter((t) => !matched.has(t.id)), accounts);
   for (const p of pairs) matched.add(p.row.id).add(p.other.id);
   const payments = cardPayments(rest.filter((t) => !matched.has(t.id)), accounts);
+  // A row that another question is about isn't offered as the entry as well: it gets one answer.
+  for (const t of payments) matched.add(t.id);
+  // The ones with such a row come first: a long question shows only the first few.
+  const same = found.map((m) => ({ ...m, also: m.also.filter((t) => !matched.has(t.id)) })).sort((a, b) => Number(b.also.length > 0) - Number(a.also.length > 0));
   /** The day of each account's first new row. */
   const first = new Map<ID, string>();
   for (const t of isNew) {

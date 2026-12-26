@@ -176,11 +176,14 @@ export function overtakenBy(events: HoldingEvent[]): { value: HoldingEvent; trad
   return trade ? { value: v, trade } : undefined;
 }
 
+/** When an entry was last saved, as far as it is known. */
+export const lastSaved = (e: HoldingEvent): string | undefined => (e.editedAt !== undefined && e.editedAt > (e.createdAt ?? "") ? e.editedAt : e.createdAt);
+
 /** A buy, sale or opening recorded after value `v` was last saved, whatever its date. Records
  *  without the times (older or imported data) keep the date rule alone. */
 function tradeRecordedAfter(e: HoldingEvent, v: HoldingEvent): boolean {
   if (e.type !== "buy" && e.type !== "sell" && e.type !== "opening") return false;
-  const saved = v.editedAt !== undefined && v.editedAt > (v.createdAt ?? "") ? v.editedAt : v.createdAt;
+  const saved = lastSaved(v);
   return e.createdAt !== undefined && saved !== undefined && e.createdAt > saved;
 }
 
