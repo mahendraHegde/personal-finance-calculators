@@ -8,7 +8,7 @@ const CACHE = "pf-shell-v1";
 // The build this worker belongs to (version and build time). The build writes it in
 // (vite.config.ts), so each release's worker is a different file: that is how the browser notices
 // a release and installs it. A page of another version offers a reload (src/lib/app-update.ts).
-const BUILD = "1.1.0+2026-12-23T07:03:15.865Z";
+const BUILD = "1.2.0+2026-12-26T16:45:43.097Z";
 
 // Precache the app shell on install: fetch index.html and the hashed JS/CSS it
 // references, so the app can start offline even if the user goes offline (or
