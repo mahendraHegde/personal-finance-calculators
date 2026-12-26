@@ -8,12 +8,12 @@ import { formatDate, formatMoneyExact, todayIso } from "../../../lib/util/format
 import { tradeTwins } from "../domain/balance-checks";
 import { cashMovements } from "../domain/cash-link";
 import type { BalanceProof } from "../domain/import/direction";
-import { lessPaid, questions, reportingOnly, reviewedPlan, withPlan, type CountAnswer, type Covered, type ReviewState, type TurnedAnswer } from "../domain/import/review";
+import { hintsOf, lessPaid, questions, reportingOnly, reviewedPlan, withPlan, type CountAnswer, type Covered, type ReviewState, type TurnedAnswer } from "../domain/import/review";
 import type { ImportedTxnKind, TxnCanonicalRow, TxnImportPlan } from "../domain/import/transactions";
 import type { ID, ImportBatch, Transaction } from "../model/types";
 import { usePortfolio } from "../state/context";
 import { Badge, Button } from "./components";
-import { CoveredQuestion, PairsQuestion, PaymentsQuestion, SameQuestion } from "./ImportMatches";
+import { CoveredQuestion, OlderQuestion, PairsQuestion, PaymentsQuestion, SameQuestion } from "./ImportMatches";
 import { Question, SkippedRowsPanel } from "./ImportShared";
 import { categoryPath, ownerLabel, plural } from "./helpers";
 import { effectText, importEffect, lessPaidText, likelyAnswer, type ImportEffect } from "./import-figures";
@@ -169,7 +169,7 @@ export function ImportTransactionsReview({
   const settled = useSettled(each);
   const effects = useMemo<(Record<"yes" | "no" | "now", ImportEffect> & { correct?: ImportEffect }) | null>(() => {
     if (settled === null) return null;
-    const of = (p: TxnImportPlan): ImportEffect => importEffect(state, withPlan(state, p), today);
+    const of = (p: TxnImportPlan): ImportEffect => importEffect(state, withPlan(state, p), today, hintsOf(state, p));
     const yes = of(settled.yes);
     // Without new rows there is no question about the balance, and one figure says it.
     const now = settled.now.transactions.length > 0 ? yes : of(settled.now);
@@ -178,7 +178,7 @@ export function ImportTransactionsReview({
   const figures = settled === each ? effects : null;
   const [earlier, setEarlier] = useState<ImportBatch[]>([]);
   useEffect(() => void store.listImportBatches().then(setEarlier), [store]);
-  const less = useMemo(() => (settled ? lessPaid(state, withPlan(state, settled.now), earlier, today) : []), [settled, state, earlier, today]);
+  const less = useMemo(() => (settled ? lessPaid(state, withPlan(state, settled.now), earlier, today, hintsOf(state, settled.now)) : []), [settled, state, earlier, today]);
 
   const usedAccounts = useMemo(() => [...new Set([...rows, ...kept].map((t) => t.accountId))].flatMap((id) => accountsById.get(id) ?? []), [rows, kept, accountsById]); // a payment has none until its account is chosen
   const only = usedAccounts.length === 1 ? usedAccounts[0]! : undefined;
@@ -476,7 +476,8 @@ export function ImportTransactionsReview({
 
       {asked.has("pairs") && <PairsQuestion {...shared} />}
       {asked.has("payments") && <PaymentsQuestion {...shared} />}
-      {asked.has("covered") && <CoveredQuestion {...shared} covered={[...covered.keys()]} />}
+      {asked.has("covered") && <CoveredQuestion {...shared} covered={[...covered].flatMap(([t, payment]) => (covered.older?.has(payment) ? [] : [t]))} />}
+      {asked.has("older") && <OlderQuestion {...shared} covered={covered} />}
 
       {quietOnes.length > 0 && (
         <label className="flex min-h-11 cursor-pointer items-start gap-3 rounded-lg border border-slate-200 p-3 text-sm">

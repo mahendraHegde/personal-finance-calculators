@@ -1589,15 +1589,24 @@ payment that the bank's file had been matched with.
 
 ### What changed
 
-- Undo records, which stay on this device, have two new optional fields. `paidBy`: by entry, the payment
+- Undo records, which stay on this device, have four new optional fields. `paidBy`: by entry, the payment
   it was taken out for and since when. `unpaidBefore`: payments that were already gone when the import
-  was made. A record without `paidBy` puts its entries back. No other record changes. The payments
-  are the same `autopay:{cardId}:{closeDate}` transfers.
+  was made. `addedPayments`: the payments for older statements that came with the import, which an undo
+  works out again. `endedPayments`: the payments that the import ended, as with a refund, which an undo
+  brings back under the settings that auto-pay has by then (BUG-124). Both hold ids. A record without
+  `paidBy` puts its entries back. No other record changes. The payments are the same
+  `autopay:{cardId}:{closeDate}` transfers. In rare cases an undo drops or moves such a payment (BUG-125).
 - An undo record holds `kind` and `createdHoldingIds` inside `made`, no longer in the record itself
   (`toStored` and `fromStored` in `src/features/portfolio/domain/import/undo.ts`). Records of v1.1.0 are read as before.
 - A closed statement before the last recorded payment gets a payment of its own when it owes something
   and has none, dated on its due date. Only when the recorded payments right before and after it have
-  the paying account and the due date that auto-pay has now.
+  the paying account and the due date that auto-pay has now. By itself, as when the app opens, it is
+  added only when that changes no total: every payment made since still has something to pay, all of
+  them together pay the same, and no entry looks like that payment already (one of that amount, or
+  transfers that come to it, until the first statement closed on or after the due date). An import that
+  brings the statement's purchases, or has its payment, adds it as the bank paid it. The review shows
+  the balances, and asks when an entry looks like that payment. When none of the payments made since has
+  anything left to pay, the statement counts as a new one and no entry is looked for (BUG-28), as before.
 - A payment with a row of a file of the account that pays in `importedAs` (`imptxn:<paying account>:`)
   keeps its amount and is never removed by auto-pay. A row of the card's own file doesn't do that.
 - When you have a bank's row taken out because auto-pay records it, the payment gets that row in
@@ -1612,7 +1621,10 @@ payment that the bank's file had been matched with.
 ### Migration path
 
 None. On the first open, a charge that was entered late for an old statement can move out of the next
-payment into one of its own. The amounts add up to the same total. Balances without estimated interest stay the same.
+payment into one of its own. The amounts add up to the same total, so today's balances without estimated interest
+stay the same. (Before its release this version also added a payment for an old statement that had been paid or
+refunded by other money, which changed the bank's and the card's balance. Found by the review on 2026-12-25 and
+fixed before the release.)
 On an account with estimated interest the balance can change, mostly when its opening balance has no date:
 interest then starts at the older payment. Giving the opening balance a date fixes the start. A small
 difference can remain, as the money leaves earlier.

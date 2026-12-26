@@ -123,6 +123,7 @@ export function SpendingSection({
           <NumberField
             className="col-span-6 sm:col-span-3"
             label="Inflation %"
+            signed
             help={HELP.healthInflation}
             step="0.5"
             value={health.inflation}

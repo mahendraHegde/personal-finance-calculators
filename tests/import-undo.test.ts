@@ -22,13 +22,14 @@ import {
   type TxnImportContext,
 } from "../src/features/portfolio/domain/import/transactions";
 import { balanceChecks, sureDoubles } from "../src/features/portfolio/domain/balance-checks";
-import { coveredByAutopay, NO_ANSWERS, reviewedPlan, withPlan, type ReviewState } from "../src/features/portfolio/domain/import/review";
+import { coveredByAutopay, hintsOf, NO_ANSWERS, reviewedPlan, withPlan, type ReviewState } from "../src/features/portfolio/domain/import/review";
 import { standIns } from "../src/features/portfolio/domain/import/stand-ins";
 import { fromStored, planUndo, UNDO_DAYS, UNDO_IMPORTS, type StoredImport, type UndoRecords } from "../src/features/portfolio/domain/import/undo";
 import { Collections, SCHEMA } from "../src/features/portfolio/model/schema";
 import type { Account, AppSettings, Holding, HoldingEvent, ImportBatch, Transaction } from "../src/features/portfolio/model/types";
 import { createPortfolioStore, type PortfolioStore } from "../src/features/portfolio/state/store";
 import { newRestId, saleOfRest } from "../src/features/portfolio/domain/sale";
+import { importEffect } from "../src/features/portfolio/ui/import-figures";
 import { importSummary, UNDO_LIMITS, undoneText, undoQuestion } from "../src/features/portfolio/ui/import-undo";
 import { createMemoryStorage } from "../src/lib/storage/memory-adapter";
 import type { StorageAdapter } from "../src/lib/storage/types";
@@ -52,7 +53,7 @@ const bring = async (
   label: string,
   csv: string,
   over: Partial<TxnImportContext> = {},
-  opts: { aliases?: AppSettings["importAliases"]; expenseIsNegative?: boolean; turned?: "leave" | "turn" | "add"; same?: "same" | "different"; bring?: number[]; from?: string; covered?: "out" | "keep" } = {},
+  opts: { aliases?: AppSettings["importAliases"]; expenseIsNegative?: boolean; turned?: "leave" | "turn" | "add"; same?: "same" | "different"; bring?: number[]; from?: string; covered?: "out" | "keep"; older?: ReviewState["older"]; leave?: boolean } = {},
 ): Promise<ImportBatch> => {
   const s = store.getState();
   const table = parseCsvTable(csv);
@@ -61,11 +62,15 @@ const bring = async (
     defaultAccountId: "A1", defaultPersonId: "p1", defaultCurrency: "INR", newAccountType: "bank",
     accounts: s.accounts, people: s.people, categories: s.categories, transactions: s.transactions, ...over,
   });
-  const said: ReviewState = { ...NO_ANSWERS, count: "yes", same: { answer: opts.same ?? "same", except: new Set() }, turned: opts.turned ?? "leave", covered: opts.covered ?? "out", ...(opts.from ? { payments: { ...NO_ANSWERS.payments, answer: "from", from: opts.from } } : {}), bring: new Set(opts.bring) };
+  const said: ReviewState = { ...NO_ANSWERS, count: "yes", same: { answer: opts.same ?? "same", except: new Set() }, turned: opts.turned ?? "leave", covered: opts.covered ?? "out", older: opts.older ?? "out", ...(opts.from ? { payments: { ...NO_ANSWERS.payments, answer: "from", from: opts.from } } : opts.leave ? { payments: { ...NO_ANSWERS.payments, answer: "leave" } } : {}), bring: new Set(opts.bring) };
   const ready = { ...plan, filed: opts.aliases ?? {} };
-  const covered = coveredByAutopay(s, withPlan(s, reviewedPlan(ready, said)), TODAY);
-  const { batch } = await store.applyTransactionImport(reviewedPlan(ready, said, covered), { label });
+  const covered = coveredByAutopay(s, withPlan(s, reviewedPlan(ready, said)), TODAY, hintsOf(s, reviewedPlan(ready, said)), said.older);
+  const answered = reviewedPlan(ready, said, covered);
+  const shown = importEffect(s, withPlan(s, answered), TODAY, hintsOf(s, answered)).moves;
+  const { batch } = await store.applyTransactionImport(answered, { label });
   await store.reconcileAutopay(TODAY); // the app does this after every change
+  const off = shown.filter((m) => store.getState().accounts.some((a) => a.id === m.account.id) && Math.abs(balance(store, m.account.id) - m.after) > 0.004);
+  if (off.length > 0) eq(off.map((m) => `${m.account.id} ${balance(store, m.account.id)}`).join(), off.map((m) => `${m.account.id} ${m.after}`).join(), `${label}: the balances are what the review showed`);
   return batch!;
 };
 const balance = (store: PortfolioStore, id = "A1"): number =>
@@ -1186,7 +1191,7 @@ section("[undo] a card payment in each file: what was there before is there agai
       return out;
     };
     for (const a of more) await store.saveAccount(a);
-    await store.saveAccount(bank("CC", "Card", { type: "creditcard", autopay: { fromAccountId: "A1", statementDay: 20, dueDay: 5, dueNextMonth: true, since: "2026-01-01" } }));
+    if (!more.some((a) => a.id === "CC")) await store.saveAccount(bank("CC", "Card", { type: "creditcard", autopay: { fromAccountId: "A1", statementDay: 20, dueDay: 5, dueNextMonth: true, since: "2026-01-01" } }));
     for (const t of start) await store.saveTransaction(t);
     const made: { name: string; id: string }[] = [];
     const seen = new Map([["", entries(store)]]);
@@ -1270,6 +1275,157 @@ section("[undo] a card payment in each file: what was there before is there agai
   eq(again.said[1], `Import undone. Took out 1 transaction. / ${ALSO}`, "the message names it, and says what to do");
   eq((await run(shop, "first jun back -first -back -jun", [spent])).now.split(" | ").pop(), "99000 0 bill 0", "which it is");
   eq((await run(shop, "first jun back more -first -more", [spent])).now, "90000 0 bill 0 | 90000 0 no bill | 91000 0 no bill | 90000 0 no bill | 99000 0 no bill | 99000 0 bill 0", "and with something else undone in between, the one that ends the payment brings it back");
+
+  // An older statement's file after a newer one, and something returned in between that is worth more than the
+  // older bill. The bank really paid 4,000 on 5 April and 1,500 on 5 May: 94,500, and the card owes nothing. The
+  // coat's 5,000 are no payment of the 4,000.
+  const csv = (...rows: string[]): string => ["Date,Note,Amount", ...rows, ""].join("\n");
+  const coat: Files = {
+    apr: [csv("2026-04-02,Coat,-5000", "2026-04-10,Coat returned,5000", "2026-04-12,Food,-1500"), card],
+    mar: [csv("2026-03-08,Travel,-4000"), card],
+    bank: [csv("2026-04-05,CARD BILL,-4000", "2026-05-05,CARD BILL,-1500"), {}],
+  };
+  eq((await run(coat, "apr mar bank -bank -mar -apr")).now, "98500 0 | 94500 0 | 94500 0 | 94500 0 | 98500 0 | 100000 0", "newest card file first, then the bank's: each payment once");
+  eq((await run(coat, "bank apr mar -mar -apr -bank")).now, "94500 0 | 94500 0 | 94500 0 | 94500 0 | 94500 0 | 100000 0", "the bank's file first");
+  eq((await run(coat, "apr bank mar -mar -bank")).now, "98500 0 | 94500 0 | 94500 0 | 94500 0 | 98500 0", "and in between");
+
+  // The same three, and the hat of February is returned in part after its statement closed. The bank really paid 400
+  // on 5 March, nothing for March (250 - 300) and 450 on 5 May (500 - 50): 99,150.
+  const partBack: Files = { apr: [csv("2026-04-10,Bag,-500"), card], mar: [csv("2026-03-10,Shoes,-250"), card], feb: [csv("2026-02-10,Hat,-400", "2026-02-25,Hat returned,300"), card], bank: [csv("2026-05-05,CARD BILL,-450"), {}] };
+  eq((await run(partBack, "apr mar feb bank -bank -feb -mar -apr")).now, "99500 0 | 99250 0 | 99150 0 | 99150 0 | 99150 0 | 99250 0 | 99500 0 | 100000 0", "newest first: the bank's row is auto-pay's payment, not another one");
+  eq((await run(partBack, "mar feb apr bank")).now.split(" | ").pop(), "99150 0", "in another order");
+  // January's hat, returned in part: the bank paid 400 on 5 February, and March's 250 less the 300 returned leave the
+  // card 50 ahead.
+  const parted: Files = {
+    mar: [csv("2026-03-10,Shoes,-250"), card], hat: [csv("2026-01-10,Hat,-400", "2026-02-22,Hat returned,300"), card],
+    wrong: [csv("2026-01-10,Hat,400", "2026-02-22,Hat returned,-300"), card], right: [csv("2026-01-10,Hat,-400", "2026-02-22,Hat returned,300"), card, { turned: "turn" }],
+  };
+  eq((await run(parted, "mar hat -hat")).now, "99750 0 | 99600 50 | 99750 0", "January's file with the hat");
+  // January's statement had a purchase already, and it was refunded: 100 - 100.
+  const both100 = [txn("cap", { accountId: "CC", date: "2026-01-05", amount: 100 }), txn("cap2", { type: "income", accountId: "CC", date: "2026-01-06", amount: 100 })];
+  eq((await run(parted, "mar hat -hat", both100)).now.replaceAll(" no bill", ""), "99750 0 | 99600 50 | 99750 0", "a statement that owed nothing before the file");
+  // The same in February, after a January bill of 100 that is paid: 100 + 400 paid, and the card 50 ahead.
+  const feb: Files = {
+    mar: parted.mar!, hat: [csv("2026-02-10,Hat,-400", "2026-02-25,Hat returned,300"), card],
+    // January's 550 get 400 back, so 150 are paid. February's 900 less the 50 that came in: 850. April has 100, and 200 were returned.
+    apr: [csv("2026-04-10,Bag,-100"), card], all: [csv("2026-01-15,Coat returned,400", "2026-02-10,Boots,-900", "2026-02-25,Boots returned,200"), card],
+  };
+  const jan100 = txn("jan", { accountId: "CC", date: "2026-01-10", amount: 100 });
+  eq((await run(feb, "mar hat -hat", [jan100, { ...both100[0]!, date: "2026-02-14" }, { ...both100[1]!, date: "2026-02-15" }])).now.replaceAll(" no bill", ""), "99650 0 | 99500 50 | 99650 0", "nor with what was paid for the one before it");
+  eq((await run(feb, "apr all -all", [{ ...jan100, amount: 550 }, { ...both100[1]!, date: "2026-02-12", amount: 50 }])).now.replaceAll(" no bill", ""), "99400 0 | 99000 100 | 99400 0", "a statement whose purchases all come with the file, after one that is paid less now");
+  // First with its amounts the wrong way round: 400 - 300 - 250 leave 150 for March's payment. Then turned.
+  eq((await run(parted, "mar wrong right -right")).now, "99750 0 | 99850 0 | 99600 50 | 99850 0", "a file that turns its entries round brings them too");
+
+  // March's 250 are paid by auto-pay. Then January's file comes, with its 400 and the payment of them, which is said
+  // to be from the bank and another one than auto-pay's: 100,000 - 400 - 250. Auto-pay adds none of its own, and a
+  // file of September doesn't ask about January again. Said to be auto-pay's, it is, with the same balances.
+  const jan = csv("2026-01-10,Hat,-400", "2026-02-03,PAYMENT RECEIVED,400");
+  const late: Files = { mar: [csv("2026-03-10,Shoes,-250"), card], jan: [jan, card, { from: "A1", older: "entry" }], out: [jan, card, { from: "A1" }], sep: [csv("2026-09-10,Bag,-90"), card] };
+  const auto = ({ store }: { store: PortfolioStore }): string => store.getState().transactions.filter((t) => t.id.startsWith("autopay:")).map((t) => `${t.date} ${t.amount}`).sort().join(", ");
+  eq((await run(late, "mar jan sep -sep -jan")).now, "99750 0 | 99350 0 | 99260 0 | 99350 0 | 99750 0", "January came with its payment: auto-pay adds none beside it");
+  eq(auto(await run(late, "mar jan sep")), "2026-04-05 250, 2026-10-05 90", "also after another file");
+  eq((await run(late, "mar out -out")).now, "99750 0 | 99350 0 | 99750 0", "taken out for auto-pay's: the same balances");
+  eq(auto(await run(late, "mar out")), "2026-02-05 400, 2026-04-05 250", "and auto-pay's own payment of January");
+
+  // The same payment as money in, and then in the bank's file too: one payment, auto-pay's. Undone, both are back
+  // as they were, and nothing says that auto-pay records January's, as it doesn't.
+  const both: Files = { ...late, jan: [jan, card, { older: "entry" }], bank: [csv("2026-02-05,CARD BILL,-400"), {}] };
+  eq((await run(both, "mar jan bank -bank")).now, "99750 0 | 99750 0 | 99350 0 | 99750 0", "the bank's row for January is found, however late it comes");
+  eq(auto(await run(both, "mar jan bank")), "2026-02-05 400, 2026-04-05 250", "and it is auto-pay's payment then");
+  ok(!(await run(both, "mar jan bank -bank")).said[1]!.includes("Auto-pay"), "undone: no word of a payment that auto-pay doesn't make");
+  // A payment that the bank's file has was made. It stays when the card's file is undone: 1,500 of purchases, 5,500 paid.
+  eq((await run(coat, "apr mar bank -mar")).now.split(" | ").pop(), "94500 4000", "the bank's rows stay, whichever file brought the payment");
+  // Nothing is recorded yet. April's 400 and May's 550 less the 400 returned: the bank's 150 are May's payment,
+  // and April's comes with it: 100,000 - 400 - 150.
+  const first: Files = { bank: [csv("2026-06-05,CARD BILL,-150"), {}], all: [csv("2026-04-10,Coat,-400", "2026-05-10,Hat,-550", "2026-05-12,Coat returned,400"), card] };
+  eq((await run(first, "bank all -all")).now, "99850 0 | 99450 0 | 99850 0", "the statement before the one that the bank's file has a payment of");
+  eq(auto(await run(first, "bank all")), "2026-05-05 400, 2026-06-05 150", "each on its own day, written with the import");
+  // The bank really paid 550, 350, 100 and 50. Only the last row is there. March's 100 come with March's file, although
+  // that file has the row's 50 as April's payment: 200 of April less the 150 returned after March's statement.
+  const lastRow: Files = { bank: [csv("2026-05-04,CARD BILL,-50"), {}], m4: [csv("2026-04-12,Buy,-200"), card], m1: [csv("2026-01-12,Buy,-550"), card], m2: [csv("2026-02-10,Buy,-350"), card], m3: [csv("2026-03-12,Buy,-100", "2026-03-22,Refund,150"), card] };
+  eq(auto(await run(lastRow, "bank m4 m1 m2 m3")), "2026-02-05 550, 2026-03-05 350, 2026-04-05 100, 2026-05-05 50", "an older payment beside one that the bank's file has");
+  // What is told to auto-pay as known is only what is older than a payment on record: the newer ones it makes anyway.
+  const plan = { transactions: [], paid: ["2026-03-20", "2026-05-20"].map((close) => ({ entry: close, payment: `autopay:CC:${close}`, rows: [] })) } as unknown as Parameters<typeof hintsOf>[1];
+  const paidOn = (close: string): Transaction => txn(`autopay:CC:${close}`, { type: "transfer", transferToAccountId: "CC", date: close, amount: 1 });
+  eq([[], [paidOn("2026-04-20")], [paidOn("2026-04-20"), paidOn("2026-03-20")]].map((transactions) => [...hintsOf({ transactions }, plan).known!].join()).join("|"), "|autopay:CC:2026-03-20|", "none on record: none; April's: March's; March's too: none");
+  // Undone, a file gives back the payment it ended, and the bank's rows that it took out, for amounts from before.
+  // In all 1,800 were spent, 250 returned and 600 + 350 + 350 + 250 paid.
+  const five: Files = {
+    m1: [csv("2026-01-16,Buy,-600", "2026-01-21,Refund,50"), card], m2: [csv("2026-02-16,Buy,-400", "2026-02-26,Refund,100"), card], m3: [csv("2026-03-14,Buy,-50", "2026-03-27,Refund,100"), card],
+    m4: [csv("2026-04-15,Buy,-500"), card], m5: [csv("2026-05-17,Buy,-250"), card],
+    bank: [csv("2026-02-06,CARD BILL,-600", "2026-03-06,CARD BILL,-350", "2026-05-04,CARD BILL,-350", "2026-06-05,CARD BILL,-250"), {}],
+  };
+  eq((await run(five, "m3 bank m2 m5 m4 m1 -m1")).now.split(" | ")[5], "98450 0", "five months in any order");
+  // 1,400 spent, 200 returned, 150 + 550 + 550 paid, and nothing for April: 150 - 50 - 150. The card is 50 ahead.
+  const four: Files = {
+    m1: [csv("2026-01-12,Buy,-150"), card], m2: [csv("2026-02-16,Buy,-550"), card], m3: [csv("2026-03-10,Buy,-550", "2026-03-22,Refund,150"), card], m4: [csv("2026-04-11,Buy,-150", "2026-04-11,Refund,50"), card],
+    bank: [csv("2026-02-04,CARD BILL,-150", "2026-03-05,CARD BILL,-550", "2026-04-04,CARD BILL,-550"), {}],
+  };
+  eq((await run(four, "m4 m1 m2 m3 bank -bank")).now.split(" | ").slice(-3).join(" | "), "98750 50 | 98750 50 | 98750 50", "April first: what the bank paid, before its file, with it and after its undo");
+  // One of two bills of 50 was typed, and the bank's rows are entries. January's file has its own payment.
+  const typed = txn("bill", { type: "transfer", transferToAccountId: "CC", personId: "shared", date: "2026-04-05", amount: 50 });
+  const small: Files = {
+    m1: [csv("2026-01-16,Buy,-450", "2026-01-13,Refund,150", "2026-02-05,PAYMENT RECEIVED,300"), card, { from: "A1" }], m2: [csv("2026-02-14,Buy,-50"), card], m3: [csv("2026-03-13,Buy,-50"), card],
+    m4: [csv("2026-04-12,Buy,-50", "2026-04-12,Refund,100"), card], bank: [csv("2026-02-06,CARD BILL,-300", "2026-03-04,CARD BILL,-50", "2026-04-04,CARD BILL,-50"), {}],
+  };
+  eq((await run(small, "m4 bank m3 m2 m1 -m1", [typed])).now.split(" | ")[4]!.split(" ").slice(0, 2).join(" "), "99600 50", "600 spent, 250 returned and 400 paid: 50 ahead");
+
+  // A refund of 50 leaves nothing to pay for April, so its payment goes with that file. Undone, it is back: May's 150
+  // stay 150, although the card is 50 ahead since a refund in June.
+  const ended: Files = { apr: [csv("2026-04-13,Buy,-50"), card], may: [csv("2026-05-13,Buy,-150"), card], jun: [csv("2026-05-27,Refund,50"), card], feb: [csv("2026-02-17,Buy,-100", "2026-02-18,Refund,150"), card] };
+  eq((await run(ended, "apr may jun feb -feb -jun -may -apr")).now, "99950 0 | 99800 0 | 99800 50 | 99850 50 | 99800 50 | 99800 0 | 99950 0 | 100000 0", "a payment that an import ended is there again after its undo");
+
+  // January's 350 were paid by hand on 4 February, and the bank's file has them. Its file comes with 500 returned, and April's bill of 350 + 600 - 500
+  // - 350 = 100 is paid by auto-pay. February's file has 250 more back, so that ends, and auto-pay's payment of January
+  // takes the place of the typed one: 100,000 - 350, and 250 ahead. Undone: 350 by hand, 100 by auto-pay.
+  const byHand = (id: string, date: string, amount: number): Transaction => txn(id, { type: "transfer", transferToAccountId: "CC", personId: "shared", date, amount });
+  const ends: Files = {
+    apr: [csv("2026-04-27,Buy,-250"), card], mar: [csv("2026-03-27,Buy,-600"), card], may: [csv("2026-05-19,Buy,-50", "2026-05-15,Refund,400"), card],
+    bank: [csv("2026-02-05,CARD BILL,-350"), {}], jan: [csv("2026-01-20,Buy,-350", "2026-01-28,Refund,500"), card, { older: "entry" }], feb: [csv("2026-02-18,Buy,-50", "2026-02-06,Refund,300"), card],
+  };
+  eq((await run(ends, "bank apr mar may jan feb -feb", [byHand("h", "2026-02-04", 350)])).now.replaceAll(" no bill", ""), "99650 350 | 99650 100 | 99150 0 | 99400 100 | 99550 100 | 99650 250 | 99550 100", "the typed payment comes back with the payment that was ended");
+  // A card due on the 25th of the same month, and three bills paid by hand: 500, 950 and 150. With January's file
+  // the first stays, and auto-pay's payments take the place of the other two. The bank's file that has the last row is
+  // undone: those two stay out.
+  const three: Files = {
+    mar: [csv("2026-03-01,Buy,-100", "2026-03-24,Refund,450", "2026-03-26,PAYMENT RECEIVED,100"), card, { leave: true }], may: [csv("2026-05-01,Buy,-600", "2026-05-24,PAYMENT RECEIVED,150"), card, { leave: true }],
+    feb: [csv("2026-02-05,Buy,-550"), card], jan: [csv("2026-01-01,Buy,-500", "2026-01-16,Buy,-400", "2026-01-27,PAYMENT RECEIVED,500"), card, { leave: true, older: "entry" }],
+    b1: [csv("2026-01-27,CARD BILL,-500", "2026-02-26,CARD BILL,-950"), {}], b2: [csv("2026-03-24,CARD BILL,-100", "2026-05-24,CARD BILL,-150"), {}],
+  };
+  const same25 = bank("CC", "Card", { type: "creditcard", autopay: { fromAccountId: "A1", statementDay: 15, dueDay: 25, since: "2026-01-01" } });
+  const hand3 = [byHand("h1", "2026-01-27", 500), byHand("h2", "2026-02-25", 950), byHand("h3", "2026-05-23", 150)];
+  eq((await run(three, "mar may feb jan b1 b2 -b2", hand3, same25)).now.replaceAll(" no bill", "").split(" | ").slice(-3).join(" | "), "98300 0 | 98300 0 | 98300 0", "500 + 950 + 100 + 150 paid, once each");
+
+  // Made-up cards, their files in any order, all undone again. The bank's file has what was really paid: each
+  // statement's debt, less what was paid before, worked out here from the rows. At the end that is what the bank
+  // paid, and the card has the rest. Each undo brings the entries of the step before (checked by `run`).
+  let seed = 7;
+  const n = (k: number): number => (seed = (seed * 48271) % 2147483647) % k;
+  const wrong: string[] = [];
+  let older = 0;
+  for (let k = 0; k < 60; k++) {
+    const months = [1, 2, 3, 4].map((m) => [
+      ...(n(10) < 9 ? [{ date: `2026-0${m}-${10 + n(9)}`, amount: -50 * (1 + n(12)) }] : []),
+      ...(n(10) < 4 ? [{ date: `2026-0${m}-${10 + n(18)}`, amount: 50 * (1 + n(4)) }] : []),
+    ]);
+    const all = months.flat();
+    const net = (rows: typeof all): number => rows.reduce((s, r) => s + r.amount, 0);
+    const paid: { date: string; amount: number }[] = [];
+    for (const m of [1, 2, 3, 4, 5]) {
+      const owes = -net(all.filter((r) => r.date <= `2026-0${m}-20`)) + net(paid);
+      if (owes > 0) paid.push({ date: `2026-0${m + 1}-0${4 + n(3)}`, amount: -owes });
+    }
+    const made: Files = { bank: [csv(...paid.map((r) => `${r.date},CARD BILL,${r.amount}`)), {}] };
+    months.forEach((rows, i) => rows.length > 0 && (made[`m${i + 1}`] = [csv(...rows.map((r) => `${r.date},Shop,${r.amount}`)), card]));
+    const order = Object.keys(made).filter((f) => f !== "bank" || paid.length > 0).map((f) => [n(1000), f] as const).sort((a, b) => a[0] - b[0]).map(([, f]) => f);
+    const after = await run(made, [...order, ...[...order].reverse().map((f) => `-${f}`)].join(" "));
+    const end = after.now.split(" | ");
+    const want = `${100000 + net(paid)} ${net(all) - net(paid)}`;
+    if (end[order.length - 1] !== want) wrong.push(`${order.join(" ")}: ${end[order.length - 1]}, not ${want}`);
+    if (order.some((f, i) => order.slice(0, i).some((g) => g !== "bank" && f !== "bank" && g > f))) older++;
+  }
+  eq(wrong.join(" / "), "", "60 made-up cards: whatever the order, the bank paid what it really paid");
+  ok(older > 30, `(an older file came after a newer one in ${older} of them)`);
 
   // The payment of a card file's row, and that row again in a file from while the payment was gone. With the refund
   // the card owes nothing: 1,000 - 1,000. The row itself puts it 1,000 ahead, and auto-pay's payment stays that way.

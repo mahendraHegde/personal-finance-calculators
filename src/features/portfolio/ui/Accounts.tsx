@@ -1101,7 +1101,9 @@ export function AccountForm({
                   as it is: a change here (another account, other days, auto-pay off, the card archived)
                   applies only to statements not paid yet. A payment's amount still follows its statement
                   if you add or remove a charge from before it, and an older statement that had nothing to
-                  pay gets a payment on its own due date. A payment that an imported file of the paying account
+                  pay gets a payment on its own due date, unless an entry looks like that payment
+                  or it would change what was paid in all. An import that brings such a statement shows the balances
+                  first, and asks if an entry was its payment. A payment that an imported file of the paying account
                   has too keeps the file's amount, and stays. To move a payment made from the wrong account, pay
                   that statement by hand from the right one, dated on or before its closing date: the
                   automatic payment then owes nothing and goes.

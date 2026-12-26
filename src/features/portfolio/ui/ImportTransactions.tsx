@@ -29,7 +29,7 @@ import {
 } from "../domain/import/common";
 import { examples, guessTransactionColumns, type ImportFile } from "../domain/import/layout";
 import { chooseReading, guessReading, pastReading, proveByBalance, signByBalance, turnable, withKinds, type Reading } from "../domain/import/direction";
-import { answeredPlan, coveredByAutopay, NO_ANSWERS, reviewedPlan, withPlan, type ReviewState } from "../domain/import/review";
+import { answeredPlan, coveredByAutopay, hintsOf, NO_ANSWERS, reviewedPlan, withPlan, type Covered, type ReviewState } from "../domain/import/review";
 import {
   distinctSubPairs,
   distinctValues,
@@ -815,10 +815,11 @@ export function ImportTransactions({ onClose, onShow }: { onClose: () => void; o
   // amount (₹94,000 stored as US$94,000 — no conversion happens). So refuse to proceed and
   // make the user state it. This is the one place the import can corrupt money invisibly.
   const currencyUnstated = !fileCurrency && !!parsed && parsed.rows.some((x) => x.currencies?.length !== 1);
-  const covered = useMemo(
-    () => (plan ? coveredByAutopay(state, { ...withPlan(state, reviewedPlan(plan, answers)), fx: state.fx }, today) : new Map()),
-    [plan, answers, state, today],
-  );
+  const covered = useMemo<Covered>(() => {
+    if (!plan) return new Map();
+    const said = reviewedPlan(plan, answers);
+    return coveredByAutopay(state, { ...withPlan(state, said), fx: state.fx }, today, hintsOf(state, said), answers.older);
+  }, [plan, answers, state, today]);
   const answered = useMemo(() => (plan ? answeredPlan(plan, answers, covered) : null), [plan, answers, covered]);
   const needsFileCurrency = !!plan && (answered ?? plan).newAccounts.some((a) => plan.assumedCurrency.has(a.id));
   const toChange = (answered?.changes?.length ?? 0) + (answered?.remove?.length ?? 0);

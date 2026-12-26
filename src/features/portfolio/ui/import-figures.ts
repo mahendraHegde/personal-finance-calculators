@@ -4,6 +4,7 @@
 
 import { roundCents, tryConvert } from "../../../lib/money/currency";
 import { formatDate, formatMoneyExact } from "../../../lib/util/format";
+import type { AutopayHints } from "../domain/autopay";
 import { correctionContext, txnKind } from "../domain/corrections";
 import type { CountAnswer, LessPaid } from "../domain/import/review";
 import type { ImportedTxnKind, TxnCanonicalRow } from "../domain/import/transactions";
@@ -33,10 +34,11 @@ export interface ImportEffect {
   netWorth: number | null;
 }
 
-/** What turning `state` into `after` does to the balances, on `today`. */
-export function importEffect(state: PortfolioState, after: PortfolioState, today: string): ImportEffect {
+/** What turning `state` into `after` does to the balances, on `today`. `hints`: what the import tells
+ *  auto-pay (`hintsOf`). */
+export function importEffect(state: PortfolioState, after: PortfolioState, today: string, hints?: AutopayHints): ImportEffect {
   const was = figuresOf(afterAutopay(state, today), today);
-  const settled = afterAutopay(after, today);
+  const settled = afterAutopay(after, today, hints);
   const will = figuresOf(settled, today);
   const known = new Set(state.accounts.map((a) => a.id));
   const moves: BalanceMove[] = [];

@@ -4,9 +4,9 @@
 
 import { useState, type ReactNode } from "react";
 import { formatDate, formatMoneyExact } from "../../../lib/util/format";
-import { isAutopayTransaction } from "../domain/autopay";
+import { isAutopayTransaction, parseAutopayId } from "../domain/autopay";
 import { autopays, importTxnIdPrefix } from "../domain/import/matches";
-import { joinable, type Group, type ReviewState } from "../domain/import/review";
+import { joinable, olderAnswers, type Covered, type Group, type ReviewState } from "../domain/import/review";
 import type { TxnImportPlan } from "../domain/import/transactions";
 import { isAssetAccount } from "../domain/networth";
 import type { Account, ID, Transaction } from "../model/types";
@@ -288,6 +288,57 @@ export function CoveredQuestion({ state, plan, answers, onAnswers, accounts, cov
           </li>
         ))}
         {n > FEW && <li>and {plural(n - FEW, "more", "more")}</li>}
+      </ul>
+    </Question>
+  );
+}
+
+/** Entries that can be the payment of an older statement that this file is about: auto-pay adds that payment
+ *  only as answered here. */
+export function OlderQuestion({ state, plan, answers, onAnswers, accounts, covered }: Props & { covered: Covered }) {
+  const older = [...covered].filter(([, payment]) => covered.older?.has(payment));
+  const closes = [...new Set(older.map(([, payment]) => payment))].map((payment) => parseAutopayId(payment)!);
+  const one = closes.length === 1;
+  const name = nameIn(accounts);
+  const fresh = (t: Transaction): boolean => plan.transactions.some((x) => x.id === t.id);
+  const payers = [...new Set(closes.map(({ cardId }) => accounts.get(cardId)?.autopay?.fromAccountId))];
+  const from = payers.length === 1 ? name(payers[0]) : "the account that pays the card";
+  const brought = [...(covered.older?.values() ?? [])].some((o) => o.brought);
+  const that = one ? "that statement" : "those statements";
+  const stays = `${older.length === 1 ? "The entry stays" : "The entries stay"} as ${older.length === 1 ? "it is" : "they are"}, and auto-pay`;
+  const can = olderAnswers(covered);
+  const all: Answer<"out" | "entry" | "both">[] = [
+    {
+      value: "out",
+      label: `Yes, paid from ${from}`,
+      detail: `Auto-pay's payment takes the place of ${older.length === 1 ? "the entry" : "the entries"}, so the balances have the money once.${older.some(([t]) => !fresh(t)) ? " Undoing this import puts back what was taken out." : ""}`,
+      likely: older.every(([t]) => payers.includes(t.accountId)) ? "the money came from that account." : undefined,
+    },
+    {
+      value: "entry",
+      label: brought ? "Yes, but paid another way" : "No, it is something else",
+      detail: `${stays} adds nothing for ${that}.`,
+    },
+    { value: "both", label: "No, it is other money, such as a refund", detail: `${stays} adds its own payment for ${that}.` },
+  ];
+  return (
+    <Question<"out" | "entry" | "both">
+      title={one ? "Is this how an older card statement was paid?" : "Is this how older card statements were paid?"}
+      value={answers.older}
+      onAnswer={(v) => onAnswers({ ...answers, older: v })}
+      answers={all.filter((a) => can.includes(a.value))}
+    >
+      <p>
+        {brought ? `This file has the purchases or the payment of ${one ? "a card statement" : "card statements"} from before the last payment that auto-pay recorded.` : `Auto-pay has no payment for ${one ? "an older statement" : "older statements"}.`}{" "}
+        {older.length === 1 ? "This entry looks" : "These entries look"} like the payment:
+      </p>
+      <ul className="list-disc space-y-1 pl-4">
+        {older.slice(0, FEW).map(([t, payment]) => (
+          <li key={t.id}>
+            {sentence(t, name)} ({fresh(t) ? "in this file" : origin(state, t)}), for the statement of {formatDate(parseAutopayId(payment)!.close)}
+          </li>
+        ))}
+        {older.length > FEW && <li>and {plural(older.length - FEW, "more", "more")}</li>}
       </ul>
     </Question>
   );

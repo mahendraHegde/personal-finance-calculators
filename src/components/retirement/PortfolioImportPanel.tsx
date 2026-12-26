@@ -217,7 +217,7 @@ export function PortfolioImportPanel({
                   </div>
                   <Field className="col-span-6 sm:col-span-3" label="Return %" help={HELP.returnAfterTax}>
                     {(id) => (
-                      <NumberBox id={id} name={`Return % of ${group.label}`} step="0.1" value={ret} empty={0} onChange={(v) => edit(group.key, { ret: v ?? 0 })} />
+                      <NumberBox id={id} name={`Return % of ${group.label}`} signed step="0.1" value={ret} empty={0} onChange={(v) => edit(group.key, { ret: v ?? 0 })} />
                     )}
                   </Field>
                   <Field className="col-span-6 sm:col-span-3" label="Volatility %" help={HELP.importVolatility}>

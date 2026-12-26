@@ -55,3 +55,11 @@ export const placeTooltip = (
   if (above >= margin) return above;
   return Math.min(Math.max(margin, below), Math.max(margin, viewportHeight - bubbleHeight - margin));
 };
+
+/** What a rate box holds after its "+/−" button (the iPhone's number keypad has no minus key). With
+ *  nothing typed yet, or 0, only the minus: the number is typed after it. */
+export function signChanged(text: string): string {
+  const t = text.trim();
+  if (t.startsWith("-")) return t.slice(1);
+  return t === "" || readNumber(t) === 0 ? "-" : `-${t.replace(/^\+/, "")}`;
+}

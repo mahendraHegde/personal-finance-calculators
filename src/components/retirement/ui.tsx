@@ -2,7 +2,7 @@ import { Info, Trash2 } from "lucide-react";
 import { useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { ReportToDialog } from "../../features/portfolio/ui/number-fields";
 import { numberProblem, readNumber } from "../../lib/util/number";
-import { inputCls, labelCls, placeTooltip, stepped } from "./format";
+import { inputCls, labelCls, placeTooltip, signChanged, stepped } from "./format";
 import { HELP } from "./help";
 
 // ⓘ button with a plain-language explanation.  Opens on hover, keyboard
@@ -170,6 +170,7 @@ export function NumberBox({
   step,
   min,
   max,
+  signed = false,
   placeholder,
   className = inputCls,
 }: {
@@ -182,6 +183,9 @@ export function NumberBox({
   step?: string;
   min?: number;
   max?: number;
+  /** It can be below 0. A touch screen then shows a "+/−" button under the box while it is typed in:
+   *  the iPhone's number keypad has no minus key. */
+  signed?: boolean;
   placeholder?: string;
   className?: string;
 }) {
@@ -204,29 +208,48 @@ export function NumberBox({
     if (!Object.is(read, value)) onChange(read);
   };
   return (
-    <>
-      <input
-        id={id}
-        type="text"
-        inputMode={wholeKeyboard ? "text" : "decimal"}
-        placeholder={placeholder}
-        value={typed.text}
-        aria-invalid={problem ? true : undefined}
-        aria-describedby={problem ? `${id}-problem` : undefined}
-        onChange={(e) => type(e.target.value)}
-        onKeyDown={(e) => {
-          if ((e.key !== "ArrowUp" && e.key !== "ArrowDown") || problem) return;
-          e.preventDefault();
-          type(stepped(typed.text, (e.key === "ArrowUp" ? 1 : -1) * Number(step ?? 1), min, max));
-        }}
-        className={problem ? className.replace("border-gray-300", "border-red-500") : className}
-      />
+    <div className="group/number">
+      <div className="relative">
+        <input
+          id={id}
+          type="text"
+          inputMode={wholeKeyboard ? "text" : "decimal"}
+          placeholder={placeholder}
+          value={typed.text}
+          aria-invalid={problem ? true : undefined}
+          aria-describedby={problem ? `${id}-problem` : undefined}
+          onChange={(e) => type(e.target.value)}
+          onKeyDown={(e) => {
+            if ((e.key !== "ArrowUp" && e.key !== "ArrowDown") || problem) return;
+            e.preventDefault();
+            type(stepped(typed.text, (e.key === "ArrowUp" ? 1 : -1) * Number(step ?? 1), min, max));
+          }}
+          className={problem ? className.replace("border-gray-300", "border-red-500") : className}
+        />
+        {signed && (
+          <button
+            type="button"
+            aria-label={typed.text.trim().startsWith("-") ? `Make ${name || "it"} positive` : `Make ${name || "it"} negative`}
+            // The box keeps the focus, so the keypad stays open.
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => type(signChanged(typed.text))}
+            className="absolute inset-x-0 top-full z-10 mt-1 hidden h-11 rounded border border-gray-300 bg-white text-base font-medium text-gray-700 shadow-md pointer-coarse:group-focus-within/number:block"
+          >
+            +/−
+          </button>
+        )}
+      </div>
       {problem && (
-        <p id={`${id}-problem`} role="alert" className="mt-1 text-xs text-red-700">
+        <p
+          id={`${id}-problem`}
+          role="alert"
+          // Below the button. A minus alone is a number that is still being typed.
+          className={`mt-1 text-xs text-red-700 ${!signed ? "" : typed.text.trim() === "-" ? "pointer-coarse:group-focus-within/number:hidden" : "pointer-coarse:group-focus-within/number:mt-13"}`}
+        >
           {problem}. Until then {value === undefined ? "it counts as empty" : `it counts as ${value}`}.
         </p>
       )}
-    </>
+    </div>
   );
 }
 
@@ -237,6 +260,7 @@ export function NumberField({
   onChange,
   step,
   min,
+  signed,
   max,
   placeholder,
   className,
@@ -248,6 +272,7 @@ export function NumberField({
   onChange: (v: number) => void;
   step?: string;
   min?: number;
+  signed?: boolean;
   max?: number;
   placeholder?: string;
   className?: string;
@@ -261,6 +286,7 @@ export function NumberField({
           name={typeof label === "string" ? label : ""}
           step={step}
           min={min}
+          signed={signed}
           max={max}
           placeholder={placeholder}
           value={value}
@@ -280,6 +306,7 @@ export function OptionalNumberField({
   onChange,
   step,
   min,
+  signed,
   placeholder,
   className,
 }: {
@@ -289,6 +316,7 @@ export function OptionalNumberField({
   onChange: (v: number | undefined) => void;
   step?: string;
   min?: number;
+  signed?: boolean;
   placeholder?: string;
   className?: string;
 }) {
@@ -300,6 +328,7 @@ export function OptionalNumberField({
           name={typeof label === "string" ? label : ""}
           step={step}
           min={min}
+          signed={signed}
           placeholder={placeholder}
           value={value}
           empty={undefined}
@@ -467,6 +496,7 @@ export function BucketRow({
           label="Return %"
           help={rateHelp}
           step="0.1"
+          signed
           value={rate}
           onChange={onRate}
         />

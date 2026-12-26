@@ -508,24 +508,37 @@ export function planUndo(
     if (!onCard.has(card)) onCard.set(card, cardRows(card));
     return others.find((b) => can(b) && inBank.some((id) => alsoIn.get(id)?.has(b))) ?? onCard.get(card)!.find((r) => r.date <= close && r.by.some(can))?.by.find(can);
   };
+  /** The payments that a file of another import has. */
+  const inFiles = (): ReadonlySet<ID> => new Set(others.flatMap((b) => (recordOf(b).changedTransactions ?? []).map((c) => c.id)));
+  /** The entries without the older payments that came with this import, unless another file has them: whether
+   *  auto-pay makes them is worked out again. */
+  const asIfNew = (list: Transaction[]): Transaction[] => {
+    const came = new Set(batch.addedPayments);
+    if (came.size === 0) return list;
+    const inFile = inFiles();
+    return list.filter((t) => !came.has(t.id) || inFile.has(t.id));
+  };
   const inBankFile = (p: Transaction, t: Transaction): boolean => inPayersFile({ accountId: p.accountId, importedAs: rowsOf(t) });
   const forAll = (p: Transaction, t: Transaction): boolean => roundCents(t.transferToAmount ?? t.amount) === roundCents(p.amount);
+  /** The payments that this import ended: they count as recorded again. */
+  const ended = new Set(batch.endedPayments);
   /** The ones that stay out, with the import each is for from now on. */
   const outFor = new Map<Transaction, ImportBatch>();
   if (answers.size > 0) {
     // An entry that pays into the card changes what the next statements owe, so with all that are there then.
-    const all = [...txns.left, ...[...answers.values()].flat().map((a) => a.t)];
-    desiredAutopayTransfers(stored.accounts, all, stamp.today, stamp.fx, (p, close) => {
+    const all = [...asIfNew(txns.left), ...[...answers.values()].flat().map((a) => a.t)];
+    desiredAutopayTransfers(stored.accounts, all, stamp.today, stamp.fx, (p, close, doubt) => {
       if (p.date > stamp.today && !storedById.has(p.id)) return [];
       const list = answers.get(p.id) ?? [];
       for (const { t, b, since } of list) {
         const same = forAll(p, t);
         const after = (same || !inBankFile(p, t)) && behind(p, close, (o) => o.createdAt > since);
-        const by = b === batch ? after || (same && behind(p, close, () => true)) : b;
+        const by = b === batch ? after || (same && !doubt && behind(p, close, () => true)) : b;
         if (by) outFor.set(t, by);
       }
-      return list.flatMap(({ t }) => (outFor.has(t) ? [t] : []));
-    });
+      const stayOut = list.flatMap(({ t }) => (outFor.has(t) ? [t] : []));
+      return stayOut.length > 0 ? stayOut : undefined;
+    }, { known: ended });
   }
   /** The payments that an entry put back here was taken out for. One that is still there, as for a row of the
    *  bank's file from another device, is named with it. */
@@ -638,7 +651,7 @@ export function planUndo(
   // Auto-pay would take them out on its next pass. Here it is known that an undo did it. Another device has
   // to hear that: its copy can be kept by a row that was undone (`deletionsFor`).
   const owed = new Map<ID, Transaction>();
-  if (accounts.some((a) => a.type === "creditcard")) for (const t of desiredAutopayTransfers(accounts, txns.left, stamp.today, stamp.fx)) owed.set(t.id, t);
+  if (accounts.some((a) => a.type === "creditcard")) for (const t of desiredAutopayTransfers(accounts, asIfNew(txns.left), stamp.today, stamp.fx, undefined, { known: ended })) owed.set(t.id, t);
   // A payment stands for the rows of the entries that are out for it, also when it is there again only now.
   const standing = new Map<ID, ID[]>();
   for (const b of others) {
@@ -660,6 +673,13 @@ export function planUndo(
     else txns.left[at] = value;
     ops.push({ collection: Collections.transactions, op: "put", value });
     if (same(value.importedAs, storedById.get(id)?.importedAs)) takenBack.delete(id);
+  }
+  for (const id of ended) {
+    const p = owed.get(id);
+    if (!p || p.date > stamp.today || txns.left.some((t) => t.id === id)) continue;
+    const value: Transaction = { ...p, updatedAt: p.updatedAt || stamp.now };
+    txns.left.push(value);
+    ops.push({ collection: Collections.transactions, op: "put", value });
   }
   const paidNothing = new Set(txns.left.filter((t) => isAutopayTransaction(t) && !owed.has(t.id)).map((t) => t.id));
   if (paidNothing.size > 0) {

@@ -1953,6 +1953,108 @@ section("[autopay] BUG-11: a recorded payment is history; settings changes apply
   eq(show(switched).slice(0, 65), "2025-01-25:BANK:500 2025-02-25:BANK:500 2025-04-25:BANK2:500 2025", "(paid from another account from April)");
   ok(!show(runDays([ccAcct("CC", { ...terms, fromAccountId: "BANK2" }), bank, bank2], [...switched, charge("march", "CC", "2025-03-02", 300)], "2025-11-02", "2025-11-03")).includes("2025-03-25"), "the one before March was paid from the old account: none is made up");
 
+  // And back to the first account since: now the ones after March were made under other settings.
+  ok(!show(runDays([card, bank, bank2], [...switched, charge("march", "CC", "2025-03-02", 300)], "2025-11-02", "2025-11-03")).includes("2025-03-25"), "changed back since: the one after March was paid from the other account");
+  // An older statement's payment is a part of the next recorded one, so the balances of today never move
+  // (BUG-93). Statement on the 20th, paid on the 5th. March's 250 is recorded on 5 April, then January's
+  // file comes. The figures are by hand: the card's debt at each close, and what the bank paid in all.
+  const t20 = { fromAccountId: "BANK", statementDay: 20, dueDay: 5, since: "2025-01-01" };
+  const card20 = ccAcct("CC", t20);
+  const back = (id: string, date: string, amount: number): Transaction => ({ ...charge(id, "CC", date, amount), type: "income" });
+  const mar = charge("mar", "CC", "2025-03-10", 250);
+  const marPaid = runDays([card20, bank], [mar], "2025-01-01", "2025-04-10");
+  eq(show(marPaid), "2025-04-05:BANK:250", "(March's own payment)");
+  const late = (rows: Transaction[], from = marPaid): Transaction[] => runDays([card20, bank], [...from, ...rows], "2025-04-11", "2025-04-13");
+  const jan = charge("jan", "CC", "2025-01-10", 400);
+  eq(show(late([jan])), "2025-02-05:BANK:400 2025-04-05:BANK:250", "nothing paid January: its 400 are paid on its own day, not with February's statement, which only carries them");
+  eq(show(late([jan, charge("feb", "CC", "2025-02-10", 100)])), "2025-02-05:BANK:400 2025-03-05:BANK:100 2025-04-05:BANK:250", "two older statements: each its own");
+  for (const [how, row] of [["paid in the file", back("p", "2025-02-05", 400)], ["paid late", back("p", "2025-03-15", 400)], ["refunded", back("r", "2025-01-28", 400)], ["paid by a transfer typed by hand", manualPay("m", "BANK", "CC", "2025-02-05", 400)], ["paid with more than it was", back("p", "2025-02-05", 500)]] as const) {
+    // January's 400 and March's 250, less what came in. Only the last leaves less than 250 to pay: 150.
+    eq(show(late([jan, row])), `2025-04-05:BANK:${how === "paid with more than it was" ? 150 : 250}`, `${how}: no second payment, and March's stays`);
+  }
+  eq(bal([card20, bank], late([jan, back("p", "2025-02-05", 400)])), "CC:0 BANK:9750", "the bank paid March's 250 only");
+  eq(show(late([jan, back("r", "2025-02-10", 50)])), "2025-02-05:BANK:400 2025-04-05:BANK:200", "a small refund in between: 400 + 200 = 400 - 50 + 250");
+  eq(show(late([jan, back("p", "2025-02-05", 300)])), "2025-03-05:BANK:100 2025-04-05:BANK:250", "300 of it paid by hand: 400 more would be too much. February's statement still owes the 100 that are left");
+  eq(show(late([jan, back("p", "2025-02-05", 150)])), "2025-02-05:BANK:400 2025-04-05:BANK:100", "150 of it: 400 + 100 = 500");
+  eq(show(late([jan, back("p", "2025-02-05", 250)])), "2025-03-05:BANK:150 2025-04-05:BANK:250", "250 of it: with 400 for January March's payment would be left with nothing, and it was made. February's owes 150");
+  eq(show(late([jan, back("p", "2025-03-05", 300)])), "2025-04-05:BANK:350", "300 of it paid after February's statement: what is left goes with March's");
+  // Something returned that is worth more than January's bill says nothing about how that was paid: 400 + 100.
+  eq(show(late([jan, charge("coat", "CC", "2025-02-08", 850), back("r", "2025-02-15", 1000)])), "2025-02-05:BANK:400 2025-04-05:BANK:100", "1,000 returned: January's own 400, and March's 850 + 250 - 1,000");
+  // Transfers are payments, whatever their amounts: 150 + 250 are January's 400. March: 700 + 250.
+  const parts = [manualPay("m1", "BANK", "CC", "2025-02-01", 150), manualPay("m2", "BANK2", "CC", "2025-02-10", 250), charge("more", "CC", "2025-03-11", 700)];
+  eq(show(late([jan, ...parts])), "2025-04-05:BANK:950", "paid in two transfers: no other payment, and March's has all of its own");
+  eq(show(late([jan, parts[0]!, parts[2]!])), "2025-02-05:BANK:400 2025-04-05:BANK:800", "one of them alone isn't all of it: 400 + 800 = 400 - 150 + 950");
+  // Paid with the same amount, but only after the statement of 20 February closed: too late to be told from other money.
+  eq(show(late([jan, back("p", "2025-02-20", 400), parts[2]!])), "2025-04-05:BANK:950", "paid by the 20th: counted as January's");
+  eq(show(late([jan, back("p", "2025-02-21", 400), parts[2]!])), "2025-02-05:BANK:400 2025-04-05:BANK:550", "the day after: 400 + 550 = 950 all the same");
+  // Money from before the statement is in it already: 800 - 400 are owed, and nothing paid them.
+  eq(show(late([charge("jan", "CC", "2025-01-10", 800), back("b", "2025-01-15", 400)])), "2025-02-05:BANK:400 2025-04-05:BANK:250", "400 that came in before the statement is no payment of it");
+  // Due on the day that the next statement closes: the 400 of the 25th are after both.
+  {
+    const same = ccAcct("CC", { ...t20, dueDay: 20, dueNextMonth: true });
+    const had = runDays([same, bank], [mar], "2025-01-01", "2025-04-22");
+    const now = desiredAutopayTransfers([same, bank], [...had, jan, back("p", "2025-02-25", 400), parts[2]!], "2025-04-22");
+    eq(show(now), "2025-02-20:BANK:400 2025-04-20:BANK:550", "paid after the statement that closes on the due date: 400 + 550 = 950");
+  }
+  // Paid on the 25th of the month after, so January's payment is in the time of February's statement, for the same
+  // 400. A file has it as January's: it says nothing about February's then.
+  {
+    const card25 = ccAcct("CC", { ...t20, dueDay: 25, dueNextMonth: true });
+    const had = runDays([card25, bank], [mar], "2025-01-01", "2025-04-30");
+    const row = back("row", "2025-02-25", 400);
+    const now = desiredAutopayTransfers([card25, bank], [...had, jan, charge("feb", "CC", "2025-02-10", 400), row], "2025-04-30", undefined, (p) => (p.id === autopayId("CC", "2025-01-20") ? [row] : []));
+    eq(show(now), "2025-02-25:BANK:400 2025-03-25:BANK:400 2025-04-25:BANK:250", "a row that is one statement's payment isn't another's");
+  }
+  // March's payment is in the bank's file, so its 250 stand. January's fits beside them only when both are owed.
+  const marKnown = marPaid.map((t) => (isAutopayTransaction(t) ? { ...t, importedAs: ["imptxn:BANK:2025-04-05|expense|250|||CARD BILL#0"] } : t));
+  eq(show(late([jan], marKnown)), "2025-02-05:BANK:400 2025-04-05:BANK:250", "in the bank's file: January's is added beside it");
+  eq(show(late([jan, back("r", "2025-02-10", 50)], marKnown)), "2025-03-05:BANK:350 2025-04-05:BANK:250", "with 50 back 600 are owed: 400 beside the 250 would be 50 too much, February's 350 are right");
+  eq(show(late([jan, back("r", "2025-03-15", 50)], marKnown)), "2025-04-05:BANK:250", "50 back only in March: 650 would be paid for 600, so nothing is added, and what is left goes with the next statement");
+  // With April's 700 due as well there is room for it: 400 + 250 + 650 = 400 - 50 + 250 + 700. At once, not on the next pass.
+  const withApr = [...marKnown, jan, back("r", "2025-03-15", 50), charge("apr", "CC", "2025-04-10", 700)];
+  eq(show(desiredAutopayTransfers([card20, bank], withApr, "2025-04-25")), "2025-04-05:BANK:250 2025-05-05:BANK:1050", "in April there isn't yet: what isn't due doesn't count, and May then pays 1,300 - 250");
+  const once = desiredAutopayTransfers([card20, bank], withApr, "2025-05-06");
+  eq(show(once), "2025-02-05:BANK:400 2025-04-05:BANK:250 2025-05-05:BANK:650", "a payment that is made today counts as well");
+  eq(show(desiredAutopayTransfers([card20, bank], [...withApr.filter((t) => !isAutopayTransaction(t)), ...once], "2025-05-06")), show(once), "and a second pass changes nothing");
+  // What an import knows. February's payment is in its file: 400 - 350 + 100 = 150 of it are owed only while January's
+  // 400 aren't paid by themselves, so they aren't. March's 700 follow.
+  const byMar = runDays([card20, bank], [charge("mar7", "CC", "2025-03-10", 700)], "2025-01-01", "2025-04-10");
+  const told = [...byMar, jan, back("r", "2025-02-10", 350), charge("feb", "CC", "2025-02-12", 100)];
+  eq(show(desiredAutopayTransfers([card20, bank], told, "2025-04-12", undefined, undefined, { known: new Set([autopayId("CC", "2025-02-20")]) })), "2025-03-05:BANK:150 2025-04-05:BANK:700", "a payment that the file has keeps its own amount");
+  // January's 400 typed late, and 300 returned: March's payment took all, 350. A row of the file is January's payment.
+  const took = late([jan, back("r", "2025-02-22", 300)]);
+  const withLeft = (accountId: string): string => show(desiredAutopayTransfers([card20, bank], took, "2025-04-12", undefined, undefined, { left: [back("row", "2025-02-05", 400)].map((t) => ({ ...t, accountId })) }));
+  eq(`${withLeft("CC")} | ${withLeft("CC2")}`, "2025-02-05:BANK:400 | 2025-04-05:BANK:350", "a row that is left out for auto-pay's payment, and one of another card");
+  // More purchases in a statement that owed something before the import: 250 of January's 400 were paid by hand, and
+  // February's payment is what is left. With 50 more that is 200.
+  const some = [...late([jan, back("p", "2025-02-05", 250)]), charge("more", "CC", "2025-01-12", 50)];
+  eq(show(desiredAutopayTransfers([card20, bank], some, "2025-04-12", undefined, undefined, { added: new Set(["more"]) })), "2025-03-05:BANK:200 2025-04-05:BANK:250", "the import doesn't bring that statement");
+  // Any mix of late charges and money coming in: all payments together come to the highest debt at a close
+  // that had a payment already, or came after the last of them. (One that owes nothing any more has none.)
+  // An older statement's payment never raises it. One pass is enough.
+  {
+    let seed = 93;
+    const n = (k: number): number => (seed = (seed * 48271) % 2147483647) % k;
+    const closes = ["01", "02", "03", "04", "05", "06", "07", "08"].map((m) => `2025-${m}-20`);
+    let [wrong, moving, split] = [0, 0, 0];
+    for (let k = 0; k < 1500; k++) {
+      const rows = (tag: string): Transaction[] => Array.from({ length: 1 + n(4) }, (_, i) => (n(10) < 3 ? back : (id: string, d: string, a: number) => charge(id, "CC", d, a))(`${tag}${i}`, `2025-0${1 + n(8)}-${10 + n(19)}`, 50 * (1 + n(9))));
+      const settled = (txns: Transaction[]): Transaction[] => [...txns.filter((t) => !isAutopayTransaction(t)), ...desiredAutopayTransfers([card20, bank], txns, "2025-09-10")];
+      const had = settled(rows("a"));
+      const real = [...had.filter((t) => !isAutopayTransaction(t)), ...rows("b")];
+      const now = settled([...had, ...real.filter((t) => t.id.startsWith("b"))]);
+      const paidAt = auto(had).map((t) => t.id.slice(-10));
+      const debt = (close: string): number => real.reduce((s, t) => s + (t.date > close ? 0 : t.type === "income" ? -t.amount : t.amount), 0);
+      const last = paidAt.filter((c, i) => debt(c) > Math.max(0, ...paidAt.slice(0, i).map(debt))).pop() ?? "";
+      const most = Math.max(0, ...closes.filter((c) => paidAt.includes(c) || c > last).map(debt));
+      if (auto(now).reduce((s, t) => s + t.amount, 0) !== most) wrong++;
+      if (show(settled(now)) !== show(now)) moving++;
+      if (auto(now).some((t) => !paidAt.includes(t.id.slice(-10)) && t.id.slice(-10) < last)) split++;
+    }
+    eq(`${wrong}|${moving}`, "0|0", "1,500 made-up histories: no total moves, and the second pass changes nothing");
+    ok(split > 100, `(and older statements did get payments in ${split} of them)`);
+  }
+
   // A payment that a file has too is what was really paid (BUG-93): 500 in April, whatever its charges.
   const row = "imptxn:BANK:2025-04-25|expense|500|||CARD BILL#0";
   const known = paid.map((t) => (t.id === autopayId("CC", "2025-04-10") ? { ...t, importedAs: [row] } : t));

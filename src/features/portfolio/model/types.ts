@@ -490,6 +490,12 @@ export interface ImportBatch {
   /** Payments that an entry was out for and that weren't there any more when this import was made, as when
    *  the card had money ahead. Undoing this import isn't what ends them. */
   unpaidBefore?: ID[];
+  /** Payments of card auto-pay for older statements that came with this import. An undo works out again
+   *  whether they are still made, also for entries that were typed since (BUG-125). */
+  addedPayments?: ID[];
+  /** Payments of card auto-pay that this import ended, as with a refund that leaves nothing to pay. An undo
+   *  brings them back while their statement owes something, under auto-pay's settings of then (BUG-124). */
+  endedPayments?: ID[];
   /** Rows of the file that were already stored (transactions, or holding entries). Undoing the
    *  import that brought one leaves it while this record holds it too (BUG-88). */
   alreadyThere?: ID[];

@@ -4,7 +4,7 @@
 
 An audit of the Portfolio (investment) app at commit 3b065d6, the version that is deployed. The aim was to find and document problems, not to fix them. No source or test file was changed.
 
-There are 109 entries: 2 Critical, 25 High, 48 Medium and 34 Low. BUG-80 and BUG-81 were added on 2026-12-18 by a later review of sync, BUG-82 and BUG-83 on 2026-12-19, and BUG-84 on 2026-12-19 while measuring B22 on the large test data. BUG-85 to BUG-107 were added on 2026-12-23 by a second check of the CSV import, which also ran every open import entry again on v1.1.0. All of them still happened there. `docs/BACKLOG.md` groups them into B30 to B38, which fixed them the same day. BUG-108 and BUG-109 were added on 2026-12-24 by the last review of what a deletion leaves behind. The entries marked "Yes, soon" in the last column of the summary are the ones to start with. Several entries are small and share one cause, so the number of separate fixes is lower than 107.
+There are 125 entries: 2 Critical, 25 High, 52 Medium and 46 Low. BUG-80 and BUG-81 were added on 2026-12-18 by a later review of sync, BUG-82 and BUG-83 on 2026-12-19, and BUG-84 on 2026-12-19 while measuring B22 on the large test data. BUG-85 to BUG-107 were added on 2026-12-23 by a second check of the CSV import, which also ran every open import entry again on v1.1.0. All of them still happened there. `docs/BACKLOG.md` groups them into B30 to B38, which fixed them the same day. BUG-108 and BUG-109 were added on 2026-12-24 by the last review of what a deletion leaves behind. BUG-110 to BUG-125 were added on 2026-12-25 and 2026-12-26 by the reviews of the changes planned as v1.2.0, and are open. The entries marked "Yes, soon" in the last column of the summary are the ones to start with. Several entries are small and share one cause, so the number of separate fixes is lower than 107.
 
 **In scope.** Everything under `src/features/portfolio/` and the libraries it uses (`src/lib/money`, `fx`, `prices`, `sync`, `storage`, `crypto`, `google`, `solana`, `evm`, `util`), and how `src/App.tsx` mounts it. The retirement calculator was out of scope.
 
@@ -136,6 +136,22 @@ There are 109 entries: 2 Critical, 25 High, 48 Medium and 34 Low. BUG-80 and BUG
 | BUG-107 | The result of an import can be lost or look like a failure | Import, robustness | Low | Confirmed by probe and in the browser | S | Low | Fixed |
 | BUG-108 | A record deleted on one device and kept on another comes back on the first without a question | Sync, merge | Medium | Confirmed by probe | S | Low | Fixed |
 | BUG-109 | The first unlock of a folder from 2026-07 or earlier can bring back a deleted entry | Sync, upgrade | Low | Confirmed by probe | M | Medium (the only way in for such a folder) | Later |
+| BUG-110 | A backup with a damaged field in an entry is accepted, and one without a date blanks the Transactions tab | Backup, restore | Low | Confirmed in the browser | S | Low (a check that is too strict would refuse a good backup) | Later |
+| BUG-111 | A merge can forget a deletion without noting that it did, when the list of deletions is full | Sync, merge | Low | Confirmed by probe | S | Low | Later |
+| BUG-112 | After a password reset that was cut short, the device says all is well while no other device can open the folder | Sync, password | Low | Confirmed by probe | S | Medium (password and key code) | Later |
+| BUG-113 | A deposit with a part taken out pays the last typed value at maturity, without the interest since | Investments, fixed deposits | Medium | Confirmed by probe | S to M | Medium (changes what counts as paid out) | Later |
+| BUG-114 | Two investment forms go through all records on every key | Investments, performance | Low | Confirmed by probe | S | Low | Later |
+| BUG-115 | Some badly written amounts in an import file are read instead of refused | Import, file reading | Low | Confirmed by probe | S | Low | Later |
+| BUG-116 | A row can be left out when two files each hold a part of the same day | Import, duplicates | Medium | Confirmed by probe | M | Medium (a looser rule adds rows twice) | Later |
+| BUG-117 | The forms for a transaction and for a holding's entry drop fields they don't know | Forms, older copies | Low | Confirmed by probe | S | Low | Before the next new field on an entry |
+| BUG-118 | A buy that was stored with only an amount can't be saved again | Investments, forms | Low | Confirmed by reading | S | Low | Later |
+| BUG-119 | Three guards on saving have no test | Tests | Low | Confirmed by probe | S | None | Later |
+| BUG-120 | The import review shows a wrong figure for the "No" answer while "Yes" is chosen | Import, review | Low | Confirmed in the app | S | Low | Later |
+| BUG-121 | An old statement's payment can move money between two paying accounts | Accounts, card auto-pay | Low | Confirmed by probe | S | Low | Later |
+| BUG-122 | A card file that has only the payment of an old statement can't be imported with "auto-pay records it" | Import, card auto-pay | Low | Confirmed by probe | S | Low | Later |
+| BUG-123 | The first opening of v1.2.0 can change a bank's estimated interest, without a message | Accounts, card auto-pay, estimated interest | Low | Confirmed by probe | S | Low | Later |
+| BUG-124 | Undoing an import after a card's auto-pay was changed brings a payment back from the wrong account, or not at all | Import undo, card auto-pay | Medium | Confirmed by probe | M | High (three attempts each broke a rarer case) | Later |
+| BUG-125 | Undoing a card file can drop or move the payment for entries typed into that old statement since | Import undo, card auto-pay | Medium | Confirmed by probe | M | High (five attempts each broke a rarer case) | Later |
 
 ## The bugs in detail
 
@@ -963,7 +979,7 @@ The places that lost data:
 
 Found on the way and treated the same: the fee and the opening value in the holding form, the cost and fee of a holding's transaction, opening balances, interest rates, the split of money owed, the tenure of a new deposit, and every number field of the retirement calculator.
 
-The retirement calculator saves as you type and has no Save button. A box that can't be read counts as its last readable number and says which one. The plan reads "Saved, without the number marked red", and "Save plan", the import from the portfolio and "Work it out" are off meanwhile.
+The retirement calculator saves as you type and has no Save button. A box that can't be read counts as its last readable number and says which one. The plan reads "Saved, without the number marked red", and "Save plan", the import from the portfolio and "Work it out" are off meanwhile. Its boxes ask for the number keypad, which has no minus key on an iPhone. So the rates that can be below zero (return, growth, inflation, yearly increase, target rate) show a "+/−" button under the box while it is typed in, on touch screens (2026-12-25). Not tried on a real iPhone.
 
 BUG-57 is fixed with it, see there. Files and pasted cells are read as before.
 
@@ -978,6 +994,8 @@ Area: Accounts, card auto-pay. Severity: Medium. Confidence: Confirmed by probe.
 **What happens.** The auto-pay amount for a statement is the card's debt on the statement date. Payments or refunds that reach the card after the statement date but before the due date are not taken off. So if the owner records a payment by hand in that window, the app still creates its own full payment on the due date. The next statement corrects the total, but until then the paying account shows too little money and the card shows a credit.
 
 **Who it affects and when.** Card users with auto-pay switched on who sometimes pay early, pay extra, or get a refund after the statement date.
+
+**Also** (2026-12-26). An old statement that was paid by hand is left alone while a later payment of auto-pay is there (BUG-93). When the last of those goes, as when its purchase is deleted or returned, the old statement counts as a new one, and is paid a second time: January's 400 paid by hand, March's 250 by auto-pay, and March's purchase deleted. The bank is then 400 short and the card 400 ahead. v1.1.0 does the same. An import shows the balances first but asks nothing. And after the answer "Yes, but paid another way" for an old statement, the next one can still have that amount to pay, when the money came after it closed. The review shows that too.
 
 **Steps.** Card with statement day 25, due day 5 of the next month. Spend 100 on 10 January. Pay 100 by hand on 3 February.
 
@@ -2232,9 +2250,9 @@ Area: Import, card auto-pay. Severity: Medium. Confidence: Confirmed by probe. E
 
 **Stored data.** None.
 
-**Status. Fixed** (2026-12-23), with B37. For a card with auto-pay, the payment rows of the card's file are asked about first ("Leave them out": auto-pay records them). When the bank's file came first, the app works out which payments auto-pay will now add and asks about the bank's entry for the same money (`coveredByAutopay` in `P/domain/import/review.ts`): take it out, or keep both. The case above gives bank 80,000 and card 0 in either order. Two card statements imported newest first gave one payment for both months, which the bank's two rows couldn't be matched with. So an older statement that owes something now gets its own payment on its own due date, when the payments before and after it were made from the same account and on the same days as auto-pay has now. Otherwise the next recorded payment takes it, as before (BUG-11). A payment that is also in a file of the account that pays is what was really paid: it keeps its amount and stays, whatever is added to or removed from the card (`inPayersFile` in `P/domain/autopay.ts`), and its amount is a choice in a merge. That also goes for a bank row that you had taken out because auto-pay records it: the payment then stands for that row, so the next file finds it. A payment that only the card's own file has still follows its statement, as that file doesn't say which account paid.
+**Status. Fixed** (2026-12-23), with B37. For a card with auto-pay, the payment rows of the card's file are asked about first ("Leave them out": auto-pay records them). When the bank's file came first, the app works out which payments auto-pay will now add and asks about the bank's entry for the same money (`coveredByAutopay` in `P/domain/import/review.ts`): take it out, or keep both. The case above gives bank 80,000 and card 0 in either order. Two card statements imported newest first gave one payment for both months, which the bank's two rows couldn't be matched with. So an older statement that owes something now gets its own payment on its own due date, when the payments before and after it were made from the same account and on the same days as auto-pay has now. By itself that changes no total: every payment made since still has something to pay, all of them together pay the same, and no entry looks like that payment already (one of the same amount, or transfers that come to it, until the first statement closed on or after the due date). A refund of something else says nothing (`doubtOf` in `P/domain/autopay.ts`, 2026-12-25). An import that brings the statement's purchases, or has its payment, makes the payment as the bank did, also when that lowers or ends a later one. The review shows the balances first. When an entry looks like that payment, it asks: auto-pay's payment takes the entry's place, the entry was the payment, or it is other money (`OlderQuestion`). Without these checks, opening the app added a second payment of January's 400, paid in February by hand, and took out March's recorded 250: the bank was 150 short and the card 150 ahead, without a word. Otherwise the next recorded payment takes it, as before (BUG-11). A payment that is also in a file of the account that pays is what was really paid: it keeps its amount and stays, whatever is added to or removed from the card (`inPayersFile` in `P/domain/autopay.ts`), and its amount is a choice in a merge. That also goes for a bank row that you had taken out because auto-pay records it: the payment then stands for that row, so the next file finds it. A payment that only the card's own file has still follows its statement, as that file doesn't say which account paid.
 
-Undo knows about auto-pay too. An import notes which payment each entry was taken out for (`paidBy`). Undoing it brings the entry back, unless another import still makes auto-pay record that payment for the same amount. For another amount, a typed entry waits only for an import made after it went out, and a row of the bank's file comes back. An entry that another import took out comes back when an undo ends its payment (`planUndo` in `P/domain/import/undo.ts`). Undoing a card's file no longer takes out the payment that the bank's file has. The card then shows money ahead until its file is imported again. When two files overlap, a row stays as long as one import that has it is there, in whatever order they are undone (`rowsWritten`, `nextOwner`). That also goes for a row that one import took out and a later file brought again. Once the import in between is undone, the later file no longer takes the row out, also when the first import's own record is gone (over 30 days old, or made on another device). A row that is out stays in an undo record until the last import that has it is undone. In rare orders, when the record of the import that first brought the row is gone, undoing the later ones can still take the row out.
+Undo knows about auto-pay too. An import notes which payment each entry was taken out for (`paidBy`). It also notes the older payments that came with it and the ones it ended (`addedPayments`, `endedPayments`), so an undo doesn't keep the first or lose the second. Undoing it brings the entry back, unless another import still makes auto-pay record that payment for the same amount. For another amount, a typed entry waits only for an import made after it went out, and a row of the bank's file comes back. An entry that another import took out comes back when an undo ends its payment (`planUndo` in `P/domain/import/undo.ts`). Undoing a card's file no longer takes out the payment that the bank's file has. The card then shows money ahead until its file is imported again. When two files overlap, a row stays as long as one import that has it is there, in whatever order they are undone (`rowsWritten`, `nextOwner`). That also goes for a row that one import took out and a later file brought again. Once the import in between is undone, the later file no longer takes the row out, also when the first import's own record is gone (over 30 days old, or made on another device). A row that is out stays in an undo record until the last import that has it is undone. In rare orders, when the record of the import that first brought the row is gone, undoing the later ones can still take the row out.
 
 An undo never takes an entry out again. You may have changed it since, or said that both are right. When an undo makes auto-pay record a payment, or change one, and there is an entry for the same money, the message names that entry with its amount and date. It says to delete the entry if it is the same payment and you keep the card's imports, and to wait if you will undo those too, as auto-pay's payment goes with them (`alsoPaid`). The review of an import also says when the file ends or lowers a payment that an entry is out for, as when it has other money for the card. It names the payment and the entry (`lessPaid` in `P/domain/import/review.ts`). Neither changes anything by itself.
 
@@ -2244,7 +2262,7 @@ Payments are gone through once, the oldest first. Each can have two entries, the
 
 An undo takes out a card payment that nothing owes any more in the same step, and notes it in the synced list of deletions with the rows it stood for. Before that, another device that had the bank's file brought the payment back, and the bank was 1,000 short. The note is only used for a payment that keeps a file's amount and whose rows are all undone (`deletionsFor` in `P/state/store.ts`). A payment that a file on the other device has stays. Every device needs this version for that.
 
- Tests: "[auto-pay]" in `tests/import-matches.test.ts`, "a card payment in each file" in `tests/import-undo.test.ts`. BUG-28 (a payment typed by hand before the due date) is still open.
+ Tests: "[auto-pay]" in `tests/import-matches.test.ts`, "a card payment in each file" in `tests/import-undo.test.ts` (with 60 made-up cards, their files in any order, each compared with what the bank paid and undone step by step), and the BUG-11 section of `tests/portfolio.test.ts` (older statements by hand, and 1,500 made-up histories in which no total moves). The new question is under "[auto-pay] an older statement's file" in `tests/import-matches.test.ts`, each answer with figures worked out by hand. Limit: a payment that you typed later than that, for a statement that auto-pay should have paid, is not taken for it. The balances stay the same, but auto-pay then shows a payment of its own on the due date and a lower one after it. The other limits are BUG-121 to BUG-125, two of them about undoing an import. BUG-28 (a payment typed by hand before the due date) is still open.
 
 ### BUG-94. Common file shapes can't be imported, and the screen doesn't say why
 
@@ -2485,6 +2503,250 @@ A device with changes that it hasn't sent refuses to convert the folder and says
 **Suggested fix.** Convert the folder without taking its data over, and let the normal look with its review follow. That needs the old key for one more read, after the password file is written.
 
 **Stored data.** None to repair. A deleted entry that came back this way can be deleted again.
+
+### BUG-110. A backup with a damaged field in an entry is accepted, and one without a date blanks the Transactions tab
+
+Area: Backup, restore. Severity: Low. Confidence: Confirmed in the browser. Effort: S. Fix risk: Low (a check that is too strict would refuse a good backup). Worth fixing: Later.
+
+**What happens.** A restore checks the shape of the file and the ids of its records, not their fields. A backup in which one transaction has no date is offered for restore as usual. After "Replace with this backup" the Transactions tab is blank, on every opening. The other tabs work, no other record is touched, and restoring a good backup puts it right.
+
+An amount that is text ("12O0") is accepted too: the tab opens and the month's income shows a dash. A backup whose `importedAs` is text or a number is refused, but with a raw error ("... is not a function").
+
+**How likely.** Only with a file that was edited by hand or damaged in a way that still reads as JSON. The app doesn't write such records. v1.1.0 goes blank on the same record.
+
+**Where.** `readDocument` in `P/model/read-document.ts` looks at the shape only. The Transactions tab calls `slice` on the date of every entry.
+
+**Suggested fix.** Check the fields the app can't do without (date, type, amount, account) before the restore, and name the record. Let the tab skip or mark an entry it can't read, so that one record never blanks it. A snapshot from the folder goes through the same check: it must not refuse data that opens today.
+
+**Stored data.** None.
+
+### BUG-111. A merge can forget a deletion without noting that it did, when the list of deletions is full
+
+Area: Sync, merge. Severity: Low. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Later.
+
+**What happens.** A device remembers up to 3,000 deletions, and from when on it no longer knows older ones. When a merge adds a deletion to a list that is full already, the oldest one drops out and that time isn't moved. A third device that still has the deleted record can then bring it back without a question. v1.1.0 did note it here.
+
+**Steps.** Three devices. A deletes an entry, which is the oldest on A's full list. B deletes another entry that A edits afterwards. B merges and picks "Delete it". C, away since before all this, merges and syncs. B then loads the first entry without a question.
+
+**How likely.** It needs about 3,000 single deletions. By reading, a large undo or a restore doesn't lead to it, as those share one time.
+
+**Where.** `learnDeletions: combineDeletions([...])` in `commitMerge`, `P/state/sync-controller.ts`: it applies the limit and drops `cutAt`.
+
+**Suggested fix.** Don't apply the limit there, or pass `cutAt` on to what the device notes as forgotten.
+
+**Stored data.** None to repair. An entry that came back this way can be deleted again.
+
+### BUG-112. After a password reset that was cut short, the device says all is well while no other device can open the folder
+
+Area: Sync, password. Severity: Low. Confidence: Confirmed by probe. Effort: S. Fix risk: Medium (password and key code). Worth fixing: Later.
+
+**What happens.** The app is closed during "Reset it", after the new password file has reached Drive and before the device has noted that it must send its data again. That is a gap of about one request. When it is opened again it shows ready and up to date. The folder's only snapshot is still locked with the old key, so another device with the new password is told that the password doesn't open the file.
+
+**Way out.** Any edit, or "Sync now", on the device that did the reset. No data is lost. In v1.1.0 "Sync now" doesn't help.
+
+**Where.** `resetPassword` and `publishBaseline` in `P/state/sync-controller.ts`. The status of BUG-38 says that the next sync finishes a reset, which is right, but no sync starts by itself. `tests/folder-password.test.ts` always taps Sync, so it doesn't show this.
+
+**Suggested fix.** Note that the data must be sent before the password file is written, so that the next opening sends it.
+
+**Stored data.** None.
+
+### BUG-113. A deposit with a part taken out pays the last typed value at maturity, without the interest since
+
+Area: Investments, fixed deposits. Severity: Medium. Confidence: Confirmed by probe. Effort: S to M. Fix risk: Medium (changes what counts as paid out). Worth fixing: Later.
+
+**What happens.** A deposit with "Pay it into this account at maturity" on, of which a part was sold and the rest typed as a value, counts that typed value as paid out at maturity.
+
+**Steps.** 100,000 at 8% a year from 2024-12-01 to 2026-12-01. On 2025-12-01 sell 40,000 and type 68,000 for the rest.
+
+**Expected vs actual.** Expected by hand: 68,000 x 1.08 = 73,440 into the bank. Actual: 68,000. With the value of the rest left empty nothing is paid and the holding says why. Without the sale the payout is right (116,640).
+
+**What the app says.** The help at the field for the rest says that such a deposit is no longer worked out from its interest. Before maturity the holding says that it is paid "at its value that day", which reads as if the interest were in it. v1.1.0 gives the same figure, but selling a part as an amount is easier now.
+
+**Where.** `autoPayoutState` in `P/domain/cash-link.ts` takes `fdValueOn`, which falls back to the typed value when the deposit has a sale (`P/domain/holdings.ts`).
+
+**Suggested fix.** Pay nothing and ask for the amount, as when the value is left empty. Or grow the typed value from its date at the deposit's rate, if the bank keeps the rate for the rest.
+
+**Stored data.** None. The payout is worked out on reading.
+
+### BUG-114. Two investment forms go through all records on every key
+
+Area: Investments, performance. Severity: Low. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Later.
+
+**What happens.** The form for a holding's transaction looks at the entries of all holdings on every key: 9 ms with 20,000 entries, against 0.2 ms with that holding's own. The form for a holding, once its account link or terms differ from what is stored, adds up the whole ledger twice on every key, also while the name is typed: 37 ms with 200,000 transactions. Measured on a computer. A phone is several times slower, so typing can lag there.
+
+**Where.** `savedEffect` and `balanceEffect` in `P/ui/Investments.tsx`.
+
+**Suggested fix.** Hand over only the holding's own entries, and work the second one out when typing stops (`useSettled`, as the card question does).
+
+**Stored data.** None.
+
+### BUG-115. Some badly written amounts in an import file are read instead of refused
+
+Area: Import, file reading. Severity: Low. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Later.
+
+**What happens.** The grouping isn't checked when an amount also has a decimal point, and a space is dropped: "12 34" is read as 1,234, "1,2.5" as 12.5 and "12,34.50" as 1,234.50. v1.1.0 does the same.
+
+The limit under BUG-44 belongs here too: in a file where every amount looks like "15.000", each is read as 15, and only the line on the columns step shows it. Dates that could be read two ways stop the import until they are answered; amounts don't.
+
+**Where.** `parseImportNumber` and `hasDecimalComma` in `P/domain/import/common.ts`.
+
+**Suggested fix.** Refuse a grouping that is neither thousands nor lakhs. Ask which way the amounts are read when the file can't settle it, as for dates.
+
+**Stored data.** None. Rows that were imported wrongly can be undone.
+
+### BUG-116. A row can be left out when two files each hold a part of the same day
+
+Area: Import, duplicates. Severity: Medium. Confidence: Confirmed by probe. Effort: M. Fix risk: Medium (a looser rule adds rows twice). Worth fixing: Later.
+
+**What happens.** Rows with the same day, amount, direction and text are told apart by their count within the file. When one file ends in the middle of a day and the next begins in it, and that day has such rows in both, a new row is taken for one that is here already.
+
+**Steps.** The first file has "Tea, 10" twice on 2 March, the last two rows of its day. The second file starts with two more on that day. All four are real. Two are imported.
+
+**What the app says.** The rows are listed on the review as left out.
+
+**How likely.** It happened in 220 of 2,992 made-up pairs of files that cut a day in two. In 3,008 pairs that overlap by whole days it never did, and statements usually hold whole days.
+
+**Where.** The count at the end of an import id (`imptxn:...#0`).
+
+**Suggested fix.** When a file starts or ends on a day that has such rows from another file, ask about them on the review.
+
+**Stored data.** None. A row that is missing can be typed.
+
+### BUG-117. The forms for a transaction and for a holding's entry drop fields they don't know
+
+Area: Forms, older copies. Severity: Low. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Before the next new field on an entry.
+
+**What happens.** Both forms build the record from a fixed list of fields when an entry is edited. Nothing is lost today. When a later version adds a field to an entry, a device that still has this version drops it on edit. That is why v1.2.0 is on the list of versions never to roll back past. The forms for an account and a holding keep unknown fields. v1.1.0 drops more.
+
+**Where.** `typed()` in `P/ui/Investments.tsx`, and the save in `P/ui/Expenses.tsx`.
+
+**Suggested fix.** Start from the stored record, take out the fields the form has emptied, and set the ones it knows.
+
+**Stored data.** None.
+
+### BUG-118. A buy that was stored with only an amount can't be saved again
+
+Area: Investments, forms. Severity: Low. Confidence: Confirmed by reading. Effort: S. Fix risk: Low. Worth fixing: Later.
+
+**What happens.** The form for a buy asks for units and a price. A stored buy that has only an amount opens with both empty, and Save stays off until they are typed, even to change a note or a date. The figures are right as long as it isn't edited. Same in v1.1.0.
+
+**Where.** `canSave` in the transaction form of `P/ui/Investments.tsx`.
+
+**Suggested fix.** Let such a buy be saved as an amount, as a sale of a holding without a quantity can be now.
+
+**Stored data.** None.
+
+### BUG-119. Three guards on saving have no test
+
+Area: Tests. Severity: Low. Confidence: Confirmed by probe. Effort: S. Fix risk: None. Worth fixing: Later.
+
+**What happens.** All three work. When they are taken out, the suites stay green, so a later change could break them unseen:
+
+- A reviewed bank import that is applied a second time, from another tab, doesn't write its rows again (`here !== undefined` in `applyTransactionImport`, `P/state/store.ts`).
+- An entry isn't made into a transfer to an account that was deleted while the review was open (`cannot(record)`, same function).
+- A second tap on Save doesn't save twice, a failed save says so, and Save works again after it (`P/ui/use-saving.ts`).
+
+**Suggested fix.** A test for each, seen to fail with the guard taken out.
+
+**Stored data.** None.
+
+### BUG-120. The import review shows a wrong figure for the "No" answer while "Yes" is chosen
+
+Area: Import, review. Severity: Low. Confidence: Confirmed in the app. Effort: S. Fix risk: Low. Worth fixing: Later.
+
+**What happens.** A card's file is reviewed, and the bank's entry for the same payment is to be taken out for auto-pay's. With "Yes, count them in the balance" chosen, the line under "No, only in income and spending" says that the bank ends up higher by that payment, for example 74,500 now and 76,000 after. Choosing "No" corrects the line, and the import then leaves the entry and the balance alone, as it should. So only the preview of the answer that isn't chosen is wrong.
+
+**Where.** `each` in `P/ui/ImportTransactionsReview.tsx`: the plan for "No" is made with the entries that are covered under the answer chosen now.
+
+**Suggested fix.** Work out the covered entries for each answer. That is one more pass of auto-pay per answer, in the same pause as the other figures.
+
+**Stored data.** None.
+
+### BUG-121. An old statement's payment can move money between two paying accounts
+
+Area: Accounts, card auto-pay. Severity: Low. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Later.
+
+**What happens.** By itself, auto-pay adds an old statement's payment only when that changes no total. It compares the total of all payments, not what each paying account paid. When the later payments were made from another account, the total stays and the accounts change.
+
+**Steps.** The card was paid from the first bank, then from the second, then from the first again. January's 400 were bought and 500 were returned on 10 February. March's 200 were paid from the first bank and April's 800 from the second. Delete March's purchase of 300.
+
+**Expected vs actual.** With both banks at 10,000 to start with, v1.1.0 gives 10,000 and 9,300. Now it is 9,600 and 9,700. The card and the sum of the two are right.
+
+**How likely.** It needs all of these together. The random histories of the tests never hit it.
+
+**Where.** `rest` and `doubtOf` in `P/domain/autopay.ts`.
+
+**Suggested fix.** Compare the totals by paying account, or make no payment by itself when a later one came from another account.
+
+**Stored data.** None to repair. A payment typed by hand from the right account, dated on or before the statement's closing date, takes its place.
+
+### BUG-122. A card file that has only the payment of an old statement can't be imported with "auto-pay records it"
+
+Area: Import, card auto-pay. Severity: Low. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Later.
+
+**What happens.** The purchases of an old statement are here, and auto-pay left its payment open because it would change what was paid in all. A file whose only new row is that payment is answered with "Leave it out: auto-pay records it". Then there is nothing to write, so Import stays off, and auto-pay doesn't record the payment either, although the answer says so. With one more new row in the file it works.
+
+**Way out.** Import a file that has the payment and one more new row, for example a longer period of the same card. A transfer from the bank in its place can make auto-pay pay that statement as well (BUG-28).
+
+**Where.** `toWrite` in `P/ui/ImportTransactions.tsx`, and the condition for older payments in `applyTransactionImport`, `P/state/store.ts`.
+
+**Suggested fix.** Count the older payments that the import adds as something to write.
+
+**Stored data.** None.
+
+### BUG-123. The first opening of v1.2.0 can change a bank's estimated interest, without a message
+
+Area: Accounts, card auto-pay, estimated interest. Severity: Low. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Later.
+
+**What happens.** A card charge that was entered late for an old statement moves out of the next payment into one of its own, on its own due date. All payments together stay the same. But the bank paid a part of it earlier, so a bank account with estimated interest shows a little more or less. The app doesn't say so. `docs/MIGRATION_HISTORY.md` does.
+
+**Steps.** A bank with 500,000 at 4%, and a charge of 15,000 of January that was entered after March's payment. With a dated opening balance 483,940.90 becomes 483,841.11. Without a date 478,583.10 becomes 481,808.56.
+
+**Where.** `desiredAutopayTransfers` in `P/domain/autopay.ts`.
+
+**Suggested fix.** Say it once, in the place where the app tells what a new version changed, or leave such a payment to imports and edits.
+
+**Stored data.** None.
+
+### BUG-124. Undoing an import after a card's auto-pay was changed brings a payment back from the wrong account, or not at all
+
+Area: Import undo, card auto-pay. Severity: Medium. Confidence: Confirmed by probe. Effort: M. Fix risk: High (three attempts each broke a rarer case). Worth fixing: Later.
+
+**What happens.** An import whose rows leave a statement with nothing to pay, as a refund does, ends auto-pay's payment of that statement. When the import is undone, the payment is made again under the settings that auto-pay has now, not as it was. v1.1.0 does the same.
+
+**Steps.** Both banks have 10,000. March's 250 are paid from the first bank on 5 April. Set the card's auto-pay to the second bank, import a file with a refund of 250, and undo that import.
+
+**Expected vs actual.** Expected: 9,750 in the first bank and 10,000 in the second, as before the import. Actual: 10,000 and 9,750. With auto-pay turned off before the import the payment doesn't come back at all: 10,000 in the first bank, and the card owes 250. With another due day it is back on the new day. The balances together are right, except with auto-pay off.
+
+**Way out.** Pay that statement by hand from the right account, dated on or before its closing date. Auto-pay's payment then owes nothing and goes.
+
+**Where.** `endedPayments` in `applyTransactionImport`, `P/state/store.ts`, holds ids only, and `planUndo` in `P/domain/import/undo.ts` works the payments out again.
+
+**Suggested fix.** Keep the ended payments whole and bring them back as they were. This was tried on 2026-12-26 and taken out again, as the reviews found that it can count a payment twice. A next attempt has to handle these: with auto-pay off, or on for later statements only, the payment may have been typed by hand since, on any day or as two transfers. A payment that existed only because of an import that was undone since must not come back as it was. An undo of an import that has nothing to do with the card must change nothing on it. An undo that brings a payment back where auto-pay wouldn't make it has to say so.
+
+**Stored data.** None.
+
+### BUG-125. Undoing a card file can drop or move the payment for entries typed into that old statement since
+
+Area: Import undo, card auto-pay. Severity: Medium. Confidence: Confirmed by probe. Effort: M. Fix risk: High (five attempts each broke a rarer case). Worth fixing: Later.
+
+**What happens.** A card's file brings a statement from before the last payment that auto-pay recorded, and auto-pay pays it. Purchases or refunds are then typed into that same statement. When the import is undone, that payment is worked out again as if it were new, and auto-pay can leave it open or carry it to a later statement. The bank and the card then show a wrong balance, and nothing says so. It came with the change of 2026-12-25 under BUG-93.
+
+**Steps, one file.** A bank with 10,000, statement day 20, due day 5. Type 100 on 25 February. Import a card file with 500 on 6 February and 400 on 26 February. Type a refund of 350 on 6 March and a purchase of 300 on 10 February. Undo the import. Expected: 9,700 in the bank and 250 ahead on the card. Actual: 9,950 and 0.
+
+**Steps, auto-pay turned off.** Type 50 on 5 January. Import April's file (300) and March's (400), and type 150 on 11 March. Turn auto-pay off and undo both imports. Expected: 9,800 and 0. Actual: 9,950, and the card owes 150. With auto-pay on, these balances are right.
+
+**Undone in another order.** Two imports undone oldest first can also leave a payment on a later statement than before, when the first had ended it and the second had it made again, or when both files have the same purchase. The balances of today are the same, those in between are not.
+
+**How likely.** 6 of about 17,000 undos in made-up histories with typed entries ended with a wrong balance. It needs a card with auto-pay, a file for an old statement, an entry typed into that statement afterwards, and the undo.
+
+**Way out.** Delete the imported rows by hand instead of undoing the import. Both cases above then end right.
+
+**Where.** `asIfNew` in `P/domain/import/undo.ts`, with `addedPayments` from `applyTransactionImport`, `P/state/store.ts`.
+
+**Suggested fix.** Work out again only the payments that the import itself wrote for a statement that auto-pay had left open before it, and leave every other one recorded. Tried on 2026-12-26 in several forms, all taken out again. What broke them: ids of payments noted on another import's record that later counted as recorded; a payment taken out by the undo of a file that had nothing to do with it, because a later import, an edit or auto-pay had made it; a statement that only owes what an open one before it carries, and was paid by force.
+
+**Stored data.** The entries themselves are right. Only auto-pay's payment is missing or on another statement.
 
 ## Already in the backlog, not repeated as bugs
 

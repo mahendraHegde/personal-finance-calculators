@@ -11,10 +11,16 @@
 // moves it to another account or re-dates it. The settings in force apply only to
 // statements after the last recorded payment, and to an older one that owes something
 // now, as when a file imported later brings its charges, if the payments next to it
-// were made under them (BUG-93). A recorded payment's amount still follows the card's
-// real transactions (a charge or refund entered later), and it goes only when its
-// statement owes nothing at all. One that a file of the paying account has too is what
-// was really paid: it keeps its amount and stays, unless the file's row is an entry too.
+// were made under them (BUG-93). By itself such a payment is only ever a part of what is
+// paid anyway: every payment made by now still has something to pay after it, all of them
+// together pay the same, and no entry looks like that payment already (`doubtOf`). When none of
+// them has anything left to pay, the statement is a new one, and no entry counts (BUG-28). An import
+// that brings the statement's purchases, or has its payment, makes it as the bank did: the
+// review shows the balances, and asks when an entry looks like that payment. A recorded
+// payment's amount still follows the card's real transactions (a charge or refund entered
+// later), and it goes only when its statement owes nothing at all. One that a file of the
+// paying account has too is what was really paid: it keeps its amount and stays, unless the
+// file's row is an entry too.
 //
 // The payoff amount is the statement balance AS OF THE CLOSING DATE — not the
 // card's live balance — so charges made after the statement closed (next cycle's)
@@ -24,7 +30,8 @@
 // (e.g. "pay the 15th of the next month") can't double-pay.
 
 import { roundCents, type FxTable } from "../../../lib/money/currency";
-import { isoFromParts } from "../../../lib/util/date";
+import { daysBetweenIso, isoFromParts } from "../../../lib/util/date";
+import { TWIN_DAYS } from "./balance-checks";
 import { isValidIsoDate } from "./holdings";
 import type { Account, AutopayTerms, ID, Transaction } from "../model/types";
 import { SHARED } from "../model/types";
@@ -134,13 +141,31 @@ function closedCycles(terms: AutopayTerms, asOf: string): Cycle[] {
   return out;
 }
 
+/** What an import, or the undo of one, knows about payments for older statements besides the entries. */
+export interface AutopayHints {
+  /** Payments that were made, by id: a file has them, or they were there before. They count as recorded. */
+  known?: ReadonlySet<ID>;
+  /** The import's entries that weren't counted before, by id. */
+  added?: ReadonlySet<ID>;
+  /** Its rows for payments into a card that are left out because auto-pay records them. */
+  left?: readonly Transaction[];
+}
+
+/** Why an older statement's payment isn't made by itself. */
+export interface AutopayDoubt {
+  /** The import brings the statement's purchases or has its payment, so only `alike` speaks against it. */
+  brought: boolean;
+  /** The entries that can be that payment: one of its amount, or transfers that come to it. */
+  alike: readonly Transaction[];
+}
+
 /**
  * The transfers that SHOULD exist for every card: the payments already recorded
  * (history, kept with their paying account and date, the amount brought up to date),
  * then, while auto-pay is on, one per other CLOSED billing cycle that owes something
- * (before the last recorded payment: see the top), moving that cycle's statement balance
- * from the payer to the card, dated at the due date. Deterministic from the stored rows, the card's
- * config and its REAL (non-autopay) transactions.
+ * (before the last recorded payment only when nothing speaks against it: see the top), moving that cycle's
+ * statement balance from the payer to the card, dated at the due date. Deterministic from the stored rows,
+ * the card's config and its REAL (non-autopay) transactions.
  *
  * The card's balance at each cycle close is a single O(deltas) prefix-sum over the
  * card's own transactions (reusing `accountTxnDelta` for the sign rules) — NOT a
@@ -160,14 +185,16 @@ function closedCycles(terms: AutopayTerms, asOf: string): Cycle[] {
  * whose id doesn't parse, or that doesn't pay its own card, is returned unchanged.
  *
  * `replaces`: asked for each payment, a card's oldest first, which of `transactions` it takes the
- * place of. Those don't count in the statements after it, as if they weren't there.
+ * place of. Those don't count in the statements after it, as if they weren't there. A payment with a
+ * `doubt` is made only when this returns a list, which can be empty.
  */
 export function desiredAutopayTransfers(
   accounts: Account[],
   transactions: Transaction[],
   asOf: string,
   fx?: FxTable,
-  replaces?: (payment: Transaction, close: string) => readonly Transaction[],
+  replaces?: (payment: Transaction, close: string, doubt: AutopayDoubt | undefined) => readonly Transaction[] | undefined,
+  { known, added, left }: AutopayHints = {},
 ): Transaction[] {
   const byId = new Map(accounts.map((a) => [a.id, a]));
   const real = transactions.filter((t) => !isAutopayTransaction(t));
@@ -198,10 +225,19 @@ export function desiredAutopayTransfers(
   const ids = new Set(replaces ? [] : transactions.map((t) => t.id));
   const goes = (t: Transaction, owed: number): boolean => owed <= 0 && t.importedAs!.every((id) => ids.has(id));
 
+  const knownOf = new Map<string, string[]>();
+  for (const id of known ?? []) {
+    const named = parseAutopayId(id);
+    if (named) knownOf.set(String(named.cardId), [...(knownOf.get(String(named.cardId)) ?? []), named.close]);
+  }
+
   const replaced = new Set<Transaction>();
+  /** Entries that already speak against a payment: they don't against the next one. */
+  const spokenFor = new Set<Transaction>();
   for (const card of accounts) {
     const history = (recorded.get(card.id) ?? []).sort((a, b) => (a.close < b.close ? -1 : a.close > b.close ? 1 : 0));
-    const lastClose = history.length > 0 ? history[history.length - 1].close : undefined;
+    // The last statement with a payment, recorded or known.
+    const lastClose = [...history.map((h) => h.close), ...(knownOf.get(String(card.id)) ?? [])].reduce<string | undefined>((m, c) => (m === undefined || c > m ? c : m), undefined);
     // The latest date a recorded payment fell on: a new one never falls on or before it, so after
     // a statement day change the first new statement can't be paid back in the past (its money is
     // carried to the next one by the running total).
@@ -217,10 +253,10 @@ export function desiredAutopayTransfers(
     const asNow = (h: { close: string; t: Transaction } | undefined): boolean => h === undefined || (h.t.accountId === payer?.id && dueOf.get(h.close) === h.t.date);
     const fresh = closed.filter((c) => {
       if (taken.has(autopayId(card.id, c.close))) return false;
-      if (lastClose === undefined || lastDue === undefined) return true;
-      if (c.close > lastClose) return c.due > lastDue;
-      const next = history.findIndex((h) => h.close >= c.close);
-      return history[next]!.close !== c.close && asNow(history[next]) && asNow(history[next - 1]);
+      if (lastClose === undefined) return true;
+      if (c.close > lastClose) return lastDue === undefined || c.due > lastDue;
+      const before = history.filter((h) => h.close < c.close).length;
+      return asNow(history[before - 1]) && asNow(history[before]);
     });
     const cycles: { close: string; due: string; kept?: Transaction }[] = [
       ...history.map((h) => ({ close: h.close, due: h.t.date, kept: h.t })),
@@ -241,48 +277,134 @@ export function desiredAutopayTransfers(
     }
     deltas.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
 
-    let priorPaid = 0;
+    // At each close: the card's balance without auto-pay's payments, how much of it the import at hand brings,
+    // and how many of `deltas` are in it.
+    const balances: number[] = [];
+    const news: number[] = [];
+    const upTo: number[] = [];
+    const isNew = (t: Transaction | undefined): boolean => t !== undefined && added !== undefined && added.has(t.id);
+    let [running, brought] = [0, 0];
     let i = 0;
-    let running = 0;
-    const pay = (payment: Transaction, close: string): void => {
-      out.push(payment);
-      for (const t of replaces?.(payment, close) ?? []) replaced.add(t);
+    for (const { close } of cycles) {
+      for (; i < deltas.length && deltas[i].date <= close; i++) {
+        const { amt, t } = deltas[i];
+        if (t && replaced.has(t)) continue; // it paid another card
+        running += amt;
+        if (isNew(t)) brought += amt;
+      }
+      balances.push(running);
+      news.push(brought);
+      upTo.push(i);
+    }
+    // What statement `k` still owes when `paid` was paid for those before it: the debt at its close, less that.
+    // To the cent, so tiny float residue in the summed balance doesn't churn the reconcile diff.
+    const owes = (k: number, paid: number): number => roundCents(Math.max(0, -(balances[k] + paid)));
+    /** The amount of a recorded payment that a file of the paying account has: what was really paid. */
+    const fixed = (kept: Transaction | undefined, owed: number): number | undefined => (kept && inPayersFile(kept) && !goes(kept, owed) ? kept.amount : undefined);
+    const isOlder = (k: number): boolean => !cycles[k].kept && lastClose !== undefined && cycles[k].close < lastClose;
+    const isKnown = (k: number): boolean => known !== undefined && known.has(autopayId(card.id, cycles[k].close));
+    /** The payments made by `asOf` for the statements after `k`, with `paid` paid so far: how many have something
+     *  to pay, and all that is paid by then, with what is still owed. */
+    const rest = (k: number, paid: number): { made: number; all: number } => {
+      let [made, sum, last] = [0, paid, k];
+      for (let j = k + 1; j < cycles.length && (cycles[j].close <= lastClose! || cycles[j].due <= asOf); j++) {
+        if (isOlder(j) && !isKnown(j)) continue;
+        const owed = owes(j, sum);
+        const amount = fixed(cycles[j].kept, owed) ?? owed;
+        if (amount > 0) made++;
+        sum += amount;
+        last = j;
+      }
+      return { made, all: sum + owes(last, sum) };
     };
-    for (const { close, due, kept } of cycles) {
-      for (; i < deltas.length && deltas[i].date <= close; i++) if (!replaced.has(deltas[i].t!)) running += deltas[i].amt;
-      // Amount still owed on this statement = the debt at close, less what earlier
-      // cycles' payoffs already covered.
-      // To the cent, so tiny float residue in the summed balance doesn't churn the reconcile diff.
-      const owed = roundCents(Math.max(0, -(running + priorPaid)));
-      if (kept && inPayersFile(kept) && !goes(kept, owed)) {
-        priorPaid += kept.amount;
-        pay(kept, close);
-        continue;
+    /** Whether the import at hand brings older statement `k`: what it owes, or all of its purchases. */
+    const brings = (k: number, paid: number): boolean => {
+      if (!added?.size) return false;
+      if (roundCents(balances[k] - news[k] + paid) >= 0) return true;
+      const bought = deltas.slice(k > 0 ? upTo[k - 1] : 0, upTo[k]).filter((d) => d.amt < 0);
+      return bought.length > 0 && bought.every((d) => isNew(d.t));
+    };
+    /** What speaks against a payment of the `owed` that older statement `k` still owes (see the top). */
+    const doubtOf = (k: number, paid: number, owed: number): AutopayDoubt | undefined => {
+      const without = rest(k, paid);
+      if (without.made === 0) return undefined; // every one after it goes, so it is a new one
+      const { due } = cycles[k];
+      const brought = brings(k, paid) || !!left?.some((t) => t.accountId === card.id && roundCents(t.amount) === owed && Math.abs(daysBetweenIso(t.date, due)) <= TWIN_DAYS);
+      if (!brought) {
+        const beside = rest(k, paid + owed);
+        if (beside.made < without.made || roundCents(beside.all - without.all) !== 0) return { brought, alike: [] };
       }
-      if (owed <= 0) continue;
-      priorPaid += owed;
-      if (kept) {
-        // The amount (and the card's currency, which the statement is in) follow the statement;
-        // the date and the account it was paid from are history.
-        pay({ ...kept, amount: owed, currency: card.currency }, close);
-        continue;
+      // An entry for that amount, or transfers that come to it, until the first statement closed after the due
+      // date: that can be how it was paid. Other money that came in, as for something returned, says nothing.
+      const until = closed.find((c) => c.close >= due)?.close ?? asOf;
+      const sent: Transaction[] = [];
+      let sum = 0;
+      for (let j = upTo[k]; j < deltas.length && deltas[j].date <= until; j++) {
+        const { amt, t } = deltas[j];
+        if (amt <= 0 || !t || replaced.has(t) || spokenFor.has(t)) continue;
+        if (roundCents(amt) === owed) return { brought, alike: [t] };
+        if (t.type !== "transfer") continue;
+        sent.push(t);
+        sum += amt;
       }
-      if (!payer) continue;
-      pay({
-        id: autopayId(card.id, close),
-        date: due,
-        type: "transfer",
-        accountId: payer.id,
-        transferToAccountId: card.id,
-        personId: SHARED, // like manual transfers; net worth by person credits each leg to its account's owner
-        amount: owed,
-        currency: card.currency,
-        note: "Statement auto-pay",
-        updatedAt: "",
-      }, close);
+      return roundCents(sum) >= owed ? { brought, alike: sent } : undefined;
+    };
+
+    let priorPaid = 0;
+    for (const [k, { close, due, kept }] of cycles.entries()) {
+      const owed = owes(k, priorPaid);
+      const amount = fixed(kept, owed);
+      if (amount === undefined && owed <= 0) continue;
+      if (!kept && !payer) continue;
+      const payment: Transaction =
+        kept && amount !== undefined
+          ? kept
+          : kept
+            ? // The amount (and the card's currency, which the statement is in) follow the statement;
+              // the date and the account it was paid from are history.
+              { ...kept, amount: owed, currency: card.currency }
+            : {
+                id: autopayId(card.id, close),
+                date: due,
+                type: "transfer",
+                accountId: payer!.id,
+                transferToAccountId: card.id,
+                personId: SHARED, // like manual transfers; net worth by person credits each leg to its account's owner
+                amount: owed,
+                currency: card.currency,
+                note: "Statement auto-pay",
+                updatedAt: "",
+              };
+      const against = isOlder(k) ? doubtOf(k, priorPaid, owed) : undefined;
+      for (const t of against?.alike ?? []) spokenFor.add(t);
+      const doubt = isKnown(k) ? undefined : against;
+      const rows = replaces?.(payment, close, doubt);
+      if (doubt && !rows) continue;
+      out.push(payment);
+      priorPaid += amount ?? owed;
+      for (const t of rows ?? []) {
+        replaced.add(t);
+        const amt = accountTxnDelta(t, card, fx);
+        for (let j = k + 1; amt !== 0 && j < cycles.length; j++) if (cycles[j].close >= t.date) balances[j] -= amt;
+      }
     }
   }
   return out;
+}
+
+/** Tells the payments for older statements, by id: those that aren't among `transactions`, for a statement of
+ *  the card from before the last one there that has a payment. `more`: payments that are there too. */
+export function olderPayments(transactions: readonly Transaction[], more: Iterable<ID> = []): (id: ID) => boolean {
+  const last = new Map<string, string>();
+  const ids = new Set(transactions.filter(isAutopayTransaction).map((t) => t.id));
+  for (const id of [...ids, ...more]) {
+    const named = parseAutopayId(id);
+    if (named && named.close > (last.get(String(named.cardId)) ?? "")) last.set(String(named.cardId), named.close);
+  }
+  return (id) => {
+    const named = parseAutopayId(id);
+    return named !== undefined && !ids.has(id) && named.close < (last.get(String(named.cardId)) ?? "");
+  };
 }
 
 /** True when a stored autopay transfer already matches its desired form (so the

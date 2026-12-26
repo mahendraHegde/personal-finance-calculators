@@ -11,7 +11,9 @@ import { alignMarks, balanceChecks, sureDoubles } from "../src/features/portfoli
 import { deletedByHand, isMadeFrom, NEW_ENTITY } from "../src/features/portfolio/domain/import/common";
 import { cantGo, doubledEvents, doubledTransactions, rowsPassedOn } from "../src/features/portfolio/domain/import/doubles";
 import { cardPayments } from "../src/features/portfolio/domain/import/matches";
-import { answeredPlan, coveredByAutopay, type Covered, joinable, lessPaid, NO_ANSWERS, questions, reportingOnly, reviewedPlan, withPlan, type ReviewState } from "../src/features/portfolio/domain/import/review";
+import { answeredPlan, coveredByAutopay, type Covered, hintsOf, joinable, lessPaid, NO_ANSWERS, olderAnswers, questions, reportingOnly, reviewedPlan, withPlan, type ReviewState } from "../src/features/portfolio/domain/import/review";
+import { importEffect } from "../src/features/portfolio/ui/import-figures";
+import { afterAutopay } from "../src/features/portfolio/ui/merge-figures";
 import { planTransactionImport, toCanonicalTxnRows, type TxnColumnMap, type TxnImportContext, type TxnImportPlan } from "../src/features/portfolio/domain/import/transactions";
 import { lessPaidText } from "../src/features/portfolio/ui/import-figures";
 import { figuresOf } from "../src/features/portfolio/ui/merge-figures";
@@ -52,7 +54,7 @@ const planOn = (store: Store, csv: string, over: Partial<TxnImportContext> = {},
 };
 const say = (over: Partial<ReviewState> = {}): ReviewState => ({ ...NO_ANSWERS, count: "yes", ...over });
 const covered = (store: Store, plan: TxnImportPlan, r: ReviewState): Covered =>
-  coveredByAutopay(store.getState(), withPlan(store.getState(), reviewedPlan(plan, r)), TODAY);
+  coveredByAutopay(store.getState(), withPlan(store.getState(), reviewedPlan(plan, r)), TODAY, hintsOf(store.getState(), reviewedPlan(plan, r)), r.older);
 /** Import the way the wizard does: answers, then one write. The app then records the payments that
  *  card auto-pay works out. */
 const bring = async (store: Store, csv: string, r: ReviewState, over: Partial<TxnImportContext> = {}, map: Partial<TxnColumnMap> = {}) => {
@@ -619,6 +621,12 @@ section("[auto-pay] the review names a payment that the file ends, and the entry
   await bring(store, may, say(money), card);
   eq(balance(store), 98700, "what the review said: 1,000 more in the bank, with neither of the two there");
   eq(await named("Date,Note,Amount\n13/06/2026,Refund,50\n"), "", "it is said once, by the import that does it");
+  // March's bill of 250 is out for auto-pay's payment. January's file, with 400 bought and 300 returned later, ends that.
+  const older = await bankAndCard({ autopay: { fromAccountId: "Bank", statementDay: 20, dueDay: 5, dueNextMonth: true, since: "2026-01-01" } });
+  await older.saveTransaction(typed("march", "2026-04-05", 250, { note: "Bill of March" }));
+  await bring(older, "Date,Note,Amount\n10/03/2026,Shoes,-250\n", say({ covered: "out" }), card);
+  const plan = reviewedPlan(planOn(older, "Date,Note,Amount\n10/01/2026,Hat,-400\n22/02/2026,Hat returned,300\n", card), say());
+  eq(lessPaid(older.getState(), withPlan(older.getState(), plan), await older.listImportBatches(), TODAY, hintsOf(older.getState(), plan)).map(lessPaidText).join(), `With this file auto-pay no longer records its payment of ₹250 on ${formatDate("2026-04-05")}. “Bill of March” (₹250 on ${formatDate("2026-04-05")}) was taken out earlier because auto-pay recorded it, and it stays out.`, "also when an older statement's payment is why");
 }
 
 section("[auto-pay] a payment that is in the bank's file and in the card's: both are named (BUG-93)");
@@ -665,6 +673,170 @@ section("[auto-pay] a payment that is in the bank's file and in the card's: both
   const file = `Date,Note,Amount\n${Array.from({ length: 36 }, (_, n) => `${month(n, "10").split("-").reverse().join("/")},SHOP,-${1000 + n}`).join("\n")}\n`;
   const list = [...covered(years, planOn(years, file, onCard), out())];
   eq(`${list.length}|${list.every(([t, payment]) => payment === `autopay:Card:${month(Number(t.id.slice(1)), "20")}`)}`, "36|true", "each one for the statement that it paid");
+}
+
+section("[auto-pay] an older statement's file, and an entry that looks like its payment: asked, each answer with its own figures (BUG-93)");
+{
+  // March's 650 are paid on 5 April by auto-pay, then January's file comes with 400. All figures by hand from 100,000.
+  const auto = { autopay: { fromAccountId: "Bank", statementDay: 20, dueDay: 5, dueNextMonth: true, since: "2026-01-01" } };
+  const janFile = "Date,Note,Amount\n10/01/2026,Hat,-400\n";
+  const toCard = { type: "transfer", transferToAccountId: "Card", personId: "shared" } as const;
+  const start = async (march: number, ...rows: Transaction[]): Promise<Store> => {
+    const store = await bankAndCard(auto);
+    for (const t of rows) await store.saveTransaction(t);
+    await bring(store, `Date,Note,Amount\n10/03/2026,Shoes,-${march}\n`, say(), onCard);
+    return store;
+  };
+  const paid = (store: Store): string => store.getState().transactions.filter((t) => t.id.startsWith("autopay:")).map((t) => `${t.date.slice(5)} ${t.amount}`).sort().join(", ");
+  const now = (store: Store): string => `${balance(store)} ${balance(store, "Card")}: ${paid(store)}`;
+  const asked = (store: Store, csv: string, over = onCard as Partial<TxnImportContext>): string => {
+    const plan = planOn(store, csv, over);
+    const names = covered(store, plan, say());
+    return `${[...questions(plan, say(), names)].sort().join()}: ${[...names.keys()].map((t) => t.id.replace(/^imptxn:.*/, "the row")).sort().join()}: ${names.size > 0 ? olderAnswers(names).join() : ""}`;
+  };
+  /** Each answer on a store of its own: what is there then, that the review showed it, and that undo takes it back. */
+  const each = async (make: () => Promise<Store>, csv: string, over: Partial<TxnImportContext>, want: Partial<Record<"out" | "entry" | "both", string>>): Promise<void> => {
+    for (const [older, figures] of Object.entries(want) as ["out" | "entry" | "both", string][]) {
+      const store = await make();
+      const was = now(store);
+      const r = say({ older });
+      const plan = planOn(store, csv, over);
+      const ready = answeredPlan(plan, r, covered(store, plan, r))!;
+      const moves = importEffect(store.getState(), withPlan(store.getState(), ready), TODAY, hintsOf(store.getState(), ready)).moves;
+      const shown = ["Bank", "Card"].map((id) => moves.find((m) => m.account.id === id)?.after ?? balance(store, id)).join(" ");
+      const { batch } = await bring(store, csv, r, over);
+      eq(`${now(store)}|${shown}`, `${figures}|${figures.split(":")[0]}`, `${older}: as worked out by hand, and as the review showed`);
+      eq(asked(store, "Date,Note,Amount\n10/09/2026,Bag,-90\n").split(":")[0], "count", `${older}: a later file doesn't ask about January again`);
+      await store.undoImportBatch(batch!.id);
+      await store.reconcileAutopay(TODAY);
+      eq(now(store), was, `${older}, undone: as before the import`);
+    }
+  };
+
+  // 400 came in on the card on 3 February. January's payment, or something returned? March's 650 less that: 250.
+  const got = (): Promise<Store> => start(650, typed("got", "2026-02-03", 400, { type: "income", accountId: "Card" }));
+  eq(now(await got()), "99750 0: 04-05 250", "(before January's file)");
+  eq(asked(await got(), janFile), "count,older: got: out,entry,both", "an entry of the bill's amount: three answers");
+  await each(got, janFile, onCard, {
+    out: "98950 0: 02-05 400, 04-05 650", // the bank paid both bills, 400 + 650
+    entry: "99350 0: 04-05 650", // someone else paid January's 400
+    both: "99350 0: 02-05 400, 04-05 250", // January's 400, and March's 650 less the 400 returned
+  });
+  // The file also has 500 of March's shoes returned, so each answer has its own balance. March's bill is 400 + 650 less
+  // the 500, less what paid January's 400, and less the 400 that came in if that stays and is other money.
+  await each(got, `${janFile}15/03/2026,Shoes returned,500\n`, onCard, { out: "99450 0: 02-05 400, 04-05 150", entry: "99850 0: 04-05 150", both: "99600 250: 02-05 400" });
+  // Sent from a dollar account, 5 dollars that came in as 400: that is the bill's amount.
+  const dollars = async (): Promise<Store> => {
+    const s = await start(650);
+    await s.saveAccount(account("Dollars", "bank", { currency: "USD" }));
+    await s.saveTransaction(typed("usd", "2026-02-03", 5, { ...toCard, accountId: "Dollars", currency: "USD", transferToAmount: 400 }));
+    await s.reconcileAutopay(TODAY);
+    return s;
+  };
+  eq(asked(await dollars(), janFile), "count,older: usd: out,entry,both", "what came in counts, not what was sent");
+  // What the later statements then owe, and so which entry is a second one of their payment, depends on the answer.
+  const names = (store: Store, csv: string, r: ReviewState): string => [...covered(store, planOn(store, csv, onCard), r)].map(([t, payment]) => `${t.id} ${payment.slice(-5)}`).sort().join();
+  const withBill = await start(650, typed("got", "2026-02-03", 400, { type: "income", accountId: "Card" }), typed("bill", "2026-04-05", 650));
+  eq((["out", "entry", "both"] as const).map((older) => names(withBill, janFile, say({ older }))).join(" | "), "bill 03-20,got 01-20 | bill 03-20,got 01-20 | got 01-20", "March's bill is 650, and 250 when the 400 are other money");
+  // The same as two transfers, 150 from the bank and 250 from the bank: 400 in all. None is the payment by itself.
+  const two = (): Promise<Store> => start(650, typed("a", "2026-02-01", 150, toCard), typed("b", "2026-02-10", 250, toCard));
+  eq(asked(await two(), janFile), "count,older: a,b: entry,both", "transfers that come to the bill: auto-pay's can't take their place");
+  await each(two, janFile, onCard, { entry: "98950 0: 04-05 650", both: "98950 0: 02-05 400, 04-05 250" });
+  // An answer that isn't offered here, given for another set of ticks, is none.
+  const store = await two();
+  const plan = planOn(store, janFile, onCard);
+  const stale = say({ older: "out" });
+  eq(`${answeredPlan(plan, stale, covered(store, plan, stale))}|${reviewedPlan(plan, stale, covered(store, plan, stale)).remove?.length ?? 0}`, "null|0", "an answer that isn't offered leaves the question open and takes nothing out");
+  // One of them alone is not the bill, nor is other money: nothing to ask.
+  eq(asked(await start(650, typed("a", "2026-02-01", 150, toCard)), janFile), "count: : ", "150 of the 400: not asked");
+  eq(asked(await start(650, typed("got", "2026-02-03", 500, { type: "income", accountId: "Card" })), janFile), "count: : ", "500 that came in: not asked");
+  // January's 400 were typed after March's 250 were paid, with 250 that came in: February's statement pays the 150
+  // left. The bank's file now has 400 on 5 February. As January's payment it leaves nothing for the two after it:
+  // 400 + 250 = 250 + 400. As something else it goes out beside them.
+  const typedLate = async (): Promise<Store> => {
+    const s = await start(250);
+    await s.saveTransaction(typed("back", "2026-02-05", 250, { type: "income", accountId: "Card" }));
+    await s.saveTransaction(typed("hat", "2026-01-10", 400, { accountId: "Card" }));
+    await s.reconcileAutopay(TODAY);
+    return s;
+  };
+  const bankRow = "Date,Note,Amount\n05/02/2026,CARD BILL,-400\n";
+  eq(now(await typedLate()), "99600 0: 03-05 150, 04-05 250", "(before the bank's file)");
+  eq(asked(await typedLate(), bankRow, {}), "count,older: the row: out,entry", "the bank's row for a bill that is here: both can't be");
+  await each(typedLate, bankRow, {}, { out: "99600 0: 02-05 400", entry: "99200 0: 03-05 150, 04-05 250" });
+  // A purchase that was here for reporting only counts from this file on, so the file brings January's statement:
+  // 400 paid, and March's 250 less the 300 returned leave nothing to pay.
+  const record = await start(250);
+  await bring(record, janFile, say({ count: "no" }), onCard);
+  eq(now(record), "99750 0: 04-05 250", "(for reporting only: no payment for it)");
+  await bring(record, `${janFile}22/02/2026,Hat returned,300\n`, say({ makeCount: true }), onCard);
+  eq(now(record), "99600 50: 02-05 400", "an entry that counts from now on is one that the file brings");
+  // The same two were typed after March's payment, which then took all: 400 + 250 - 300. The card's file has January's
+  // payment, and the answer is that auto-pay records it, so it does: 400, and March owes nothing.
+  const noPayment = await start(250);
+  await noPayment.saveTransaction(typed("hat", "2026-01-10", 400, { accountId: "Card" }));
+  await noPayment.saveTransaction(typed("back", "2026-02-22", 300, { type: "income", accountId: "Card" }));
+  await noPayment.reconcileAutopay(TODAY);
+  eq(now(noPayment), "99650 0: 04-05 350", "(before that file)");
+  // It also has 90 bought in September. The card is 50 ahead by then, so 40 are paid on 5 October.
+  const withRow = (day: string, amount: number): string => `Date,Note,Amount\n${day}/02/2026,PAYMENT RECEIVED,${amount}\n10/09/2026,Bag,-90\n`;
+  const leave = say({ payments: { ...all("leave"), from: "" } });
+  const shown = (csv: string, r = leave): string => {
+    const plan = answeredPlan(planOn(noPayment, csv, onCard), r)!;
+    const s = afterAutopay(withPlan(noPayment.getState(), plan), TODAY, hintsOf(noPayment.getState(), plan));
+    return s.transactions.filter((t) => t.id.startsWith("autopay:")).map((t) => `${t.date.slice(5)} ${t.amount}`).sort().join(", ");
+  };
+  const without = "04-05 350, 10-05 90";
+  eq(shown(withRow("09", 400), { ...leave, count: "no" }), "04-05 350", "nor one of a file that counts for reporting only");
+  eq(shown(withRow("10", 400)), without, "a payment five days from the due date is not January's");
+  eq(shown(withRow("09", 390)), without, "nor one of another amount");
+  const first = planOn(noPayment, withRow("09", 400), onCard);
+  eq(shown(withRow("09", 400), { ...leave, leaveOut: new Set([first.rowOf.get(first.payments[0]!.id)!]) }), without, "nor a row that is unticked");
+  eq(shown(withRow("09", 400)), "02-05 400, 10-05 40", "four days from it, for that amount: it is");
+  await bring(noPayment, withRow("09", 400), leave, onCard);
+  eq(now(noPayment), "99560 0: 02-05 400, 10-05 40", "left out for auto-pay's payment: auto-pay makes it");
+
+  // Statements of the 1st, paid on the 10th of the month after, so a transfer of 9 March can be the payment of two. The
+  // card had 300 back in January. Bills: 450 - 300 = 150 on 1 February, 100 on 1 March, 800 - 200 = 600 on 1 April.
+  const slow = async (): Promise<Store> => {
+    const s = await bankAndCard({ autopay: { ...auto.autopay, statementDay: 1, dueDay: 10 } });
+    await s.saveTransaction(typed("back", "2026-01-05", 300, { type: "income", accountId: "Card" }));
+    await s.saveTransaction(typed("sent", "2026-03-09", 200, toCard));
+    await bring(s, "Date,Note,Amount\n14/03/2026,Desk,-800\n", say(), onCard);
+    await bring(s, "Date,Note,Amount\n25/02/2026,Pen,-100\n", say(), onCard);
+    return s;
+  };
+  // 100,000 - 200 sent - 400: the card was 200 ahead on 1 March, so April's bill was 800 + 100 - 300 - 200.
+  eq(now(await slow()), "99400 0: 05-10 400", "(before January's file)");
+  const chair = "Date,Note,Amount\n06/01/2026,Chair,-450\n";
+  const slowBill = await slow();
+  await slowBill.saveTransaction(typed("bill", "2026-04-10", 250));
+  eq(names(slowBill, chair, say()), "bill 03-01,sent 02-01", "before an answer: the transfers stay, so the second bill is 250");
+  // One entry of the first bill's 150 on 9 March, after the second statement. As the payment itself it leaves that one
+  // with 150 to pay. With auto-pay's payment in its place there is nothing.
+  const single = await bankAndCard({ autopay: { ...auto.autopay, statementDay: 1, dueDay: 10 } });
+  await single.saveTransaction(typed("x", "2026-03-09", 150, { type: "income", accountId: "Card" }));
+  await bring(single, "Date,Note,Amount\n14/03/2026,Desk,-800\n", say(), onCard);
+  await single.saveTransaction(typed("bill", "2026-04-10", 150));
+  eq((["out", "entry"] as const).map((older) => names(single, chair.replace("450", "150"), say({ older }))).join(" | "), "x 02-01 | bill 03-01,x 02-01", "the second bill, as each answer leaves it");
+  // Two entries of 150 after the first bill of 150, on 5 February and 9 March, which is the day before it was due. The
+  // one near the due date is asked about, and it isn't asked about for the second bill as well.
+  const twin = async (): Promise<Store> => {
+    const s = await bankAndCard({ autopay: { ...auto.autopay, statementDay: 1, dueDay: 10 } });
+    for (const [id, date] of [["y", "2026-02-05"], ["x", "2026-03-09"]] as const) await s.saveTransaction(typed(id, date, 150, { type: "income", accountId: "Card" }));
+    await bring(s, "Date,Note,Amount\n14/03/2026,Desk,-800\n", say(), onCard);
+    await s.saveTransaction(typed("bill", "2026-05-10", 800));
+    return s;
+  };
+  // Both bills are 150, and x and y paid them. April's is 800.
+  const bills = "Date,Note,Amount\n06/01/2026,Chair,-150\n25/02/2026,Pen,-150\n";
+  eq(names(await twin(), bills, say({ older: "entry" })), "bill 04-01,x 02-01", "each entry for one bill");
+  // 150, then 300 less the 150 of y, and 800. x is out for the first, so it doesn't pay the second.
+  eq(names(await twin(), bills.replace("Pen,-150", "Pen,-300"), say({ older: "out" })), "bill 04-01,x 02-01", "an entry that is out pays nothing else");
+  await each(slow, chair, onCard, {
+    both: "98950 0: 03-10 150, 04-10 100, 05-10 600", // it was asked about for the first bill, so it isn't the second one's
+    entry: "98950 0: 04-10 250, 05-10 600", // the first bill's 150 were paid with it, so March's still has 250 on it
+  });
 }
 
 section("[correction] rows a balance correction stood for don't count twice (BUG-89)");

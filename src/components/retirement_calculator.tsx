@@ -247,6 +247,7 @@ const RetirementCalculator = () => {
               />
               <NumberField
                 label="Expected Inflation (%)"
+                signed
                 help={HELP.inflation}
                 labelClassName="text-sm font-medium text-gray-700"
                 step="0.1"
@@ -427,6 +428,7 @@ const RetirementCalculator = () => {
                     <OptionalNumberField
                       className="col-span-6 sm:col-span-4"
                       label="Yearly increase %"
+                      signed
                       help={HELP.stepUp}
                       step="1"
                       placeholder="0"
@@ -460,6 +462,7 @@ const RetirementCalculator = () => {
                     <div className="mt-2 grid grid-cols-2 items-end gap-3">
                       <OptionalNumberField
                         label="Target rate (%) near goal"
+                        signed
                         help={HELP.targetRate}
                         step="0.1"
                         value={bucket.targetRate}
@@ -569,6 +572,7 @@ const RetirementCalculator = () => {
                     <NumberField
                       className="order-5 col-span-3 sm:order-none sm:col-span-3"
                       label="Inflation %"
+                      signed
                       help={HELP.expenseInflation}
                       step="0.1"
                       value={expense.inflationRate}

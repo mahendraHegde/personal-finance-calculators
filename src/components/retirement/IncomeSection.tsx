@@ -125,6 +125,7 @@ export function IncomeSection({
               <NumberField
                 className="col-span-6 sm:col-span-3"
                 label="Growth % a year"
+                signed
                 help={HELP.incomeGrowthRate}
                 step="0.1"
                 value={s.growthRate ?? 0}

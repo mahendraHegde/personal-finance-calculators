@@ -2,7 +2,7 @@
 // currencies (BUG-26). Every figure is worked out by hand.
 
 import { readdirSync, readFileSync } from "node:fs";
-import { stepped } from "../src/components/retirement/format";
+import { signChanged, stepped } from "../src/components/retirement/format";
 import { createMemoryStorage } from "../src/lib/storage/memory-adapter";
 import { numberProblem, readNumber, unreadable } from "../src/lib/util/number";
 import { transferEntry, type StoredTransfer, type TransferEntryInput } from "../src/features/portfolio/domain/fx-entry";
@@ -32,6 +32,20 @@ section("[27] a plain number is read, a comma never is");
   ok(readNumber("") === null && !unreadable("") && !unreadable("  "), "an empty field is empty, not wrong");
   // A stored figure opens in a form and is saved as the same figure.
   for (const n of [0.1 + 0.2, 1e-7, 123456789.123456, 5e21]) eq(readNumber(String(n)), n, `${n} stays itself through a form`);
+}
+
+section("[27] a rate below zero, on a keypad without a minus key");
+{
+  // The "+/−" button under the box: what is in the box before and after.
+  for (const [was, is] of [["5", "-5"], ["-5", "5"], ["12.5", "-12.5"], [" 7 ", "-7"], ["+4", "-4"], ["", "-"], ["0", "-"], ["0.0", "-"], ["-", ""], ["1.", "-1."]] as const) eq(signChanged(was), is, `"${was}" becomes "${is}"`);
+  eq(readNumber(`${signChanged("0")}2.5`), -2.5, "from 0: the minus, then the number");
+  // Every rate without a lower limit has the button, and nothing else does: an age or an amount is never below 0.
+  const dir = new URL("../src/components/", import.meta.url);
+  const files = ["retirement_calculator.tsx", ...readdirSync(new URL("retirement/", dir)).filter((f) => f.endsWith(".tsx")).map((f) => `retirement/${f}`)];
+  const fields = files.flatMap((f) => [...readFileSync(new URL(f, dir), "utf8").matchAll(/<(?:NumberField|OptionalNumberField|NumberBox)\b[\s\S]*?\/>/g)].map((m) => m[0])).filter((x) => /(?:label|name)=["{]/.test(x) && !x.includes("name={typeof label"));
+  const named = (x: string): string => /(?:label|name)=(?:"([^"]*)"|\{`([^`]*)`\})/.exec(x)?.slice(1).find(Boolean) ?? "?";
+  eq(fields.filter((x) => /\bsigned\b/.test(x)).map(named).sort().join(" | "), "Expected Inflation (%) | Growth % a year | Inflation % | Inflation % | Return % | Return % of ${group.label} | Target rate (%) near goal | Yearly increase %", "the rates that can be below zero");
+  ok(fields.filter((x) => /\bsigned\b/.test(x)).every((x) => !/\bmin=/.test(x)), "none of them has a lower limit");
 }
 
 section("[27] beside Save: which field can't be read");

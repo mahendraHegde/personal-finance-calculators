@@ -458,6 +458,10 @@ export interface TxnImportPlan {
   /** Entries left out or taken out because auto-pay records that payment, each with the rows of files it
    *  is or stands for: the payment stands for those then (`Transaction.importedAs`). */
   paid?: { entry: ID; payment: ID; rows: ID[] }[];
+  /** Older statements' payments that auto-pay makes although an entry looks like them: it is other money. */
+  beside?: ID[];
+  /** Rows of `payments` that are left out because auto-pay records them. */
+  left?: Transaction[];
   /** Rows that could not be imported, each with a reason. */
   skippedRows: SkippedImportRow[];
   totals: {

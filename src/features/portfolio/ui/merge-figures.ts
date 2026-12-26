@@ -7,7 +7,7 @@
 import { tryConvert } from "../../../lib/money/currency";
 import type { Keyed } from "../../../lib/sync/diff";
 import type { ConflictChoice, DeletionChoice, MergePlan } from "../../../lib/sync/merge";
-import { desiredAutopayTransfers, isAutopayTransaction, planAutopayReconcile } from "../domain/autopay";
+import { desiredAutopayTransfers, isAutopayTransaction, planAutopayReconcile, type AutopayHints } from "../domain/autopay";
 import type { CashMovement } from "../domain/cash-link";
 import { isClosed } from "../domain/holdings";
 import { isRecordOnly } from "../domain/lent";
@@ -89,11 +89,12 @@ const AUTOPAY_PASSES = 10;
  *  itself only adds or updates due payments, so a pass can still remove one the merged data no
  *  longer owes (a refund that came with the other device's records), and the next pass can then
  *  record another (under card terms the merge changed). The figures are of the data once that has
- *  settled, which is what the dashboard then shows. */
-export function afterAutopay(state: PortfolioState, asOf: string): PortfolioState {
+ *  settled, which is what the dashboard then shows. `hints`: what an
+ *  import tells auto-pay, for the pass it is written with. */
+export function afterAutopay(state: PortfolioState, asOf: string, hints?: AutopayHints): PortfolioState {
   let s = state;
   for (let pass = 0; pass < AUTOPAY_PASSES; pass++) {
-    const desired = desiredAutopayTransfers(s.accounts, s.transactions, asOf, s.fx);
+    const desired = desiredAutopayTransfers(s.accounts, s.transactions, asOf, s.fx, undefined, pass === 0 ? hints : undefined);
     const { toPut, toDeleteIds } = planAutopayReconcile(s.transactions.filter(isAutopayTransaction), desired, asOf);
     if (toPut.length === 0 && toDeleteIds.length === 0) return s;
     // As the store rebuilds the list: updated payments in place, new ones at the end.

@@ -43,11 +43,12 @@ import { walletAnswerOf } from "../domain/marks";
 import { isAutoMark, refreshTarget } from "../domain/prices";
 import { alignWalletMarks, countAgain, foundAgain, withoutPairs, type WalletWrites } from "../domain/wallet-watch";
 import { stoppedUnread, type WalletPlan } from "../domain/wallets";
-import { AUTOPAY_WORKED_OUT, desiredAutopayTransfers, inPayersFile, isAutopayTransaction, isWorkedOutPayment, planAutopayReconcile } from "../domain/autopay";
+import { AUTOPAY_WORKED_OUT, desiredAutopayTransfers, inPayersFile, isAutopayTransaction, isWorkedOutPayment, olderPayments, planAutopayReconcile, type AutopayHints } from "../domain/autopay";
 import type { ImportPlan } from "../domain/import/holdings";
 import { quantitySet, type TypedQuantity } from "../domain/set-quantity";
 import { changeRecord, joinChange, same } from "../domain/import/change";
 import { fromStored, planUndo, toStored, UNDO_DAYS, UNDO_IMPORTS, type StoredImport, type UndoResult } from "../domain/import/undo";
+import { hintsOf } from "../domain/import/review";
 import { importTxnIdPrefix, type TxnImportPlan } from "../domain/import/transactions";
 import { SHARED } from "../model/types";
 import type { GoogleAccount } from "../../../lib/google/drive-identity";
@@ -1835,13 +1836,31 @@ export class PortfolioStore {
         if (out.has(entry) || !storedById.has(landed(entry))) rowsOf.set(payment, [...(rowsOf.get(payment) ?? []), ...rows.map(landed)]);
       }
       const unpaid = new Set(rowsOf.keys());
-      if (rowsOf.size > 0) {
+      const addedPayments: string[] = [];
+      const endedPayments = new Set<string>();
+      const cards = [...storedAccounts, ...newAccounts];
+      if (rowsOf.size > 0 || (records.length + changed.length + removedTransactions.length > 0 && cards.some((a) => a.autopay))) {
+        // The older statements' payments are written with the import, as the review counted them. An undo then
+        // knows that they came with it. The app adds the other ones by itself.
+        const isOlder = olderPayments(storedTxns);
+        const comesBefore = olderPayments(storedTxns, rowsOf.keys());
+        for (const t of storedTxns) if (isAutopayTransaction(t)) endedPayments.add(t.id);
         const changedNow = new Map(changed.map((t) => [t.id, t]));
         const after = [...storedTxns.filter((t) => !out.has(t.id)).map((t) => changedNow.get(t.id) ?? t), ...records];
-        for (const t of desiredAutopayTransfers([...storedAccounts, ...newAccounts], after, todayIso(), this.state.fx)) {
+        const hints: AutopayHints = {
+          ...hintsOf({ transactions: storedTxns }, plan),
+          known: new Set([...rowsOf.keys(), ...(plan.beside ?? [])].filter(isOlder)),
+        };
+        for (const t of desiredAutopayTransfers(cards, after, todayIso(), this.state.fx, undefined, hints)) {
           unpaid.delete(t.id);
+          endedPayments.delete(t.id);
           const rows = rowsOf.get(t.id);
-          if (!rows?.length) continue;
+          const older = comesBefore(t.id);
+          if (older) addedPayments.push(t.id);
+          if (!rows?.length) {
+            if (older) payments.push({ ...t, updatedAt: now, author });
+            continue;
+          }
           const { record, change } = changeRecord(t, { importedAs: [...new Set([...(t.importedAs ?? []), ...rows])] });
           payments.push(record.updatedAt ? record : { ...record, updatedAt: now, author });
           const at = changedTransactions.findIndex((c) => c.id === t.id);
@@ -1907,6 +1926,8 @@ export class PortfolioStore {
         ...(removedTransactions.length > 0 ? { removedTransactions } : {}),
         ...(Object.keys(paidBy).length > 0 ? { paidBy } : {}),
         ...(unpaidBefore.length > 0 ? { unpaidBefore } : {}),
+        ...(addedPayments.length > 0 ? { addedPayments } : {}),
+        ...(endedPayments.size > 0 ? { endedPayments: [...endedPayments] } : {}),
         createdAccountIds: newAccounts.map((a) => a.id),
         createdCategoryIds: newCategories.map((c) => c.id),
         createdPersonIds: newPeople.map((p) => p.id),
