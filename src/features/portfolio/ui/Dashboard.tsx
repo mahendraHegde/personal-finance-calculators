@@ -6,7 +6,7 @@
 // expand with a chevron. Charts show values on hover, or on a tap on a phone.
 
 import { useMemo, useState } from "react";
-import { formatCompactMoney, formatDate, formatMoney, formatPercent, monthKey, todayIso, withoutResidue } from "../../../lib/util/format";
+import { formatCompactMoney, formatDate, formatMoney, formatMoneyExact, formatPercent, monthKey, todayIso, withoutResidue } from "../../../lib/util/format";
 import { useNavigate } from "./navigation";
 import { tryConvert } from "../../../lib/money/currency";
 import { withAutoPayout } from "../domain/cash-link";
@@ -22,7 +22,7 @@ import type { InterestCredit } from "../../../lib/money/interest";
 import { accountRatePoints, holdingRatePoints, type RateHistory } from "../domain/fx-history";
 import { returnsFx, useRateHistory } from "./useRateHistory";
 import type { PortfolioState } from "../state/store";
-import type { AssetClass } from "../model/types";
+import type { AssetClass, Transaction } from "../model/types";
 import { usePortfolio } from "../state/context";
 import { ApproxRatesNote, Badge, BarTrend, Button, Donut, EmptyState, RevealCard, Select, StatCard } from "./components";
 import {
@@ -31,9 +31,11 @@ import {
   approxSub,
   displayFx,
   fdMaturityStatus,
+  entryNameIn,
   makeFxAt,
   ownerLabel,
   PALETTE,
+  toPutRight,
   QUALITY_LABEL,
   QUALITY_TONE,
   holdingValuesToday,
@@ -333,6 +335,10 @@ export function Dashboard() {
             Import a broker or fund file
           </Button>
         </div>
+        <p className="mt-4">Used the app before? Settings brings your data back from Google Drive or from a backup file.</p>
+        <Button variant="ghost" className="mt-2 min-h-11" onClick={() => navigate("settings")}>
+          Go to Settings
+        </Button>
       </EmptyState>
     );
   }
@@ -742,13 +748,14 @@ export function Dashboard() {
 // default dashboard load.
 /** Records that make an account's balance count the same money twice (domain/balance-checks),
  *  with what to do about each. Nothing is changed for the user. */
-function BalanceChecksNote({ checks, twice }: {
+function BalanceChecksNote({ checks: all, twice }: {
   checks: readonly BalanceCheck[];
   /** Holdings with an entry that is there twice (`sureDoubles`). */
   twice: readonly string[];
 }) {
   const { state } = usePortfolio();
-  if (checks.length + twice.length === 0) return null;
+  if (all.length + twice.length === 0) return null;
+  const checks = all.filter((c) => c.kind !== "other-currency");
   const entries = (n: number): string => (n === 1 ? "1 entry" : `${n} entries`);
   const early = (c: BalanceCheck): string =>
     [c.count > 0 ? entries(c.count) : "", (c.trades ?? 0) > 0 ? ((c.trades ?? 0) === 1 ? "1 investment trade" : `${c.trades} investment trades`) : ""]
@@ -756,8 +763,8 @@ function BalanceChecksNote({ checks, twice }: {
       .join(" and ");
   return (
     <div className="space-y-2 rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800">
-      <p className="font-medium">Some balances may count the same money twice:</p>
-      <ul className="list-disc space-y-1 pl-4">
+      {checks.length + twice.length > 0 && <p className="font-medium">Some balances may count the same money twice:</p>}
+      <ul className="list-disc space-y-1 pl-4 empty:hidden">
         {checks.map((c) => {
           const a = state.accounts.find((x) => x.id === c.accountId);
           if (!a) return null;
@@ -820,7 +827,26 @@ function BalanceChecksNote({ checks, twice }: {
           </li>
         )}
       </ul>
+      {all.map((c) => c.kind === "other-currency" && <OtherCurrency key={c.accountId} accountId={c.accountId} entries={c.entries ?? []} />)}
     </div>
+  );
+}
+
+/** Entries in another currency than their account (BUG-154), and what to do. The app doesn't by itself, as
+ *  a balance would change with nobody having done anything. */
+function OtherCurrency({ accountId, entries }: { accountId: string; entries: readonly Transaction[] }) {
+  const { state } = usePortfolio();
+  const a = state.accounts.find((x) => x.id === accountId);
+  if (!a) return null;
+  return (
+    <p>
+      <span className="font-medium">{accountLabel(state, a, { currency: true })}</span> has{" "}
+      {entries.length === 1 ? "an entry" : `${entries.length.toLocaleString()} entries`} in another currency than the account, and its balance counts{" "}
+      {entries.length === 1 ? "the amount" : "the amounts"} as if in {a.currency}:{" "}
+      {entries.slice(0, 5).map((t) => `${entryNameIn(t)}, ${formatMoneyExact(t.amount, t.currency)}`).join("; ")}
+      {entries.length > 5 ? `; and ${(entries.length - 5).toLocaleString()} more` : ""}.{" "}
+      {toPutRight(state, entries)}
+    </p>
   );
 }
 

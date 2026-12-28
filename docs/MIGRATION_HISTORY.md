@@ -1757,3 +1757,124 @@ Its own code was run on it, with devices of both versions in three pretend folde
 
 - 1.1.0 skips these entries in a snapshot and ignores the list in a backup. Its merge plans are the same with and without them.
 - Opened on a device that has them, it keeps them until its next load, merge, restore or move, and sends them on. While they are there they count towards its 3,000, so with a full list it can cut deletions of the folder. It then remembers up to when it cut, and both versions ask about such a record instead of loading it. After its next load, merge, restore or move they are gone there: the rows read as new on that device, and it no longer asks about records deleted before a move. The other devices keep theirs.
+
+## 2026-12: Ids made from the deposit for its payout and renewal (no new field)
+
+### Why
+
+Two devices that both recorded the end of one deposit before they synced wrote two sales and two bank entries with random ids. A merge goes by ids, so it kept both, and the money counted twice (BUG-130). Openings have had such ids since BUG-03.
+
+### What changed in stored data
+
+- New records only, in fields that are there already:
+  - the closing sale of a deposit: `settled-<deposit>`, also for the sale added to a deposit that was settled before sales were recorded
+  - the bank entry of a payout, and the entry for the rest of a renewal: `payout-<deposit>`
+  - the new deposits of a renewal: `renewed-<hash of the old deposit's id>-1`, `-2` and so on, in the order they were typed. A hash, as the id itself would get longer with every renewal.
+  - their first entries: `opening-<new deposit>` and, for a deposit that pays its interest out, `value-<new deposit>`
+- When a record has that id already, or the deletion list has it at a time that this device's clock hasn't reached, the new record gets a random id, as before.
+- A payout linked to an entry that is there already, or to an imported row, leaves that entry's id as it is.
+- Balance corrections go on having random ids: two people can each have a reason for one.
+- The deletion list works as before. Recording a payout again after it was deleted takes its id off the list.
+- No schema version change.
+
+### Migration path
+
+None. Records that are there keep their ids, and a payout that is stored twice stays so until one is deleted.
+
+### What an older copy of the app does with the new data
+
+The code of v1.1.0 and v1.2.0 was run on data that this version wrote:
+
+- They load it, find the closing sale of a paid out and of a renewed deposit, and show the same balances and values.
+- They go on making random ids. When such a device records the same payout too, its merge keeps both without a word. A merge on this version keeps both as well, but says so.
+- For a deleted payout their merge suggests the same as this version's.
+
+### Known limits
+
+- After a payout was deleted, recorded again and synced, a device that knows of the deletion asks before it loads it, as for any deleted record that comes back.
+- Two devices each recorded a payout, and one deleted its own before they synced: the merge suggests to delete the other one's as well (see BUG-130, "Left").
+- A new deposit that only one device has is kept when the other device's payout is chosen, or its renewal into another number of deposits, and so are two corrections of one account and day. The merge says so while its choices leave the money there twice.
+
+## 2026-12: Values after a payment, rates of a wrong date, and open forms (no format change)
+
+None of the three converts anything, and no account balance changes. Old and new code gave the same movements and payouts in 4.3 million comparisons on random records.
+
+Exchange rates (BUG-136), on this device only: with a date that is behind, rates that come by themselves don't replace the row of the day the device believes, and aren't added before a row of a later day. With the right date they are stored as before. The rows look as before, and an older version reads them. A device that has a row of a day after today, from a date that was ahead once, stops using it at the update: totals in other currencies change there at once, to the rates of the newest day up to today (a row of tomorrow goes on counting while there is none of today). Entries keep the rate they were saved with.
+
+A dividend after a value (BUG-131): such a holding shows its value again, so at the update the net worth of somebody who has one goes up by it. No record changes. 1.1.0 and 1.2.0 go on showing such a holding without a value, so net worth differs between a device on this version and one on an older version until both are updated. A price refresh on this version also saves a price where an older one skipped the holding, because of a payment dated later. A price refresh on an older device can still write a price over a value typed the same day when a dividend came after it, and that price then syncs.
+
+The offline copy (BUG-142): the cache has the same name and the same addresses, so a rollback to 1.1.0 or 1.2.0 works with what this version kept, and this version with what they kept. Tried in a browser in both directions.
+
+An open form (BUG-137) and cleared data (BUG-140):
+
+- BUG-137: in a tab or on a device with an older version, an open form still saves its old copy over a newer change. The new version notices such a change like any other: older copies count their writes the same way, and the comparison goes by what the record holds, not by its edit time.
+- BUG-140: an older copy still tells the person to reload when its data was cleared. A backup made from memory by the new version is an ordinary backup file, which older copies restore.
+
+A note that this browser had data (BUG-150), on this device only and never in a backup or in Drive: `pf-had-data-v1` in `localStorage`, for example `{"drive":1,"lost":0}`. `drive` says whether a folder is connected. `lost` is 1 from a start that found no database until there is data again. Nothing is converted, and the database is as it was. A missing note, or one that isn't JSON, means that nothing was lost. Other damage, for example `1` or `[]`, still counts as a note, without a folder. Each is written anew at the next start with data.
+
+- 1.1.0 and 1.2.0 write no note and ignore it. After an update from them the note is there from the first start on, and nothing is said to be lost.
+- An older copy that starts after the browser lost the database says nothing, as before, and makes a new one. An update after that can't tell that something was lost, and the note goes.
+- After a rollback the older copy shows its usual empty app where this version said that the data is lost. Data that comes back there, or is typed there, puts the note right at the next start of this version.
+
+## 2026-12: Amounts that the app works out once from a rate (no new field)
+
+### Why
+
+Exchange rates belong to the device. A figure that each device works out with its own differs from one to the other, and where the app saved the result, two devices corrected each other without end (BUG-162). So where a rate decides an amount that is stored, one device works it out, saves it, and the others take it over.
+
+### What changed in stored data
+
+- A transfer from an account in another currency into a card with automatic payments gets `transferToAmount` when it has none (BUG-162). Written with the card's payment, or by a merge. Only those transfers.
+- It is marked as written by the app (`author`: "app", the time, and the time of the person's last edit), so it never wins over an edit made elsewhere. Two such copies of one transfer, or one beside the transfer it was made from, are no question in a merge: the one that says what arrived counts, and of two the one written later. When only the earlier one says it, the merge writes the amount into the later one, with a time one millisecond after it.
+- A row of a file is marked as written by the app too, so two devices that imported one file have two such copies of each row. When they had its account in two currencies, the merge keeps the copy in the currency that the account has after it (BUG-154). The number is the same on both.
+
+No other amount and no other currency is changed: an entry whose account got another currency on another device keeps both, as in 1.2.0, and is named.
+
+### Migration path
+
+Nothing is converted at the update. The transfers into a card get their amount at the first look at the card's payments, on the first device that has a rate. Balances: such a transfer brings the card what it did a moment before on that device, by the rate of its own day. The card's recorded payment was worked out by today's rate, so it can change once.
+
+### What an older copy of the app does with the new data
+
+1.1.0 and 1.2.0 have the field and count it the same way: tried with both, each in one folder with this version, both orders, and both devices writing at the same time. After that the records and the balances are the same on both, and nothing is sent again.
+
+- When the older copy has the transfer as it was before, its merge asks about it, with the copy that says what arrived chosen.
+- Two older copies go on correcting each other's card payment until one device with this version saved what arrived.
+- With one device on this version and two older ones, a merge can ask about such a transfer again and again: when one on 1.2.0 edited it, the other older one deleted it after that, and this version saved what arrived after the deletion. Picking the other answer once ends it.
+
+## 2026-12: A restore gives what it changes back a new edit time, and a typed value a note (no new field)
+
+### Why
+
+A restore put a record back as it was in the backup, with its edit time from then. The other device's copy was the newer one, so its merge took the restore back, but only for the records that were changed and not for those that were removed: a deposit's payout was gone and the deposit still ended (BUG-155).
+
+### What changed in stored data
+
+- Only at a restore from a backup, and only on records that are there with other content and an edit time that isn't earlier than the backup's: `updatedAt` on an entry, `editedAt` on the other kinds, is the time of the restore. When the copy that was there has a later time, by up to a day, it is a millisecond after that. A time further ahead counts as none.
+- When only the app had changed the record since the backup, `author` says so in the form that is in use since 1.2.0 (`app <time> <last edit>`), so a person's later edit on another device still counts for more. Except on a value that gets the note below: that one reads as a person's edit. A value typed for what a sale left gets there, when an import took it out and undoing that import put it back after the backup: it then has the time just after that undo.
+- When the content is the same and the copy that was there has a later time, by up to a day past this device's clock, that time stays. On a value that gets the note below it is a millisecond later, so that the copy with the note is the one that a merge keeps.
+- Automatic card payments are as in the backup, and so are fetched prices and wallet values, unless a person typed over them since.
+- New in `author`, on a value of a holding: `restored <new edit time> <edit time in the backup>`, without the second time when it had none. On every value that a restore gives another edit time than it had in the backup: one that it changes back or brings back, a fetched one included, and one that says the same but was saved again since. Not on one that was only fetched again. It takes 70 bytes, or 45 without the second time, as on a fetched price: some 49 kB before packing for an investment that comes back with three years of them, one a day. The figures of the holding go by the second time, as the value says nothing about a trade that was entered after it. The merge goes by the first, which is also in `editedAt`. The note counts only while it names the time that is in `editedAt`, so not once the value was saved again.
+- No schema version change. Every balance and value after a restore is the one that the backup had. One changes with this: a typed value that was deleted after the backup, on an investment with a purchase entered after that value. It had no value in the backup and showed the typed one after a restore. Now it has none, as in the backup.
+
+### Migration path
+
+None. A deposit that lost its payout this way before is put right by hand, or by restoring the backup again.
+
+### What an older copy of the app does with the new data
+
+The merge code of v1.1.0 and v1.2.0 was run on data that this version restored: a payout, a renewal, an opening balance, an entry that both had changed, and one that only the app had changed. Both start on the restored copy, and suggest to delete what the restore removed, as this version does.
+
+- v1.1.0 doesn't read what `author` says. It takes a restored record that only the app had changed for the newer one, also over an edit that it made itself before the restore. It asks.
+- Neither reads the note on a typed value (`restored ...`), and both keep it. Their merge starts on the restored value, and takes it for one that was typed at its new edit time. So where this version says that the value no longer counts, they show it: 1,000 that was typed for 10 units, for the 15 that there are now. That is on the device with the old version only, until a value is typed again or the app is updated.
+- A backup that is restored on a device with v1.1.0 or v1.2.0 has the old times, so the merge elsewhere starts on the other copy as before, on this version too.
+
+## 2026-12: A price with nothing left to price, the undo of an import, and the columns of a file (no format change)
+
+Nothing is converted, no field is new, and no account balance changes. Net worth goes down at the update for those affected.
+
+An investment whose last buy was taken out by hand or by an undo (BUG-160): the last live price stays in its history, but its amount doesn't count any more, as it was for units that are gone. The investment has no value until there is a buy, an opening or a typed value again. Old and new code gave the same figures for 900,000 random histories but for these. 1.1.0 and 1.2.0 go on counting the old amount, from the same records, so net worth differs between a device on this version and one on an older version until both are updated. In a merge none of this is a difference.
+
+The undo of an import that two devices made (BUG-157) takes out the investments, accounts, people and categories that it created on either device. 1.1.0 and 1.2.0 leave them there when the undo is done on the device whose copies the merge didn't keep, and say that they were changed. Their deletion by this version reaches older copies like any other.
+
+A bank file whose date column has a name that the app doesn't know (BUG-158): this version finds more of its columns than 1.1.0 and 1.2.0 do. The id of an imported row is made from its category and note too. So when the same file is imported on this version and on an older one, both offline, its rows can be there twice after the two are combined. Settings lists such pairs under "Doubles from imports", unless the older version took another column for the note or the amount. A device that has the rows already asks about them at the import, and one that remembers this bank's columns goes on using those.

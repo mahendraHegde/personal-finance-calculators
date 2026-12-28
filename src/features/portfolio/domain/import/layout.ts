@@ -3,7 +3,7 @@
 // of them can be changed. Pure and unit-tested.
 
 import { csvLines, csvTable, decodeText, notText, type CsvTable } from "../../../../lib/util/csv";
-import { parseImportDate, parseImportNumber, usesDecimalComma } from "./common";
+import { CURRENCY_CODES, parseImportDate, parseImportNumber, usesDecimalComma } from "./common";
 import type { ColumnMap } from "./holdings";
 import type { TxnColumnMap } from "./transactions";
 
@@ -144,20 +144,57 @@ const TRANSACTION: Array<ColumnGuess<keyof TxnColumnMap>> = [
   },
   { key: "category", words: [/main ?category/, /category|\bhead\b|group/] },
 ];
+const areAmounts = (cells: string[]): boolean => areNumbers(cells) && cells.some((v) => /[1-9]/.test(v));
 /** One amount for both ways, when the file has no pair of columns for them. */
-const SINGLE_AMOUNT: ColumnGuess<"amount"> = { key: "amount", words: [/amount|\bamt\b/, /\bnet\b/, /value|total|gross/, /debit|credit/], not: /date|type|balance|currency|original|foreign|\bintl\b|international|fee|tax|\bsign$/, cells: (c) => areNumbers(c) && c.some((v) => /[1-9]/.test(v)) };
+const SINGLE_AMOUNT: ColumnGuess<"amount"> = { key: "amount", words: [/amount|\bamt\b/, /\bnet\b/, /value|total|gross/, /debit|credit/], not: /date|type|balance|currency|original|foreign|\bintl\b|international|fee|tax|\bsign$/, cells: areAmounts };
+
+const MONEY = `( (in )?(us|s|rs|rupees|${CURRENCY_CODES}))?`;
+/** Headings that are nothing but the amount, nothing but a balance, or the number or reference of
+ *  something. With more words it can be another figure: "Amount due", "Amount (excl. tax)". */
+const ONLY_AMOUNT = new RegExp(`^((transaction|trans|tran|txn) )?(amount|amt)(${MONEY}| dr cr| cr dr)$`, "i");
+const ONLY_BALANCE = new RegExp(`^(\\w+ )?(balance|bal)${MONEY}$`, "i");
+const REFERENCE = /\b(no|number|id|ref|reference)$/;
+/** What is still to be paid, or can be spent: hardly what a row moved (BUG-171). */
+const STILL = /\b(due|outstanding|owed|overdue|left|remaining|to pay|to be paid|payable|unpaid|owing|pending|available|limit)\b/;
+
+/** Every column that could be the amount, also one with "500 Kr", which isn't read as a number. */
+const couldBeAmounts = (table: CsvTable, headers: string[]): string[] =>
+  headers.filter((h) => {
+    const some = sampleOf(table, h, 200);
+    return !ONLY_BALANCE.test(headingWords(h)) && some.filter((v) => /\d/.test(v) && !isDate(v)).length * 2 > some.length;
+  });
+const isReference = (h: string): boolean => REFERENCE.test(headingWords(h));
+
+/** For a file whose date has a name the words above don't know, in another language or "Posted": the
+ *  cells say which column it is, and the names of the others count only when it is certain which one is
+ *  the amount (BUG-158). A wrong amount costs more than a question. */
+function guessWithoutDate(table: CsvTable): Partial<Record<keyof TxnColumnMap, string>> {
+  const cells = guessByCells(table);
+  const filled = table.headers.filter((h) => h !== cells.date && sampleOf(table, h, 1).length > 0);
+  const numbers = couldBeAmounts(table, filled);
+  const [amount, ...more] = numbers.filter((h) => !isReference(h));
+  const certain = amount !== undefined && more.length === 0 && (numbers.length === 1 || ONLY_AMOUNT.test(headingWords(amount)));
+  if (!certain || !areAmounts(sampleOf(table, amount, 200))) return cells;
+  const found = guessColumns({ ...table, headers: filled.filter((h) => h !== amount) }, TRANSACTION);
+  delete found.credit; // half a pair
+  const { note } = guessByCells({ ...table, headers: filled.filter((h) => h !== amount && !Object.values(found).includes(h)) });
+  return { date: cells.date, amount, note, ...found };
+}
 
 /** The columns of a bank or card file. */
 export function guessTransactionColumns(file: ImportFile): Partial<Record<keyof TxnColumnMap, string>> {
+  if (file.header < 0) return guessByCells(file.table);
   const found = guessColumns(file.table, TRANSACTION);
-  // No names, or in a language the words above aren't in.
-  if (file.header < 0 || (!found.date && !found.amount)) return guessByCells(file.table);
+  if (!found.date && !found.amount) return guessWithoutDate(file.table);
   if (found.amount && found.credit) return found;
   delete found.credit;
   const one = guessColumns(file.table, [SINGLE_AMOUNT]).amount ?? found.amount;
   // It can have been taken for something else on the way ("Value", "Total").
-  const rest = Object.fromEntries(Object.entries(found).filter(([, h]) => h !== one));
-  return one ? { ...rest, amount: one } : rest;
+  const rest = Object.fromEntries(Object.entries(found).filter(([field, h]) => field !== "amount" && h !== one));
+  if (one === undefined) return rest;
+  // Beside another column that could be the amount, the person says which one it is.
+  const free = file.table.headers.filter((h) => h !== one && !Object.values(rest).includes(h));
+  return STILL.test(headingWords(one)) && couldBeAmounts(file.table, free).some((h) => !isReference(h)) ? rest : { ...rest, amount: one };
 }
 
 const NO_FEE = /amount|value|type|status|year/;

@@ -28,8 +28,14 @@
 // date. Netting across cycles uses an explicit running total of prior payoffs
 // (NOT the payoff dates), so a due date that lands after the next statement closes
 // (e.g. "pay the 15th of the next month") can't double-pay.
+//
+// What a transfer from an account in another currency brings is part of the statement, so it has to
+// be the same on every device: a transfer that doesn't say what arrived gets that amount saved with
+// the payment (`withArrived`, BUG-162). Until it has one (there is no rate for it here), the payments
+// that are recorded for the card stay as they are.
 
-import { roundCents, type FxTable } from "../../../lib/money/currency";
+import { roundCents, tryConvert, type FxTable } from "../../../lib/money/currency";
+import { writtenByApp } from "../../../lib/sync/merge";
 import { daysBetweenIso, isoFromParts } from "../../../lib/util/date";
 import { TWIN_DAYS } from "./balance-checks";
 import { isValidIsoDate } from "./holdings";
@@ -204,8 +210,14 @@ export function desiredAutopayTransfers(
   // Ids held by stored rows: a new payment never takes one, or the reconcile would write over a row
   // this function promises to leave alone, or over a payment of card 5 for card "5", and back again.
   const taken = new Set<string>();
+  /** Cards with a transfer that doesn't say what arrived. */
+  const unsaid = new Set<ID>();
   for (const t of transactions) {
-    if (!isAutopayTransaction(t)) continue;
+    if (!isAutopayTransaction(t)) {
+      const to = t.type === "transfer" && t.transferToAccountId !== undefined ? byId.get(t.transferToAccountId) : undefined;
+      if (to && noneSaved(t, to)) unsaid.add(to.id);
+      continue;
+    }
     taken.add(t.id);
     const named = parseAutopayId(t.id);
     const cardId = t.transferToAccountId; // not the text in the id: a card's id may be a number (BUG-29)
@@ -244,8 +256,7 @@ export function desiredAutopayTransfers(
     const lastDue = history.reduce<string | undefined>((m, h) => (m === undefined || h.t.date > m ? h.t.date : m), undefined);
     const terms = card.autopay;
     const payer = terms ? byId.get(terms.fromAccountId) : undefined;
-    const canPay = terms !== undefined && !card.archived && payer !== undefined && payer.id !== card.id && payer.currency === card.currency;
-    const closed = canPay && terms ? closedCycles(terms, asOf) : [];
+    const closed = terms && canPay(card, payer) ? closedCycles(terms, asOf) : [];
     // A statement before the last recorded payment gets one of its own when it owes something now, as a
     // file imported after a newer one brings its charges (BUG-93). Not when the payments next to it
     // were made under other settings.
@@ -299,8 +310,10 @@ export function desiredAutopayTransfers(
     // What statement `k` still owes when `paid` was paid for those before it: the debt at its close, less that.
     // To the cent, so tiny float residue in the summed balance doesn't churn the reconcile diff.
     const owes = (k: number, paid: number): number => roundCents(Math.max(0, -(balances[k] + paid)));
-    /** The amount of a recorded payment that a file of the paying account has: what was really paid. */
-    const fixed = (kept: Transaction | undefined, owed: number): number | undefined => (kept && inPayersFile(kept) && !goes(kept, owed) ? kept.amount : undefined);
+    /** The amount of a recorded payment that isn't worked out again: a file of the paying account has it, so it
+     *  was really paid, or what the card owed can't be said (`noneSaved`). */
+    const fixed = (kept: Transaction | undefined, owed: number): number | undefined =>
+      kept && (unsaid.has(card.id) || (inPayersFile(kept) && !goes(kept, owed))) ? kept.amount : undefined;
     const isOlder = (k: number): boolean => !cycles[k].kept && lastClose !== undefined && cycles[k].close < lastClose;
     const isKnown = (k: number): boolean => known !== undefined && known.has(autopayId(card.id, cycles[k].close));
     /** The payments made by `asOf` for the statements after `k`, with `paid` paid so far: how many have something
@@ -391,6 +404,41 @@ export function desiredAutopayTransfers(
   }
   return out;
 }
+
+/** Does the amount that this transfer brings to the card have to be worked out, from the rates of the device? */
+const noneSaved = (t: Transaction, card: Account): boolean =>
+  t.type === "transfer" && t.transferToAccountId === card.id && t.currency !== card.currency && !t.excludeFromBalance && !Number.isFinite(t.transferToAmount);
+
+/**
+ * `transactions` with the amount that arrived on each transfer that doesn't have one, from an account in another
+ * currency into a card whose payments are worked out (BUG-162). Two devices with rates of their own took turns in
+ * correcting such a payment. The rate is that of the transfer's day, as the card's balance shows it, so that figure
+ * stays the same to the cent. Returns `transactions` itself when there is none, or no rate. `at`: the time of the
+ * write, which has to be the one that brings the payments up to date.
+ */
+export function withArrived(accounts: readonly Account[], transactions: Transaction[], asOf: string, fxAt: (date: string) => FxTable, at: string): Transaction[] {
+  const byId = new Map(accounts.map((a) => [a.id, a]));
+  const cardOf = (t: Transaction): Account | undefined => {
+    const card = t.type === "transfer" && t.transferToAccountId !== undefined ? byId.get(t.transferToAccountId) : undefined;
+    return card && noneSaved(t, card) && !isAutopayTransaction(t) && byId.get(t.accountId)?.currency === t.currency ? card : undefined;
+  };
+  if (!transactions.some(cardOf)) return transactions;
+  const paid = new Set(transactions.filter((t) => isAutopayTransaction(t) && isWorkedOutPayment(t)).map((t) => t.transferToAccountId));
+  for (const card of accounts) if (card.autopay && canPay(card, byId.get(card.autopay.fromAccountId)) && closedCycles(card.autopay, asOf).length > 0) paid.add(card.id);
+  let any = false;
+  const next = transactions.map((t) => {
+    const card = cardOf(t);
+    if (!card || !paid.has(card.id)) return t;
+    const arrived = roundCents(tryConvert(t, card.currency, fxAt(t.date)) ?? NaN);
+    if (!Number.isFinite(arrived)) return t;
+    any = true;
+    return writtenByApp({ ...t, transferToAmount: arrived }, at);
+  });
+  return any ? next : transactions;
+}
+
+/** Does this account pay the card's statements by the settings in force? */
+const canPay = (card: Account, payer: Account | undefined): boolean => card.autopay !== undefined && !card.archived && payer !== undefined && payer.id !== card.id && payer.currency === card.currency;
 
 /** Tells the payments for older statements, by id: those that aren't among `transactions`, for a statement of
  *  the card from before the last one there that has a payment. `more`: payments that are there too. */

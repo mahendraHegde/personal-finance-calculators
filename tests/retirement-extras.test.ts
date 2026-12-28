@@ -546,6 +546,11 @@ section("[P4] Import: edge balances, tax only on interest, FX overrides, default
   const people = [{ id: "p1", name: "Asha" }];
   const fxRates = [{ id: "fx", date: "2026-11-01", base: "USD", rates: { USD: 1, INR: 83 } }];
 
+  // Rates saved while the device's date was ahead (BUG-136): 100 dollars at 83, not at 60.
+  const dollars = { people, holdings: [], holdingEvents: [], accounts: [{ ...(acct("Dollars", "bank", "p1", { openingBalance: 100 }) as object), currency: "USD" } as never], transactions: [] };
+  const later = { id: "fx-later", date: "2099-01-01", base: "USD", rates: { USD: 1, INR: 60 } };
+  eq(buildImportPreview({ ...dollars, fxRates: [...fxRates, later] }, "all", today).groups[0].amount, 8_300, "rates dated after today don't count");
+
   // Zero and negative (overdrawn) balances add nothing and aren't listed.
   const edge = buildImportPreview(
     {

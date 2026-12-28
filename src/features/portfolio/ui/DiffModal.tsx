@@ -30,6 +30,7 @@ import {
   typeWord,
   type DisplayContext,
 } from "./merge-labels";
+import { useTooSoon } from "./use-too-soon";
 
 const ROW_CAP = UI.DIFF_ROW_CAP; // max records rendered per section — keeps the DOM bounded
 
@@ -232,6 +233,7 @@ export function DiffModal({
   // start-up check stops for these instead of loading them, so this is where it is said.
   const comingBack = deletions.filter((d) => d.deletedOn === "here" && d.suggestion === "delete");
   const rowsBackCount = rowsBack?.size ?? 0;
+  const tooSoon = useTooSoon(false, diff); // it can come up right under the tap on "Decrypt & restore", or in place of another one
   // Additions that may be deletions this device no longer lists. Not for a restore: what it adds
   // back is what the person chose to restore.
   const forgottenCount = !isRestore && forgotten ? forgotten.added : 0;
@@ -553,7 +555,7 @@ export function DiffModal({
               {mergeLabel}
             </Button>
           )}
-          {/* Always enabled: even an identical newer version must be loadable so
+          {/* Enabled after the first second: even an identical newer version must be loadable so
               the user can acknowledge it (advancing the synced version) and
               un-stick a sync blocked by a newer remote. Styled destructive ONLY when local
               work would actually be lost. */}
@@ -563,6 +565,7 @@ export function DiffModal({
           <Button
             className="min-h-11"
             variant={wouldLoseLocal ? "danger" : mergeOffered ? "ghost" : "primary"}
+            disabled={tooSoon}
             onClick={onConfirm}
           >
             {!diff.summary.changed

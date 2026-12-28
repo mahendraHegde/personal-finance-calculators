@@ -6,14 +6,15 @@ import { useMemo, useState } from "react";
 import { newId } from "../../../lib/util/id";
 import { readNumber } from "../../../lib/util/number";
 import { formatMoneyExact, todayIso, withoutResidue } from "../../../lib/util/format";
+import { isAutopayTransaction } from "../domain/autopay";
 import { balanceChecks } from "../domain/balance-checks";
 import { cashMovements } from "../domain/cash-link";
-import { correctionsConverted } from "../domain/corrections";
+import { correctionContext, correctionsConverted, txnKind } from "../domain/corrections";
 import { balanceOn, correctionAmount, correctionEntry, CORRECTION_NOTE, laterOn } from "../domain/balance-correction";
 import { isValidIsoDate } from "../domain/holdings";
 import type { Account } from "../model/types";
 import { usePortfolio } from "../state/context";
-import { Button, Field, Modal, NumberInput, SaveError, TextInput } from "./components";
+import { Button, Field, FormButtons, Modal, NumberInput, SaveError, TextInput } from "./components";
 import { displayFx, eventsByHoldingOn, makeFxAt } from "./helpers";
 import { heldByAccount } from "../domain/account-view";
 import { useSaving } from "./use-saving";
@@ -58,6 +59,13 @@ export function CorrectBalanceModal({ account, onClose }: { account: Account; on
     [account.id, state.transactions, state.categories, state.holdings, state.holdingEvents, state.accounts, today],
   );
   const ccy = account.currency;
+  /** Entries in another currency (BUG-154): a card's automatic payment can't be opened, so this is where to put that
+   *  right. An earlier correction stays as it is (`toPutRight`). */
+  const foreign = checks.flatMap((c) => c.entries ?? []);
+  const payments = foreign.filter(isAutopayTransaction).length;
+  const ctx = correctionContext(state.accounts, state.holdingEvents);
+  const toOpen = foreign.filter((t) => txnKind(t, ctx) !== "correction").length - payments;
+  const first = checks.filter((c) => c.kind !== "other-currency" || toOpen > 0);
 
   const save = (): void => {
     if (difference === null || difference === 0 || dateError) return;
@@ -69,7 +77,7 @@ export function CorrectBalanceModal({ account, onClose }: { account: Account; on
   };
 
   return (
-    <Modal title={`Correct the balance of ${account.name}`} onClose={onClose} leave={busy ? "busy" : undefined}>
+    <Modal title={`Correct the balance of ${account.name}`} onClose={onClose} leave={busy ? "busy" : undefined} ownNote>
       <div className="space-y-3">
         <p className="text-sm text-slate-500">
           Type what the bank shows. The app records one entry for the difference, dated that day. It moves the balance but stays
@@ -83,21 +91,29 @@ export function CorrectBalanceModal({ account, onClose }: { account: Account; on
             {filed === 1 ? "is" : "are"} valued separately in Investments, so type the cash figure, not the account's total.
           </p>
         )}
-        {checks.length > 0 && (
+        {payments > 0 && (
+          <div className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800">
+            This account has {payments === 1 ? "an automatic card payment" : `${payments} automatic card payments`} in another currency, counted as if in {ccy}.{" "}
+            {payments === 1 ? "It" : "They"} can't be opened. If the balance isn't what the bank shows, put it right here{toOpen > 0 ? ", after the other entries" : ""}: type what the bank shows.
+          </div>
+        )}
+        {first.length > 0 && (
           <div className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800">
             Check this first: this account{" "}
-            {checks
+            {first
               .map((c) =>
                 c.kind === "interest-entries"
                   ? `adds estimated interest and also has ${c.count === 1 ? "an entry that looks like an interest credit" : `${c.count} entries that look like interest credits`}`
                   : c.kind === "file-rows"
                     ? `has ${c.count === 1 ? "an entry that is" : `${c.count} entries that are`} there twice (Settings, Doubles from imports)`
+                  : c.kind === "other-currency"
+                    ? `has ${toOpen === 1 ? "an entry" : `${toOpen} entries`} in another currency, counted as if in ${ccy} (named on the Dashboard, under Net worth)`
                   : c.kind === "trade-entries"
                     ? `has ${c.count === 1 ? "an entry" : `${c.count} entries`} with the same amount as an investment trade that already moves it`
                     : `has ${[c.count > 0 ? (c.count === 1 ? "an entry" : `${c.count} entries`) : "", (c.trades ?? 0) > 0 ? ((c.trades ?? 0) === 1 ? "an investment trade" : `${c.trades} investment trades`) : ""].filter(Boolean).join(" and ")} dated before its opening balance's date`,
               )
               .join(", and ")}
-            . If money is counted twice there, fixing that is better than a correction, which would hide it.
+            . If {first.some((c) => c.kind === "other-currency") ? "the balance isn't what the bank shows and money is counted wrongly" : "money is counted twice"} there, fixing that is better than a correction, which would hide it.
           </div>
         )}
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -108,7 +124,7 @@ export function CorrectBalanceModal({ account, onClose }: { account: Account; on
             label={`The bank shows (${ccy})`}
             info="The balance on the bank's statement or app at the end of that day. For a broker, the cash it holds, not the value of your investments there. If the bank shows it overdrawn (a minus figure), type the amount and tick Overdrawn."
           >
-            <NumberInput value={actualText} onChange={setActualText} placeholder="e.g. 125000.50" />
+            <NumberInput currency={ccy} value={actualText} onChange={setActualText} placeholder="e.g. 125000.50" />
             <label className="mt-1 flex min-h-11 cursor-pointer items-center gap-2 text-sm text-slate-600">
               <input type="checkbox" className="h-4 w-4" checked={overdrawn} onChange={(e) => setOverdrawn(e.target.checked)} />
               Overdrawn (the bank shows a minus)
@@ -143,14 +159,14 @@ export function CorrectBalanceModal({ account, onClose }: { account: Account; on
           <TextInput value={note} onChange={setNote} />
         </Field>
         <SaveError text={err} />
-        <div className="flex flex-wrap justify-end gap-2 pt-2">
+        <FormButtons>
           <Button variant="ghost" className="min-h-11" onClick={onClose} disabled={busy}>
             Cancel
           </Button>
           <Button className="min-h-11" onClick={save} disabled={busy || difference === null || difference === 0 || dateError !== undefined}>
             Record the correction
           </Button>
-        </div>
+        </FormButtons>
       </div>
     </Modal>
   );

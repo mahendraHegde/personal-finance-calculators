@@ -1,11 +1,15 @@
 // "Delete holding": what the question says before a holding goes with all its entries, and what it was
-// about, so that only what was shown is deleted. No dependencies on storage or UI.
+// about, so that only what was shown is deleted. And what goes with an account that no entry uses. No
+// dependencies on storage or UI.
 
-import { formatMoney } from "../../../lib/util/format";
+import { roundCents } from "../../../lib/money/currency";
+import { formatMoney, formatMoneyExact } from "../../../lib/util/format";
 import type { Account, Holding, HoldingEvent, ID } from "../model/types";
 import { cashMovements, withPayoutOrAccrual } from "./cash-link";
 import { holdingPnl } from "./holdings";
 import { isImportedEvent } from "./import/holdings";
+import { isRecordOnly } from "./lent";
+import { accountBalances } from "./networth";
 import { linkFamily, linkKey, readerOf, stoppedUnread, walletKey } from "./wallets";
 
 export interface DeleteQuestion {
@@ -68,4 +72,21 @@ export function deleteQuestion(records: Records, id: ID, today: string, nameOf: 
   const n = events.length;
   const title = n === 0 ? `Delete ${h.name}? It has no entries.` : `Delete ${h.name} with its ${n === 1 ? "1 entry" : `${n} entries`}?`;
   return { title, says, cashChange: moved.length > 0, shown: JSON.stringify([h, events, title, says]) };
+}
+
+/** What goes with an account when it is deleted though nothing is recorded on it: the money it started
+ *  with, and the auto-pay of the cards it pays (BUG-138). Empty when it is safe to delete. `hasRate`:
+ *  whether its currency has a rate today, as net worth leaves out an account without one. */
+export function accountGoes(account: Account, accounts: readonly Account[], today: string, nameOf: (a: Account) => string, hasRate: boolean): string[] {
+  const says: string[] = [];
+  const balance = roundCents(accountBalances([account], [], undefined, today).get(account.id) ?? 0);
+  if (balance !== 0) {
+    const money = (n: number): string => formatMoneyExact(n, account.currency);
+    const worth = isRecordOnly(account) || !hasRate ? ". Net worth didn't count it." : `, so your net worth goes ${balance > 0 ? "down by that" : `up by ${money(-balance)}`}.`;
+    says.push(`Its balance of ${money(balance)} goes with it${worth}`);
+  }
+  const cards = accounts.filter((a) => a.id !== account.id && a.autopay?.fromAccountId === account.id).map(nameOf);
+  if (cards.length === 1) says.push(`${cards[0]} is paid from it: its auto-pay is switched off.`);
+  if (cards.length > 1) says.push(`${cards.slice(0, -1).join(", ")} and ${cards[cards.length - 1]} are paid from it: their auto-pay is switched off.`);
+  return says;
 }

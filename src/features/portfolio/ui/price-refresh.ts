@@ -62,6 +62,8 @@ export function runOutcome(state: Pick<PortfolioState, "holdings" | "accounts">,
  *  those (wallet holdings bring the ones linked to them). Null when there is nothing to read.
  *  What was found is kept for the screens (price-news). */
 export async function readPrices(store: PortfolioStore, providers: PriceProviderRegistry, ids?: string[]): Promise<PriceRun | null> {
+  // A tab that is behind another one would ask for a ticker or an address that was corrected there (BUG-137).
+  await store.reloadIfChangedElsewhere();
   // Read LIVE store state (not a render's copy) so a refresh fired right after saving sees the
   // new holding or event at once.
   const s = store.getState();

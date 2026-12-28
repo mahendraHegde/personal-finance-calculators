@@ -316,7 +316,8 @@ section("[23] a rest whose sale isn't here any more is said");
   eq(lostSaleText([cost, rest]), text, "deleted by itself, as v1.1.0 does");
   eq(lostSaleText([cost, { ...sale, type: "dividend" }, rest]), text, "or made into something else there");
   eq(lostSaleText([cost, rest, ev("valuation", "2026-06-02", { amount: 90000 })]), undefined, "a newer value: nothing to say");
-  eq(lostSaleText([cost, rest, ev("dividend", "2026-06-02", { amount: 5 })]), undefined, "nor when it doesn't count");
+  eq(lostSaleText([cost, rest, ev("adjustment", "2026-06-02", { amount: 5 })]), undefined, "nor when it doesn't count");
+  eq(lostSaleText([cost, rest, ev("dividend", "2026-06-02", { amount: 5 })]), text, "a dividend after it leaves it counting (BUG-131), so it is said");
   // A deposit grows on from the value typed last, and shows that.
   const deposit = holding({ assetClass: "debt", fd: { ratePct: 7, compounding: "quarterly", maturityDate: "2028-01-01" } });
   const grown = withFdAccrual(deposit, [cost, rest], DAY);

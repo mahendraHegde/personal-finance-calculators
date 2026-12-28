@@ -6,7 +6,7 @@
 import { PRICES } from "../../../config";
 import { daysBetweenIso } from "../../../lib/util/date";
 import type { Account, Holding, HoldingEvent } from "../model/types";
-import { currentHoldingValue, FD_ACCRUAL_PREFIX, grossAmount, holdingPnl, latestValuation, netUnits, overtakenBy, overtakenReading, unitsIncomplete } from "./holdings";
+import { currentHoldingValue, FD_ACCRUAL_PREFIX, grossAmount, holdingPnl, latestValuation, netUnits, overtakenBy, overtakenReading, priceOfNothing, unitsIncomplete } from "./holdings";
 import { formatDate } from "../../../lib/util/format";
 import { isKeptMark, isPricedMark, isWalletMark, WALLET_VALUATION_NOTE, walletAnswerOf } from "./marks";
 import { OVERTAKEN_TODAY } from "./prices";
@@ -77,7 +77,7 @@ export function localDay(iso: string): string {
  *  or null when there is no value to date. `refreshable`: a refresh can value the holding
  *  (`refreshCanValue`), which sets how soon the value is old. `checkedAt` is when a refresh on this
  *  device last read the holding (ISO time): it counts only for the value as it was then, so not
- *  when that value was saved or edited after it. */
+ *  when that value was saved or edited after it, nor when it is dated after today (BUG-136). */
 export function valueAge(refreshable: boolean, events: HoldingEvent[], today: string, checkedAt?: string): ValueAge | null {
   if (currentHoldingValue(events) === null) return null;
   const v = latestValuation(events);
@@ -95,7 +95,7 @@ export function valueAge(refreshable: boolean, events: HoldingEvent[], today: st
             : "wallet";
   const saved = [v.createdAt, v.editedAt].filter((t): t is string => t !== undefined).sort().pop();
   const day = checkedAt !== undefined && (saved === undefined || checkedAt > saved) ? localDay(checkedAt) : undefined;
-  const later = day !== undefined && day > v.date ? day : undefined;
+  const later = day !== undefined && day > v.date && day <= today ? day : undefined;
   const days = Math.max(0, daysBetweenIso(later ?? v.date, today));
   const limit = refreshable && source !== "kept" ? PRICES.LIVE_OLD_DAYS : PRICES.TYPED_OLD_DAYS;
   return { date: v.date, source, ...(later ? { checked: later } : {}), old: source !== "computed" && days > limit, days };
@@ -169,9 +169,11 @@ const TRADE_WORDS: Readonly<Record<string, string>> = {
 };
 
 /** Why the holding shows no value, when its value was overtaken by a record added after it
- *  (`overtakenBy`; BUG-22, or the same day): said on the card and in the detail. Undefined
- *  otherwise. */
+ *  (`overtakenBy`; BUG-22, or the same day) or is the price of nothing (`priceOfNothing`, BUG-160):
+ *  said on the card and in the detail. Undefined otherwise. */
 export function overtakenText(events: HoldingEvent[]): string | undefined {
+  const v = latestValuation(events);
+  if (v && priceOfNothing(events, v)) return `The price of ${formatDate(v.date)} doesn't count, as no buy or starting position is left. Add what you hold, or a new value`;
   const o = overtakenBy(events);
   if (!o) return undefined;
   return `The value of ${formatDate(o.value.date)} no longer counts: ${TRADE_WORDS[o.trade.type] ?? "a record"} was recorded after it. Add a new value`;

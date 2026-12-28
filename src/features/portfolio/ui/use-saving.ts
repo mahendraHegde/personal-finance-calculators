@@ -2,15 +2,17 @@
 // buttons are off, so a second tap can't save twice; when it fails, the reason shows and everything
 // typed is still there to save again.
 
-import { useRef, useState } from "react";
+import { createElement, useRef, useState, type ReactNode } from "react";
+import { changedMeanwhile } from "../state/changed-meanwhile";
 import { isWrittenButNotReloaded } from "../state/store";
+import { ChangedQuestion } from "./ChangedQuestion";
 import { humanError } from "./sync-readings";
 
 export interface Saving {
   /** A write is on its way: Save, Delete and Cancel are off, and the dialog can't be closed. */
   saving: boolean;
-  /** Why the last one failed, for `SaveError`. */
-  failed: string | null;
+  /** Why the last one failed, for `SaveError`: as text, or the question it stopped for. */
+  failed: ReactNode;
   /** Run `write`, then `done` once it is through. Nothing while another one runs. An error in
    *  `done` isn't one of the write, so it never reads as "not saved". */
   save: (write: () => Promise<unknown>, done: () => void, what?: string) => void;
@@ -27,7 +29,7 @@ export function failedText(e: unknown, what = "Not saved"): string {
 export function useSaving(): Saving {
   const running = useRef(false);
   const [saving, setSaving] = useState(false);
-  const [failed, setFailed] = useState<string | null>(null);
+  const [failed, setFailed] = useState<ReactNode>(null);
   const save = (write: () => Promise<unknown>, done: () => void, what?: string): void => {
     if (running.current) return;
     running.current = true;
@@ -45,7 +47,8 @@ export function useSaving(): Saving {
       },
       (e: unknown) => {
         over();
-        setFailed(failedText(e, what));
+        const changed = changedMeanwhile(e);
+        setFailed(changed ? createElement(ChangedQuestion, { records: changed.records, saveMine: changed.saveMine }) : failedText(e, what));
       },
     );
   };

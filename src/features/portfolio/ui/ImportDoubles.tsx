@@ -11,6 +11,7 @@ import type { HoldingEvent, ID, Transaction } from "../model/types";
 import { usePortfolio } from "../state/context";
 import { Button, Card, SectionTitle } from "./components";
 import { failedText } from "./use-saving";
+import { useTooSoon } from "./use-too-soon";
 
 const KEY = "portfolio-import-not-doubles";
 const KEEP = 1000;
@@ -94,6 +95,9 @@ export function ImportDoublesCard() {
   }, [open, state.transactions, state.accounts, state.holdings, state.holdingEvents]);
   const known = useMemo(() => new Set(kept), [kept]);
   const listed = pairs.filter((p) => p.sure || !known.has(p.key));
+  const shown = listed.slice(0, limit);
+  // "Both are right" of the next pair comes up right under the tap on this one.
+  const tooSoon = useTooSoon(false, shown.map((p) => p.key).join());
 
   if (!imported) return null; // nothing came from a file: nothing to look for
 
@@ -143,7 +147,7 @@ export function ImportDoublesCard() {
             {listed.length === 1 ? "1 pair may be one and the same" : `${listed.length} pairs may each be one and the same`}
           </p>
           <ul className="divide-y divide-slate-100 [overflow-wrap:anywhere]">
-            {listed.slice(0, limit).map((p) => (
+            {shown.map((p) => (
               <li key={p.key} className="py-2">
                 {p.lines.map((line, i) => (
                   <div key={line.id} className="flex items-center justify-between gap-3 py-1">
@@ -166,7 +170,7 @@ export function ImportDoublesCard() {
                     Both stand for the same row of a file: on one device the row was imported, and on another it was taken for an entry you already had.
                   </p>
                 )}
-                <button type="button" className="min-h-11 text-sm text-blue-600" disabled={busy} onClick={() => keepBoth(p)}>
+                <button type="button" className="min-h-11 text-sm text-blue-600 disabled:opacity-60" disabled={busy || tooSoon} onClick={() => keepBoth(p)}>
                   Both are right
                 </button>
               </li>

@@ -2,7 +2,7 @@
 // that it is another question once something changed. Every figure is worked out by hand.
 
 import { cashMovements } from "../src/features/portfolio/domain/cash-link";
-import { deleteQuestion, type DeleteQuestion } from "../src/features/portfolio/domain/delete-question";
+import { accountGoes, deleteQuestion, type DeleteQuestion } from "../src/features/portfolio/domain/delete-question";
 import { planImport, type CanonicalRow } from "../src/features/portfolio/domain/import/holdings";
 import { SOL_MINT } from "../src/features/portfolio/domain/solana";
 import { planWalletRefresh, walletHoldingId, type WalletRead } from "../src/features/portfolio/domain/wallets";
@@ -11,7 +11,7 @@ import type { Account, Holding, HoldingEvent, OnchainLink } from "../src/feature
 import { createPortfolioStore, type PortfolioStore } from "../src/features/portfolio/state/store";
 import { base58Encode } from "../src/lib/solana/address";
 import { createMemoryStorage } from "../src/lib/storage/memory-adapter";
-import { todayIso } from "../src/lib/util/format";
+import { formatMoneyExact, todayIso } from "../src/lib/util/format";
 import { done, eq, ok, section } from "./_harness";
 
 const TODAY = todayIso();
@@ -133,6 +133,25 @@ section("[delete] once something changed, it is another question");
     ["the name of the linked account", other(linked, events, [{ ...broker, name: "Lake Broker" }])],
   ];
   for (const [what, is] of changes) ok(is, what);
+}
+
+section("[138] deleting an account: what goes with it, when no entry uses it");
+{
+  const says = (a: Account, others: Account[] = [], today = TODAY): string => accountGoes(a, [a, ...others], today, (x) => x.name, a.currency !== "CLP").join(" | ");
+  const bank: Account = { id: "B", name: "Old Bank", type: "bank", currency: "USD", personId: "shared", openingBalance: 4321.5 };
+  eq(says(bank), "Its balance of $4,321.50 goes with it, so your net worth goes down by that.", "the money in it");
+  eq(says({ ...bank, openingBalance: -20 }), "Its balance of -$20 goes with it, so your net worth goes up by $20.", "overdrawn, or owed on a card");
+  eq(says({ ...bank, openingBalance: undefined }) + says({ ...bank, openingBalance: 0 }), "", "nothing in it: nothing to say");
+  // 1,000 at 10% a year from 10 April: 73 days are a fifth of a year, so 20 of interest.
+  const earns: Account = { ...bank, openingBalance: 1000, openingBalanceDate: "2026-04-10", interest: { ratePct: 10, frequency: "annually" } };
+  eq(says(earns, [], "2026-06-22"), "Its balance of $1,020 goes with it, so your net worth goes down by that.", "with the interest the app counts, as Manage shows it");
+  eq(says({ ...bank, type: "cash", lentTo: "Ravi", lentRecordOnly: true }), "Its balance of $4,321.50 goes with it. Net worth didn't count it.", "money lent, kept as a record only");
+  eq(says({ ...bank, currency: "CLP", openingBalance: 900 }), `Its balance of ${formatMoneyExact(900, "CLP")} goes with it. Net worth didn't count it.`, "a currency without a rate, which net worth leaves out");
+  const card = (name: string, x: Partial<Account> = {}): Account => ({ id: name, name, type: "creditcard", currency: "USD", personId: "shared", autopay: { fromAccountId: "B", statementDay: 10, dueDay: 5, since: "2026-01-01" }, ...x });
+  const empty = { ...bank, openingBalance: undefined };
+  eq(says(empty, [card("Visa"), card("Other", { autopay: undefined })]), "Visa is paid from it: its auto-pay is switched off.", "a card that pays its statements from it");
+  eq(says(empty, [card("Visa"), card("Amex"), card("Metro")]), "Visa, Amex and Metro are paid from it: their auto-pay is switched off.", "three of them");
+  eq(says(bank, [card("Visa")]), "Its balance of $4,321.50 goes with it, so your net worth goes down by that. | Visa is paid from it: its auto-pay is switched off.", "both");
 }
 
 done();

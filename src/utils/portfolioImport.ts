@@ -16,7 +16,7 @@ import {
   overtakenReading,
   usedFallbackRate,
 } from "../features/portfolio/domain/holdings";
-import { rateIsExact, snapshotDates, withRateHistory, type RateHistory } from "../features/portfolio/domain/fx-history";
+import { rateIsExact, snapshotDates, snapshotsUpTo, withRateHistory, type RateHistory } from "../features/portfolio/domain/fx-history";
 import { loadRateCache } from "../features/portfolio/services/fx-history-service";
 import { daysBetweenIso } from "../lib/util/date";
 import { xirr, type Cashflow } from "../lib/money/xirr";
@@ -244,6 +244,7 @@ export function buildImportPreview(
   interestTaxRate = 0,
 ): ImportPreview {
   const afterTax = 1 - clampTaxRate(interestTaxRate) / 100;
+  snapshot = { ...snapshot, fxRates: snapshotsUpTo(snapshot.fxRates, asOf) };
   const fx = portfolioFx(snapshot);
   const eventsByHolding = new Map<string, HoldingEvent[]>();
   for (const e of snapshot.holdingEvents) {

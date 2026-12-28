@@ -10,18 +10,24 @@ interface ErApiResponse {
   result?: string;
   base_code?: string;
   rates?: Record<string, number>;
+  time_last_update_unix?: unknown;
 }
 
+/** Rates and, when the service says so, the time it made them (in seconds): on a device whose date is
+ *  behind they are from after its own time (BUG-136). */
+export type FetchedRates = FxTable & { madeAt?: number };
+
 /** Pure: turn an open.er-api.com payload into a USD-anchored FxTable. */
-export function parseErApi(json: unknown): FxTable {
+export function parseErApi(json: unknown): FetchedRates {
   const r = json as ErApiResponse;
   if (r.result !== "success" || !r.rates) throw new Error("FX provider returned an error");
-  return { base: r.base_code ?? "USD", rates: r.rates };
+  const at = r.time_last_update_unix;
+  return { base: r.base_code ?? "USD", rates: r.rates, madeAt: typeof at === "number" && at > 0 ? at : undefined };
 }
 
 export async function fetchUsdRates(
   fetchImpl: typeof fetch = fetch,
-): Promise<FxTable> {
+): Promise<FetchedRates> {
   const res = await fetchImpl(FX_ENDPOINT);
   if (!res.ok) throw new Error(`FX fetch failed: ${res.status}`);
   return parseErApi(await res.json());

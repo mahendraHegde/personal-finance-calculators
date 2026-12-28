@@ -17,6 +17,7 @@ import {
   lastDepositDate,
   maturityOpen,
   netUnits,
+  paidSinceValue,
   unitsIncomplete,
   withFdAccrual,
 } from "./holdings";
@@ -150,8 +151,8 @@ export interface AutoPayout {
  *  or more units were sold than put in (a sale of all of it would otherwise be paid out again). "added": money was put in on
  *  or after that day (a renewal by hand). "link": its cash link doesn't count on that day.
  *  "amount": the amount isn't known (a deposit whose value on that day can't be worked out from
- *  its terms, or no typed amount). `events` are the holding's stored events; a read-time payout
- *  among them is ignored. */
+ *  its terms, or that paid something out after its typed value; or no typed amount). `events` are
+ *  the holding's stored events; a read-time payout among them is ignored. */
 export function autoPayoutState(
   holding: Holding,
   events: readonly HoldingEvent[],
@@ -174,7 +175,7 @@ export function autoPayoutState(
   if (last && last >= date) return "added";
   const account = linkedAccountOn(holding, accounts, date);
   if (!account) return "link";
-  const amount = holding.fd ? fdValueOn(holding, own, date) : holding.autoPayout.amount;
+  const amount = !holding.fd ? holding.autoPayout.amount : paidSinceValue(own.filter((e) => e.date <= date)) ? null : fdValueOn(holding, own, date);
   if (amount === null || amount === undefined || !Number.isFinite(amount) || !(amount > 0)) return "amount";
   return { date, amount, account };
 }

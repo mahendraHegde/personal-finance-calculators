@@ -11,6 +11,8 @@
 //    statement imported into the account the holding's cash is linked to) moves it again.
 //  - A row of a file that is an entry of its own, beside an entry that stands for the same row:
 //    two devices imported the file with different answers, and a sync brought both together.
+//  - Not the same money twice, but a wrong figure too: entries in another currency than their account,
+//    whose balance counts the bare number (BUG-154).
 
 import { isValidIsoDate } from "./holdings";
 import { interestSchedule } from "./interest-terms";
@@ -19,13 +21,15 @@ import type { CashMovement } from "./cash-link";
 
 export interface BalanceCheck {
   accountId: ID;
-  kind: "interest-entries" | "before-opening" | "trade-entries" | "file-rows";
+  kind: "interest-entries" | "before-opening" | "trade-entries" | "file-rows" | "other-currency";
   /** How many entries. */
   count: number;
   /** "before-opening": how many linked holdings' trades (cash movements) are also before it. */
   trades?: number;
   /** Their net effect on the balance (entries and trades), in the account's currency. */
   amount: number;
+  /** "other-currency": the entries themselves, by date. */
+  entries?: Transaction[];
 }
 
 /** Bank narrations for interest: "SB interest", "Int.Pd", "INT CR", "credit interest". A fixed
@@ -205,6 +209,11 @@ export function sureDoubles<T extends { id: ID; importedAs?: ID[] }>(records: re
   return out;
 }
 
+const names = new Intl.Collator(undefined, { numeric: true });
+/** The order of a list of entries that a person reads through: by date, then by name. */
+export const byDayAndName = (a: Transaction, b: Transaction): number =>
+  a.date < b.date ? -1 : a.date > b.date ? 1 : names.compare(a.note ?? "", b.note ?? "") || (a.id < b.id ? -1 : 1);
+
 /** Every check that applies, accounts in the given order. Pass every account, not only the ones
  *  of interest: a transfer to an account not in the list is skipped by the trade check (the
  *  balance skips a transfer with a missing end), so filter the result instead. */
@@ -223,8 +232,11 @@ export function balanceChecks(
     return /interest/i.test(c.name) || (parent !== undefined && /interest/i.test(parent.name));
   };
   const touching = new Map<ID, Transaction[]>();
+  const currency = new Map(accounts.map((a) => [a.id, a.currency]));
+  const foreign: Transaction[] = [];
   for (const t of transactions) {
     if (!counts(t)) continue;
+    if (t.currency !== currency.get(t.accountId)) foreign.push(t);
     for (const id of new Set([t.accountId, t.transferToAccountId].filter((x): x is ID => Boolean(x)))) {
       const arr = touching.get(id);
       if (arr) arr.push(t);
@@ -237,6 +249,8 @@ export function balanceChecks(
     const txns = touching.get(a.id) ?? [];
     const asOf = a.openingBalanceDate && isValidIsoDate(a.openingBalanceDate) ? a.openingBalanceDate : undefined;
     const effect = (t: Transaction): number => entryEffect(t, a.id);
+    const entries = foreign.filter((t) => t.accountId === a.id).sort(byDayAndName);
+    if (entries.length > 0) out.push({ accountId: a.id, kind: "other-currency", count: entries.length, amount: entries.reduce((s, t) => s + effect(t), 0), entries });
     // The same test the estimate uses: a rate history or bands can earn with a 0% base rate.
     if (interestSchedule(a) !== undefined) {
       // The estimate runs from the "As of" date, or else from the first entry.

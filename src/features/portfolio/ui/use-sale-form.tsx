@@ -248,7 +248,7 @@ export function useSaleForm({
             error={rest !== null && rest < 0 ? "Can't be below 0" : undefined}
             info={`The value of what you still have. It is saved with the sale, as a value dated today.${deposit ? " A deposit with a part taken out is no longer worked out from its interest, so type its value from the bank's statement from time to time." : ""}`}
           >
-            <NumberInput value={restText} onChange={setRestText} placeholder="value of what is left" />
+            <NumberInput currency={currency} value={restText} onChange={setRestText} placeholder="value of what is left" />
           </Field>
         )}
         {asksRest && restText.trim() === "" && (

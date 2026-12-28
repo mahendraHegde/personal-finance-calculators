@@ -4,11 +4,13 @@
 
 import { useMemo, useState } from "react";
 import { newId } from "../../../lib/util/id";
+import { tryConvert } from "../../../lib/money/currency";
 import { readNumber } from "../../../lib/util/number";
 import { formatDate, formatMoney, formatMoneyExact, todayIso, withoutResidue } from "../../../lib/util/format";
 import { Eye, EyeOff } from "lucide-react";
 import { InfoTip } from "../../../components/retirement/ui";
 import { accountSummaries, type AccountSummary } from "../domain/account-view";
+import { accountGoes } from "../domain/delete-question";
 import { EVM_CHAINS_TEXT } from "../domain/evm";
 import { accountsWithWallet, readerOf, walletChainOf, walletKey } from "../domain/wallets";
 import { readAgainBy, unreadBy, type UnreadAnswer, type UnreadHolding } from "../domain/wallet-watch";
@@ -36,10 +38,13 @@ import type { Account, AccountType, Category, InterestFrequency, Person } from "
 import { SHARED } from "../model/types";
 import type { PortfolioState } from "../state/store";
 import { isFailedWrite, reportFailedWrite } from "../state/failed-writes";
-import { Badge, Button, Card, EmptyState, Field, Modal, NumberInput, SaveError, Select, SectionTitle, TextInput } from "./components";
+import { Badge, Button, Card, EmptyState, Field, FormButtons, Modal, NumberInput, SaveError, Select, SectionTitle, TextInput } from "./components";
 import {
+  accountNameIn,
   composeAccountExtras,
   CURRENCY_CHOICES,
+  currencyInUse,
+  displayFx,
   eventsByHolding,
   holdingAccountOptions,
   holdingValuesToday,
@@ -57,6 +62,7 @@ import { UnreadQuestion } from "./WalletQuestions";
 import { answerUnread } from "./wallet-refresh";
 import { humanError } from "./sync-readings";
 import { useSaving } from "./use-saving";
+import { useTooSoon } from "./use-too-soon";
 
 type EntityKind = "person" | "account" | "category";
 type Entity = Person | Account | Category;
@@ -188,6 +194,8 @@ export function Accounts() {
   const [del, setDel] = useState<{ kind: EntityKind; rec: Entity } | null>(null);
   const [merge, setMerge] = useState<Category | null>(null); // category to merge INTO another
   const [archiving, setArchiving] = useState<Account | null>(null); // its wallet holdings need an answer first
+  const [owedOpen, setOwedOpen] = useState(false);
+  const tooSoon = useTooSoon(false, form ?? del ?? merge ?? archiving ?? owedOpen); // "archive" can come up right under what closes a window
 
   const remove = (fn: Promise<void>): void => {
     setError(null);
@@ -200,7 +208,7 @@ export function Accounts() {
   };
 
   const setArchived = (kind: EntityKind, rec: Entity, archived: boolean): Promise<void> => {
-    if (kind === "person") return store.savePerson({ ...(rec as Person), archived });
+    if (kind === "person") return store.setArchived("people", rec, archived);
     if (kind === "account") {
       // Bringing back an account must not make a second reader of a wallet another account reads.
       const key = walletKey((rec as Account).wallet);
@@ -217,9 +225,9 @@ export function Accounts() {
         return Promise.resolve();
       }
       const back = archived ? [] : readAgainBy(next, state.accounts, state.holdings);
-      return store.saveAccount(next).then(() => (back.length > 0 ? setNotice(`${next.name} is back. ${comeBackText(back)}`) : undefined));
+      return store.setArchived("accounts", rec, archived).then(() => (back.length > 0 ? setNotice(`${next.name} is back. ${comeBackText(back)}`) : undefined));
     }
-    return store.saveCategory({ ...(rec as Category), archived });
+    return store.setArchived("categories", rec, archived);
   };
 
   // Row that opens the editor on click; the action buttons stop propagation.
@@ -236,7 +244,8 @@ export function Accounts() {
       {rec.archived && <Badge>archived</Badge>}
       <button
         onClick={() => remove(setArchived(kind, rec, !rec.archived))}
-        className="text-xs text-slate-500 hover:underline"
+        disabled={tooSoon}
+        className="text-xs text-slate-500 hover:underline disabled:opacity-60"
       >
         {rec.archived ? "unarchive" : "archive"}
       </button>
@@ -257,7 +266,8 @@ export function Accounts() {
       </button>
       <button
         onClick={() => remove(setArchived("category", c, !c.archived))}
-        className="text-xs text-slate-500 hover:underline"
+        disabled={tooSoon}
+        className="text-xs text-slate-500 hover:underline disabled:opacity-60"
       >
         {c.archived ? "unarchive" : "archive"}
       </button>
@@ -296,7 +306,7 @@ export function Accounts() {
         )}
       </Card>
 
-      <OwedQuestions />
+      <OwedQuestions onWindow={setOwedOpen} />
 
       <Card>
         <div className="mb-3 flex items-center justify-between gap-2">
@@ -473,7 +483,15 @@ function DeleteDialog({
 }) {
   const { state, store } = usePortfolio();
   const { saving, failed, save } = useSaving();
+  const tooSoon = useTooSoon(); // Delete or Archive can come up right under the tap on "delete"
   const { total, summary } = referenceSummary(state, kind, rec.id);
+  const account = kind === "account" ? state.accounts.find((a) => a.id === rec.id) : undefined;
+  const { fx, base } = displayFx(state);
+  const goes =
+    account && total === 0
+      ? accountGoes(account, state.accounts, todayIso(), accountNameIn(state), tryConvert({ amount: 1, currency: account.currency }, base, fx) !== null)
+      : [];
+  const autoPayStops = account?.autopay ? " Its auto-pay stops until you unarchive it." : "";
   const label = kind === "person" ? "family member" : kind;
   const hardDelete = (): Promise<void> => {
     if (kind === "person") return store.deletePerson(rec.id);
@@ -488,16 +506,27 @@ function DeleteDialog({
         {total === 0 ? (
           <>
             <p className="text-slate-600">
-              Permanently delete <b>{rec.name}</b>? Nothing uses it, so this is safe — but it can't be
+              Permanently delete <b>{rec.name}</b>? {goes.length === 0 ? "Nothing uses it, so this is safe, but it" : `${goes.join(" ")} It`} can't be
               undone.
             </p>
-            <div className="flex justify-end gap-2">
+            {goes.length > 0 && !rec.archived && (
+              <p className="text-slate-500">
+                Archive it instead to only hide it from the menus: its balance {account?.autopay ? "stays as it is" : "and what it pays stay as they are"}, and
+                you can unarchive it anytime.{autoPayStops}
+              </p>
+            )}
+            <div className="flex flex-wrap justify-end gap-2">
               <Button variant="ghost" className="min-h-11" onClick={onClose} disabled={saving}>
                 Cancel
               </Button>
-              <Button variant="danger" className="min-h-11" onClick={() => save(hardDelete, onClose, "Not deleted")} disabled={saving}>
+              <Button variant="danger" className="min-h-11" onClick={() => save(hardDelete, onClose, "Not deleted")} disabled={saving || tooSoon}>
                 Delete
               </Button>
+              {goes.length > 0 && !rec.archived && (
+                <Button className="min-h-11" onClick={() => save(archive, onClose, "Not archived")} disabled={saving || tooSoon}>
+                  Archive
+                </Button>
+              )}
             </div>
           </>
         ) : !rec.archived ? (
@@ -508,13 +537,13 @@ function DeleteDialog({
             </p>
             <p className="text-slate-500">
               Archive it instead — it's hidden from the menus when you add or edit entries, but your
-              history and totals stay intact. You can unarchive it anytime.
+              history and totals stay intact. You can unarchive it anytime.{autoPayStops}
             </p>
             <div className="flex justify-end gap-2">
               <Button variant="ghost" className="min-h-11" onClick={onClose} disabled={saving}>
                 Cancel
               </Button>
-              <Button className="min-h-11" onClick={() => save(archive, onClose, "Not archived")} disabled={saving}>
+              <Button className="min-h-11" onClick={() => save(archive, onClose, "Not archived")} disabled={saving || tooSoon}>
                 Archive
               </Button>
             </div>
@@ -554,7 +583,7 @@ function ArchiveWalletDialog({ account, onClose }: { account: Account; onClose: 
   const save = (): void => {
     setSaving(true);
     setErr(null);
-    answerUnread(store, unread, answer!, account).then(onClose, (e: unknown) => {
+    answerUnread(store, unread, answer!, account, { was: { ...account, archived: undefined }, only: true }).then(onClose, (e: unknown) => {
       setErr(`Nothing was saved: ${humanError(e)}`);
       setSaving(false);
     });
@@ -596,7 +625,7 @@ function PersonForm({ initial, onClose }: { initial?: Person; onClose: () => voi
           <Button variant="ghost" className="min-h-11" onClick={onClose} disabled={saving}>
             Cancel
           </Button>
-          <Button className="min-h-11" disabled={!name.trim() || saving} onClick={() => save(() => store.savePerson({ ...initial, id, name: name.trim() }), onClose)}>
+          <Button className="min-h-11" disabled={!name.trim() || saving} onClick={() => save(() => store.savePerson({ ...initial, id, name: name.trim() }, initial), onClose)}>
             {saving ? "Saving…" : "Save"}
           </Button>
         </div>
@@ -693,6 +722,7 @@ export function AccountForm({
 }) {
   const { state, store } = usePortfolio();
   const { saving, failed, save } = useSaving();
+  const tooSoon = useTooSoon(true); // Save can come up right under the tap on the account
   const [id] = useState(() => initial?.id ?? newId()); // one while the form is open, so a second try adds no second account
   const [name, setName] = useState(initial?.name ?? "");
   const [type, setType] = useState<AccountType>(initial?.type ?? "bank");
@@ -782,10 +812,7 @@ export function AccountForm({
   // history would silently REINTERPRET every past amount in the new currency and
   // corrupt balances & net worth — so lock it once there's history (same guard
   // shape as deleteAccount). Make a new account for another currency instead.
-  const hasHistory = initial
-    ? state.transactions.some((t) => t.accountId === initial.id || t.transferToAccountId === initial.id) ||
-      state.holdings.some((h) => h.accountId === initial.id)
-    : false;
+  const hasHistory = initial ? currencyInUse(state, initial) : false;
   // Interest auto-accrual is for a SAVINGS (bank) account, or a brokerage account's cash:
   // a fluctuating balance earning daily interest. A fixed deposit is modelled as a HOLDING instead
   // (Holding.fd: locked principal, maturity, counts in the portfolio return), so
@@ -856,7 +883,7 @@ export function AccountForm({
   const interestReady = terms.kind === "tiers" || (readNumber(terms.rateText) ?? 0) > 0;
   const interestError = showInterest && earnsInterest ? terms.error : undefined;
   return (
-    <Modal title={initial ? "Edit account" : "Add account"} onClose={onClose} leave={saving ? "busy" : undefined}>
+    <Modal title={initial ? "Edit account" : "Add account"} onClose={onClose} leave={saving ? "busy" : undefined} ownNote>
       <div className="space-y-3">
         <Field label="Name">
           <TextInput value={name} onChange={setName} placeholder="e.g. HDFC Savings" />
@@ -878,8 +905,8 @@ export function AccountForm({
             />
             {hasHistory && (
               <p className="mt-1 text-xs text-slate-400">
-                Locked — this account has transactions or holdings in {initial?.currency}. Changing it
-                would mis-state their amounts. Create a new account for another currency.
+                Locked: this account has transactions or holdings in {initial?.currency}, or a holding's money moves
+                through it. Changing it would mis-state their amounts. Create a new account for another currency.
               </p>
             )}
           </Field>
@@ -919,6 +946,7 @@ export function AccountForm({
             }
           >
             <NumberInput
+              currency={currency}
               value={openingBalance}
               onChange={(v) => {
                 setOpeningTyped(true);
@@ -1125,18 +1153,18 @@ export function AccountForm({
         )}
 
         <SaveError text={failed} />
-        <div className="flex justify-end gap-2">
+        <FormButtons>
           <Button variant="ghost" className="min-h-11" onClick={onClose} disabled={saving}>
             Cancel
           </Button>
           <Button
             className="min-h-11"
-            disabled={saving || !name.trim() || walletError !== undefined || interestError !== undefined || openingError || mustPick || (unread.length > 0 && unreadAnswer === null)}
+            disabled={saving || tooSoon || !name.trim() || walletError !== undefined || interestError !== undefined || openingError || mustPick || (unread.length > 0 && unreadAnswer === null)}
             onClick={() => {
               const account = toSave();
               // The answer goes in with the account, for exactly the holdings that were shown.
               save(
-                () => (unread.length > 0 ? answerUnread(store, unread, unreadAnswer!, account) : store.saveAccount(account)),
+                () => (unread.length > 0 ? answerUnread(store, unread, unreadAnswer!, account, initial && { was: initial }) : store.saveAccount(account, initial)),
                 () => {
                   onSaved?.(account);
                   onClose();
@@ -1146,7 +1174,7 @@ export function AccountForm({
           >
             {saving ? "Saving…" : "Save"}
           </Button>
-        </div>
+        </FormButtons>
       </div>
     </Modal>
   );
@@ -1172,12 +1200,15 @@ function CategoryForm({ initial, onClose }: { initial?: Category; onClose: () =>
     if (!name.trim()) return;
     write(
       () =>
-        store.saveCategory({
-          id,
-          name: name.trim(),
-          parentId: parentId || undefined,
-          archived: initial?.archived, // preserve archived state across an edit
-        }),
+        store.saveCategory(
+          {
+            id,
+            name: name.trim(),
+            parentId: parentId || undefined,
+            archived: initial?.archived, // preserve archived state across an edit
+          },
+          initial,
+        ),
       onClose,
     );
   };

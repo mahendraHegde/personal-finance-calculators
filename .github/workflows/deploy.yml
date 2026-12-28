@@ -18,7 +18,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-and-deploy:
+  # The tag first: a wrong one stops here, before the tests take their minutes.
+  tag:
     runs-on: ubuntu-latest
 
     steps:
@@ -58,17 +59,29 @@ jobs:
           fi
           echo "Deploying $TAG ($(git rev-parse --short HEAD))"
 
+  test:
+    needs: tag
+    uses: ./.github/workflows/test.yml
+    permissions:
+      contents: read
+    with:
+      long: true
+
+  build-and-deploy:
+    needs: test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
       - name: Install dependencies
         run: npm ci
-
-      - name: Type-check
-        run: npx tsc -p tsconfig.app.json --noEmit
-
-      - name: Lint
-        run: npm run lint
-
-      - name: Test
-        run: npm test
 
       - name: Build
         run: npm run build

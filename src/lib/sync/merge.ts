@@ -171,6 +171,8 @@ export interface MergePlan {
   merged: Record<string, Keyed[]>;
   /** Records both sides changed differently: one of the two things to ask the user about. */
   conflicts: MergeConflict[];
+  /** The records that differ in something that `MergeContext.align` settled, as each device has them. */
+  aligned: { collection: string; mine: Keyed; theirs: Keyed }[];
   /** Records one side has and the other deleted: the other thing to ask about. */
   deletions: MergeDeletion[];
   /** For each record in `deletions` (by `conflictKey`), the records that point at it. */
@@ -272,7 +274,7 @@ function differencesBetween(a: Keyed, b: Keyed, skip?: ReadonlySet<string>): Fie
     if (k === "id" || BOOKKEEPING.has(k) || MARKS.has(k) || skip?.has(k)) continue;
     const av = (a as unknown as Record<string, unknown>)[k];
     const bv = (b as unknown as Record<string, unknown>)[k];
-    if (sameEmptiness(k, av, bv)) continue;
+    if (av === bv || sameEmptiness(k, av, bv)) continue; // the first is all it takes for most, and is quick
     if (stableString(av) !== stableString(bv)) out.push({ field: k, mine: av, theirs: bv });
   }
   return out.sort((x, y) => x.field.localeCompare(y.field));
@@ -528,6 +530,7 @@ export function planMerge(
   const off = marksOff(ctx.here, ctx.there);
   if (off.size > 0) [local, remote] = [local, remote].map((data) => Object.fromEntries(Object.entries(data).map(([c, rows]) => [c, rows.map((r) => withoutMarks(r, off))])));
   const conflicts: MergeConflict[] = [];
+  const aligned: MergePlan["aligned"] = [];
   const found = findDeletions(local, remote, { ...ctx, now });
   const deletions = [...found.values()];
   const summary = { onlyHere: 0, onlyOther: 0, identical: 0, recomputed: 0, conflicts: 0, deletions: deletions.length, totalAfter: 0 };
@@ -582,8 +585,9 @@ export function planMerge(
     // Local order first, so resolving a conflict never reshuffles the user's view.
     for (const ours of mine) {
       let a = ours;
-      let b = theirsById.get(a.id);
-      if (!b) {
+      const other = theirsById.get(a.id);
+      let b = other;
+      if (!b || !other) {
         const deleted = found.get(deletionKey(collection, a.id));
         if (deleted) {
           out.push(deleted);
@@ -599,6 +603,7 @@ export function planMerge(
       if (ctx.align) [a, b] = ctx.align(collection, a, b);
       const worked = ctx.recomputed?.(collection, a, b);
       const differences = differencesBetween(a, b, worked);
+      if ((a !== ours || b !== other) && differencesBetween(ours, other, worked).length > differences.length) aligned.push({ collection, mine: ours, theirs: other });
       if (differences.length === 0) {
         // Differing in fields the app works out again counts as the same: the newer copy is kept,
         // and the app then writes those fields from the merged data.
@@ -669,7 +674,7 @@ export function planMerge(
     ...(forgotHere !== undefined ? { here: ctx.hereForgottenBefore } : {}),
     ...(forgotThere !== undefined ? { there: ctx.thereForgottenBefore } : {}),
   };
-  return { merged, conflicts, deletions, usedBy, wholes, summary, maybeDeleted, forgottenBefore };
+  return { merged, conflicts, aligned, deletions, usedBy, wholes, summary, maybeDeleted, forgottenBefore };
 }
 
 function isDeletion(r: Keyed | MergeDeletion): r is MergeDeletion {
@@ -1070,6 +1075,28 @@ export function revived(rec: Keyed, deletedAt: string, now: string): Keyed {
   const edited = updatedAt(rec);
   if (deleted === undefined || (edited !== undefined && edited > deleted)) return rec;
   return { ...rec, [timeField(rec)]: new Date(Math.max(at, deleted + 1)).toISOString() } as Keyed;
+}
+
+/** `rec` from a backup, as a restore writes it over `was`, the copy that is there. A restore is a decision
+ *  made now, so a merge on a device that still has `was` starts on `rec` (BUG-155): with the time of the
+ *  restore, or just after `was` when that has a later one (see `revived`). Unchanged when a merge starts on
+ *  it anyway. When only the app wrote `was` since, `rec` reads as written by the app too, and an edit made
+ *  elsewhere counts for more. When both say the same, the later time stays: it can be that of a restore. A
+ *  time that can't be compared (see `trustedTime`) counts as none. */
+export function restoredOver(rec: Keyed, was: Keyed, now: string): Keyed {
+  const at = instant(now);
+  const written = updatedAt(was);
+  const same = differencesBetween(was, rec).length === 0;
+  if ((same && written === updatedAt(rec)) || suggestFor(was, rec, at).suggestion === "theirs") return rec;
+  const timed = (t: number): Keyed => ({ ...rec, [timeField(rec)]: new Date(t).toISOString() });
+  const near = written !== undefined && written <= at + CLOCK_SLACK_MS;
+  if (same) {
+    const { author } = was as { author?: string };
+    return near ? { ...timed(written), ...(author ? { author } : {}) } : rec;
+  }
+  const later = timed(near ? Math.max(at, written + 1) : at);
+  const onlyByApp = editTime(was) !== written && editTime(was) === editTime(rec);
+  return onlyByApp ? writtenByApp(rec, new Date(updatedAt(later)!).toISOString()) : later;
 }
 
 /** How many records a merge ends with, given the user's choices (a conflict's choice swaps one

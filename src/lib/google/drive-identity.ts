@@ -43,7 +43,7 @@ export async function accountOf(token: string, fetchImpl: typeof fetch = fetch):
 /** Why Google refused a request: its own word for it ("notFound", "userRateLimitExceeded"), ""
  *  when its error names none, and null when the answer isn't Google's error at all (a page from
  *  something in between, an empty body). */
-async function refusalReason(res: Response): Promise<string | null> {
+export async function refusalReason(res: Response): Promise<string | null> {
   try {
     const body: unknown = await res.json();
     if (!isRecord(body) || !isRecord(body.error)) return null;

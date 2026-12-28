@@ -6,10 +6,11 @@
 // Pure functions only: which past rates are needed, how they overlay the existing lookup, and
 // whether a conversion was exact. Fetching and caching live in services/fx-history-service.
 
-import type { FxTable } from "../../../lib/money/currency";
-import { daysBetweenIso } from "../../../lib/util/date";
+import { rebase, type CurrencyCode, type FxTable } from "../../../lib/money/currency";
+import { addDaysIso, daysBetweenIso } from "../../../lib/util/date";
 import { isValidIsoDate, needsPastRate, type HoldingFlows } from "./holdings";
 import { convertedAmount, type AccountFlows } from "./networth";
+import type { FxRateSnapshot } from "../model/types";
 
 /** date (YYYY-MM-DD) → currency → units of that currency per 1 USD, on that date. Only the dates
  *  and currencies the returns need are kept. */
@@ -81,6 +82,16 @@ export function snapshotDates(snaps: readonly Dated[]): readonly string[] {
   return dates;
 }
 
+/** The snapshots up to `today`. One dated later was saved while this device's date was ahead: taken
+ *  for the newest, it would stand for today's rates until that day comes (BUG-136). It stays stored.
+ *  Without one of today, tomorrow's counts too: after flying west it is from this morning. When all
+ *  lie ahead (the date is far back), the newest counts. */
+export function snapshotsUpTo<T extends Dated>(snaps: readonly T[], today: string): T[] {
+  const until = snaps.some((s) => s.date === today) ? today : addDaysIso(today, 1);
+  const known = snaps.filter((s) => s.date <= until);
+  return known.length > 0 ? known : sortedByDate(snaps).slice(-1);
+}
+
 /** The index of the newest of `sortedDates` on or before `date`, or -1 (binary search). The live
  *  rate lookup (makeFxAt) picks its snapshot with this, so "a snapshot close before" here is
  *  always the one that lookup uses. */
@@ -96,6 +107,43 @@ export function newestOnOrBefore(sortedDates: readonly string[], date: string): 
     } else hi = mid - 1;
   }
   return idx;
+}
+
+/** Build a per-date FX resolver from cached rate snapshots: for a given date it
+ *  uses the newest snapshot on or before that date (else the earliest available,
+ *  else the current table), rebased to `base`. Lets historical charts use
+ *  period-appropriate rates instead of today's. */
+export function makeFxAt(
+  fxRates: readonly FxRateSnapshot[],
+  base: CurrencyCode,
+  current: FxTable,
+): (date: string) => FxTable {
+  const sorted = sortedByDate(fxRates);
+  const dates = snapshotDates(fxRates);
+  return (date: string): FxTable => {
+    // The newest snapshot on or before the target, by binary search: O(log n) per call, so
+    // pricing a long transaction history against many daily snapshots stays linearithmic. The
+    // same search tells returns whether a date's rate is exact (fx-history rateIsExact).
+    const idx = newestOnOrBefore(dates, date);
+    // For a date BEFORE the earliest cached snapshot we fall back to that earliest
+    // one (there is no better data: the rate cache is device-local and never
+    // back-filled). KNOWN LIMITATION: on a fresh device, or for transactions older
+    // than the first cached rate, historical foreign-currency amounts are converted
+    // at a recent-ish rate, so the multi-currency trend for old years is only
+    // approximate. USD-base (or single-currency) data is unaffected.
+    const snap = idx >= 0 ? sorted[idx] : sorted[0];
+    if (!snap) return current;
+    // The newest snapshot period (today / future) uses `current`, which carries the
+    // user's manual FX OVERRIDES, so a date-accurate conversion for "now" matches
+    // net worth. Older dates use their historical snapshot: overrides are present-day
+    // corrections and must NOT be applied retroactively.
+    if (idx === sorted.length - 1) return current;
+    try {
+      return rebase({ base: snap.base, rates: snap.rates }, base);
+    } catch {
+      return current;
+    }
+  };
 }
 
 /** Is there a cached live snapshot on `date` or up to NEAR_DAYS before it? */

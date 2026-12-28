@@ -20,10 +20,29 @@ export function failedWrite(e: unknown): object {
 /** Is this the error of a write that didn't go through? */
 export const isFailedWrite = (e: unknown): boolean => typeof e === "object" && e !== null && failed.has(e);
 
+/** How this device's data went away under the open app (BUG-140): the browser removed it, or doesn't let
+ *  the app at it. That can also be a device that is only slow, whose data is all there after a reload. */
+export type Lost = "removed" | "unreadable";
+
+export const LOST_DATA: Record<Lost, string> = {
+  removed: "Your browser removed the app's data.",
+  unreadable: "The app can't reach its data on this device right now.",
+};
+
+let lost: Lost | undefined;
+
+/** From now on a lost connection is explained by this: reloading would throw the last copy away. */
+export const dataLost = (how: Lost | undefined): void => void (lost = how);
+
+/** Did this fail because the connection to the stored data is gone? */
+export const isConnectionLost = (e: unknown): boolean => (e as { name?: unknown } | null | undefined)?.name === "InvalidStateError";
+
 /** The words of an error, never empty and never "null". */
 export function errorWords(e: unknown): string {
   if (e instanceof Error || (typeof DOMException !== "undefined" && e instanceof DOMException)) {
-    if (e.name === "InvalidStateError") return "This page lost its connection to the app's data, usually because the app was updated in another tab. Copy anything you typed, then reload the page.";
+    if (isConnectionLost(e) && lost)
+      return `${LOST_DATA[lost]} This page still has what was saved before. Copy what you typed, then download a backup before you reload or close it.`;
+    if (isConnectionLost(e)) return "This page lost its connection to the app's data, usually because the app was updated in another tab. Copy anything you typed, then reload the page.";
     if (e.message.trim() !== "") return e.message;
     return NO_REASON;
   }

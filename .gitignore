@@ -22,3 +22,8 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# The journeys: builds, results and reports
+e2e/.builds
+e2e/.results
+e2e/.report

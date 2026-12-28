@@ -140,13 +140,20 @@ export async function toggleTracking<R>(
 
 /** Save the owner's answer about holdings no account reads any more: `asked` as they were shown, with
  *  what counts beside them. With `after`, the change of the account that they were asked about, in
- *  the same commit: the money never counts in a way they didn't choose. */
-export async function answerUnread(store: Pick<PortfolioStore, "answerWallet">, asked: readonly Pick<UnreadHolding, "holding" | "twins">[], answer: UnreadAnswer, after?: Account): Promise<void> {
+ *  the same commit: the money never counts in a way they didn't choose. `before`: that account as it
+ *  was when it was opened (`changed-meanwhile`). */
+export async function answerUnread(
+  store: Pick<PortfolioStore, "answerWallet">,
+  asked: readonly Pick<UnreadHolding, "holding" | "twins">[],
+  answer: UnreadAnswer,
+  after?: Account,
+  before?: { was: Account; only?: true },
+): Promise<void> {
   const nowIso = new Date().toISOString();
   await store.answerWallet(({ accounts, holdings, holdingEvents }) => {
     const next = after ? [...accounts.filter((a) => a.id !== after.id), after] : accounts;
     return { ...(after ? { accounts: [after] } : {}), ...unreadAnswers(asked, answer, next, holdings, groupByHolding(holdingEvents), todayIso(), nowIso) };
-  });
+  }, before);
 }
 
 /** Save the owner's answers about positions the wallet didn't list. One that is gone no longer

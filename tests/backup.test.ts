@@ -7,6 +7,8 @@
 //   store(real data) → exportDocument → codec.encode (.pfdb bytes)
 //   → [fresh device] derive key from the file's OWN header → codec.decode
 //   → applyDocument → exportDocument → assert byte-identical.
+// Here that is done with the oldest format, which nobody can make in the app any more. Today's
+// files, and that a restore replaces what was there, are in e2e/journeys/backup.spec.ts.
 //
 // Runs against the in-memory adapter (Node has no IndexedDB), which mirrors the
 // IndexedDB adapter's import/export semantics; the IndexedDB adapter itself runs over a pretend
@@ -20,7 +22,7 @@ import { accountBalances } from "../src/features/portfolio/domain/networth";
 import { SCHEMA } from "../src/features/portfolio/model/schema";
 import { createPortfolioStore, type PortfolioStore } from "../src/features/portfolio/state/store";
 import { newSalt, deriveKey } from "../src/lib/crypto/vault";
-import { createEncryptedCodec, createPlainCodec } from "../src/lib/crypto/codec";
+import { createEncryptedCodec } from "../src/lib/crypto/codec";
 import type { AppSettings, SnapshotDoc } from "../src/features/portfolio/model/types";
 import { readDocument, UnusableFileError } from "../src/features/portfolio/model/read-document";
 import { SyncController } from "../src/features/portfolio/state/sync-controller";
@@ -77,7 +79,7 @@ async function seed(): Promise<PortfolioStore> {
 }
 
 // ---------------------------------------------------------------------------
-section("[backup] encrypted backup → fresh-device restore is lossless");
+section("[backup] a protected backup in the oldest format (pfdb-v1): a new device gets everything back");
 {
   const doc = await (await seed()).exportDocument();
 
@@ -104,17 +106,7 @@ section("[backup] encrypted backup → fresh-device restore is lossless");
   ok(tx?.note === 'lunch — café ☕ "quoted", \\backslash\\', "unicode + quotes + backslashes in note preserved exactly");
 }
 
-section("[backup] plaintext backup (no password) round-trips identically");
-{
-  const doc = await (await seed()).exportDocument();
-  const bytes = await createPlainCodec<SnapshotDoc>().encode(doc);
-  const restored = await createPlainCodec<SnapshotDoc>().decode(bytes);
-  const fresh = await createPortfolioStore(createMemoryStorage(SCHEMA));
-  await fresh.applyDocument(restored, { dirty: true });
-  ok(canon(doc.data) === canon((await fresh.exportDocument()).data), "plaintext restore is byte-identical");
-}
-
-section("[backup] wrong password fails loudly (never restores garbage)");
+section("[backup] the oldest format: a wrong password is refused, nothing half read comes out");
 {
   const doc = await (await seed()).exportDocument();
   const kdf = newSalt();
@@ -128,7 +120,7 @@ section("[backup] wrong password fails loudly (never restores garbage)");
   ok(threw, "wrong password throws (AES-GCM auth tag rejects it) instead of returning corrupt data");
 }
 
-section("[backup] a corrupted/tampered file is detected, not silently restored");
+section("[backup] the oldest format: one changed sign in the file is noticed");
 {
   const doc = await (await seed()).exportDocument();
   const kdf = newSalt();
@@ -146,20 +138,6 @@ section("[backup] a corrupted/tampered file is detected, not silently restored")
     threw = true;
   }
   ok(threw, "a single flipped ciphertext byte makes decrypt throw — the format is self-verifying");
-}
-
-section("[backup] restore REPLACES local data — no stale rows survive");
-{
-  const doc = await (await seed()).exportDocument();
-  // A target device already holding DIFFERENT data; restoring must not merge.
-  const target = await createPortfolioStore(createMemoryStorage(SCHEMA));
-  await target.savePerson({ id: "zzz", name: "stale-should-be-gone" });
-  await target.saveAccount({ id: "ZZ", name: "stale", type: "cash", currency: "USD", personId: "shared" });
-  await target.applyDocument(doc, { dirty: true });
-  const after = await target.exportDocument();
-  const peopleIds = (after.data.people as Array<{ id: string }>).map((p) => p.id);
-  ok(!peopleIds.includes("zzz"), "pre-existing 'zzz' person was cleared by the replace");
-  ok(canon(doc.data) === canon(after.data), "target now exactly equals the restored backup");
 }
 
 // ---------------------------------------------------------------------------
@@ -360,8 +338,8 @@ section("[backup] whatever an older version left on a device, the files this one
   const TEXT_IDS = IDS.filter((id) => typeof id === "string"); // with a number here v1.1.0 shows a blank screen
   let seed = 29;
   const pick = <T>(from: readonly T[]): T => {
-    seed = (seed * 1103515245 + 12345) % 2147483648;
-    return from[Math.floor((seed / 2147483648) * from.length)]!;
+    seed = (seed * 48271) % 2147483647;
+    return from[Math.floor((seed / 2147483647) * from.length)]!;
   };
   let wrong = 0;
   for (let i = 0; i < 300; i++) {

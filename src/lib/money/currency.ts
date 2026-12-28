@@ -9,6 +9,10 @@ export type CurrencyCode = string; // ISO-4217-ish: "USD", "INR", "CLP", …
  *  shown and stored. */
 export const roundCents = (n: number): number => Math.round(n * 100) / 100;
 
+/** The currencies without cents (ISO 4217). */
+const NO_DECIMALS = new Set(["BIF", "CLP", "DJF", "GNF", "ISK", "JPY", "KMF", "KRW", "PYG", "RWF", "UGX", "VND", "VUV", "XAF", "XOF", "XPF"]);
+export const hasNoDecimals = (code: CurrencyCode): boolean => NO_DECIMALS.has(code);
+
 export interface Money {
   amount: number;
   currency: CurrencyCode;

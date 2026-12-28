@@ -14,10 +14,11 @@ import { isRecordOnly } from "../domain/lent";
 import { netWorth } from "../domain/networth";
 import { Collections } from "../model/schema";
 import type { Account, Category, Holding, HoldingEvent, Person, Transaction } from "../model/types";
+import { countedAfter } from "../domain/other-currency";
 import { mergeResult } from "../state/merge-result";
 import type { PortfolioState } from "../state/store";
-import { formatMoney } from "../../../lib/util/format";
-import { accountLabel, displayFx, holdingValuesToday, ownerLabel, scanBalances, shownBalance } from "./helpers";
+import { formatMoney, formatMoneyExact } from "../../../lib/util/format";
+import { accountLabel, accountNameIn, displayFx, entryNameIn, holdingValuesToday, makeFxAt, ownerLabel, scanBalances, shownBalance, toPutRight } from "./helpers";
 
 /** One account whose balance the merge changes, in the account's own currency. `before` is absent
  *  for an account the merge adds, `after` for one it removes. A balance that can't be worked out
@@ -222,6 +223,7 @@ export function mergeFigures(
   const { data } = mergeResult(plan, choices, deletionChoices, {
     asOf: today,
     fx: state.fx,
+    fxAt: makeFxAt(state.fxRates, state.fx.base, state.fx),
     stamp: { updatedAt: new Date().toISOString(), author: state.settings.author },
   });
   const after = afterAutopay(stateAfterMerge(state, data), today);
@@ -322,6 +324,46 @@ export function figuresForMerge(
     const day = today();
     if (!kept || kept.day !== day) kept = { day, now: figuresOf(state, day) };
     return mergeFigures(state, plan, choices, deletionChoices, day, kept.now);
+  };
+}
+
+/** The entries that count in another currency than they are in once this merge is done (BUG-154): a line each, and
+ *  what to do about them. */
+export interface CountedLines {
+  /** How many. */
+  what: string;
+  /** Written when they are shown: a file can bring thousands. */
+  lines: (() => string)[];
+  toDo: string;
+}
+
+/** What the merge dialog calls to name those entries for the choices so far. Undefined when both devices have
+ *  every account in the same currency: then the merge makes none, and nothing is worked out. */
+export function countedForMerge(
+  state: PortfolioState,
+  plan: MergePlan,
+  today: () => string,
+): ((choices: Record<string, ConflictChoice>, deletionChoices: Record<string, DeletionChoice>) => CountedLines) | undefined {
+  if (!plan.conflicts.some((c) => c.collection === Collections.accounts && (c.mine as unknown as Account).currency !== (c.theirs as unknown as Account).currency)) return undefined;
+  return (choices, deletionChoices) => {
+    const { data } = mergeResult(plan, choices, deletionChoices, {
+      asOf: today(),
+      fx: state.fx,
+      fxAt: makeFxAt(state.fxRates, state.fx.base, state.fx),
+      stamp: { updatedAt: new Date().toISOString() },
+    });
+    const after = stateAfterMerge(state, data);
+    const counted = countedAfter(plan, state.transactions, after.accounts, after.transactions);
+    const entries = (arrived: boolean): Transaction[] => counted.flatMap((c) => (c.arrived === arrived ? [c.entry] : []));
+    const accounts = new Map(after.accounts.map((a) => [a.id, accountNameIn(after)(a)]));
+    return {
+      what: counted.length === 1 ? "1 entry counts in another currency than it is in" : `${counted.length.toLocaleString()} entries count in another currency than they are in`,
+      lines: counted.map(({ entry: t, amount, currency, as, arrived }) => () => {
+        const names = [t.accountId, ...(t.type === "transfer" ? [t.transferToAccountId] : [])].flatMap((id) => (id && accounts.has(id) ? [accounts.get(id)!] : []));
+        return `${entryNameIn(t)}, ${names.join(" to ")}: ${arrived ? "the " : ""}${formatMoneyExact(amount, currency)}${arrived ? " that arrived" : ""} counts as ${formatMoneyExact(amount, as)}.`;
+      }),
+      toDo: toPutRight(after, entries(false), entries(true)),
+    };
   };
 }
 

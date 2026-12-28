@@ -6,7 +6,10 @@
 import type { Keyed, Modified } from "../../../lib/sync/diff";
 import { editTime, updatedAt, type MergeDeletion } from "../../../lib/sync/merge";
 import { formatDate, formatDateTime, formatMoneyExact, parseStoredDate } from "../../../lib/util/format";
-import type { Account } from "../model/types";
+import { correctionSign } from "../domain/corrections";
+import { isSettledId } from "../domain/fd-settle";
+import type { KeptTwice, Recorded } from "../domain/recorded-twice";
+import type { Account, HoldingEvent, Transaction } from "../model/types";
 import { shownBalance } from "./helpers";
 
 /** Human names for the storage collections — "transactions", not "txn rows". */
@@ -124,16 +127,35 @@ export function editedLabels(mine: Keyed, theirs: Keyed, now?: number): { mine: 
 /** The line under a record one device deleted, in the merge dialog: why it is kept, or what is
  *  suggested and why. First match wins. `usedBy`: how many records staying in the merge point at
  *  it, which keeps it whatever is chosen. `comesBackWhole`: its suggestion is to come back with the
- *  investment it was deleted with, which stays (`settleDeletions`' `withWhole`). */
-export function deletionNote(d: Pick<MergeDeletion, "deletedOn" | "reason">, usedBy: number, comesBackWhole: boolean): string {
+ *  investment it was deleted with, which stays (`settleDeletions`' `withWhole`). The end of a deposit
+ *  has the same ids on every device, so one that each recorded by itself reads as deleted when one
+ *  of them deletes its own (BUG-130). The merge can't tell, so the person is told when to keep it. */
+export function deletionNote(d: Pick<MergeDeletion, "id" | "deletedOn" | "reason"> & Partial<Pick<MergeDeletion, "at" | "record">>, usedBy: number, comesBackWhole: boolean): string {
   const other = d.deletedOn === "here" ? "the other device" : "this device";
   if (usedBy > 0) return `Kept: ${usedBy === 1 ? "a record that stays uses it" : `${usedBy} records that stay use it`}, and would point at nothing without it.`;
   if (comesBackWhole) return "Suggested: keep it. It was deleted together with its investment, which stays, so the investment comes back whole.";
-  if (d.reason === "edited-after") return `Suggested: keep it. It was changed on ${other} after it was deleted.`;
+  if (d.reason === "edited-after") {
+    // The app's own write (`writtenByApp`) can be of an import, or of its undo, which means to bring it back.
+    const byPerson = !d.record || !d.at || (editTime(d.record) ?? -Infinity) > Date.parse(d.at);
+    if (byPerson) return `Suggested: keep it. It was changed on ${other} after it was deleted.`;
+    return `Suggested: keep it. The app saved it on ${other} after it was deleted, and nobody changed it by hand since. If nobody needs it any more, delete it.`;
+  }
   if (d.reason === "clock") return "Suggested: keep it. The deletion is dated ahead of this device's clock, so which came last can't be told.";
   if (d.reason === "in-file") return `Suggested: keep it. A file imported on ${other} has it too, and that import wasn't known where it was deleted.`;
   if (d.reason === "joining") return "Suggested: keep it. This is this device's first sync with this folder, so its rows may never have been in it.";
-  return "Suggested: delete it, as it was deleted and not changed since.";
+  const suggested = "Suggested: delete it, as it was deleted and not changed since.";
+  return isSettledId(d.id) ? `${suggested} But ${onlyItsOwn(d.deletedOn)}` : suggested;
+}
+
+const onlyItsOwn = (deletedOn: MergeDeletion["deletedOn"]): string => {
+  const [deleted, kept] = deletedOn === "here" ? ["this device", "the other device's"] : ["the other device", "this one"];
+  return `${deleted} may have recorded it too and deleted only its own: if ${kept} is right, keep it.`;
+};
+
+/** The same on the card of many records deleted together, where the rows are out of sight at first. */
+export function batchNote(items: readonly Pick<MergeDeletion, "id" | "deletedOn" | "suggestion">[]): string | undefined {
+  const own = items.find((d) => d.suggestion === "delete" && isSettledId(d.id));
+  return own && `A deposit's payout or renewal is among them, and ${onlyItsOwn(own.deletedOn)}`;
 }
 
 export const str = (v: unknown): string => (typeof v === "string" ? v : v == null ? "" : String(v));
@@ -214,6 +236,24 @@ function currencyOf(rec: Keyed, ctx: DisplayContext): string | undefined {
 export function money_(amount: number, rec: Keyed, ctx: DisplayContext): string {
   const ccy = currencyOf(rec, ctx);
   return ccy ? formatMoneyExact(amount, ccy) : amount.toLocaleString(undefined, { maximumFractionDigits: 6 });
+}
+
+/** What stays from each device of something that both recorded (`keptTwice`): what it is about, and a line for
+ *  this device and one for the other. */
+export function twiceLines(t: KeptTwice, ctx: DisplayContext): { about: string; here: string; there: string } {
+  const name = (collection: string, id: string): string => ctx.name(collection, id) ?? "(no longer exists)";
+  const line = (list: readonly Recorded[], runs: boolean): string => {
+    // A deposit's sale is named only when nothing says where the money went.
+    const where = list.filter((r) => r.record.type !== "sell");
+    const said = (where.length > 0 ? where : list).map(({ collection, record }) => {
+      const money = money_(num(record.amount) ?? 0, record, ctx);
+      if (t.kind === "correction") return `${(record.type === "correction" ? correctionSign(record as Transaction) < 0 : record.type === "expense") ? "lowered" : "raised"} by ${money}`;
+      if (collection === "transactions") return `${money} into ${name("accounts", (record as Transaction).accountId)}`;
+      return record.type === "sell" ? `ended with ${money}` : `${money} renewed into "${name("holdings", (record as HoldingEvent).holdingId)}"`;
+    });
+    return [...(runs ? ["still running"] : []), ...said].join(", ");
+  };
+  return { about: name(t.kind === "deposit" ? "holdings" : "accounts", t.id) + (t.date ? `, ${day(t.date)}` : ""), here: line(t.here, t.runs === "here"), there: line(t.there, t.runs === "there") };
 }
 
 /** Plain-language field names. Anything not listed is humanised generically rather than
@@ -500,18 +540,18 @@ export const SYNC_HELP = {
   card:
     "Each device keeps its own full copy of your data. A few seconds after something changes, this device saves an encrypted copy of it, a snapshot, to your Google Drive folder by itself. Sync needs the backup password: snapshots are encrypted with it before they leave this device. Your other devices look at the folder when they open, when you come back to them after 10 minutes or more away, and after you unlock or tap Reconnect Google. Google signs the app out after about an hour: until you tap Reconnect Google, a device can't look. A snapshot that only adds new records, none of them known here as deleted, on a device with nothing unsent, is loaded by itself if it downloads within 8 seconds. Anything else is shown to you first, to load or to merge: when the app opens, straight away; when you come back to it, through the notice and its Review now. Sync now sends this device's changes straight away. Neither it nor the automatic save sends while your other devices have saved changes this one hasn't loaded: tap Pull latest first. Pull latest shows what the newest snapshot would change here before anything is loaded.",
   status:
-    "Synced, with a time: when this device last checked the folder and found nothing new. Not checked yet: it hasn't managed to look at the folder since it opened. Behind: snapshots from your other devices that this device hasn't loaded or merged yet; tap Pull latest. Syncing: sending or checking now. Offline: the folder couldn't be reached; changes made here stay here and are sent later. Not connected: Google signed the app out; tap Reconnect Google. Check failed or Sync error: something went wrong reaching or reading the folder, and this device's data is kept as it is; the message says why. Locked: unlock above to sync. No password: set the backup password above. Local only: no folder is connected.",
+    "Synced, with a time: when this device last checked the folder and found nothing new, with nothing left to send. Not sent yet: something you changed is on this device only so far; it is sent a few seconds after the last change. Not checked yet: it hasn't managed to look at the folder since it opened. Behind: snapshots from your other devices that this device hasn't loaded or merged yet; tap Pull latest. Syncing: sending or checking now. Offline: the folder couldn't be reached; changes made here stay here and are sent later. Not connected: Google signed the app out; tap Reconnect Google. Check failed or Sync error: something went wrong reaching or reading the folder, and this device's data is kept as it is; the message says why. Locked: unlock above to sync. No password: set the backup password above. Local only: no folder is connected.",
   clientId:
     "The OAuth client ID of your own Google Cloud project. It lets the app ask Google for access to the folder you pick and to files the app makes itself (such as its price sheet), and nothing else in your Drive. It isn't a secret. The steps to make one are in the README on the app's GitHub page.",
   apiKey: "An API key from the same Google Cloud project. The app uses it to open Google's folder picker.",
   load:
     "This is the newest snapshot your other devices saved to the folder, and the list shows what loading it would change on this device: records it would add, change or remove. Tap a section to see them. Nothing changes until you choose. Loading it makes this device's data the same as the snapshot's. Merge, when it's offered, keeps this device's changes as well and asks you about each record that differs. Not now leaves everything as it is.",
   restore:
-    "This list shows what restoring the backup file would change on this device: records it would add, change or remove. Tap a section to see them. Nothing changes until you tap the button that restores it, and Not now leaves everything as it is. After a restore, this device sends the restored data to your other devices like any other change.",
+    "This list shows what restoring the backup file would change on this device: records it would add, change or remove. Tap a section to see them. Nothing changes until you tap the button that restores it, and Not now leaves everything as it is. After a restore, this device sends the restored data to your other devices like any other change. If another device then asks which version to keep, the restored one is already chosen for each change of yours that this restore took back, unless you changed the same thing on that device after the restore.",
   effect:
     "What merging does to your money, with the choices made so far: net worth, and each account balance that changes, now and after the merge. Hidden until you tap Show. Worked out as the dashboard does, from what the merge will write, card payments it records included. Balances are in each account's currency, net worth in your display currency. Net worth isn't shown when a figure could be wrong: a currency with no exchange rate, a balance that can't be worked out, an investment with a current value on one side only, or one with no current value that the merge moves money into or out of (a buy, sale or adjustment, an investment added, a deposit settled or renewed). Other investments with no current value are left out, as on the dashboard, and named under the figure. Nothing is written until you tap Merge.",
   merge:
-    "This device and the snapshot each have changes the other doesn't, so neither can simply replace the other. Merging keeps everything that is on only one side, and asks you about the rest, in two lists below: records one device deleted, and records that differ. Each starts on a suggestion, so you only change what you disagree with. Nothing changes until you tap Merge, and Cancel leaves this device as it was. After a merge, Undo merge in Settings puts this device back as it was just before it, until anything here changes.",
+    "This device and the snapshot each have changes the other doesn't, so neither can simply replace the other. Merging keeps everything that is on only one side, and asks you about the rest, in two lists below: records one device deleted, and records that differ. Each starts on a suggestion, so you only change what you disagree with. When both devices corrected the balance of one account for the same day, or differ on how one deposit ended, and your choices leave both in, a note says so, as the money may then count twice. Nothing changes until you tap Merge, and Cancel leaves this device as it was. After a merge, Undo merge in Settings puts this device back as it was just before it, until anything here changes.",
   undo:
     "Puts this device's data back exactly as it was just before its last merge, on this device only: your other devices keep what they have, and nothing is recorded as deleted. Offered until anything here changes, an automatic card payment included. The copy it uses stays on this device, never in Drive or a backup.",
   deleted:

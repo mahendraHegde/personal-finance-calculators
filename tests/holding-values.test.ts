@@ -8,7 +8,7 @@ import { SCHEMA } from "../src/features/portfolio/model/schema";
 import { createPortfolioStore, madeAgain } from "../src/features/portfolio/state/store";
 import { findDeletions } from "../src/lib/sync/merge";
 import type { Holding, HoldingEvent } from "../src/features/portfolio/model/types";
-import { currentHoldingValue, dataQuality, holdingPnl } from "../src/features/portfolio/domain/holdings";
+import { currentHoldingValue, dataQuality, holdingPnl, withFdAccrual } from "../src/features/portfolio/domain/holdings";
 import { AUTO_VALUATION_NOTE, EDITED_TODAY, ENTERED_TODAY, WALLET_VALUATION_NOTE, buildValuations, refreshTarget } from "../src/features/portfolio/domain/prices";
 import { formatDate, formatSmallMoney } from "../src/lib/util/format";
 import { afterRun, autoRefreshDue, dismissAutoNews, lastReads, loadPriceChecks, priceChecks, PRICE_CHECKS_KEY, recordRun, type PriceChecks } from "../src/features/portfolio/ui/price-news";
@@ -89,6 +89,39 @@ section("[values] BUG-22: a value entered by hand, then a trade with units recor
   eq(currentHoldingValue([buy, edited, saleLate]), null, "and a sale recorded after it leaves it needing a value");
 }
 
+section("[values] BUG-160: a live price when no trade is left");
+{
+  // 2 units at 3,200 were 6,400 on 8 Dec, and the buy has been taken out since.
+  const buy = ev("b", { date: "2026-12-01", type: "buy", units: 2, price: 2500, createdAt: at("2026-12-01") });
+  const mark = ev("auto-h-2026-12-08", { date: "2026-12-08", type: "valuation", amount: 6400, price: 3200, note: AUTO_VALUATION_NOTE, createdAt: at("2026-12-08") });
+  const typed = (date: string) => ev(`v${date}`, { date, type: "valuation", amount: 700, createdAt: at(date) });
+  const paid = ev("d", { date: "2026-12-05", type: "dividend", amount: 40, createdAt: at("2026-12-05") });
+  eq(currentHoldingValue([buy, mark]), 6400, "with its buy: 2 x 3,200");
+  for (const [events, what] of [
+    [[mark], "the price alone"],
+    [[mark, paid], "with a dividend"],
+    [[mark, { ...paid, date: "2026-12-10" }], "with a dividend after it"],
+    [[{ ...mark, id: "auto-h-2026-12-02", date: "2026-12-02" }, mark], "with an older price"],
+    [[typed("2026-12-02"), mark], "with a value typed before it, which may have been for the units too"],
+  ] as const) {
+    const list = [...events];
+    const pnl = holdingPnl(list);
+    eq(`${currentHoldingValue(list)}|${pnl.value}|${pnl.absoluteGain}|${dataQuality(list)}|${valueAge(true, list, "2026-12-08")}`, "null|null|null|needs-valuation|null", `${what}: no value`);
+    ok(/^The price of Dec 8, 2026 doesn't count, as no buy or starting position is left/.test(overtakenText(list) ?? ""), "and the reason is there");
+  }
+  // What a person typed is ordinary for something that has no units, and so is what a wallet held.
+  eq(currentHoldingValue([typed("2026-12-02")]), 700, "a value typed, and nothing bought: 700");
+  eq(currentHoldingValue([mark, typed("2026-12-09")]), 700, "typed after the price: 700");
+  eq(currentHoldingValue([{ ...mark, note: `${WALLET_VALUATION_NOTE} \u00B7 2 X`, price: undefined }]), 6400, "read from a wallet: 6,400");
+  eq(currentHoldingValue([{ ...mark, note: undefined, price: undefined }]), 6400, "a live price that a person saved again: theirs, 6,400");
+  // The price is still good for what is bought anew: 5 x 3,200.
+  eq(currentHoldingValue([mark, { ...buy, id: "b2", units: 5, createdAt: at("2026-12-20") }]), 16000, "five bought instead: 5 x 3,200 = 16,000");
+  // Made a fixed deposit after its units were gone: 6,400 isn't money that earns interest.
+  const deposit: Holding = { ...holding, assetClass: "debt", fd: { ratePct: 7, compounding: "simple" } };
+  eq(currentHoldingValue(withFdAccrual(deposit, [mark], "2026-12-20")), null, "a deposit doesn't grow from it");
+  ok(currentHoldingValue(withFdAccrual(deposit, [typed("2026-12-02")], "2026-12-20"))! > 700, "and still does from a value typed");
+}
+
 section("[values] BUG-22: correcting the opening leaves the value typed");
 {
   // Gold: 10 units held since 1 Jan at a cost of 50,000, valued by hand at 80,000 on 1 Dec.
@@ -150,7 +183,8 @@ section("[refresh] BUG-20: where a refresh on 22 Dec writes, or why it doesn't")
   eq(slot([base, handAhead]), `skip: a value entered by hand is dated ${formatDate("2026-12-23")}, after today, so today's wasn't saved. Correct its date if it's wrong`, "a typed value dated 23 Dec: kept, and the date is named");
   eq(slot([base, handAhead, { ...ahead, id: "auto-h-2026-12-24", date: "2026-12-24" }]), "auto-h-2026-12-24 on 2026-12-24", "a typed 23 Dec value under a refresh's 24 Dec one: the shown 24 Dec one is written over");
   eq(slot([base, ev("s", { date: "2026-12-30", type: "sell", units: 1, price: 100 })]), `skip: a sale is dated ${formatDate("2026-12-30")}, after today, so no value can show before then and today's wasn't saved`, "a sale dated 30 Dec: skipped, the date named");
-  eq(slot([base, ev("d1", { date: "2026-12-24", type: "dividend", amount: 5 }), ev("d2", { date: "2026-12-28", type: "dividend", amount: 5 })]), `skip: a dividend is dated ${formatDate("2026-12-28")}, after today, so no value can show before then and today's wasn't saved`, "two later dividends: the last date is named (28 Dec)");
+  eq(slot([base, ev("a1", { date: "2026-12-24", type: "adjustment", amount: 5 }), ev("a2", { date: "2026-12-28", type: "adjustment", amount: 5 })]), `skip: an adjustment is dated ${formatDate("2026-12-28")}, after today, so no value can show before then and today's wasn't saved`, "two later adjustments: the last date is named (28 Dec)");
+  eq(slot([base, ev("d", { date: "2026-12-28", type: "dividend", amount: 5 })]), "auto-h-2026-12-22 on 2026-12-22", "a dividend dated later hides no value (BUG-131): today's is written");
   eq(slot([base, ahead, ev("b23", { date: "2026-12-23", type: "buy", units: 1, price: 110 })]), "auto-h-2026-12-23 on 2026-12-23", "a buy on the same day as the 23 Dec value: the value is written over (written later, it shows)");
   eq(slot([base, ahead, ev("b24", { date: "2026-12-24", type: "buy", units: 1, price: 110 })]), `skip: a buy is dated ${formatDate("2026-12-24")}, after today, so no value can show before then and today's wasn't saved`, "a buy dated after the 23 Dec value: skipped");
 }
@@ -229,6 +263,14 @@ section("[auto refresh] due when a holding hasn't been read for 30 days and no f
   ok(!due([mark("a", "2026-12-17T10:00:00.000Z"), mark("b", "2026-12-17T10:00:00.000Z")], { checked: { b: "2026-11-01T10:00:00.000Z" } }, ["a", "b"]), "an older check here doesn't hide a newer read on any device: b read 5 days ago, not due");
   ok(due([mark("a", "2026-12-17T10:00:00.000Z")], none, ["a", "c"]), "a holding never read at all (a new one, or one whose price never comes): due");
   ok(!due([mark("a", "2026-12-17T10:00:00.000Z")], { lastRun: "2026-12-12T10:00:00.000Z", checked: {} }, ["a", "c"]), "but not again within 30 days of a full refresh here: once in 30 days, not every day");
+  // BUG-136: with the date behind, all that was read lies ahead. Nobody asked for a refresh, and it
+  // would write over the newest values, on every device.
+  for (const [what, later] of [["five days", "2026-12-27T10:00:00.000Z"], ["a year", "2027-12-22T10:00:00.000Z"]] as const) {
+    ok(!due([mark("a", later)]), `the date is ${what} behind the newest value: not due`);
+    ok(!due([mark("a", "2026-11-01T10:00:00.000Z")], { lastRun: later, checked: {} }), `${what} behind the last refresh here: not due`);
+    ok(!due([mark("a", "2026-11-01T10:00:00.000Z")], { checked: { a: later } }), `${what} behind the last look at that holding here: not due`);
+    ok(!due([], { lastRun: later, checked: {} }, [], true), `${what} behind the last refresh, with only a wallet: not due`);
+  }
   const reads = lastReads([mark("a", "2026-12-01T10:00:00.000Z"), mark("a", "2026-12-05T10:00:00.000Z"), mark("b", "2026-12-03T10:00:00.000Z"), mark("b", "2026-12-09T10:00:00.000Z", "typed")]);
   eq(JSON.stringify([...reads].sort()), '[["a","2026-12-05T10:00:00.000Z"],["b","2026-12-03T10:00:00.000Z"]]', "each holding's newest refresh value, a typed one not counted");
 }
@@ -413,6 +455,7 @@ section("[figures] how old a value is (B11): 7 days for a live price, 90 for a t
   eq(show(valueAge(handOnly, [ev("fd-accrual:h", { date: "2026-09-01", type: "valuation", amount: 5 }), ev("o", { date: "2020-01-01", type: "opening", amount: 4 })], today)), "2026-09-01 computed 112d", "a worked-out value is never old, even 112 days on");
   eq(show(valueAge(refreshable, [buy, priced("2026-11-01")], today, "2026-12-20T12:00:00.000Z")), "2026-11-01 live 2d checked 2026-12-20", "found unchanged on 20 Dec on this device: 2 days, not old");
   eq(show(valueAge(refreshable, [buy, priced("2026-11-01")], today, "2026-10-01T12:00:00.000Z")), "2026-11-01 live 51d old", "a check before the value's date is ignored");
+  eq(show(valueAge(refreshable, [buy, priced("2026-11-01")], today, "2027-12-20T12:00:00.000Z")), "2026-11-01 live 51d old", "and so is one from while this device's date was ahead (BUG-136)");
   // Review r1, finding 5: found unchanged on 20 Dec, then the value edited by hand on 21 Dec. The
   // check was about the value before the edit, so it no longer counts.
   const edited = { ...priced("2026-11-12"), amount: 1300, price: undefined, note: undefined, editedAt: "2026-12-21T09:00:00.000Z" };
@@ -525,6 +568,49 @@ section("[values] a value overtaken by a trade recorded after it says so (review
   eq(currentHoldingValue([ev("d1", { date: "2026-01-01", type: "buy", units: 1, price: 10000, createdAt: at("2026-01-01") }), topUp, accrual]), 10500, "a deposit's worked-out value counts after a top-up recorded later: 10,500");
 }
 
+section("[values] BUG-131: a payment received leaves the value counting");
+{
+  const D = "2026-12-22";
+  const flat = ev("o", { date: "2026-12-01", type: "opening", amount: 50000, createdAt: at("2026-12-01") });
+  const typed = ev("v", { date: "2026-12-10", type: "valuation", amount: 60000, createdAt: at("2026-12-10", 9) });
+  const rent = (date: string, over: Partial<HoldingEvent> = {}) => ev(`r-${date}`, { date, type: "dividend", amount: 250, createdAt: at(date, 12), ...over });
+  const value = (...after: HoldingEvent[]) => currentHoldingValue([flat, typed, ...after]);
+  eq(value(rent("2026-12-12")), 60000, "a flat typed at 60,000 and a rent two days later: 60,000");
+  eq(value(rent("2026-12-10")), 60000, "a rent recorded later the same day");
+  eq(value(rent("2026-12-10", { createdAt: undefined })), 60000, "one of that day without a time, as an old import wrote it");
+  eq(value(rent("2027-03-01")), 60000, "one dated after today");
+  eq(value(...["2027-01-05", "2027-02-05", "2027-03-05"].map((d) => rent(d))), 60000, "a rent every month");
+  eq(currentHoldingValue([flat, { ...typed, amount: 0 }, rent("2026-12-12")]), 0, "a value typed as 0 stays 0");
+  eq(currentHoldingValue([flat, rent("2026-12-12")]), null, "none typed: still none");
+  // 60,000 now + 250 paid out - 50,000 paid = 10,250.
+  const pnl = holdingFigures([flat, typed, rent("2026-12-12")]);
+  eq(`${pnl.gain}|${pnl.fromPrice}|${pnl.paidOut}`, "10250|10000|250", "and the gain has both: 10,000 from the price, 250 paid out");
+  eq(overtakenText([flat, typed, rent("2026-12-10")]), undefined, "the card asks for no new value");
+  // Money that goes in or out of the holding still makes it old, before or after a rent.
+  for (const [what, over] of [
+    ["a buy", { type: "buy", units: undefined, amount: 100 }],
+    ["a sale of part", { type: "sell", amount: 100 }],
+    ["an opening", { type: "opening", amount: 100 }],
+    ["an adjustment", { type: "adjustment", amount: 100 }],
+  ] as [string, Partial<HoldingEvent>][]) {
+    eq(value(rent("2026-12-12", { id: "x", ...over })), null, `${what} two days later: needs a value`);
+    eq(value(rent("2026-12-14"), rent("2026-12-10", { id: "x", ...over })), null, `${what} later the same day, and a rent after it: needs a value`);
+  }
+
+  // A value typed today, and a payment today: a refresh leaves the value alone.
+  const buy = ev("b", { date: "2026-12-01", type: "buy", units: 100, price: 10, createdAt: at("2026-12-01") });
+  const today = ev("t", { date: D, type: "valuation", amount: 1500, createdAt: at(D, 9) });
+  eq(JSON.stringify(refreshTarget([buy, today, rent(D)], H, D)), JSON.stringify({ reason: ENTERED_TODAY }), "typed today, then a dividend: a refresh doesn't replace it");
+  const run = buildValuations([holding], new Map([[H, [buy, today, rent(D)]]]), new Map([[H, 16]]), D);
+  eq(`${run.valuations.length}|${run.skipped.map((s) => s.reason).join()}`, `0|${ENTERED_TODAY}`, "nothing is written over it");
+  const edited = ev("auto-h-2026-12-22", { date: D, type: "valuation", amount: 1500, createdAt: at(D, 9), editedAt: at(D, 9) });
+  eq(JSON.stringify(refreshTarget([buy, edited, rent(D)], H, D)), JSON.stringify({ reason: EDITED_TODAY }), "the refresh's own value corrected by hand, then a dividend: kept, and not called out of date");
+  // A price from a refresh goes on too, until the next one: 100 x 15.
+  const mark = ev("auto-h-2026-12-08", { date: "2026-12-08", type: "valuation", amount: 1500, price: 15, note: AUTO_VALUATION_NOTE, createdAt: at("2026-12-08") });
+  eq(currentHoldingValue([buy, mark, rent("2026-12-12")]), 1500, "a live price of 8 Dec and a dividend on 12 Dec: 1,500");
+  eq(JSON.stringify(refreshTarget([buy, mark, rent("2026-12-12")], H, D)), JSON.stringify({ id: "auto-h-2026-12-22", date: D }), "and today's refresh writes a new one");
+}
+
 section("[values] a record added later the same day as today's typed value (review r5, finding 1)");
 {
   // 100 units; 1,500 typed for 22 Dec at 09:00; at 10:00 a buy of 10 dated 22 Dec (the form's
@@ -540,10 +626,10 @@ section("[values] a record added later the same day as today's typed value (revi
   const written = { ...run.valuations[0]!, createdAt: at("2026-12-22", 11) };
   eq(currentHoldingValue([buy, typed, today, written]), 1760, "and it shows 1,760");
   eq(overtakenText([buy, typed, today, written]), undefined, "with no line");
-  // A dividend recorded after it the same day: named as a dividend, and the refresh writes.
-  const div = ev("d", { date: "2026-12-22", type: "dividend", amount: 30, createdAt: at("2026-12-22", 10) });
-  eq(overtakenText([buy, typed, div]), `The value of ${formatDate("2026-12-22")} no longer counts: a dividend was recorded after it. Add a new value`, "a dividend names a dividend");
-  eq(JSON.stringify(refreshTarget([buy, typed, div], H, "2026-12-22")), JSON.stringify({ id: "auto-h-2026-12-22", date: "2026-12-22" }), "and the refresh writes today's value");
+  // An adjustment recorded after it the same day: named as one, and the refresh writes.
+  const adj = ev("d", { date: "2026-12-22", type: "adjustment", amount: 30, createdAt: at("2026-12-22", 10) });
+  eq(overtakenText([buy, typed, adj]), `The value of ${formatDate("2026-12-22")} no longer counts: an adjustment was recorded after it. Add a new value`, "an adjustment names an adjustment");
+  eq(JSON.stringify(refreshTarget([buy, typed, adj], H, "2026-12-22")), JSON.stringify({ id: "auto-h-2026-12-22", date: "2026-12-22" }), "and the refresh writes today's value");
   // A buy dated 23 Dec: the reason names its date, no longer hidden by "kept".
   const tomorrow = ev("b3", { date: "2026-12-23", type: "buy", units: 10, price: 15, createdAt: at("2026-12-22", 10) });
   eq(JSON.stringify(refreshTarget([buy, typed, tomorrow], H, "2026-12-22")), JSON.stringify({ reason: `a buy is dated ${formatDate("2026-12-23")}, after today, so no value can show before then and today's wasn't saved` }), "a buy dated tomorrow: its date named");
@@ -551,11 +637,11 @@ section("[values] a record added later the same day as today's typed value (revi
   // Same day, order not known (a record with no time): no line, as it can't say "after".
   eq(overtakenText([buy, typed, { ...today, createdAt: undefined }]), undefined, "same day, order unknown: no line");
   // Two records added after it: the latest recorded is named, whichever rule it falls under.
-  const div11 = { ...div, createdAt: at("2026-12-22", 11) };
-  eq(overtakenBy([buy, typed, today, div11])?.trade.id, "d", "same day: a buy at 10:00, a dividend at 11:00: the dividend");
+  const adj11 = { ...adj, createdAt: at("2026-12-22", 11) };
+  eq(overtakenBy([buy, typed, today, adj11])?.trade.id, "d", "same day: a buy at 10:00, an adjustment at 11:00: the adjustment");
   const weekAgo = (hour: number) => ev("b4", { date: "2026-12-15", type: "buy", units: 5, price: 14, createdAt: at("2026-12-22", hour) });
   eq(overtakenBy([buy, typed, today, weekAgo(11)])?.trade.id, "b4", "a buy dated today at 10:00, one dated 15 Dec at 11:00: the 15 Dec one");
-  eq(overtakenBy([buy, typed, div11, weekAgo(10)])?.trade.id, "d", "one dated 15 Dec at 10:00, a dividend today at 11:00: the dividend");
+  eq(overtakenBy([buy, typed, adj11, weekAgo(10)])?.trade.id, "d", "one dated 15 Dec at 10:00, an adjustment today at 11:00: the adjustment");
   // Sold out by a sale recorded after it: no line (review r5, LOW 2).
   eq(overtakenBy([buy, typed, ev("s", { date: "2026-12-15", type: "sell", units: 100, price: 15, createdAt: at("2026-12-22", 10) })]), undefined, "sold out: nothing held, no line");
   // The refresh's own record edited by hand: never written over. Kept while it counts, a failure

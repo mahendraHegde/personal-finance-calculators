@@ -795,7 +795,7 @@ export function ImportTransactions({ onClose, onShow }: { onClose: () => void; o
 
   /** What the undo did, and what stayed and why. */
   const [undone, setUndone] = useState<string[] | null>(null);
-  useStepTop(top, undone ? "undone" : done ? "done" : step);
+  const justCame = useStepTop(top, undone ? "undone" : done ? "done" : step);
   const undo = async (): Promise<void> => {
     if (!done?.batchId) return;
     setBusy(true);
@@ -894,6 +894,7 @@ export function ImportTransactions({ onClose, onShow }: { onClose: () => void; o
       info={ABOUT}
       onClose={onClose}
       wide
+      waits={justCame}
       leave={busy ? "busy" : table && !done ? "Leave this import? Nothing has been saved, and what you chose here is lost." : undefined}
     >
       <div ref={top} tabIndex={-1} className="scroll-mt-20 space-y-4 outline-none">

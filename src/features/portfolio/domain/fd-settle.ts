@@ -10,6 +10,7 @@
 
 import { tryConvert, type CurrencyCode, type FxTable } from "../../../lib/money/currency";
 import { daysBetweenIso, isoToDdmmyyyy } from "../../../lib/util/date";
+import { hash53 } from "../../../lib/util/hash";
 import { SHARED, type Account, type FdCompounding, type Holding, type HoldingEvent, type ID, type Owner, type Transaction } from "../model/types";
 import { closingSale, fdValueOn, firstDepositDate, isValidIsoDate, lastDepositDate, unmarkedSale } from "./holdings";
 import { isAssetAccount } from "./networth";
@@ -280,8 +281,26 @@ export interface SettlePlan {
   txn?: Transaction;
 }
 
+/** The ids of what settling the deposit `holdingId` writes, made from the deposit's own: two devices that
+ *  record the same payout or renewal then write one record in two versions, which a merge compares, and
+ *  not two that it keeps (BUG-130), as an opening does (BUG-03). The payout's entry and the entry for the
+ *  rest of a renewal share one: a deposit pays into an account once. A new deposit has a hash of the old
+ *  one's id, not the id, which would grow with every renewal of a renewed deposit. */
+export const settledIds = (holdingId: ID, deposits = 0): { sale: ID; entry: ID; deposits: ID[] } => ({
+  sale: `settled-${holdingId}`,
+  entry: `payout-${holdingId}`,
+  deposits: Array.from({ length: deposits }, (_, i) => `${renewedInto(holdingId)}${i + 1}`),
+});
+/** What the ids of the deposits that `holdingId` was renewed into start with. */
+export const renewedInto = (holdingId: ID): string => `renewed-${hash53(holdingId)}-`;
+/** The first two entries of a new deposit. */
+export const firstEntryIds = (holdingId: ID): { opening: ID; value: ID } => ({ opening: `opening-${holdingId}`, value: `value-${holdingId}` });
+/** Whether settling a deposit wrote the record `id`, on whichever device. */
+export const isSettledId = (id: ID): boolean => /^(settled|payout|((opening|value)-)?renewed)-/.test(id);
+
 export interface PlanTools {
-  newId: () => ID;
+  /** The id for a new record: `fixed` (`settledIds`), or a random one when that can't be used. */
+  newId: (fixed: ID) => ID;
   /** ISO timestamp for createdAt / updatedAt. */
   now: string;
   author?: string;
@@ -294,8 +313,9 @@ export function planSettle(req: SettleRequest, ctx: SettleContext, tools: PlanTo
   const { holding } = ctx;
   const cashLink = linkedAccountOn(holding, ctx.accounts, req.date);
   const archived: Holding = { ...holding, archived: true };
+  const ids = settledIds(holding.id, req.mode === "renew" ? req.deposits.length : 0);
   const sale: HoldingEvent = {
-    id: tools.newId(),
+    id: tools.newId(ids.sale),
     holdingId: holding.id,
     date: req.date,
     type: "sell",
@@ -310,7 +330,7 @@ export function planSettle(req: SettleRequest, ctx: SettleContext, tools: PlanTo
     const account = ctx.accounts.find((a) => a.id === accountId)!;
     if (account.currency !== holding.currency) sale.received = { amount, currency: account.currency, rate };
     return {
-      id: tools.newId(),
+      id: tools.newId(ids.entry),
       date: req.date,
       type: "income",
       accountId,
@@ -342,9 +362,9 @@ export function planSettle(req: SettleRequest, ctx: SettleContext, tools: PlanTo
   } else {
     sale.amount = req.payout;
     sale.note = "Renewed";
-    for (const d of req.deposits) {
+    for (const [i, d] of req.deposits.entries()) {
       const h: Holding = {
-        id: tools.newId(),
+        id: tools.newId(ids.deposits[i]!),
         name: d.name.trim(),
         personId: holding.personId,
         accountId: holding.accountId,
@@ -358,12 +378,13 @@ export function planSettle(req: SettleRequest, ctx: SettleContext, tools: PlanTo
         ...(cashLink ? { cashAccountId: cashLink.id, cashLinkFrom: req.date } : {}),
       };
       newHoldings.push(h);
-      newEvents.push({ id: tools.newId(), holdingId: h.id, date: d.startDate, type: "opening", amount: d.amount, createdAt: tools.now });
+      const first = firstEntryIds(h.id);
+      newEvents.push({ id: tools.newId(first.opening), holdingId: h.id, date: d.startDate, type: "opening", amount: d.amount, createdAt: tools.now });
       // Only an accumulating deposit's value accrues by itself (fdAccrualValuation). One that
       // pays its interest out is worth its principal, so it starts with a valuation of that,
       // or net worth would drop by the whole amount until one was typed in.
       if (holding.incomeMode !== "accumulating") {
-        newEvents.push({ id: tools.newId(), holdingId: h.id, date: d.startDate, type: "valuation", amount: d.amount, createdAt: tools.now });
+        newEvents.push({ id: tools.newId(first.value), holdingId: h.id, date: d.startDate, type: "valuation", amount: d.amount, createdAt: tools.now });
       }
     }
     const rest = renewRest(req.payout, req.deposits);
@@ -565,7 +586,7 @@ export function planRepairSale(req: RepairRequest, ctx: SettleContext, tools: Pl
   const problem = repairError(req, ctx);
   if (problem) throw new Error(problem);
   const sale: HoldingEvent = {
-    id: tools.newId(),
+    id: tools.newId(settledIds(ctx.holding.id).sale),
     holdingId: ctx.holding.id,
     date: req.date,
     type: "sell",

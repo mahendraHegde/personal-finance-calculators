@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef } from "react";
+import { useEffect, useId, useRef, type ReactNode } from "react";
 import type { DeleteQuestion } from "../domain/delete-question";
 import { Button, SaveError } from "./components";
 
@@ -15,7 +15,7 @@ export function DeleteHoldingQuestion({
   question: DeleteQuestion;
   deleting: boolean;
   /** Why the last try didn't delete it. */
-  failed: string | null;
+  failed: ReactNode;
   onDelete: () => void;
   onKeep: () => void;
 }) {

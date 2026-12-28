@@ -17,8 +17,10 @@ export function readNumber(text: string): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
-/** What to say under a field whose text isn't a plain number. Undefined when it is one, or blank. */
-export function numberProblem(text: string): string | undefined {
+/** What to say under a field whose text isn't a plain number. Undefined when it is one, or blank.
+ *  `whole`: an amount in a currency without decimals, where a point is as unclear as a comma (BUG-134). */
+export function numberProblem(text: string, whole = false): string | undefined {
+  if (whole && /[.,]/.test(text)) return "Type it without points or commas, like 1500";
   if (text.trim() === "" || readNumber(text) !== null) return undefined;
   return text.includes(",") ? "Type it without commas. Use . for decimals, like 1500.50" : "Not a number";
 }

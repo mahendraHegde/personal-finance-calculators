@@ -9,29 +9,35 @@
 // dialog offers it, else "Bring this device up to date"), accepting the pre-selected choice on
 // every conflict, and then publishes. Expected figures are worked out by hand in the comments.
 
+import * as React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { cashMovements } from "../src/features/portfolio/domain/cash-link";
 import { correctionEntry } from "../src/features/portfolio/domain/balance-correction";
 import { CORRECTIONS_FROM, correctionsConverted } from "../src/features/portfolio/domain/corrections";
-import { closingSale, currentHoldingValue } from "../src/features/portfolio/domain/holdings";
+import { closingSale, currentHoldingValue, netUnits } from "../src/features/portfolio/domain/holdings";
 import { AUTO_VALUATION_NOTE, autoValuationId } from "../src/features/portfolio/domain/prices";
+import { keptTwice } from "../src/features/portfolio/domain/recorded-twice";
 import { nextInterestHistory, storedSchedule } from "../src/features/portfolio/domain/interest-terms";
 import { accountBalances } from "../src/features/portfolio/domain/networth";
 import { SOL_MINT } from "../src/features/portfolio/domain/solana";
 import { unreadHoldings, type UnreadAnswer } from "../src/features/portfolio/domain/wallet-watch";
 import { linkKey, planWalletRefresh } from "../src/features/portfolio/domain/wallets";
+import { planTransactionImport, toCanonicalTxnRows } from "../src/features/portfolio/domain/import/transactions";
 import type { Account, Holding, HoldingEvent, OnchainLink, Transaction } from "../src/features/portfolio/model/types";
 import { SCHEMA } from "../src/features/portfolio/model/schema";
 import type { PortfolioState } from "../src/features/portfolio/state/store";
 import type { SyncStatus } from "../src/features/portfolio/state/sync-controller";
 import type { FxTable } from "../src/lib/money/currency";
 import type { GoogleAccount } from "../src/lib/google/drive-identity";
-import { conflictKey, newerHere, planMerge, type ConflictChoice, type MergeConflict } from "../src/lib/sync/merge";
+import { conflictKey, newerHere, planMerge, settleDeletions, type ConflictChoice, type DeletionChoice, type MergeConflict } from "../src/lib/sync/merge";
 import { createPortfolioStore, recomputedFields } from "../src/features/portfolio/state/store";
 import { asksForFoldersPassword } from "../src/features/portfolio/ui/sync-readings";
 import { isUnsaid } from "../src/features/portfolio/domain/owed";
 import { figuresForMerge, figuresOf } from "../src/features/portfolio/ui/merge-figures";
+import { MergeModal } from "../src/features/portfolio/ui/MergeModal";
 import { answerUnlisted, answerUnread } from "../src/features/portfolio/ui/wallet-refresh";
 import { base58Encode } from "../src/lib/solana/address";
+import { parseCsvTable } from "../src/lib/util/csv";
 import { API_KEY, device, openAgain, pretendGoogle, settle, type Device, type FakeGoogle } from "./_fake-google";
 import { done, eq, near, ok, section } from "./_harness";
 
@@ -1939,6 +1945,621 @@ section("[two devices] wallet holdings no account reads any more (BUG-21), and o
   eq(both.pulled, "merged", "(kept on the phone, stopped on the tablet before it heard of that)");
   eq(both.conflicts.filter((c) => c.collection === "holdingEvents").length, 0, "nothing is asked about the records of the answers");
   eq(`${said(phone6)} ${said(tablet6)}`, "35000|4|0 35000|4|0", "both end with the money counted once, and nothing to ask");
+}
+
+section("[two devices] both record the end of the same deposit before they sync: it counts once (BUG-130)");
+{
+  const FEB = { mode: "withdraw", date: "2026-02-14", accountId: "BANK", amount: 121223, rate: 1 } as const;
+  const next = (name: string, amount: number) => ({ name, amount, ratePct: 6, compounding: "annually", startDate: "2026-02-14", maturityDate: "2027-02-14" }) as const;
+  const renewal = (...deposits: ReturnType<typeof next>[]) => ({ mode: "renew", date: "2026-02-14", payout: 121223, deposits, rest: { accountId: "BANK", rate: 1 } }) as const;
+  let folders = 0;
+  /** Two devices that both have 1,000 in the bank and a deposit of 120,000, and have nothing unsent. */
+  const start = async (incomeMode: Holding["incomeMode"] = "accumulating"): Promise<[Device, Device]> => {
+    const folder = `D${++folders}`;
+    google.folder(folder, `Deposits ${folder}`, asha);
+    const a = await connected(google, asha, folder);
+    await a.store.savePerson({ id: "p1", name: "Asha" });
+    await a.store.saveAccount({ id: "BANK", name: "City Bank", type: "bank", currency: "INR", personId: "p1", openingBalance: 1000, openingBalanceDate: "2026-01-01" });
+    await a.store.saveHolding({ ...deposit("FD", "Two month deposit", 6, "2026-02-14"), incomeMode });
+    await a.store.saveHoldingEvent({ id: "o", holdingId: "FD", date: "2025-12-14", type: "opening", amount: 120000 });
+    await syncs(a);
+    const b = await connected(google, asha, folder);
+    await tick();
+    return [a, b];
+  };
+  const preview = async (d: Device) => {
+    const remote = await d.sync.checkRemote();
+    if (!remote) throw new Error("nothing to merge");
+    return d.sync.previewMerge(remote.doc, remote.fileId);
+  };
+  const sales = (d: Device): HoldingEvent[] => events(d, "FD").filter((e) => e.type === "sell");
+  const income = (d: Device): Transaction[] => d.store.getState().transactions.filter((t) => t.type === "income");
+  /** The bank's balance, and how many sales of the deposit, payouts in the bank and other deposits there are. */
+  const has = (d: Device): string => `${bank(d)}|${sales(d).length}|${income(d).length}|${d.store.getState().holdings.length - 1}`;
+  /** What the merge's note says of the deposit: which records of each device would both stay with these choices. */
+  type Preview = Awaited<ReturnType<typeof preview>>;
+  const note = (m: Preview, choices: Record<string, ConflictChoice> = {}, deletions: Record<string, DeletionChoice> = {}): string =>
+    keptTwice(m.twice ?? [], choices, settleDeletions(m.plan, choices, deletions).choice)
+      .map((t) => `${t.kind}:${[t.here, t.there].map((side) => side.map((r) => r.record.id.replace(/renewed-\w+-/, "N")).join("+")).join("/")}${t.runs ? `, and it runs ${t.runs}` : ""}`)
+      .join(",");
+  // The build puts this in each screen by itself; run without it, a screen looks for it here.
+  Object.assign(globalThis, { React });
+  /** Whether the dialog has these words as it opens. */
+  const says = (m: Preview, words: string): boolean =>
+    renderToStaticMarkup(React.createElement(MergeModal, { plan: m.plan, twice: m.twice, onCancel: () => undefined, onConfirm: () => undefined })).includes(words);
+  const shown = (m: Preview): boolean => says(m, "merging keeps both");
+  const asked = (m: Preview): string => [...new Set(m.plan.deletions.map((d) => `${d.suggestion}:${d.reason}`))].join(",");
+  const keepAll = (m: Preview): Record<string, DeletionChoice> => Object.fromEntries(m.plan.deletions.map((d) => [conflictKey(d), "keep"]));
+  const allOf = (m: Preview, side: ConflictChoice): Record<string, ConflictChoice> => Object.fromEntries(m.plan.conflicts.map((c) => [conflictKey(c), side]));
+  /** Both devices sync until neither has anything to send, and hold the same then. */
+  const meet = async (a: Device, b: Device, want: string, label: string): Promise<void> => {
+    await syncs(a);
+    await syncs(b);
+    await syncs(a);
+    eq(`${has(a)} ${has(b)}`, `${want} ${want}`, label);
+    eq(differences(a, b).join(","), "", "…and both hold the same data");
+  };
+  // 1,000 and the payout of 121,223.
+  const ONCE = "122223|1|1|0";
+
+  {
+    const [a, b] = await start();
+    await a.store.settleFd("FD", FEB);
+    await tick();
+    await b.store.settleFd("FD", FEB);
+    await syncs(a);
+    const m = await preview(b);
+    eq(`${m.plan.conflicts.length}|${m.plan.summary.onlyHere}|${m.plan.summary.onlyOther}`, "0|0|0", "the same payout on both: nothing differs, nothing to ask");
+    eq(note(m), "", "…and nothing to warn about");
+    await b.sync.commitMerge(m);
+    await meet(a, b, ONCE, "merged, the bank has it once: 1,000 + 121,223 = 122,223");
+  }
+  {
+    const [a, b] = await start();
+    await a.store.settleFd("FD", FEB);
+    await tick();
+    await b.store.settleFd("FD", { ...FEB, date: "2026-02-15", amount: 121000 });
+    await syncs(a);
+    const m = await preview(b);
+    eq(m.plan.conflicts.map((c) => `${c.collection}:${c.suggestion}:${c.changedFields.join("+")}`).sort().join(","), "holdingEvents:mine:amount+date,transactions:mine:amount+date", "another amount and day: the merge asks about the sale and the bank entry, and starts on the later copy of both");
+    await b.sync.commitMerge(m);
+    await meet(a, b, "122000|1|1|0", "with the later one: 1,000 + 121,000 = 122,000");
+  }
+  {
+    const [a, b] = await start("payout");
+    await a.store.settleFd("FD", renewal(next("Next deposit", 121000)));
+    await tick();
+    await b.store.settleFd("FD", renewal(next("Next deposit", 121000)));
+    await syncs(a);
+    const m = await preview(b);
+    eq(`${m.plan.conflicts.length}|${m.plan.summary.onlyHere}|${m.plan.summary.onlyOther}|${note(m)}`, "0|0|0|", "the same renewal on both: nothing to ask");
+    await b.sync.commitMerge(m);
+    // 121,223 - 121,000 = 223 is the rest.
+    await meet(a, b, "1223|1|1|1", "one new deposit, and the rest of 223 in the bank once");
+    const [one] = a.store.getState().holdings.filter((h) => h.id !== "FD");
+    eq(events(a, one!.id).map((e) => `${e.type}:${e.amount}`).sort().join(","), "opening:121000,valuation:121000", "…which holds 121,000 once");
+  }
+  {
+    const [a, b] = await start();
+    await a.store.settleFd("FD", renewal(next("Next deposit", 121000)));
+    await tick();
+    await b.store.settleFd("FD", renewal(next("One year", 60000), next("Two years", 61000)));
+    await syncs(a);
+    const m = await preview(b);
+    eq(note(m), "", "renewed into one deposit there and later into two here: what the merge starts on is what this device has, so there is nothing to say");
+    eq(note(m, allOf(m, "theirs")), "deposit:opening-N2/opening-N1", "…with the other device's versions chosen, its one deposit and the second one from here would both stay: said");
+    await b.sync.commitMerge(m);
+    await meet(a, b, "1223|1|1|2", "with the later one: its two deposits, and the rest once");
+  }
+  {
+    const [a, b] = await start();
+    await a.store.settleFd("FD", renewal(next("Next deposit", 121000)));
+    await tick();
+    await b.store.settleFd("FD", FEB);
+    await syncs(a);
+    const m = await preview(b);
+    eq(m.plan.conflicts.map((c) => c.collection).sort().join(","), "holdingEvents,transactions", "renewed there, and paid out here later: the merge asks about the sale and the bank entry");
+    eq(note(m), "deposit:payout-FD/opening-N1", "…and says that the payout from here and the new deposit from there both stay");
+    eq(shown(m), true, "…in the dialog, as it opens");
+    eq(note(m, allOf(m, "theirs")), "", "…until the other device's sale and entry are chosen: then all of it is the renewal");
+    eq(note(m, { "transactions:payout-FD": "theirs" }), "", "…or its entry alone, as the money is in one place then");
+    await b.sync.commitMerge(m);
+    eq(has(b), "122223|1|1|1", "(merged as it was, the bank has the payout, and the new deposit is there too)");
+    // The person does what the note says.
+    await tick();
+    await b.store.deleteHolding(b.store.getState().holdings.find((h) => h.id !== "FD")!.id);
+    await syncs(b);
+    await a.store.saveTransaction(expense("e", "2026-02-20", 100));
+    const back = await preview(a);
+    eq(asked(back), "delete:deleted", "the wrong one deleted there after merging: the merge on the other device suggests to delete it, not to keep it");
+    eq(note(back), "", "…and has nothing to say");
+    await a.sync.commitMerge(back);
+    await meet(a, b, "122123|1|1|0", "…so it stays away on both");
+  }
+  {
+    // A snapshot from a file, on a device with no folder.
+    const [a, lone] = [(await start())[0], await device(google)];
+    await lone.store.applyDocument(await a.store.exportDocument());
+    await a.store.settleFd("FD", renewal(next("Next deposit", 121000)));
+    await tick();
+    await lone.store.settleFd("FD", FEB);
+    const m = await lone.sync.previewMerge(await a.store.exportDocument());
+    eq(`${m.ackBlocked}|${note(m)}`, "unavailable|deposit:payout-FD/opening-N1", "with no folder to look at, the merge says so too");
+  }
+  {
+    const [a, b] = await start();
+    await a.store.settleFd("FD", FEB);
+    await tick();
+    await b.store.settleFd("FD", renewal(next("Next deposit", 121000)));
+    await syncs(b);
+    const m = await preview(a);
+    eq(note(m), "", "paid out here, and renewed there later: the merge starts on all of the renewal, so there is nothing to say");
+    eq(note(m, allOf(m, "mine")), "deposit:payout-FD/opening-N1", "…with this device's payout chosen, the new deposit from there would stay too: said");
+    await a.sync.commitMerge(m);
+    await meet(a, b, "1223|1|1|1", "merged as it was: the new deposit of 121,000, and the rest of 223 in the bank");
+  }
+
+  // One recording, on both devices after a sync, and then put right on one of them (BUG-130). What was
+  // recorded by mistake is deleted there, and the merge must not bring it back.
+  const full = { mode: "renew", date: "2026-02-14", payout: 121223, deposits: [next("Next deposit", 121223)] } as const;
+  for (const [what, wrong, right, want] of [
+    ["a payout that was a renewal in full", FEB, full, "900|1|0|1"],
+    ["a renewal in full that was a payout", full, FEB, "122123|1|1|0"],
+    ["a renewal with a rest that was one in full", renewal(next("Next deposit", 121000)), full, "900|1|0|1"],
+    ["a renewal into two that was one into one", renewal(next("One year", 60000), next("Two years", 61000)), full, "900|1|0|1"],
+  ] as const) {
+    for (const [how, where] of [["deleted by hand", "it was recorded"], ["deleted by hand", "it was loaded"], ["a backup from before restored", "it was recorded"]] as const) {
+      const [a, b] = await start();
+      const backup = await a.store.exportDocument();
+      await a.store.settleFd("FD", wrong);
+      await syncs(a);
+      await syncs(b);
+      await tick();
+      const [d, other] = where === "it was recorded" ? [a, b] : [b, a];
+      if (how === "deleted by hand") {
+        const s = d.store.getState();
+        for (const h of s.holdings) if (h.id !== "FD") await d.store.deleteHolding(h.id);
+        for (const t of income(d)) await d.store.deleteTransaction(t.id);
+        for (const e of sales(d)) await d.store.deleteHoldingEvent(e.id);
+        await d.store.saveHolding({ ...holding(d, "FD")!, archived: undefined });
+      } else await d.store.applyDocument(backup, { dirty: true, recordRemoved: true });
+      await tick();
+      await d.store.settleFd("FD", right);
+      await syncs(d);
+      await tick();
+      await other.store.saveTransaction(expense("e", "2026-02-20", 100));
+      const m = await preview(other);
+      const label = `${what}, ${how} and recorded again on the device where ${where}`;
+      eq(`${asked(m)}|${note(m)}|${shown(m)}`, "delete:deleted||false", `${label}: the other device's merge suggests to delete what was wrong, and has nothing to say`);
+      await other.sync.commitMerge(m);
+      await meet(other, d, want, "…so the money is there once, on both");
+    }
+  }
+
+  for (const merges of ["taken back", "put right"] as const) {
+    // The mistake is seen on both: one device puts it right, and the other takes it back after that.
+    const [a, b] = await start();
+    await a.store.settleFd("FD", FEB);
+    await syncs(a);
+    await syncs(b);
+    for (const d of [a, b]) {
+      await tick();
+      await d.store.deleteTransaction(income(d)[0]!.id);
+      await d.store.deleteHoldingEvent(sales(d)[0]!.id);
+      await d.store.saveHolding({ ...holding(d, "FD")!, archived: undefined });
+      await tick();
+      if (d === a) await d.store.settleFd("FD", full);
+    }
+    const [d, other] = merges === "taken back" ? [b, a] : [a, b];
+    await syncs(other);
+    const m = await preview(d);
+    const [says, right] = merges === "taken back" ? (["deposit:/opening-N1, and it runs here", "theirs"] as const) : (["deposit:opening-N1/, and it runs there", "mine"] as const);
+    eq(`${asked(m)}|${note(m)}`, `delete:deleted|${says}`, `a payout put right as a renewal on one device, and only taken back on the other later: merged where it was ${merges}, the deposit runs again beside the new one, and the merge says so`);
+    eq(note(m, allOf(m, right)), "", "…until the version of the deposit that ended is chosen");
+    await d.sync.commitMerge(m, allOf(m, right), keepAll(m));
+    await meet(d, other, "1000|1|0|1", "…and with its sale kept, it is the renewal on both");
+  }
+
+  for (const [what, all] of [["the bank entry", false], ["the bank entry and the sale", true]] as const) {
+    // Both recorded it, and the phone deletes its own before it has heard of the tablet's. One id is one
+    // payout, so the merge can't tell that from the payout deleted on purpose. It asks.
+    const [a, b] = await start();
+    await a.store.settleFd("FD", FEB);
+    await tick();
+    await b.store.settleFd("FD", FEB);
+    await tick();
+    await a.store.deleteTransaction(income(a)[0]!.id);
+    if (all) await a.store.deleteHoldingEvent(sales(a)[0]!.id);
+    await syncs(b);
+    const m = await preview(a);
+    eq(asked(m), "delete:deleted", `the phone deleted ${what} of its own: the merge asks about the tablet's, and suggests to delete it`);
+    eq(`${says(m, "deleted together")}|${says(m, "deleted only its own")}`, "false|true", "…and its row says when to keep it");
+    await a.sync.commitMerge(m, {}, keepAll(m));
+    await meet(a, b, ONCE, "…and with Keep it, the payout is there once");
+  }
+  {
+    // A deletion of the one recording that both have is one still (BUG-03).
+    const [a, b] = await start();
+    await a.store.settleFd("FD", FEB);
+    await syncs(a);
+    await syncs(b);
+    await tick();
+    await b.store.saveTransaction(expense("e", "2026-02-20", 100));
+    await a.store.deleteTransaction(income(a)[0]!.id);
+    await syncs(a);
+    const m = await preview(b);
+    eq(asked(m), "delete:deleted", "recorded once, on both after a sync, and deleted on the phone: suggested to delete");
+    await b.sync.commitMerge(m);
+    await meet(a, b, "900|1|0|0", "…on both");
+  }
+  {
+    // The phone's payout is let go for the entry that the bank's file gave it.
+    const [a, b] = await start();
+    const row: Transaction = { ...expense("imptxn:BANK:row", "2026-02-14", 121223), type: "income", note: "NEFT" };
+    await a.store.settleFd("FD", FEB);
+    await tick();
+    await b.store.settleFd("FD", FEB);
+    await tick();
+    await a.store.saveTransaction(row);
+    await a.store.deleteTransaction(income(a).find((t) => t.id !== row.id)!.id);
+    await a.store.saveHoldingEvent({ ...sales(a)[0]!, txnId: row.id });
+    await syncs(b);
+    const m = await preview(a);
+    eq(m.plan.deletions.map((d) => `${d.suggestion}:${d.reason}`).join(","), "delete:deleted", "the phone let its entry go for another: the tablet's goes too");
+    await a.sync.commitMerge(m);
+    await meet(a, b, ONCE, "…and the payout is there once");
+  }
+  {
+    // Deleted, and recorded again: for both devices the same record as before.
+    const [a, b] = await start();
+    await a.store.settleFd("FD", FEB);
+    await syncs(a);
+    await syncs(b);
+    await tick();
+    await a.store.deleteTransaction(income(a)[0]!.id);
+    await a.store.deleteHoldingEvent(sales(a)[0]!.id);
+    await syncs(a);
+    await syncs(b);
+    eq(has(b), "1000|0|0|0", "(deleted on both)");
+    await tick();
+    await b.store.saveTransaction(expense("e", "2026-02-20", 100));
+    await a.store.recordFdSale("FD", { date: "2026-02-14", amount: 121223 });
+    eq((a.store.getState().settings.deletions ?? []).some((d) => d.id === sales(a)[0]!.id), false, "recorded again, it is no longer in the list of what was deleted");
+    await syncs(a);
+    const m = await preview(b);
+    eq(m.plan.deletions.map((d) => `${d.suggestion}:${d.reason}`).join(","), "keep:edited-after", "the merge on the tablet, which knows it as deleted, keeps it");
+    await b.sync.commitMerge(m);
+    await meet(a, b, "900|1|0|0", "…on both");
+  }
+  {
+    // The phone goes back to a backup from before the payout, after both recorded it.
+    const [a, b] = await start();
+    const backup = await a.store.exportDocument();
+    await a.store.settleFd("FD", FEB);
+    await tick();
+    await b.store.settleFd("FD", FEB);
+    await tick();
+    await a.store.applyDocument(backup, { dirty: true, recordRemoved: true });
+    eq(has(a), "1000|0|0|0", "(restored, the phone has no payout)");
+    await syncs(b);
+    const m = await preview(a);
+    eq(asked(m), "delete:deleted", "a backup from before the payout: the merge asks about the tablet's, as for a payout that was deleted");
+    await a.sync.commitMerge(m, {}, keepAll(m));
+    await meet(a, b, ONCE, "…and with Keep it, its money is in the bank once");
+  }
+  {
+    // The same with more records gone at once: the dialog has one card for them, and no rows yet.
+    const [a, b] = await start();
+    const backup = await a.store.exportDocument();
+    for (const id of ["e1", "e2", "e3", "e4"]) await a.store.saveTransaction(expense(id, "2026-02-01", 10));
+    await syncs(a);
+    await syncs(b);
+    await a.store.settleFd("FD", FEB);
+    await tick();
+    await b.store.settleFd("FD", FEB);
+    await tick();
+    await a.store.applyDocument(backup, { dirty: true, recordRemoved: true });
+    await syncs(a);
+    const m = await preview(b);
+    eq(`${m.plan.deletions.length}|${says(m, "deleted together")}|${says(m, "Suggested: delete it")}|${says(m, "deleted only its own")}`, "6|true|false|true", "four expenses and a payout, gone with a restore: their card says when to keep the payout");
+  }
+  {
+    // The same, and the phone records it again after the restore.
+    const [a, b] = await start();
+    const backup = await a.store.exportDocument();
+    await a.store.settleFd("FD", FEB);
+    await syncs(a);
+    await syncs(b);
+    await tick();
+    await a.store.applyDocument(backup, { dirty: true, recordRemoved: true });
+    await a.store.settleFd("FD", { ...FEB, amount: 121200 });
+    await meet(b, a, "122200|1|1|0", "restored and recorded again with another amount: 1,000 + 121,200, once");
+  }
+  {
+    const [a, b] = await start();
+    await b.store.settleFd("FD", FEB);
+    await syncs(b);
+    await a.store.saveTransaction(expense("e", "2026-02-20", 100));
+    await syncs(a);
+    eq(has(a), "122123|1|1|0", "(the phone merged the tablet's payout)");
+    await a.sync.undoMerge();
+    eq(has(a), "900|0|0|0", "(and undid the merge)");
+    await tick();
+    await a.store.settleFd("FD", FEB);
+    await meet(a, b, "122123|1|1|0", "undone, recorded by hand and merged again: once");
+  }
+  {
+    // A device on a release that still makes random ids.
+    const [a, b] = await start();
+    await a.store.saveTogether({
+      transactions: [{ ...expense("0b51c7de-0000-4000-8000-000000000001", "2026-02-14", 121223), type: "income", note: "FD settled: Two month deposit", excludeFromReports: true }],
+      holdings: [{ ...holding(a, "FD")!, archived: true }],
+      holdingEvents: [{ id: "0b51c7de-0000-4000-8000-000000000002", holdingId: "FD", date: "2026-02-14", type: "sell", amount: 121223, closes: true, note: "Settled", txnId: "0b51c7de-0000-4000-8000-000000000001" }],
+    });
+    await tick();
+    await b.store.settleFd("FD", FEB);
+    await syncs(a);
+    const m = await preview(b);
+    eq(note(m).replace(/0b51c7de-[-\w]+(?=\d)/g, ""), "deposit:payout-FD+settled-FD/1+2", "recorded by an older version there: two entries and two sales, and the merge says so");
+  }
+  {
+    const [a, b] = await start();
+    const fix = (id: string, by: number, day: string): Transaction => correctionEntry(account(a), by, day, "", id, false)!;
+    await a.store.saveTransaction(fix("c1", 250, "2026-02-20"));
+    await a.store.saveTransaction(fix("c2", 10, "2026-02-21"));
+    await b.store.saveTransaction(fix("c3", -40, "2026-02-20"));
+    await b.store.saveTransaction(fix("c4", 5, "2026-02-22"));
+    await syncs(a);
+    const m = await preview(b);
+    eq(note(m), "correction:c3/c1", "the balance of one account corrected on both for one day: the merge says so, and not for other days");
+    eq(m.plan.conflicts.length, 0, "…and asks nothing, as two people can each have a reason for one");
+    await b.sync.commitMerge(m);
+    // 1,000 + 250 + 10 - 40 + 5.
+    await meet(a, b, "1225|0|3|0", "both are kept");
+  }
+
+  section("[two devices] a restored backup holds on the other device too, also for what it changes back (BUG-155)");
+  const runs = (d: Device): boolean => !holding(d, "FD")!.archived;
+  /** The phone makes a backup, does `then`, and both sync. Then it restores the backup, and sends that. */
+  const restored = async ([a, b]: [Device, Device], then: () => Promise<unknown>, alone?: () => Promise<unknown>, again = 1): Promise<Preview> => {
+    const backup = await a.store.exportDocument();
+    await tick();
+    await then();
+    await syncs(a);
+    await syncs(b);
+    await tick();
+    await alone?.();
+    for (let n = 0; n < again; n++) {
+      await tick();
+      await a.store.applyDocument(backup, { dirty: true, recordRemoved: true });
+    }
+    await syncs(a);
+    return preview(b);
+  };
+  const starts = (m: Preview): string => m.plan.conflicts.map((c) => `${c.id}:${c.suggestion}`).join(",");
+  for (const [what, end, had] of [["paid out", FEB, "122223|1|1|0"], ["renewed", renewal(next("Next deposit", 121000)), "1223|1|1|1"]] as const) {
+    const [a, b] = await start();
+    const m = await restored([a, b], () => a.store.settleFd("FD", end));
+    eq(`${starts(m)}|${asked(m)}`, "FD:theirs|delete:deleted", `the deposit was ${what} after the backup: the merge starts on it running again, as on its money going`);
+    await b.sync.commitMerge(m);
+    eq(`${has(b)}|${runs(b)}`, "1000|0|0|0|true", "…so it is there as in the backup");
+    await b.sync.undoMerge();
+    eq(`${has(b)}|${runs(b)}`, `${had}|false`, "…Undo merge brings back what was there");
+    await meet(b, a, "1000|0|0|0", "…and merged again, it is as in the backup on both");
+    eq(`${runs(a)}|${runs(b)}`, "true|true", "…where it runs");
+  }
+  {
+    const [a, b] = await start();
+    const m = await restored([a, b], () => a.store.saveAccount({ ...account(a), openingBalance: 9999 }), () => b.store.saveTransaction(expense("e", "2026-02-20", 100)));
+    eq(starts(m), "BANK:theirs", "an opening balance changed after the backup: the merge starts on the one that was restored");
+    await meet(b, a, "900|0|0|0", "1,000 less the 100 that the other device entered meanwhile, on both");
+  }
+  for (const [when, want] of [["before", 100], ["after", 300]] as const) {
+    const [a, b] = await start();
+    await a.store.saveTransaction(expense("x", "2026-02-20", 100));
+    await syncs(a);
+    await syncs(b);
+    const change = async (): Promise<unknown> => b.store.saveTransaction(expense("x", "2026-02-20", 300));
+    const m = await restored([a, b], () => a.store.saveTransaction(expense("x", "2026-02-20", 200)), when === "before" ? change : undefined);
+    if (when === "after") await change();
+    const again = await preview(b);
+    eq(starts(when === "before" ? m : again), `x:${when === "before" ? "theirs" : "mine"}`, `an entry of 100 that the other device made 300 ${when} the restore: the merge asks, and starts on the later one`);
+    await meet(b, a, `${1000 - want}|0|0|0`, `…${want}, on both`);
+  }
+  for (const again of [2, 3]) {
+    const [a, b] = await start();
+    const m = await restored([a, b], () => a.store.saveAccount({ ...account(a), openingBalance: 9999 }), undefined, again);
+    eq(starts(m), "BANK:theirs", `the same backup restored ${again} times: it holds as after the first`);
+  }
+  {
+    // A price that a refresh fetched is no one's edit: the later one of the other device isn't beaten by a restored one.
+    const [a, b] = await start();
+    const day = "2026-02-20";
+    const price = (p: number): HoldingEvent => ({ id: autoValuationId("ETF", day), holdingId: "ETF", date: day, type: "valuation", amount: p * 10, price: p, note: AUTO_VALUATION_NOTE });
+    await a.store.saveHolding({ id: "ETF", name: "World Fund", personId: "p1", assetClass: "equity", currency: "INR", incomeMode: "accumulating" });
+    await a.store.saveHoldingEvent({ id: "buy", holdingId: "ETF", date: "2026-01-05", type: "buy", units: 10, price: 90 });
+    await a.store.saveTransaction(expense("x", "2026-02-20", 100));
+    await a.store.addValuations([price(100)]);
+    await syncs(a);
+    await syncs(b);
+    const m = await restored([a, b], async () => {
+      await a.store.addValuations([price(120)]);
+      await a.store.saveTransaction(expense("x", "2026-02-20", 200));
+    });
+    eq(starts(m), "x:theirs,auto-ETF-2026-02-20:mine", "of an entry and a price that both changed after the backup, only the entry starts on the restored one");
+    await b.store.addValuations([price(130)]);
+    await meet(b, a, "900|0|0|1", "the entry is as in the backup on both");
+    eq([a, b].map((d) => currentHoldingValue(events(d, "ETF"))).join(), "1300,1300", "…and the price is the later one, that the other device fetched");
+
+    // The buy was 60 units, not 10, and the person typed 6,500 over the fetched price: both go back.
+    const saved = (id: string): HoldingEvent => events(a, "ETF").find((e) => e.id === id)!;
+    const both = await restored([a, b], async () => {
+      await a.store.saveHoldingEvent({ ...saved("buy"), units: 60 });
+      await a.store.saveHoldingEvent({ ...saved(price(130).id), amount: 6500 });
+    });
+    eq(`${starts(both)}|${currentHoldingValue(events(b, "ETF"))}`, "buy:theirs,auto-ETF-2026-02-20:theirs|6500", "a price typed over by hand after the backup: the merge starts on the fetched one again, as on the buy");
+    await meet(b, a, "900|0|0|1", "…and on both devices");
+    eq([a, b].map((d) => `${netUnits(events(d, "ETF"))} ${currentHoldingValue(events(d, "ETF"))}`).join(), "10 1300,10 1300", "…it is 10 units at 130 again");
+
+    for (const times of [1, 2]) {
+      const m = await restored([a, b], () => a.store.deleteHoldingEvent(price(130).id), () => b.store.saveTransaction(expense(`own${times}`, "2026-02-20", 10)), times);
+      eq(asked(m), "keep:edited-after", `the fetched price deleted after the backup, and the backup restored ${times === 1 ? "once" : "twice"}: the merge starts on keeping it`);
+      await meet(b, a, `${900 - 10 * times}|0|0|1`, "…with an entry that the other device made meanwhile");
+      eq([a, b].map((d) => currentHoldingValue(events(d, "ETF"))).join(), "1300,1300", "…and the price is there on both");
+    }
+
+    // The older of two backups has the price, and the newer one the 6,500 typed over it.
+    const older = await a.store.exportDocument();
+    await a.store.saveHoldingEvent({ ...saved(price(130).id), amount: 6500 });
+    await syncs(a);
+    await syncs(b);
+    const newer = await restored([a, b], () => a.store.applyDocument(older, { dirty: true, recordRemoved: true }));
+    eq(`${starts(newer)}|${currentHoldingValue(events(b, "ETF"))}`, "auto-ETF-2026-02-20:theirs|1300", "the older backup restored, and then the newer one: the merge starts on the value that was typed over the price");
+    await meet(b, a, "880|0|0|1", "…and on both devices");
+    eq([a, b].map((d) => currentHoldingValue(events(d, "ETF"))).join(), "6500,6500", "…it is 6,500 again");
+  }
+  // A fund of 10 units with 1,000 typed for it, and then a purchase of 5 with an earlier date: nothing says
+  // what the 15 are worth. After the backup the value is saved in some way that goes with the units then.
+  type Save = (d: Device, id: string, change: Partial<HoldingEvent>) => Promise<unknown>;
+  const save: Save = (d, id, change) => d.store.saveHoldingEvent({ ...events(d, "ETF").find((e) => e.id === id)!, ...change });
+  const buy = (id: string, date: string, units: number): HoldingEvent => ({ id, holdingId: "ETF", date, type: "buy", units, price: 100 });
+  const fund = (d: Device): string => `${netUnits(events(d, "ETF"))} ${currentHoldingValue(events(d, "ETF"))}`;
+  for (const [what, then, was] of [
+    ["the purchase was 50, and with it the fund is worth 6,000", async (d) => { await save(d, "late", { units: 50 }); await tick(); await save(d, "v", { amount: 6000 }); }, "60 6000"],
+    ["there was another purchase of 50, and with it the fund is worth 6,000", async (d) => { await d.store.saveHoldingEvent(buy("more", "2026-01-25", 50)); await tick(); await save(d, "v", { amount: 6000 }); }, "65 6000"],
+    ["the value is saved once more as it is, for the 15", (d) => save(d, "v", {}), "15 1000"],
+    ["the value is deleted", (d) => d.store.deleteHoldingEvent("v"), "15 null"],
+  ] as [string, (d: Device) => Promise<unknown>, string][]) {
+    for (const own of [false, true]) {
+      const [a, b] = await start();
+      await a.store.saveHolding({ id: "ETF", name: "World Fund", personId: "p1", assetClass: "equity", currency: "INR", incomeMode: "accumulating" });
+      await a.store.saveHoldingEvent(buy("first", "2026-01-05", 10));
+      await a.store.saveHoldingEvent({ id: "v", holdingId: "ETF", date: "2026-02-01", type: "valuation", amount: 1000 });
+      await tick();
+      await a.store.saveHoldingEvent(buy("late", "2026-01-20", 5));
+      await syncs(a);
+      await syncs(b);
+      let before = "";
+      const first = await a.store.exportDocument();
+      await restored([a, b], async () => { await then(a); before = fund(a); }, own ? () => b.store.saveTransaction(expense("own", "2026-02-20", 100)) : undefined);
+      const bank = own ? 900 : 1000;
+      eq(`${before}|${fund(a)}`, `${was}|15 null`, `${what}: restored, nothing says again what the 15 units are worth`);
+      await meet(b, a, `${bank}|0|0|1`, own ? "…and the other device, with an entry of its own, combines" : "…and the other device takes it");
+      eq([a, b].map(fund).join(), "15 null,15 null", "…so it is on both");
+      // The same again, from a backup that was made after the first restore, and from the first one.
+      for (const file of [await a.store.exportDocument(), first]) {
+        await tick();
+        await then(a);
+        await syncs(a);
+        await syncs(b);
+        await tick();
+        await a.store.applyDocument(file, { dirty: true, recordRemoved: true });
+        eq(fund(a), "15 null", `…${file === first ? "the first backup restored after that" : "a backup made now, and restored after the same change"}: the same`);
+        await syncs(a);
+        await syncs(b);
+        eq(fund(b), "15 null", "…on the other device too");
+      }
+      await tick();
+      await save(b, "v", { amount: 1500 });
+      await syncs(b);
+      await syncs(a);
+      eq([a, b].map(fund).join(), "15 1500,15 1500", "…and a value typed for the 15 units counts, on both");
+    }
+  }
+  // Now the backup knows of no purchase after the value: 10 units, 1,000. The other one is only on the other
+  // device when the restore is made, and comes with the merge. 1,000 says nothing of those units.
+  const more = (d: Device): Promise<unknown> => d.store.saveHoldingEvent(buy("more", "2026-01-25", 50));
+  for (const [what, then, alone, after, there, want] of [
+    ["the value is 5,000, and the other device enters 50 units more", (d) => save(d, "v", { amount: 5000 }), more, undefined, "60 null", "60 null"],
+    ["50 units more and a value of 6,000, and the other device corrects the 50 to 60", async (d) => { await more(d); await tick(); await save(d, "v", { amount: 6000 }); }, undefined, (d) => save(d, "more", { units: 60 }), "70 6000", "70 null"],
+    ["the value is deleted, and the other device enters 50 units more", (d) => d.store.deleteHoldingEvent("v"), more, undefined, "60 null", "60 null"],
+    // The restore changes nothing about this value, so the later one of the other device counts.
+    ["the value is 5,000 and then 1,000 again, and the other device types 1,300 after that", async (d) => { await save(d, "v", { amount: 5000 }); await tick(); await save(d, "v", { amount: 1000 }); }, (d) => save(d, "v", { amount: 1300 }), undefined, "10 1300", "10 1300"],
+  ] as [string, (d: Device) => Promise<unknown>, ((d: Device) => Promise<unknown>) | undefined, ((d: Device) => Promise<unknown>) | undefined, string, string][]) {
+    const [a, b] = await start();
+    await a.store.saveHolding({ id: "ETF", name: "World Fund", personId: "p1", assetClass: "equity", currency: "INR", incomeMode: "accumulating" });
+    await a.store.saveHoldingEvent(buy("first", "2026-01-05", 10));
+    await a.store.saveHoldingEvent({ id: "v", holdingId: "ETF", date: "2026-02-01", type: "valuation", amount: 1000 });
+    await syncs(a);
+    await syncs(b);
+    await restored([a, b], () => then(a), alone && (() => alone(b)));
+    await tick();
+    await after?.(b);
+    eq([a, b].map(fund).join(), `10 1000,${there}`, `after the backup: ${what}. Restored, the first has 10 units at 1,000 again`);
+    await meet(b, a, "1000|0|0|1", "…the other one combines");
+    eq([a, b].map(fund).join(), `${want},${want}`, `…and ${want.endsWith("null") ? "nothing says what those units are worth" : "it is worth what was typed last"}, on both`);
+  }
+}
+
+section("[three devices] BUG-174, open: a corrected row, its deletion and the same file again: the merge asks again and again, until the other answer is picked once");
+{
+  const file = parseCsvTable("Date,Note,Amount\n2026-12-15,Shoes,-69\n");
+  const bring = async (d: Device): Promise<void> => {
+    const { rows } = toCanonicalTxnRows(file, { date: "Date", note: "Note", amount: "Amount" }, { dayFirst: true, mode: "sign", expenseIsNegative: true });
+    const { accounts, people, categories, transactions } = d.store.getState();
+    await d.store.applyTransactionImport(
+      planTransactionImport(rows, { defaultAccountId: "BANK", defaultPersonId: "p1", defaultCurrency: "INR", newAccountType: "bank", accounts, people, categories, transactions }),
+      { label: "bank.csv" },
+    );
+    await tick();
+  };
+  const shoes = (d: Device): Transaction | undefined => d.store.getState().transactions[0];
+  const shown = (ds: Device[]): string => ds.map((d) => shoes(d)?.amount ?? "gone").join(", ");
+  /** One device looks at the folder and merges, with the suggested answers or once with the other ones. */
+  const merges = async (d: Device, other = false): Promise<boolean> => {
+    if ((await d.sync.startupCheck()).kind !== "review") {
+      if (d.store.getState().dirty) await d.sync.syncNow();
+      return false;
+    }
+    const remote = (await d.sync.checkRemote())!;
+    const preview = await d.sync.previewMerge(remote.doc, remote.fileId);
+    const { conflicts, deletions } = preview.plan;
+    const choices = Object.fromEntries(conflicts.map((c) => [conflictKey(c), c.suggestion === "mine" ? "theirs" : "mine"] as const));
+    const kept = Object.fromEntries(deletions.map((c) => [conflictKey(c), c.suggestion === "keep" ? "delete" : "keep"] as const));
+    await d.sync.commitMerge(preview, other ? choices : {}, other ? kept : {});
+    if (d.store.getState().dirty) await d.sync.syncNow();
+    return conflicts.length + deletions.length > 0;
+  };
+  const place = (d: Device, id: string): Promise<unknown> => d.store.saveAccount({ id, name: id, type: "bank", currency: "INR", personId: "p1" });
+
+  for (const [folder, picks, want] of [["L1", undefined, ""], ["L2", 0, "69, 69, 69"], ["L3", 1, "122, 122, 122"], ["L4", 2, "gone, gone, gone"]] as const) {
+    google.folder(folder, `Rows ${folder}`, asha);
+    const phone = await connected(google, asha, folder);
+    await phone.store.savePerson({ id: "p1", name: "Asha" });
+    await place(phone, "BANK");
+    await bring(phone);
+    await phone.store.saveTransaction({ ...shoes(phone)!, amount: 122 });
+    await syncs(phone);
+    const laptop = await connected(google, asha, folder);
+    const tablet = await connected(google, asha, folder);
+    // All three have the correction. The laptop is offline from here on, and the tablet deletes the row.
+    await tick();
+    await place(laptop, "LAPTOP");
+    await tablet.store.deleteTransaction(shoes(tablet)!.id);
+    await syncs(tablet);
+    await syncs(phone);
+    await bring(phone); // the phone took the deletion, and gets the row back from the same file
+    await syncs(phone);
+    eq(shown([phone, laptop, tablet]), "69, 122, gone", `${folder}: three devices, three states of one row`);
+    await place(tablet, "TABLET");
+    await place(phone, "PHONE");
+
+    const all = [laptop, tablet, phone];
+    let last = 0; // the last turn with a question
+    for (let turn = 1; turn <= 24; turn++) {
+      await tick();
+      if (await merges(all[(turn - 1) % 3]!, picks !== undefined && turn === picks + 4)) last = turn;
+    }
+    if (picks === undefined) {
+      // Pinned. Turn this round when BUG-174 is fixed: it should be settled after a few turns, with 122 on
+      // all three. L2 to L4 then have nothing left to pick, and can go.
+      ok(last > 20, `with every suggested answer it still asks after 20 turns: the last question came at ${last} of 24`);
+    } else {
+      ok(last < 12, `with the other answer once, on the ${["laptop", "tablet", "phone"][picks]}, it stops asking: the last question came at turn ${last}`);
+      eq(shown(all), want, "…and all three have the same");
+      eq([...differences(laptop, phone), ...differences(tablet, phone)].join(","), "", "…in every record");
+    }
+  }
 }
 
 done();

@@ -8,6 +8,9 @@ import { cashMovements } from "../src/features/portfolio/domain/cash-link";
 import { accountBalances } from "../src/features/portfolio/domain/networth";
 import { netUnits } from "../src/features/portfolio/domain/holdings";
 import { AUTO_VALUATION_NOTE } from "../src/features/portfolio/domain/prices";
+import { displayFx, makeFxAt } from "../src/features/portfolio/ui/helpers";
+import { addDaysIso } from "../src/lib/util/date";
+import { todayIso } from "../src/lib/util/format";
 import { applyChoices, conflictKey, planMerge } from "../src/lib/sync/merge";
 import { diffDatasets, type Keyed } from "../src/lib/sync/diff";
 import { reviewRestore } from "../src/features/portfolio/ui/restore-review";
@@ -1392,7 +1395,8 @@ section("[store] another tab's write is picked up when this tab is looked at aga
   const provider = readFileSync(new URL("../src/features/portfolio/state/PortfolioProvider.tsx", import.meta.url), "utf8");
   ok(/addEventListener\("visibilitychange", lookedAtAgain\)/.test(provider) && /addEventListener\("focus", lookedAtAgain\)/.test(provider), "the app asks when the tab is shown again or focused");
   ok(/removeEventListener\("visibilitychange", lookedAtAgain\)/.test(provider) && /removeEventListener\("focus", lookedAtAgain\)/.test(provider) && /stopLooking\?\.\(\)/.test(provider), "and stops asking when the app closes");
-  ok(/reloaded && active \? Promise\.all\(\[sync\.loadUndo\(\), sync\.recount\(\)\]\)/.test(provider), "after a reload it checks again whether a merge can be undone, and recounts what is waiting");
+  // What that does: tests/changed-meanwhile.test.ts, "the sync status of a tab that loaded another one's merge".
+  ok(/void sync\.lookedAtAgain\(\)/.test(provider), "after a reload it checks again whether a merge can be undone, and recounts what is waiting");
 }
 
 section("[store] a payout the app counts at maturity is never stored");
@@ -1430,6 +1434,255 @@ section("[store] a payout the app counts at maturity is never stored");
   ok(asked.includes("Confirm the delete"), "deleting it asks first: the broker would lose the 1,000");
   await store.deleteHolding("TB", { cashChange: true });
   eq(store.getState().holdings.length, 0, "confirmed, it goes");
+}
+
+section("[store] settling a deposit: the ids are the deposit's own, unless one can't be used (BUG-130)");
+{
+  const adapter = createMemoryStorage(SCHEMA);
+  const store = await createPortfolioStore(adapter);
+  const fd = (id: string) => ({ id, name: id, personId: "p1", accountId: "BANK", assetClass: "debt" as const, currency: "INR", incomeMode: "accumulating" as const, fd: { ratePct: 7, compounding: "quarterly" as const, maturityDate: "2026-01-01" } });
+  const pays = { mode: "withdraw", date: "2026-01-01", accountId: "BANK", amount: 108000, rate: 1 } as const;
+  const sales = (s: PortfolioStore, id: string): string => s.getState().holdingEvents.filter((e) => e.holdingId === id && e.type === "sell").map((e) => `${e.id}>${e.txnId}`).join(",");
+  await store.saveAccount({ id: "BANK", name: "Bank", type: "bank", currency: "INR", personId: "p1" });
+  for (const id of ["A", "B", "C", "D", "E"]) await store.saveHolding(fd(id));
+
+  // A second tab of the app, opened before the payout was recorded in the first.
+  const tab2 = await createPortfolioStore(adapter);
+  await store.settleFd("A", pays);
+  eq(sales(store, "A"), "settled-A>payout-A", "a sale and an entry named after the deposit");
+  await rejects(() => tab2.settleFd("A", { ...pays, amount: 1 }), "a second tab that still shows the deposit as running is refused");
+  eq(`${sales(tab2, "A")}|${tab2.getState().transactions.map((t) => t.amount).join(",")}`, "settled-A>payout-A|108000", "…shows what is stored then, and wrote nothing over it");
+  await tab2.settleFd("B", pays);
+  await store.settleFd("C", pays);
+  eq(`${sales(store, "B")} ${sales(store, "C")}`, "settled-B>payout-B settled-C>payout-C", "another deposit is settled, in either tab, with what the other wrote in between");
+
+  // A merge took the deposit back to running and left its payout.
+  await store.saveHolding(fd("A"));
+  await store.settleFd("A", { ...pays, amount: 109000 });
+  const both = store.getState().holdingEvents.filter((e) => e.holdingId === "A" && e.type === "sell");
+  eq(`${both.length}|${new Set(both.map((e) => e.id)).size}|${both.map((e) => e.amount).sort().join(",")}|${store.getState().transactions.filter((t) => t.id === "payout-A")[0]?.amount}`, "2|2|108000,109000|108000", "the ids are taken: the new records get others, and nothing is written over");
+
+  // Another device deleted this deposit's payout at a time that this device's clock hasn't reached.
+  const ahead = new Date(Date.now() + 3_600_000).toISOString();
+  const doc = await store.exportDocument();
+  await store.applyDocument({ ...doc, version: doc.version + 1 }, { dirty: false, learnDeletions: [{ collection: "transactions", id: "payout-D", at: ahead }, { collection: "transactions", id: "payout-E", at: "2026-01-01T00:00:00.000Z" }] });
+  await store.settleFd("D", pays);
+  await store.settleFd("E", pays);
+  ok(/^settled-D>(?!payout-D)/.test(sales(store, "D")), "deleted ahead of this device's clock: the entry gets another id, or it would read as the deleted one");
+  eq(sales(store, "E"), "settled-E>payout-E", "deleted before: the same id again");
+  eq((store.getState().settings.deletions ?? []).map((d) => d.id).join(","), "payout-D", "…which is taken out of the list of what was deleted");
+}
+
+section("[store] BUG-136: rates saved while the device's date was ahead wait for their day");
+{
+  const today = todayIso();
+  const day = (n: number): string => addDaysIso(today, n);
+  const row = (n: number, INR: number) => ({ id: `fx-${day(n)}`, date: day(n), base: "USD", rates: { USD: 1, INR } });
+  const withRows = async (...rows: ReturnType<typeof row>[]) => {
+    const db = createMemoryStorage(SCHEMA);
+    await db.batch(rows.map((value) => ({ collection: Collections.fxRates, op: "put", value })));
+    return { db, store: await createPortfolioStore(db) };
+  };
+  const rate = (store: PortfolioStore): number => store.getState().fx.rates.INR!;
+  /** The rate the screens convert an amount of that day with. */
+  const rateOn = (store: PortfolioStore, n: number): string => {
+    const { fx, base } = displayFx(store.getState());
+    return makeFxAt(store.getState().fxRates, base, fx)(day(n)).rates.INR!.toFixed(2);
+  };
+
+  const { db, store } = await withRows(row(-10, 70), row(-1, 80), row(365, 60));
+  eq(rate(store), 80, "yesterday's rate counts, not the one dated a year ahead");
+  eq([-20, -5, -1, 0, 30, 400].map((n) => rateOn(store, n)).join(), "70.00,70.00,80.00,80.00,80.00,80.00", "each day has the newest rate up to it, and today or later the newest there is");
+  await store.setFxOverride("INR", 85);
+  eq(`${rate(store)}|${rateOn(store, 0)}|${rateOn(store, -5)}`, "85|85.00|70.00", "a rate the owner typed counts today, as before");
+  await store.setFxOverride("INR", null);
+  eq(rate(store), 80, "and taken away it is yesterday's again");
+  await store.cacheFxRates({ base: "USD", rates: { USD: 1, INR: 90 } });
+  eq(`${rate(store)}|${rateOn(store, 0)}|${rateOn(store, -1)}`, "90|90.00|80.00", "today's rates count as soon as they arrive");
+  eq((await db.collection<{ id: string }>(Collections.fxRates).getAll()).length, 4, "the later row stays stored");
+  eq(rate(await createPortfolioStore(db)), 90, "and still doesn't count after the app is opened again");
+
+  // First opened with the date ahead, or a date far back (an empty battery) without a connection:
+  // all there is lies ahead, and the newest counts, as it always did.
+  const first = (await withRows(row(400, 60), row(365, 50))).store;
+  eq(`${rate(first)}|${rateOn(first, 0)}`, "60|60.00", "only rows from after today: the newest");
+  await first.cacheFxRates({ base: "USD", rates: { USD: 1, INR: 90 } });
+  eq(`${rate(first)}|${rateOn(first, -5)}`, "90|90.00", "until today's arrive");
+  // Flown west past midnight: this morning's rates are of a day that hasn't come here yet.
+  const west = (await withRows(row(-90, 70), row(1, 80))).store;
+  eq(rate(west), 80, "tomorrow's rates count while there are none of today");
+  await west.cacheFxRates({ base: "USD", rates: { USD: 1, INR: 90 } });
+  eq(rate(west), 90, "until today's arrive");
+  eq(rate((await withRows(row(-90, 70), row(0, 90), row(1, 80))).store), 90, "also after the app is opened again");
+  eq(rate((await withRows(row(-90, 70), row(2, 80))).store), 70, "a row two days ahead is of no time zone");
+  eq((await withRows()).store.getState().fxRates.length, 0, "no rows: none");
+  eq(rate((await withRows(row(0, 77))).store), 77, "a row dated today counts");
+}
+
+section("[store] BUG-136: with a wrong date, rates that came by themselves change nothing stored");
+{
+  const RealDate = Date;
+  let now = 0;
+  /** The device's clock from here on, in its own time. */
+  const clock = (iso: string): number => (now = new RealDate(iso).getTime());
+  globalThis.Date = class extends RealDate {
+    constructor(...a: unknown[]) {
+      super(...((a.length > 0 ? a : [now]) as [number]));
+    }
+    static now(): number {
+      return now;
+    }
+  } as DateConstructor;
+  const row = (date: string, INR: number) => ({ id: `fx-${date}`, date, base: "USD", rates: { USD: 1, INR } });
+  const withRows = async (...rows: ReturnType<typeof row>[]) => {
+    const db = createMemoryStorage(SCHEMA);
+    await db.batch(rows.map((value) => ({ collection: Collections.fxRates, op: "put", value })));
+    return { db, store: await createPortfolioStore(db) };
+  };
+  type Db = Awaited<ReturnType<typeof withRows>>["db"];
+  const stored = async (db: Db): Promise<string> =>
+    (await db.collection<ReturnType<typeof row>>(Collections.fxRates).getAll()).map((r) => `${r.date.replace("2026-", "")}:${r.rates.INR}`).sort().join(" ");
+  /** What 900 rupees of that day are in dollars on the screens. */
+  const spent = (store: PortfolioStore, date: string): number => {
+    const { fx, base } = displayFx(store.getState());
+    return Math.round((900 / makeFxAt(store.getState().fxRates, base, fx)(date).rates.INR!) * 100) / 100;
+  };
+  const answer = (INR: number, madeAt?: string) => ({ base: "USD", rates: { USD: 1, INR }, ...(madeAt ? { madeAt: Math.floor(RealDate.parse(madeAt) / 1000) } : {}) });
+  const unasked = { unasked: true };
+  const december = [row("2026-12-05", 80), row("2026-12-10", 90), row("2026-12-15", 100)];
+  try {
+    // An expense of 900 rupees on 10 December is $10. The date is 5 days behind for a while.
+    clock("2026-12-10T10:00:00");
+    const { db, store } = await withRows(...december);
+    await store.cacheFxRates(answer(120), unasked);
+    eq(await stored(db), "12-05:80 12-10:90 12-15:100", "five days behind: the row of that day stays as it was");
+    eq(`${store.getState().fx.rates.INR}|${spent(store, "2026-12-05")}`, "120|11.25", "the new rates count on the screen all the same, and the days before keep theirs");
+    // The date is put right with the app open, and the person comes back to it.
+    clock("2026-12-15T10:05:00");
+    eq(await store.reloadIfChangedElsewhere(), true, "the date is another one: the rates are picked again");
+    eq(`${store.getState().fx.rates.INR}|${["05", "10", "12", "15"].map((d) => spent(store, `2026-12-${d}`)).join()}`, "100|11.25,10,10,9", "at once and without a connection, each day has its own rate again");
+    eq(await store.reloadIfChangedElsewhere(), false, "once");
+    await store.cacheFxRates(answer(120), unasked);
+    eq(`${await stored(db)}|${spent(store, "2026-12-10")}`, "12-05:80 12-10:90 12-15:120|10", "and today's row is renewed as on any day");
+
+    // The same when nobody comes back to it: the hourly fetch is the first to see the right date.
+    clock("2026-12-10T10:00:00");
+    const left = await withRows(...december);
+    await left.store.cacheFxRates(answer(120), unasked);
+    clock("2026-12-15T10:59:00");
+    await left.store.cacheFxRates(answer(120), unasked);
+    eq(`${await stored(left.db)}|${spent(left.store, "2026-12-10")}`, "12-05:80 12-10:90 12-15:120|10", "the hourly fetch reads the days between again too");
+    eq(await left.store.reloadIfChangedElsewhere(), false, "and then there is nothing left to pick");
+
+    // On any other device the days go by without another look at what is stored.
+    clock("2026-12-15T10:00:00");
+    const usual = await withRows(...december);
+    const held = usual.store.getState().fxRates;
+    clock("2026-12-16T10:00:00");
+    ok(!(await usual.store.reloadIfChangedElsewhere()) && usual.store.getState().fxRates === held, "a night has passed with the app open: nothing is read again");
+    await usual.store.cacheFxRates(answer(120), unasked);
+    clock("2026-12-17T10:00:00");
+    ok(!(await usual.store.reloadIfChangedElsewhere()), "nor after the next one");
+
+    // The person's own tap stores what it fetched, as it always did.
+    clock("2026-12-10T10:00:00");
+    const tapped = await withRows(...december);
+    await tapped.store.cacheFxRates(answer(120));
+    eq(await stored(tapped.db), "12-05:80 12-10:120 12-15:100", "Refresh rates: stored for the day the device believes");
+    clock("2026-12-15T10:05:00");
+    eq(`${await tapped.store.reloadIfChangedElsewhere()}|${tapped.store.getState().fx.rates.INR}`, "true|100", "and when the date is put right, the rates of the days after it count again");
+
+    // Another tab stored the later rows, so this one doesn't have them in memory.
+    clock("2026-12-05T10:00:00");
+    const tabs = await withRows(december[0]!);
+    await tabs.db.batch(december.slice(1).map((value) => ({ collection: Collections.fxRates, op: "put", value })));
+    clock("2026-12-10T10:00:00");
+    await tabs.store.cacheFxRates(answer(120), unasked);
+    eq(await stored(tabs.db), "12-05:80 12-10:90 12-15:100", "stored by another tab: they count as well");
+
+    // A clock a few minutes fast is past midnight before the day is over, and is then set right.
+    clock("2026-12-15T23:50:00");
+    const fast = await withRows(row("2026-12-14", 90), row("2026-12-15", 100));
+    clock("2026-12-16T00:03:00");
+    await fast.store.cacheFxRates(answer(120), unasked);
+    eq(await stored(fast.db), "12-14:90 12-15:100 12-16:120", "a clock some minutes fast, past midnight: a row for the new day");
+    clock("2026-12-15T23:58:30");
+    await fast.store.cacheFxRates(answer(130), unasked);
+    eq(await stored(fast.db), "12-14:90 12-15:100 12-16:120", "set back over midnight: the row of the day before stays");
+    clock("2026-12-16T09:00:00");
+    await fast.store.cacheFxRates(answer(140), unasked);
+    eq(`${await stored(fast.db)}|${spent(fast.store, "2026-12-15")}|${fast.store.getState().fx.rates.INR}`, "12-14:90 12-15:100 12-16:140|9|140", "and the next morning all is as on any day");
+
+    // The date was a year ahead once and is right again (BUG-136): each day still gets its row.
+    clock("2026-12-15T10:00:00");
+    const ahead = await withRows(row("2026-12-14", 80), row("2027-12-14", 60));
+    await ahead.store.cacheFxRates(answer(90), unasked);
+    eq(`${await stored(ahead.db)}|${ahead.store.getState().fx.rates.INR}`, "12-14:80 12-15:90 2027-12-14:60|90", "after a date a year ahead: today's rates are stored and count");
+    clock("2026-12-16T10:00:00");
+    await ahead.store.cacheFxRates(answer(95), unasked);
+    eq(`${await stored(ahead.db)}|${spent(ahead.store, "2026-12-15")}`, "12-14:80 12-15:90 12-16:95 2027-12-14:60|10", "and so are the next day's");
+
+    // A day without a row: the time on the service's answer says which of the two dates is wrong.
+    clock("2026-12-12T10:00:00");
+    const gap = await withRows(...december);
+    await gap.store.cacheFxRates(answer(120, "2026-12-15T00:02:00Z"), unasked);
+    eq(await stored(gap.db), "12-05:80 12-10:90 12-15:100", "three days behind on a day without a row: none is added, it would count for the days after it");
+    eq(gap.store.getState().fx.rates.INR, 120, "and the new rates count on the screen");
+    clock("2026-11-01T10:00:00");
+    const early = await withRows(...december);
+    await early.store.cacheFxRates(answer(120, "2026-12-15T00:02:00Z"), unasked);
+    eq(await stored(early.db), "12-05:80 12-10:90 12-15:100", "behind the first row: none is added, it would count for all the years before it");
+    clock("2026-12-15T10:00:00");
+    const right = await withRows(row("2026-12-14", 80), row("2027-12-14", 60));
+    await right.store.cacheFxRates(answer(90, "2026-12-15T00:02:00"), unasked);
+    eq(await stored(right.db), "12-14:80 12-15:90 2027-12-14:60", "the date is right and the later row is the wrong one: stored");
+    const alone = await withRows(row("2026-12-14", 80));
+    await alone.store.cacheFxRates(answer(90, "2026-12-18T00:02:00Z"), unasked);
+    eq(await stored(alone.db), "12-14:80 12-15:90", "no later row: stored, whatever time the service gives, as there is nothing it could change");
+
+    // No row of a later day: used on the 10th, not opened until the 15th, and the date says the 10th.
+    clock("2026-12-10T09:00:00");
+    const back = await withRows(...december.slice(0, 2));
+    await back.store.cacheFxRates(answer(120, "2026-12-15T00:02:00Z"), unasked);
+    eq(`${await stored(back.db)}|${back.store.getState().fx.rates.INR}`, "12-05:80 12-10:90|120", "back on the day of the last rates: they stay as they were, and the new ones count on the screen");
+    clock("2026-12-15T09:05:00");
+    eq(`${await back.store.reloadIfChangedElsewhere()}|${spent(back.store, "2026-12-10")}`, "true|10", "the date is put right with the app open: that day has its own rate again");
+    clock("2026-12-10T09:00:00");
+    const hourly = await withRows(...december.slice(0, 2));
+    await hourly.store.cacheFxRates(answer(120, "2026-12-15T00:02:00Z"), unasked);
+    clock("2026-12-15T10:00:00");
+    await hourly.store.cacheFxRates(answer(120, "2026-12-15T00:02:00Z"), unasked);
+    eq(`${await stored(hourly.db)}|${spent(hourly.store, "2026-12-10")}`, "12-05:80 12-10:90 12-15:120|10", "also when the hourly fetch is the first to see it");
+
+    // The days that the wrong date had rates for have come, and the date is right.
+    clock("2026-12-14T10:00:00");
+    const came = await withRows(row("2026-12-13", 80), row("2026-12-14", 60), row("2026-12-15", 61));
+    await came.store.cacheFxRates(answer(120, "2026-12-14T00:02:00"), unasked);
+    eq(await stored(came.db), "12-13:80 12-14:120 12-15:61", "a day that the wrong date had rates for gets its own");
+    clock("2026-12-14T11:01:00");
+    await came.store.cacheFxRates(answer(121, "2026-12-14T11:01:00"), unasked);
+    eq(await stored(came.db), "12-13:80 12-14:121 12-15:61", "and newer ones as on any day, also when they were made this very moment");
+
+    // A date that is always three days behind: the first rates of each day it believes are stored.
+    clock("2026-12-11T10:00:00");
+    const slow = await withRows(row("2026-12-10", 80));
+    for (const [at, INR, madeAt] of [["11T10", 90, "14"], ["11T12", 91, "14"], ["12T10", 92, "15"], ["12T12", 93, "15"]] as const) {
+      clock(`2026-12-${at}:00:00`);
+      await slow.store.cacheFxRates(answer(INR, `2026-12-${madeAt}T00:02:00Z`), unasked);
+    }
+    eq(`${await stored(slow.db)}|${slow.store.getState().fx.rates.INR}`, "12-10:80 12-11:90 12-12:92|93", "always three days behind: one row a day, and the newest rates count");
+
+    // A clock that is a minute behind, when the service makes its rates at midnight.
+    clock("2026-12-15T23:59:30");
+    const minute = await withRows(row("2026-12-15", 100));
+    await minute.store.cacheFxRates(answer(120, "2026-12-16T00:00:00"), unasked);
+    eq(await stored(minute.db), "12-15:100", "a minute behind, still yesterday: yesterday's rates stay");
+    clock("2026-12-16T00:59:31");
+    await minute.store.cacheFxRates(answer(120, "2026-12-16T00:00:00"), unasked);
+    eq(await stored(minute.db), "12-15:100 12-16:120", "and an hour later today has its row");
+  } finally {
+    globalThis.Date = RealDate;
+  }
 }
 
 done();

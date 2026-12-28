@@ -171,6 +171,15 @@ export function transferEntry({ amount, from, to, rateTyped, receivedTyped, stor
   return { shownRate: liveRate !== null ? formatRate(liveRate) : "", shownReceived: text(received), received: received ?? undefined, ok: received !== null && received > 0, by: "live", warning: null };
 }
 
+/** The amount of a stored transfer or correction once its account is one in another currency, as
+ *  text for the field: the same money at `rate`, not the same number (BUG-132). "" without a rate, so
+ *  that it has to be typed. An amount that isn't a number yet stays as it was typed. */
+export function movedAmount(amount: string, rate: number | null): string {
+  const was = readNumber(amount);
+  if (was === null) return amount;
+  return rate === null ? "" : roundMoney(was * rate);
+}
+
 /** The money fields a transaction is SAVED with. `amount`/`currency` are always the account's
  *  side, because balances and net worth read them; a payment in another currency adds what the
  *  merchant charged on top. Returns null when a foreign payment has no valid charge yet. */

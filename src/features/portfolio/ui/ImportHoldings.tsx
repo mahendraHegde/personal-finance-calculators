@@ -356,7 +356,7 @@ export function ImportHoldings({ onClose }: { onClose: () => void }) {
 
   /** What the undo did, and what stayed and why. */
   const [undone, setUndone] = useState<string[] | null>(null);
-  useStepTop(body, undone ? "undone" : done ? "done" : step);
+  const justCame = useStepTop(body, undone ? "undone" : done ? "done" : step);
 
   const undo = async (): Promise<void> => {
     if (!done?.batchId) return;
@@ -391,7 +391,7 @@ export function ImportHoldings({ onClose }: { onClose: () => void }) {
 
   if (undone) {
     return (
-      <Modal ref={dialog} title={TITLE} onClose={onClose}>
+      <Modal ref={dialog} title={TITLE} onClose={onClose} waits={justCame}>
         <div ref={body} tabIndex={-1} className="scroll-mt-20 space-y-3 outline-none">
           <UndoneLines lines={undone} />
           <div className="flex justify-end">
@@ -409,7 +409,7 @@ export function ImportHoldings({ onClose }: { onClose: () => void }) {
     const nothingNew = done.batchId === null;
     const onlyAnswers = done.holdings + done.events + done.removed === 0;
     return (
-      <Modal ref={dialog} title={TITLE} onClose={onClose} leave={busy ? "busy" : undefined} wide>
+      <Modal ref={dialog} title={TITLE} onClose={onClose} leave={busy ? "busy" : undefined} waits={justCame} wide>
         <div ref={body} tabIndex={-1} className="scroll-mt-20 space-y-4 py-2 text-center outline-none">
           {nothingNew ? (
             <p className="text-sm text-slate-600">Nothing was added: every transaction in this file is already in your holdings.</p>
@@ -465,6 +465,7 @@ export function ImportHoldings({ onClose }: { onClose: () => void }) {
       info={ABOUT}
       onClose={onClose}
       leave={busy ? "busy" : table ? "Leave this import? Nothing has been imported yet, and what you matched and answered here isn't kept." : undefined}
+      waits={justCame}
       wide
     >
       {/* 44 px: what a finger can hit. */}

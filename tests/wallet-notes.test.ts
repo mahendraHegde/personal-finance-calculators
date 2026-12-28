@@ -136,6 +136,8 @@ section("BUG-35: a record added after the reading leaves the reading in net wort
     await refresh(store, { ...GOOD, down: true }, "2026-12-01");
     eq(currentHoldingValue(eventsOf(store, sol.id)), 10000, `${what}, and the wallet can't be read: SOL still counts $10,000`);
     eq(counted(store), 44500, "…and the total stays $44,500");
+    // A payment too (BUG-131): the money may have left the wallet with it.
+    eq(overtakenReading(eventsOf(store, sol.id))?.value.amount, 10000, "…known to be from before that record, so the return isn't worked out from it");
   }
 
   const store = await start();

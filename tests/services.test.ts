@@ -121,6 +121,9 @@ section("[fx] parse + overrides + rebase");
   const fx = parseErApi({ result: "success", base_code: "USD", rates: { USD: 1, INR: 80, CLP: 950 } });
   eq(fx.base, "USD", "base USD");
   eq(fx.rates.INR, 80, "INR rate parsed");
+  eq(parseErApi({ result: "success", time_last_update_unix: 1797292952, rates: { USD: 1 } }).madeAt, 1797292952, "and the time the service made them");
+  const madeAt = ["1797292952", null, 0, {}, undefined].map((time_last_update_unix) => parseErApi({ result: "success", time_last_update_unix, rates: { USD: 1 } }).madeAt);
+  ok(madeAt.every((t) => t === undefined), "a time that is none counts as not given");
 
   let threw = false;
   try {

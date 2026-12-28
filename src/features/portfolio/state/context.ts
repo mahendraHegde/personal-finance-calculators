@@ -5,6 +5,7 @@
 import { createContext, useContext, useSyncExternalStore } from "react";
 import type { PortfolioState, PortfolioStore } from "./store";
 import type { SyncController, SyncStatus } from "./sync-controller";
+import { lostHere, watchLost } from "./had-data";
 
 export interface PortfolioContextValue {
   store: PortfolioStore;
@@ -32,4 +33,10 @@ export function usePortfolio(): {
 export function useSyncStatus(): SyncStatus {
   const { sync } = useCtx();
   return useSyncExternalStore(sync.subscribe, sync.getStatus);
+}
+
+/** Set while the app is empty because this browser lost its data (BUG-150). */
+export function useLostHere(): ReturnType<typeof lostHere> {
+  const { state } = usePortfolio();
+  return useSyncExternalStore(watchLost, () => lostHere(state));
 }

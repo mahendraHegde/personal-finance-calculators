@@ -42,7 +42,7 @@ function isAfter(a: HoldingEvent, b: HoldingEvent): boolean {
   const bc = b.createdAt ?? "";
   if (ac !== bc) return ac > bc;
   if (a.type === "valuation" && b.type === "valuation") {
-    const [ae, be] = [editTime(a) ?? 0, editTime(b) ?? 0];
+    const [ae, be] = [a, b].map((e) => (typedAt(e) === e.editedAt ? editTime(e) : Date.parse(typedAt(e) ?? "")) || 0) as [number, number];
     if (ae !== be) return ae > be;
   }
   return a.id > b.id;
@@ -72,10 +72,11 @@ export const isWorkedOut = (e: Pick<HoldingEvent, "id">): boolean => e.id.starts
 
 /**
  * Current market value = the latest `valuation` amount — but only if it isn't
- * stale. If any buy/sell/dividend/adjustment was recorded AFTER the latest
+ * stale. If any buy/sell/opening/adjustment was recorded AFTER the latest
  * valuation (including LATER THE SAME DAY, via createdAt), that valuation no
- * longer reflects the position (you sold out, or a payout dropped the value),
- * so we return null rather than a misleading figure.
+ * longer reflects the position (you sold out, say), so we return null rather than
+ * a misleading figure. A dividend, rent or interest payment changes nothing about
+ * what is held, so the value goes on counting (BUG-131).
  *
  * A trade dated before the value but recorded after it (BUG-22) changes the units the value was
  * worked out from. A live-price value carries its price per unit, so it is the units held now
@@ -83,7 +84,8 @@ export const isWorkedOut = (e: Pick<HoldingEvent, "id">): boolean => e.id.starts
  * entered by hand on a holding tracked in units, which can't be worked out again) a buy or sale
  * recorded after it, with or without units, leaves the holding needing a value: the saved amount
  * no longer matches it (`overtakenBy` names that record for the screens). An opening recorded
- * after a value entered by hand leaves it: see `lateTrade`.
+ * after a value entered by hand leaves it: see `lateTrade`. A live price with no trade left at all is
+ * the price of nothing (`priceOfNothing`, BUG-160).
  *
  * A wallet holding is the exception (BUG-35): its value is what the wallet held when it was read,
  * and the buys and sales typed there only record what was paid. So a record added after the
@@ -97,16 +99,32 @@ export function currentHoldingValue(events: HoldingEvent[]): number | null {
   // comes from holdingPnl's closed branch.
   if (isClosed(events)) return null;
   const v = latestValuation(events);
-  if (!v || v.amount === undefined) return null;
+  if (!v || v.amount === undefined || priceOfNothing(events, v)) return null;
   if (overtaking(events, v)) return isWalletValued(events) ? v.amount : null;
   if (isPricedMark(v) && unitsPriceIt(events)) return netUnits(events)! * v.price;
   return v.amount;
 }
 
+/** Is `v`, the holding's latest value, a refresh's price with nothing left to price? Such a value was
+ *  worked out from units, and every entry they came from was taken out since (BUG-160): what was saved
+ *  with it is what those units were worth. A value typed by hand on a holding without a buy stays. */
+export const priceOfNothing = (events: readonly HoldingEvent[], v: HoldingEvent): boolean =>
+  isPricedMark(v) && events.every((e) => e.type === "valuation" || e.type === "dividend");
+
 /** The record that overtook value `v`, the holding's latest, if any: one dated after it (or the same
- *  day and recorded later), or a trade it can't account for (`lateTrade`). */
-const overtaking = (events: readonly HoldingEvent[], v: HoldingEvent): HoldingEvent | undefined =>
-  events.find((e) => e.type !== "valuation" && invalidatesValuation(e, v)) ?? lateTrade(events, v);
+ *  day and recorded later), or a trade it can't account for (`lateTrade`). A payment received does so
+ *  only for a wallet's reading (`overtakenReading`): the money may have left the wallet. */
+const overtaking = (events: readonly HoldingEvent[], v: HoldingEvent): HoldingEvent | undefined => {
+  let wallet: boolean | undefined; // asked once, and only when a payment is newer than the value
+  return events.find((e) => e.type !== "valuation" && invalidatesValuation(e, v) && (e.type !== "dividend" || (wallet ??= isWalletValued(events)))) ?? lateTrade(events, v);
+};
+
+/** A payment recorded after the holding's latest value. The value goes on counting (BUG-131), but the
+ *  money may still be in it, so it isn't good enough to pay the holding out by (`autoPayoutState`). */
+export const paidSinceValue = (events: readonly HoldingEvent[]): boolean => {
+  const v = latestValuation(events);
+  return v !== undefined && events.some((e) => e.type === "dividend" && invalidatesValuation(e, v));
+};
 
 /** Are these the records of a holding whose value is read from a wallet? By the values the wallet
  *  refresh wrote, or by the id it gave the holding (its only value may have been edited by hand). */
@@ -154,8 +172,8 @@ function lateTrade(events: readonly HoldingEvent[], v: HoldingEvent): HoldingEve
 }
 
 /** Why the holding shows no value though its latest value is dated on or after every record:
- *  the value and the record added after it, the latest one. That is a buy, sale, dividend,
- *  adjustment or opening dated the same day and recorded after it, or a trade dated before it
+ *  the value and the record added after it, the latest one. That is a buy, sale, adjustment or
+ *  opening dated the same day and recorded after it, or a trade dated before it
  *  that it can't account for (`lateTrade`, BUG-22). Undefined when the value shows, or is missing
  *  for another reason (sold out, no value, a deposit's worked-out value, a record dated after it,
  *  or one the same day whose order isn't known). The card and the detail say it, so the dash comes with its reason. */
@@ -167,7 +185,7 @@ export function overtakenBy(events: HoldingEvent[]): { value: HoldingEvent; trad
   if (!v || v.amount === undefined || isWorkedOut(v) || isWalletValued(events)) return undefined;
   let sameDay: HoldingEvent | undefined;
   for (const e of events) {
-    if (e.type === "valuation" || !invalidatesValuation(e, v)) continue;
+    if (e.type === "valuation" || e.type === "dividend" || !invalidatesValuation(e, v)) continue;
     if (e.date !== v.date || e.createdAt === undefined || v.createdAt === undefined) return undefined;
     if (!sameDay || e.createdAt > sameDay.createdAt!) sameDay = e;
   }
@@ -176,8 +194,30 @@ export function overtakenBy(events: HoldingEvent[]): { value: HoldingEvent; trad
   return trade ? { value: v, trade } : undefined;
 }
 
+/** The edit time of an entry as the figures go by it: for a restored value the one it had in the backup, as
+ *  noted next to the later one that it was given (`restoredValue`), until it is saved again. */
+function typedAt(e: HoldingEvent): string | undefined {
+  const [, at, before] = /^restored (\S+) ?(\S*)$/.exec(String((e as { author?: unknown }).author)) ?? [];
+  return at !== undefined && at === e.editedAt ? before || undefined : e.editedAt;
+}
+
+/** `value`, which a restore writes with a later edit time than `was`, the same one in the backup. The merge on
+ *  another device needs that time to start on it, and the figures need the one from the backup: with the later
+ *  one the value would seem to know of a trade that was entered after it. So that one is noted (BUG-155).
+ *  Versions before this one don't read the note, and take the value for one of the later time. */
+export function restoredValue(value: HoldingEvent, was: HoldingEvent): HoldingEvent {
+  if (typedAt(value) === typedAt(was)) return value;
+  // Just after the time it has: that can be the one of a copy that says the same, without the note. No later, as
+  // an edit made on another device after that copy counts for more.
+  const editedAt = new Date(Date.parse(value.editedAt!) + 1).toISOString();
+  return { ...value, editedAt, author: `restored ${editedAt} ${typedAt(was) ?? ""}`.trim() } as HoldingEvent;
+}
+
 /** When an entry was last saved, as far as it is known. */
-export const lastSaved = (e: HoldingEvent): string | undefined => (e.editedAt !== undefined && e.editedAt > (e.createdAt ?? "") ? e.editedAt : e.createdAt);
+export function lastSaved(e: HoldingEvent): string | undefined {
+  const edited = typedAt(e);
+  return edited !== undefined && edited > (e.createdAt ?? "") ? edited : e.createdAt;
+}
 
 /** A buy, sale or opening recorded after value `v` was last saved, whatever its date. Records
  *  without the times (older or imported data) keep the date rule alone. */
@@ -575,6 +615,7 @@ export function fdAccrualValuation(
   if (holding.incomeMode !== "accumulating") return null;
   if (events.some((e) => e.type === "sell" || e.type === "dividend")) return null;
   const manual = latestValuation(events);
+  if (manual && priceOfNothing(events, manual)) return null; // an investment with a live price, made a deposit later
   let amount: number;
   if (manual && manual.amount !== undefined) {
     // Re-base from the reconciled figure (this is how a manual valuation overrides), and add

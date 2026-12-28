@@ -122,4 +122,9 @@ export interface StorageAdapter {
     opts?: ImportOptions,
   ): Promise<void>;
   close(): Promise<void>;
+  /** Called when the connection was ended from outside: the data was removed, or can't be reached. */
+  onEnded?: () => void;
+  /** What is stored in a collection now, over a new connection and without making a database:
+   *  null when there is none any more. Fails when it can't be read. */
+  lookAgain?(name: string): Promise<Entity[] | null>;
 }

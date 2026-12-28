@@ -24,13 +24,17 @@ import {
   type MergePlan,
 } from "../../../lib/sync/merge";
 import { DELETION_CAP } from "../../../lib/sync/deletions";
+import { keptTwice, type KeptTwice, type MaybeTwice } from "../domain/recorded-twice";
 import { formatDate, formatDateTime, formatMoney, todayIso, withoutResidue } from "../../../lib/util/format";
 import { Eye, EyeOff } from "lucide-react";
-import { balanceNote, netWorthNote, type BalanceChange, type MergeFigures } from "./merge-figures";
+import { alikeIn } from "../domain/other-currency";
+import { balanceNote, netWorthNote, type BalanceChange, type CountedLines, type MergeFigures } from "./merge-figures";
 import { shownBalance } from "./helpers";
 import { Badge, Button, Modal } from "./components";
+import { useTooSoon } from "./use-too-soon";
 import { InfoTip } from "../../../components/retirement/ui";
 import {
+  batchNote,
   changesToShow,
   deletionNote,
   describe,
@@ -44,6 +48,7 @@ import {
   newerBy,
   showValue,
   SYNC_HELP,
+  twiceLines,
   type DisplayContext,
   type RecordResolver,
 } from "./merge-labels";
@@ -57,6 +62,8 @@ export function MergeModal({
   ackUnavailable = false,
   error,
   figuresFor,
+  countedFor,
+  twice,
 }: {
   plan: MergePlan;
   onCancel: () => void;
@@ -74,7 +81,12 @@ export function MergeModal({
   /** Works out what the merge does to net worth and balances with the choices so far (item F,
    *  `figuresForMerge`). Without it the dialog doesn't offer the figures. */
   figuresFor?: (choices: Record<string, ConflictChoice>, deletionChoices: Record<string, DeletionChoice>) => MergeFigures;
+  /** Names the entries that will count in another currency than they are in, when there can be any (`countedForMerge`). */
+  countedFor?: (choices: Record<string, ConflictChoice>, deletionChoices: Record<string, DeletionChoice>) => CountedLines;
+  /** What the merge may keep from both devices although it is the same thing (`maybeTwice`). */
+  twice?: readonly MaybeTwice[];
 }) {
+  const tooSoon = useTooSoon(); // its Merge, or a choice, can come up right under the tap on "Merge"
   // Start from the plan's suggestions; the user only changes what they disagree with.
   const [choices, setChoices] = useState<Record<string, ConflictChoice>>({});
   const choiceFor = (c: MergeConflict): ConflictChoice => choices[conflictKey(c)] ?? c.suggestion;
@@ -107,6 +119,13 @@ export function MergeModal({
     [picks, plan, choices, batches],
   );
   const settled = useMemo(() => settleDeletions(plan, choices, deletionChoices), [plan, choices, deletionChoices]);
+  const counted = useMemo(() => countedFor?.(choices, deletionChoices), [countedFor, choices, deletionChoices]);
+  /** How many entries differ in what no person changed, with nothing to ask about them. */
+  const alike = useMemo(() => {
+    const asked = new Set(plan.conflicts.map((c) => c.id));
+    return alikeIn(plan).filter((p) => !asked.has(p.mine.id)).length;
+  }, [plan]);
+  const bothStay = useMemo(() => keptTwice(twice ?? [], choices, settled.choice), [twice, choices, settled]);
   const deletionFor = useCallback(
     (d: MergeDeletion): DeletionChoice => settled.choice[conflictKey(d)] ?? d.suggestion,
     [settled],
@@ -324,7 +343,7 @@ export function MergeModal({
   }, [plan.merged, plan.deletions]);
 
   return (
-    <Modal title="Combine both devices" onClose={onCancel} wide scrollPaddingBottom={barHeight + 8} info={SYNC_HELP.merge}>
+    <Modal title="Combine both devices" onClose={onCancel} waits={tooSoon} wide scrollPaddingBottom={barHeight + 8} info={SYNC_HELP.merge}>
       <div className="space-y-4">
         {/* ---------- what will happen ---------- */}
         <div className="rounded-lg bg-blue-50 p-3 text-sm text-slate-700">
@@ -338,7 +357,9 @@ export function MergeModal({
               ? `Every item on this device stays and anything only the other device has is added, except ${s.deletions === 1 ? "the record" : `the ${s.deletions.toLocaleString()} records`} below that one device deleted: you choose for ${s.deletions === 1 ? "it" : "those"}.`
               : "Nothing is deleted: every item on this device stays, and anything only the other device has is added."}{" "}
             {s.conflicts === 0
-              ? "No item differs between the two, so there's nothing to decide."
+              ? alike > 0
+                ? "There's nothing you have to decide."
+                : "No item differs between the two, so there's nothing to decide."
               : `${s.conflicts} item${s.conflicts === 1 ? "" : "s"} differ${s.conflicts === 1 ? "s" : ""} between the two devices.`}
           </p>
           {/* The DEFAULT outcome, stated here and not only in a counter far below the fold: doing
@@ -413,7 +434,10 @@ export function MergeModal({
           {s.identical} {s.identical === 1 ? "is" : "are"} already the same on both.
           {s.recomputed > 0 &&
             ` ${s.recomputed === 1 ? "That includes 1 automatic card payment whose amount or currency differs" : `That includes ${s.recomputed} automatic card payments whose amount or currency differs`}: auto-pay works both out again from the card's charges once the merge is written, so there's nothing to choose.`}
+          {alike > 0 &&
+            ` That includes ${alike === 1 ? "1 entry" : `${alike.toLocaleString()} entries`} whose amount or currency differs though nobody changed it: the merge takes one for both, so there's nothing to choose.`}
         </p>
+        <TwiceNote twice={bothStay} display={display} />
         <MaybeDeletedNote plan={plan} display={display} />
 
         {byCollection.length > 0 && (
@@ -591,6 +615,9 @@ export function MergeModal({
           </div>
         )}
 
+        {/* Below the choices: it changes with them, and above them it would move them from under the finger. */}
+        {counted && counted.lines.length > 0 && <CountedNote {...counted} />}
+
         {/* One scroll area for the whole dialog, and this bar stays at its bottom: the choices so far
             and the buttons are always in reach, however long the lists. Two lists that scrolled on
             their own inside the dialog put Merge below both of them. */}
@@ -611,6 +638,11 @@ export function MergeModal({
                     {part}
                   </span>
                 ))}
+                {counted && counted.lines.length > 0 && (
+                  <span className="block">
+                    Another currency: {counted.lines.length === 1 ? "1 entry" : `${counted.lines.length.toLocaleString()} entries`}, listed above. Check the balance after merging.
+                  </span>
+                )}
               </p>
             )}
             {/* Side by side even on a phone, so the bar takes one row of buttons, not two. */}
@@ -861,6 +893,7 @@ const DeletionBatch = memo(function DeletionBatch({
     [items, stayFirst],
   );
   const n = (k: number): string => k.toLocaleString();
+  const note = batchNote(items);
   return (
     <li className="rounded-lg border border-slate-200 p-3">
       <p className="text-sm text-slate-700">
@@ -870,6 +903,7 @@ const DeletionBatch = memo(function DeletionBatch({
         </span>
       </p>
       <p className="mt-1 text-xs text-slate-500">{kindsText}.</p>
+      {note && <p className="mt-1 text-xs text-slate-600">{note}</p>}
       {stayFirst.size > 0 && (
         <p className="mt-1 text-xs text-slate-600">
           {stayFirst.size === 1 ? "1 of them stays" : `${n(stayFirst.size)} of them stay`} even with Delete these.{" "}
@@ -924,10 +958,62 @@ const DeletionBatch = memo(function DeletionBatch({
   );
 });
 
+/** The entries that count in another currency than they are in once the merge is done (BUG-154). */
+function CountedNote({ what, lines, toDo }: CountedLines) {
+  const [shown, setShown] = useState(PAGE);
+  return (
+    <div className="space-y-2 rounded-lg bg-amber-50 p-3 text-xs text-amber-800">
+      <p>
+        <b>After merging, {what}.</b> The merge leaves {lines.length === 1 ? "its amount as it is" : "their amounts as they are"}, and the balance takes the number for the
+        account's currency. {toDo}
+      </p>
+      <ul className="space-y-1">
+        {lines.slice(0, shown).map((line, i) => (
+          <li key={i} className="break-words">
+            {line()}
+          </li>
+        ))}
+      </ul>
+      <ShowMore left={lines.length - shown} onMore={() => setShown((n) => n + PAGE)} />
+    </div>
+  );
+}
+
 /** One record a device deleted, with its two outcomes. Memoised like a conflict row. `usedBy`:
  *  how many records staying in the merge point at it, which keeps it whatever is chosen (0: none
  *  do). `comesBackWhole`: suggested to come back with the investment it was deleted with, which
  *  stays (see `deletionNote`). */
+/** What each device has in its own way and the merge keeps twice (BUG-130). Said, not asked: two corrections of one
+ *  day can each have a reason, and which record of a deposit's end is wrong only the person knows. */
+function TwiceNote({ twice, display }: { twice: readonly KeptTwice[]; display: DisplayContext }) {
+  const [shown, setShown] = useState(PAGE);
+  if (twice.length === 0) return null;
+  const deposits = twice.some((t) => t.kind === "deposit");
+  return (
+    <div className="rounded-lg bg-amber-50 p-3 text-xs text-amber-800">
+      <p>
+        <b>Each device has its own version of {twice.length === 1 ? "this" : "these"}, and merging keeps both.</b> If they stand for the same
+        thing, the money counts twice: delete one of them after merging.
+        {deposits &&
+          " For a deposit, first pick the right device's version of its records below, if any are listed. If this note stays, delete the wrong bank entry or new deposit after merging, and one of its two sales if it has two."}
+      </p>
+      <ul className="mt-2 space-y-2">
+        {twice.slice(0, shown).map((t) => {
+          const { about, here, there } = twiceLines(t, display);
+          return (
+            <li key={`${t.kind}:${t.id}:${t.date ?? ""}`} className="break-words">
+              <span className="font-medium">{about}</span>
+              <span className="block">This device: {here}</span>
+              <span className="block">Other device: {there}</span>
+            </li>
+          );
+        })}
+      </ul>
+      <ShowMore left={twice.length - shown} onMore={() => setShown((n) => n + PAGE)} />
+    </div>
+  );
+}
+
 /** How many of the records the merge keeps may be ones a device deleted and no longer lists, its
  *  deletion list having been cut at DELETION_CAP. Nothing says which: they are kept, as any record
  *  only one side has always was, and named here so they can be checked. */

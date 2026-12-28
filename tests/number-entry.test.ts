@@ -3,14 +3,15 @@
 
 import { readdirSync, readFileSync } from "node:fs";
 import { signChanged, stepped } from "../src/components/retirement/format";
+import { hasNoDecimals } from "../src/lib/money/currency";
 import { createMemoryStorage } from "../src/lib/storage/memory-adapter";
 import { numberProblem, readNumber, unreadable } from "../src/lib/util/number";
-import { transferEntry, type StoredTransfer, type TransferEntryInput } from "../src/features/portfolio/domain/fx-entry";
+import { movedAmount, transferEntry, type StoredTransfer, type TransferEntryInput } from "../src/features/portfolio/domain/fx-entry";
 import { validateFdInput } from "../src/features/portfolio/domain/holdings";
 import { parseBands } from "../src/features/portfolio/domain/interest-terms";
 import { SCHEMA } from "../src/features/portfolio/model/schema";
 import { createPortfolioStore } from "../src/features/portfolio/state/store";
-import { unreadableText } from "../src/features/portfolio/ui/number-fields";
+import { DATE_ID, unreadableText, unreadBesideSave } from "../src/features/portfolio/ui/number-fields";
 import { done, eq, ok, section } from "./_harness";
 
 section("[27] a plain number is read, a comma never is");
@@ -34,6 +35,16 @@ section("[27] a plain number is read, a comma never is");
   for (const n of [0.1 + 0.2, 1e-7, 123456789.123456, 5e21]) eq(readNumber(String(n)), n, `${n} stays itself through a form`);
 }
 
+section("[134] in a currency without decimals a point is refused too");
+{
+  // 1.500 is one thousand five hundred to one person and one and a half to another.
+  const plain = "Type it without points or commas, like 1500";
+  for (const text of ["1.500", "1.5", "1.500.000", "1500.", "1,500", "1.500,25"]) eq(numberProblem(text, true), plain, `"${text}" pesos isn't read`);
+  for (const text of ["1500", "-1500", " 0 ", ""]) eq(numberProblem(text, true), undefined, `"${text}" is fine`);
+  eq(numberProblem("abc", true), "Not a number", "and other text is no number there either");
+  eq(["CLP", "JPY", "USD", "INR", "EUR"].filter(hasNoDecimals).join(), "CLP,JPY", "pesos and yen have no decimals");
+}
+
 section("[27] a rate below zero, on a keypad without a minus key");
 {
   // The "+/−" button under the box: what is in the box before and after.
@@ -52,6 +63,14 @@ section("[27] beside Save: which field can't be read");
 {
   eq(unreadableText(["Total cost"]), "“Total cost” can't be read as a number. Correct it and you can save.", "one field");
   eq(unreadableText(["Units", "Fee", "Units"]), "“Units” and “Fee” can't be read as numbers. Correct them and you can save.", "two fields, each once");
+  // In a form with a date it stands beside the buttons, so it is short.
+  const beside = (...fields: Array<[string, string]>) => unreadBesideSave(new Map(fields));
+  const [since, date, units, fee]: Array<[string, string]> = [[`${DATE_ID}1`, "Since"], [`${DATE_ID}2`, "Date"], ["n1", "Units"], ["n2", "Fee"]];
+  eq(beside([`${DATE_ID}1`, ""]).dates, "", "BUG-133: nothing while a date is being typed");
+  eq(beside(date).dates, "“Date” needs a date like 31/12/2026.", "a date that can't be read");
+  eq(beside(units, since, date).dates, "“Since” and “Date” need dates like 31/12/2026.", "all the dates");
+  eq(beside(date, [`${DATE_ID}3`, "Date"]).dates, "“Date” needs a date like 31/12/2026.", "each name once");
+  eq(beside(since, units, fee).number, "“Units” can't be read as a number.", "of the numbers the first: each says it at its field too");
 }
 
 section("[27] set quantity held: what the form doesn't show stays");
@@ -173,6 +192,14 @@ section("[26] a new transfer starts from today's rate, as before");
 {
   const fresh = at({ stored: undefined });
   eq(`${fresh.received}|${fresh.by}|${fresh.ok}`, "100|live|true", "8000 × 0.0125 = 100");
+}
+
+section("[132] moved to an account in another currency: the same money, not the same number");
+{
+  eq(movedAmount("8000", 0.0125), "100", "8000 rupees at 0.0125 are 100 dollars");
+  eq(movedAmount("1001", 0.0125), "12.51", "to the cent: 12.5125");
+  eq(movedAmount("8000", null), "", "without a rate the amount has to be typed");
+  eq(movedAmount("8,000", 0.0125) + "|" + movedAmount("", 0.0125), "8,000|", "what can't be read stays, for the field to say so");
 }
 
 done();

@@ -213,6 +213,8 @@ export function syncSituation(
   status: SyncStatus,
   opts: {
     dismissedApplied?: number | null;
+    /** Something here hasn't gone to the folder yet (the store's `dirty`). */
+    unsent?: boolean;
     formatTime?: (iso: string) => string;
     formatDate?: (iso: string) => string;
   } = {},
@@ -410,7 +412,9 @@ export function syncSituation(
     if (busy) return { label: "Syncing…", tone: "ok", title: undefined };
     if (status.phase === "ready") {
       // "Synced" is only honest once the folder has actually been LOOKED at and found equal — it
-      // used to show for a device that had never checked.
+      // used to show for a device that had never checked. Nor while something typed here is still
+      // waiting to go out: someone who closes the app on "Synced" leaves it here (BUG-141).
+      if (checkedAt && opts.unsent) return { label: "Not sent yet", tone: "idle", title: "Sent a few seconds after the last change" };
       return checkedAt
         ? { label: `Synced · ${formatTime(checkedAt)}`, tone: "ok", title: "Last checked the shared folder" }
         : { label: "Not checked yet", tone: "idle", title: undefined };

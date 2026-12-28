@@ -71,6 +71,453 @@ section("[release] the new worker tells every open page which build serves it, o
   eq(asker.sent.length, 1, "any other message, or one with nobody to answer, gets no answer");
 }
 
+/** A file: its text, or the number of a failed answer, or an answer with a status and a text of its own.
+ *  The type is the one its name asks for, also of an error, unless one is given ("" for none). A text
+ *  that starts with "cut:" breaks off before its end. */
+type Answer = { status: number; text: string; type?: string };
+type SiteFile = string | number | Answer;
+/** What a website in trouble can send for everything, with a status that says all is well. */
+const APOLOGY: Answer = { status: 200, text: "<h1>We'll be back soon</h1>", type: "text/html; charset=utf-8" };
+const TYPES: Record<string, string> = { js: "text/javascript; charset=utf-8", css: "text/css", svg: "image/svg+xml", "/": "text/html" };
+/** Does a browser take this answer for the page, or for a script or a style that it names? Tried in
+ *  Chrome: a script needs a script's type, a style and a page must not have the type of something else. */
+const taken = (name: string, res: Response): boolean => (name.endsWith(".js") ? /javascript/i : name.endsWith(".css") ? /css|^$/i : /text\/html|^$/i).test(res.headers.get("Content-Type") ?? "");
+/** The worker of public/sw.js on a device, with the files it has kept and a website of the test's own. */
+function pretendDevice(kept: Record<string, SiteFile> = {}) {
+  const AT = "https://example.test/app/";
+  const answerOf = (f: SiteFile, name: string): Answer => ({ type: TYPES[/\w*\/?$/.exec(name)![0]], ...(typeof f === "number" ? { status: f, text: `error ${f}` } : typeof f === "string" ? { status: 200, text: f } : f) });
+  const made = ({ status, text, type }: Answer): Response => {
+    const res = new Response(text, { status, headers: type ? { "Content-Type": type } : {} });
+    if (!type) res.headers.delete("Content-Type"); // a text gets one by itself
+    return res;
+  };
+  const files = new Map(Object.entries(kept).map(([k, v]) => [new URL(k, AT).href, answerOf(v, k)]));
+  const d = {
+    site: {} as Record<string, SiteFile>,
+    offline: false,
+    /** The website doesn't get on with this file until `getsOn` is called. */
+    stalls: "",
+    /** The error with which the disk refuses another file. */
+    disk: "",
+    /** Called with each address asked for, before the website answers. */
+    onRequest: (() => {}) as (path: string) => void,
+    requests: [] as string[],
+    writes: [] as string[],
+    tookOver: false,
+    kept: files,
+    /** What the worker has set a time for, and has to wait for in this test: no real time goes by. */
+    timers: [] as { ms: number; then: () => void }[],
+  };
+  const url = (r: string | { url: string }): string => new URL(typeof r === "string" ? r : r.url, AT).href;
+  /** Good answers that the browser itself holds on to for ten minutes, also without a connection. Then it
+   *  asks whether they have changed, and when not goes on with what it has, its type too, as Chrome does. */
+  const browserHas = new Map<string, Answer & { old?: boolean }>();
+  let getsOn = (): void => {};
+  const stalled = new Promise<void>((yes) => (getsOn = yes));
+  const pretendFetch = async (r: string | { url: string }, how: { cache?: string } = {}): Promise<Response> => {
+    const path = url(r).slice(AT.length) || "./";
+    const held = browserHas.get(path);
+    if (held && !held.old && !how.cache) return made(held);
+    d.onRequest(path);
+    if (d.offline) throw new TypeError("Failed to fetch");
+    d.requests.push(path);
+    if (d.stalls === path) await stalled;
+    let answer = answerOf(d.site[path] ?? 404, path);
+    if (answer.status === 200 && answer.text === held?.text && how.cache !== "reload") answer = { ...held, old: false } as Answer;
+    const file = answer.text;
+    if (!file.startsWith("cut:")) {
+      if (answer.status === 200) browserHas.set(path, answer);
+      return made(answer);
+    }
+    let sent = false;
+    return new Response(
+      new ReadableStream({
+        async pull(c) {
+          // Later than anything that needs no waiting: the browser learns of it last.
+          if (sent) await new Promise((done) => setTimeout(done, 1));
+          if (sent) c.error(new TypeError("network error"));
+          else c.enqueue(new TextEncoder().encode(file.slice(4)));
+          sent = true;
+        },
+      }),
+      { headers: { "Content-Type": answer.type ?? "" } },
+    );
+  };
+  const cache = {
+    match: async (r: string | { url: string }) => {
+      const f = files.get(url(r));
+      return f && made(f);
+    },
+    put: async (r: string | { url: string }, res: Response) => {
+      const text = await res.text().catch(() => {
+        throw new DOMException("Cache.put() encountered a network error", "NetworkError"); // as Chrome says it
+      });
+      if (d.disk) throw new DOMException("Nothing can be stored", d.disk);
+      if (url(r) !== AT) await new Promise((done) => setTimeout(done, 1)); // a script is much bigger than the page
+      files.set(url(r), { status: res.status, text, type: res.headers.get("Content-Type") ?? undefined });
+      d.writes.push(url(r).slice(AT.length) || "./");
+    },
+    add: (r: string) => cache.addAll([r]),
+    addAll: async (all: string[]) => {
+      const got = await Promise.all(all.map((r) => pretendFetch(r)));
+      if (got.some((res) => !res.ok)) throw new TypeError("Request failed");
+      await Promise.all(all.map((r, i) => cache.put(r, got[i])));
+    },
+  };
+  const listeners = new Map<string, (event: unknown) => void>();
+  const self = { addEventListener: (type: string, fn: (event: unknown) => void) => listeners.set(type, fn), location: { origin: "https://example.test" }, skipWaiting: async () => void (d.tookOver = true) };
+  const setTimer = (then: (x: unknown) => void, ms: number, x: unknown): void => void d.timers.push({ ms, then: () => then(x) });
+  new Function("self", "caches", "fetch", "setTimeout", worker)(self, { open: async () => cache, match: cache.match }, pretendFetch, setTimer);
+  /** Long enough for what the worker does after it has answered. */
+  const settle = (): Promise<void> => new Promise((done) => setTimeout(done, 5));
+  /** What the browser was told to wait for: when all of it is done, it may stop the worker. */
+  const work: Promise<unknown>[] = [];
+  const ask = async (path: string, mode: string): Promise<Response> => {
+    let answer: Promise<Response | undefined> = Promise.resolve(undefined);
+    listeners.get("fetch")!({ request: { method: "GET", url: url(path), mode }, respondWith: (p: Promise<Response>) => (answer = p), waitUntil: (p: Promise<unknown>) => work.push(p) });
+    const res = await answer;
+    if (!res) throw new TypeError("no answer");
+    return res;
+  };
+  return Object.assign(d, {
+    ask,
+    settle,
+    work,
+    getsOn,
+    /** So many milliseconds after an opening began. */
+    timePasses: (ms: number) => d.timers.forEach((t) => t.ms <= ms && t.then()),
+    tenMinutesLater: () => browserHas.forEach((held) => (held.old = true)),
+    install: async (): Promise<void> => {
+      let installed: Promise<unknown> = Promise.resolve();
+      listeners.get("install")!({ waitUntil: (p: Promise<unknown>) => (installed = p) });
+      await installed;
+    },
+    /** Open the app: which release shows, "empty" when a file of the page doesn't come, "its source" when
+     *  the browser doesn't take it for a page, or the error. */
+    open: async (address = "./"): Promise<string> => {
+      let shows: string;
+      try {
+        const page = await ask(address, "navigate");
+        const html = await page.text();
+        const wants = [...html.matchAll(/(?:src|href)="\/app\/([^"]+)"/g)].map((m) => m[1]);
+        const got = await Promise.all(wants.map((f) => ask(f, "cors").then((r) => (r.ok && taken(f, r) ? r.text() : "missing")).catch(() => "missing")));
+        const release = /release \d/.exec(html)?.[0] ?? html;
+        shows = !taken("./", page) ? "its source" : got.every((text) => text.includes(release)) ? release : "empty";
+      } catch {
+        shows = "no answer";
+      }
+      await settle();
+      return shows;
+    },
+  });
+}
+const pageOf = (n: number): string => `<title>release ${n}</title><script src="/app/assets/index-${n}.js"></script><link href="/app/assets/index-${n}.css">`;
+/** A whole release, as the website has it and as a device keeps it. */
+const releaseOf = (n: number): Record<string, string> => ({ "./": pageOf(n), [`assets/index-${n}.js`]: `code of release ${n}`, [`assets/index-${n}.css`]: `look of release ${n}` });
+
+section("[release] the offline copy is one whole release, whatever the website answers (BUG-142, BUG-153)");
+{
+  type Site = Record<string, SiteFile>;
+  const without = (what: Site): Site => ({ ...releaseOf(2), ...what });
+  /** Open release 2 on a device that has release 1, then without a connection, within the ten minutes
+   *  for which the browser itself holds on to a page and later, then once all is well, and offline
+   *  again. */
+  const through = async (site: Site, before?: (d: ReturnType<typeof pretendDevice>) => void): Promise<string> => {
+    const d = pretendDevice(releaseOf(1));
+    d.site = site;
+    before?.(d);
+    const during = await d.open();
+    d.offline = true;
+    d.onRequest = () => {};
+    const soon = await d.open();
+    d.tenMinutesLater();
+    const offline = await d.open();
+    d.offline = false;
+    d.site = releaseOf(2);
+    const well = await d.open();
+    d.tenMinutesLater();
+    d.offline = true;
+    return `${during} | ${soon} | ${offline} | ${well} | ${await d.open()}`;
+  };
+  eq(await through(releaseOf(2)), "release 2 | release 2 | release 2 | release 2 | release 2", "all is well: the new release, at once and offline");
+  eq(await through({ "./": 503 }), "release 1 | release 1 | release 1 | release 2 | release 2", "503 for everything: the copy it has goes on opening");
+  eq(await through({}), "release 1 | release 1 | release 1 | release 2 | release 2", "404 for everything: the same");
+  for (const [what, file] of [["not found", 404], ["503", 503], ["cut off", "cut:code of rel"], ["an error page with a good status", APOLOGY]] as const) {
+    eq(await through(without({ "assets/index-2.js": file })), "release 1 | release 1 | release 1 | release 2 | release 2", `the new page's script is ${what}: the release before, and the new one as soon as it is all there`);
+    eq(await through(without({ "assets/index-2.css": file })), "release 1 | release 1 | release 1 | release 2 | release 2", `its style is ${what}: the same`);
+  }
+  // The page and its files as they should be, but one of them without its type or with another.
+  const js = "assets/index-2.js", css = "assets/index-2.css";
+  const typed = (name: string, type: string): Site => without({ [name]: { status: 200, text: releaseOf(2)[name], type } });
+  for (const [name, type] of [[js, ""], [js, "text/plain"], [js, TYPES.css], [css, "text/plain"], [css, TYPES.js], ["./", "text/plain"], ["./", "application/xhtml+xml"], ["./", "application/octet-stream"]]) {
+    eq(await through(typed(name, type)), "release 1 | release 1 | release 1 | release 2 | release 2", `${name} is there as ${type || "nothing in particular"}: the same`);
+    const d = pretendDevice(releaseOf(1));
+    d.site = typed(name, type);
+    await d.open();
+    d.site = releaseOf(2);
+    eq(await d.open(), "release 2", "and the new one as soon as the website is well, though the browser holds on to the other answer");
+  }
+  for (const [name, type] of [["./", ""], ["./", "Text/HTML; charset=UTF-8"], [js, "Text/JavaScript"], [css, ""], [css, "Text/CSS"]]) {
+    eq(await through(typed(name, type)), "release 2 | release 2 | release 2 | release 2 | release 2", `${name} is there as ${type || "nothing in particular"}: fine for a browser, the new release`);
+  }
+  eq(await through(without({ "./": `cut:${pageOf(2)}` })), "release 1 | release 1 | release 1 | release 2 | release 2", "the page itself is cut off: the same");
+  eq(await through(releaseOf(2), (d) => (d.onRequest = (path) => (d.offline ||= path !== "./"))), "release 1 | release 1 | release 1 | release 2 | release 2", "the connection goes once the page is there: the same");
+  eq(await through(without({ "./": APOLOGY })), `${APOLOGY.text} | ${APOLOGY.text} | release 1 | release 2 | release 2`, "a notice in place of the app, with a good status: shown, not kept");
+
+  // A device that can't keep anything more must still get new releases.
+  for (const trouble of ["QuotaExceededError", "UnknownError"]) {
+    eq(await through(releaseOf(2), (d) => (d.disk = trouble)), "release 2 | release 2 | release 1 | release 2 | release 1", `nothing more can be stored (${trouble}): the new release opens, and the copy stays the one before`);
+  }
+
+  const down = pretendDevice(releaseOf(1));
+  down.site = { "./": pageOf(2), [js]: 503, [css]: 404 };
+  await down.open();
+  eq(down.requests.filter((name) => name === js || name === css).sort().join(), `${css},${js}`, "a website in trouble is asked once for each file, not twice");
+  // The style is there at once and can't be stored. That must not hide that the script fails later.
+  for (const [what, file] of [["not found", 404], ["cut off", "cut:code of rel"]] as const) {
+    const late = pretendDevice(releaseOf(1));
+    late.disk = "QuotaExceededError";
+    late.site = without({ [js]: file });
+    late.stalls = js;
+    const shows = late.open();
+    await late.settle();
+    late.getsOn();
+    eq(await shows, "release 1", `no room, and the script is ${what} after a while: the release before`);
+  }
+  // The new worker comes when the website is well, and the browser still holds the page as plain text.
+  const later = pretendDevice(releaseOf(1));
+  later.site = typed("./", "text/plain");
+  await later.open();
+  later.site = releaseOf(2);
+  await later.install();
+  later.offline = true;
+  later.tenMinutesLater();
+  eq(await later.open(), "release 2", "a worker that installs after that has the new release, before the app is opened again");
+
+  const crowded = pretendDevice(releaseOf(1));
+  crowded.disk = "QuotaExceededError";
+  crowded.site = typed("./", "text/plain");
+  eq(await crowded.open(), "release 1", "no room, and the page as plain text: the release before");
+  crowded.site = releaseOf(2);
+  eq(await crowded.open(), "release 2", "the website is well: the new release, though the browser holds on to the plain text");
+
+  // No opening waits for ever. Without another word from the website the release before opens after 5
+  // seconds, and the new one goes on arriving behind it.
+  const opening = (d: ReturnType<typeof pretendDevice>, stalls: string) => {
+    d.site = releaseOf(2);
+    d.stalls = stalls;
+    let shows = "nothing yet";
+    void d.ask("./", "navigate").then(async (r) => (shows = await r.text()));
+    return async (ms: number): Promise<string> => {
+      await d.settle();
+      d.timePasses(ms);
+      await d.settle();
+      return shows;
+    };
+  };
+  for (const stalls of ["./", "assets/index-2.js"]) {
+    const slow = pretendDevice(releaseOf(1));
+    const after = opening(slow, stalls);
+    eq(await after(4999), "nothing yet", `${stalls} doesn't come: 4.999 seconds of waiting`);
+    eq(await after(5000), pageOf(1), "and after 5 the release before opens");
+    slow.getsOn();
+    await Promise.all(slow.work);
+    slow.offline = true;
+    slow.tenMinutesLater();
+    eq(await slow.open(), "release 2", "it comes later: the browser is told to let the worker finish, and the next opening has it, also offline");
+  }
+  // Nothing to give in its place: no copy, or an error page that a worker up to 1.2.0 kept for one.
+  for (const kept of [{}, { "./": 503 }] as Record<string, SiteFile>[]) {
+    const after = opening(pretendDevice(kept), "assets/index-2.js");
+    eq(await after(5000), pageOf(2), `${kept["./"] ? "an error for a copy" : "no copy"}: the new page, which goes on loading its script itself`);
+  }
+
+  const bare = pretendDevice();
+  bare.site = { "./": 503 };
+  eq(await bare.open(), "error 503", "nothing kept yet: the website's own answer");
+  bare.offline = true;
+  eq(await bare.open(), "no answer", "and that answer isn't kept");
+}
+
+section("[release] a new release's worker and the offline copy (BUG-142)");
+{
+  // What the worker of 1.2.0 and before left behind: it kept the new page, and "not found" for its files.
+  const { "assets/index-1.js": code1, "assets/index-1.css": look1 } = releaseOf(1);
+  for (const [what, bad] of [["not found", 404], ["an error page with a good status", APOLOGY], ["text/plain", { ...APOLOGY, type: "text/plain" }]] as [string, SiteFile][]) {
+    const left = { "./": pageOf(2), "assets/index-2.js": bad, "assets/index-2.css": bad, "assets/index-1.js": code1, "assets/index-1.css": look1 };
+    const d = pretendDevice(left);
+    d.site = releaseOf(2);
+    eq(await d.open(), "release 2", `a script an older worker kept as ${what} is asked for again`);
+    d.offline = true;
+    eq(await d.open(), "release 2", "and then it is there offline");
+    const full = pretendDevice(left);
+    full.site = releaseOf(2);
+    full.disk = "QuotaExceededError";
+    eq(await full.open(), "release 2", "also on a device with no room left to keep it");
+    const e = pretendDevice({ ...left, "./": 503 });
+    e.site = releaseOf(2);
+    await e.install();
+    e.offline = true;
+    eq(await e.open(), "release 2", "the new worker mends the copy when it installs, before the app is opened again");
+  }
+
+  for (const [what, site] of [["down", { "./": 503 }], ["without the scripts", { "./": pageOf(2) }]] as const) {
+    const f = pretendDevice(releaseOf(1));
+    f.site = site;
+    await f.install();
+    ok(f.tookOver, `installed while the website is ${what}: it takes over all the same`);
+    f.tenMinutesLater();
+    f.offline = true;
+    eq(await f.open(), "release 1", "and the copy stays the release before");
+  }
+
+  const g = pretendDevice(releaseOf(1));
+  g.site = releaseOf(2);
+  await g.install();
+  eq(g.writes.at(-1), "./", "the page is kept last");
+  const h = pretendDevice(releaseOf(1));
+  h.site = releaseOf(2);
+  await h.ask("./", "navigate");
+  h.offline = true;
+  h.tenMinutesLater();
+  eq(await h.open(), "release 2", "the copy is complete before the new page is given: closing the app at once does no harm");
+  const k = pretendDevice(releaseOf(1));
+  k.site = releaseOf(2);
+  await k.open();
+  eq([...k.requests].sort().join(), "./,assets/index-2.css,assets/index-2.js", "a new release opened before its worker is there: each file asked for once, for the copy and the page together");
+  eq([...g.requests].sort().join(), "./,assets/index-2.css,assets/index-2.js", "installing asks for each file once");
+  g.requests.length = 0;
+  g.tenMinutesLater();
+  await g.open();
+  eq([...g.requests].sort().join(), "./,assets/index-2.css,assets/index-2.js", "and so does opening the app, as before");
+  eq(await (await g.ask("assets/index-1.js", "cors")).text(), code1, "a tab still open on the release before finds its files");
+  g.requests.length = g.writes.length = 0;
+  g.tenMinutesLater();
+  await g.ask("./", "navigate");
+  eq(g.requests.join(), "./", "opened again: no file is asked for before the page is given");
+  eq(g.writes.join(), "", "and nothing is written, so a phone that dies at that moment has the copy");
+  // An error that an older worker kept can have the app's page as its text (a 404 page made of it).
+  const n = pretendDevice({ ...releaseOf(1), "./": { status: 404, text: pageOf(1) } });
+  n.site = releaseOf(1);
+  await n.open();
+  eq(n.kept.get("https://example.test/app/")!.status, 200, "the page kept as not found, with the same text: replaced");
+  // Nor can it be told by its text that the page was kept with the type of something else.
+  for (const [type, writes] of [["text/plain", "./"], ["", ""]]) {
+    const p = pretendDevice({ ...releaseOf(1), "./": { status: 200, text: pageOf(1), type } });
+    p.site = releaseOf(1);
+    await p.open();
+    eq(p.writes.filter((name) => name === "./").join(), writes, `the page kept ${type ? `as ${type}: replaced` : "without a type: fine as it is"}`);
+    p.offline = true;
+    p.tenMinutesLater();
+    eq(await p.open(), "release 1", "and offline the app opens");
+  }
+
+  // Whatever comes in place of the app's page, when the worker installs or the app is opened.
+  for (const [what, site] of [
+    ["the login page of a hotel", { "./": "<h1>Your room number?</h1>" }],
+    ["a login page with a script of its own", { "./": `<h1>Your room number?</h1><script src="/app/login.js"></script>`, "login.js": "log in" }],
+    ["the new page as not found, with its files", { ...releaseOf(2), "./": { status: 404, text: pageOf(2) } }],
+    ["the new page as an error, with its files", { ...releaseOf(2), "./": { status: 503, text: pageOf(2) } }],
+    ["the new page as plain text, with its files", { ...releaseOf(2), "./": { status: 200, text: pageOf(2), type: "text/plain" } }],
+    ["the new page, with an error page of a good status for its script", { ...releaseOf(2), "assets/index-2.js": APOLOGY }],
+  ] as [string, Record<string, SiteFile>][]) {
+    for (const when of ["install", "open"] as const) {
+      const o = pretendDevice(releaseOf(1));
+      o.site = site;
+      await o[when]();
+      o.tenMinutesLater();
+      o.offline = true;
+      eq(await o.open(), "release 1", `${what} (${when}): the copy stays the release before`);
+    }
+  }
+
+  // The next release comes while this one is half taken in, and again when it is not whole itself.
+  const two = pretendDevice(releaseOf(1));
+  two.site = { ...releaseOf(2), "assets/index-2.css": 404 };
+  eq(await two.open(), "release 1", "release 2 comes without its style: the one before");
+  two.tenMinutesLater();
+  two.site = { ...releaseOf(3), "assets/index-3.js": 404 };
+  eq(await two.open(), "release 1", "then release 3 without its script: still the one before");
+  two.tenMinutesLater();
+  two.site = releaseOf(3);
+  eq(await two.open(), "release 3", "and then all of it: release 3");
+  two.offline = true;
+  two.tenMinutesLater();
+  eq(await two.open(), "release 3", "also offline");
+
+  // Another edge of the website still has the page of before.
+  g.site = { "./": pageOf(1) };
+  g.tenMinutesLater();
+  eq(await g.open(), "release 1", "the page of the release before comes once more: its own files");
+  g.offline = true;
+  eq(await g.open(), "release 1", "and offline a whole one too");
+}
+
+section("[release] other addresses and files of the app (BUG-142)");
+{
+  const d = pretendDevice({ ...releaseOf(1), "icon.svg": "<svg>1</svg>" });
+  d.site = { ...releaseOf(1), "icon.svg": 503, "?from=home": pageOf(1) };
+  eq(await (await d.ask("icon.svg", "no-cors")).text(), "<svg>1</svg>", "a kept file is given");
+  await d.settle();
+  eq(d.kept.get("https://example.test/app/icon.svg")!.status, 200, "and an error doesn't replace it");
+  d.site["icon.svg"] = { ...APOLOGY, type: "Text/HTML" };
+  d.tenMinutesLater();
+  await d.ask("icon.svg", "no-cors");
+  await d.settle();
+  eq(await (await d.ask("icon.svg", "no-cors")).text(), "<svg>1</svg>", "nor does an error page with a good status");
+  d.site["icon.svg"] = "<svg>2</svg>";
+  d.tenMinutesLater();
+  await d.ask("icon.svg", "no-cors");
+  await d.settle();
+  eq(await (await d.ask("icon.svg", "no-cors")).text(), "<svg>2</svg>", "a new one does");
+  // Only scripts and styles need their own type: any other file is there offline, whatever it is called.
+  const others = { "manifest.webmanifest": "application/manifest+json", "assets/type.woff2": "font/woff2", "assets/rates.wasm": "application/wasm", "assets/notes.txt": "text/plain", "assets/data.bin": "application/octet-stream", "icon-192.png": "" };
+  for (const [name, type] of Object.entries(others)) {
+    d.site[name] = { status: 200, text: name, type };
+    await d.ask(name, "no-cors");
+    await d.settle();
+    d.tenMinutesLater();
+    d.offline = true;
+    eq(await d.ask(name, "no-cors").then((got) => got.text(), () => "not there"), name, `${name} with ${type || "no type"}: there offline`);
+    d.offline = false;
+  }
+  // A script that the page doesn't name, first without its type: the browser would hold on to that.
+  for (const type of ["", TYPES.js]) {
+    d.site["assets/sums.js"] = { status: 200, text: "sums", type };
+    eq(await (await d.ask("assets/sums.js", "same-origin")).text(), "sums", `a script the page doesn't name, ${type ? "well again" : "without its type"}: given`);
+    await d.settle();
+    eq(d.kept.has("https://example.test/app/assets/sums.js"), type !== "", type ? "and kept" : "and not kept");
+    d.offline = true;
+    eq(await d.ask("assets/sums.js", "same-origin").then((got) => got.text(), () => "not there"), "sums", "also with no connection, as the browser has it");
+    d.offline = false;
+    d.site["assets/sums.js"] = 503;
+    eq(await (await d.ask("assets/sums.js", "same-origin")).text(), "sums", "and while the website is down");
+  }
+  d.tenMinutesLater();
+  eq(await (await d.ask("icon.svg", "navigate")).text(), "<svg>2</svg>", "a file opened in a tab of its own shows");
+  for (const [name, type] of [["manifest.webmanifest", "application/manifest+json"], ["notes.txt", "text/plain"]]) {
+    d.site[name] = { status: 200, text: name, type };
+    eq(await (await d.ask(name, "navigate")).text(), name, `also ${name}`);
+    d.site[name] = 503;
+    eq(await (await d.ask(name, "navigate")).text(), name, "and while the website is down, as the browser has it");
+  }
+  await d.settle();
+  d.offline = true;
+  eq(await d.open(), "release 1", "and isn't taken for the app");
+  eq(await d.open("?from=home"), "release 1", "offline, any address of the app opens it");
+  // The browser follows a redirect itself: the worker only sees that there is one (status 0).
+  const passed = { ok: false, status: 0, type: "opaqueredirect", clone: () => passed, text: async () => "" } as unknown as Response;
+  const listeners = new Map<string, (event: unknown) => void>();
+  new Function("self", "caches", "fetch", worker)(
+    { addEventListener: (type: string, fn: (event: unknown) => void) => listeners.set(type, fn), location: { origin: "https://example.test" } },
+    { open: async () => ({ put: async () => {}, match: async () => undefined }), match: async () => new Response("kept") },
+    async () => passed,
+  );
+  let answer: unknown;
+  listeners.get("fetch")!({ request: { method: "GET", url: "https://example.test/app/", mode: "navigate" }, respondWith: (p: unknown) => (answer = p), waitUntil: () => {} });
+  ok((await answer) === passed, "a redirect is passed on as it is");
+}
+
 section("[release] which release a worker's build names");
 {
   eq(versionOfBuild(BUILD_1), "1.0.0", "the version is the part before +");

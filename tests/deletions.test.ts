@@ -4,18 +4,19 @@
 
 import { createMemoryStorage } from "../src/lib/storage/memory-adapter";
 import { SCHEMA } from "../src/features/portfolio/model/schema";
-import { createPortfolioStore, deletionsAfter, deletionsAfterCut, deletionsFor, madeAgain, marksMoved } from "../src/features/portfolio/state/store";
+import { createPortfolioStore, deletionsAfter, deletionsAfterCut, deletionsFor, madeAgain, marksMoved, type PortfolioStore } from "../src/features/portfolio/state/store";
 import type { HoldingEvent, SnapshotDoc, Transaction } from "../src/features/portfolio/model/types";
 import { beforeForgotten, combineDeletions, combineDeletionsCut, DELETED_BEFORE, deletedBefore, DELETION_CAP, everDeleted, laterForgotten, MARK_ROOM, marksOff, presentIn, ROW_DELETED, ROW_MARK, rowsByHand, sent, type Deletion } from "../src/lib/sync/deletions";
-import { applyChoices, carriedOut, conflictKey, deleteAllChoices, deleteTheseChoices, deletionBatches, editTime, dialogDeletionChoices, findDeletions, forgottenInstant, mayBeForgotten, mergedCount, rowsBack, NO_DELETION_PICKS, pickDeletions, planMerge, revived, settleDeletions, stayAnyway, writtenByApp, type ConflictChoice, type DeletionChoice, type DeletionPicks, type MergeDeletion } from "../src/lib/sync/merge";
+import { applyChoices, carriedOut, conflictKey, deleteAllChoices, deleteTheseChoices, deletionBatches, editTime, dialogDeletionChoices, findDeletions, forgottenInstant, mayBeForgotten, mergedCount, rowsBack, NO_DELETION_PICKS, pickDeletions, planMerge, restoredOver, revived, settleDeletions, stayAnyway, suggestFor, writtenByApp, type ConflictChoice, type DeletionChoice, type DeletionPicks, type MergeDeletion } from "../src/lib/sync/merge";
 import { recordRefs, recordWhole } from "../src/features/portfolio/domain/references";
 import { deletedByHand } from "../src/features/portfolio/domain/import/common";
 import { AUTO_VALUATION_NOTE, WALLET_ANSWER_NOTE, WALLET_VALUATION_NOTE } from "../src/features/portfolio/domain/marks";
 import { planImport, type ImportPlan } from "../src/features/portfolio/domain/import/holdings";
 import { figuresOf } from "../src/features/portfolio/ui/merge-figures";
-import { deletionNote } from "../src/features/portfolio/ui/merge-labels";
+import { firstEntryIds, settledIds } from "../src/features/portfolio/domain/fd-settle";
+import { batchNote, deletionNote } from "../src/features/portfolio/ui/merge-labels";
 import { diffDatasets, type Keyed } from "../src/lib/sync/diff";
-import { netUnits } from "../src/features/portfolio/domain/holdings";
+import { currentHoldingValue, netUnits } from "../src/features/portfolio/domain/holdings";
 import { forgottenAddition } from "../src/features/portfolio/state/sync-controller";
 import { done, eq, ok, section } from "./_harness";
 
@@ -381,7 +382,7 @@ section("[deletions] r17 HIGH-1: a record that stays never points at one that go
   // rows, both devices, up to three moments, a conflict side that decides a user. With every batch
   // set to delete, the outcome is Delete all's, with and without rows picked one by one.
   let seed = 20261218;
-  const rnd = (): number => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff), seed / 0x7fffffff);
+  const rnd = (): number => ((seed = (seed * 48271) % 2147483647), seed / 2147483647);
   const ri = (n: number): number => Math.floor(rnd() * n);
   const any = <V,>(a: readonly V[]): V => a[ri(a.length)]!;
   const reasons = ["deleted", "deleted", "deleted", "edited-after", "clock", "joining"] as const;
@@ -538,17 +539,37 @@ section("[deletions] r17 HIGH-1: a record that stays never points at one that go
 
   // The line under each row (deletionNote): the first reason that applies, in this order.
   const why = (reason: MergeDeletion["reason"], usedBy = 0, whole = false, deletedOn: MergeDeletion["deletedOn"] = "there"): string =>
-    deletionNote({ reason, deletedOn }, usedBy, whole).split(".")[0] ?? "";
+    deletionNote({ id: "x", reason, deletedOn }, usedBy, whole).split(".")[0] ?? "";
   eq(why("edited-after", 2, true), "Kept: 2 records that stay use it, and would point at nothing without it", "used: kept, whatever else applies");
   eq(why("deleted", 1), "Kept: a record that stays uses it, and would point at nothing without it", "one user, said in the singular");
-  eq(deletionNote({ reason: "edited-after", deletedOn: "there" }, 0, true), "Suggested: keep it. It was deleted together with its investment, which stays, so the investment comes back whole.", "comes back whole, before its own reason");
-  eq(deletionNote({ reason: "edited-after", deletedOn: "there" }, 0, false), "Suggested: keep it. It was changed on this device after it was deleted.", "changed after: deleted on the other device, so changed on this one");
-  eq(deletionNote({ reason: "edited-after", deletedOn: "here" }, 0, false), "Suggested: keep it. It was changed on the other device after it was deleted.", "…and the other way round");
+  eq(deletionNote({ id: "x", reason: "edited-after", deletedOn: "there" }, 0, true), "Suggested: keep it. It was deleted together with its investment, which stays, so the investment comes back whole.", "comes back whole, before its own reason");
+  eq(deletionNote({ id: "x", reason: "edited-after", deletedOn: "there" }, 0, false), "Suggested: keep it. It was changed on this device after it was deleted.", "changed after: deleted on the other device, so changed on this one");
+  eq(deletionNote({ id: "x", reason: "edited-after", deletedOn: "here" }, 0, false), "Suggested: keep it. It was changed on the other device after it was deleted.", "…and the other way round");
   eq(why("clock"), "Suggested: keep it", "a clock running ahead: keep");
-  eq(deletionNote({ reason: "in-file", deletedOn: "there" }, 0, false), "Suggested: keep it. A file imported on this device has it too, and that import wasn't known where it was deleted.", "a file has it: imported here when it was deleted there");
-  eq(deletionNote({ reason: "in-file", deletedOn: "here" }, 0, false), "Suggested: keep it. A file imported on the other device has it too, and that import wasn't known where it was deleted.", "…and the other way round");
-  eq(deletionNote({ reason: "joining", deletedOn: "there" }, 0, false).includes("first sync"), true, "joining: says it is this device's first sync");
-  eq(deletionNote({ reason: "with", deletedOn: "there" }, 0, false), "Suggested: delete it, as it was deleted and not changed since.", "otherwise: delete");
+  eq(deletionNote({ id: "x", reason: "in-file", deletedOn: "there" }, 0, false), "Suggested: keep it. A file imported on this device has it too, and that import wasn't known where it was deleted.", "a file has it: imported here when it was deleted there");
+  eq(deletionNote({ id: "x", reason: "in-file", deletedOn: "here" }, 0, false), "Suggested: keep it. A file imported on the other device has it too, and that import wasn't known where it was deleted.", "…and the other way round");
+  eq(deletionNote({ id: "x", reason: "joining", deletedOn: "there" }, 0, false).includes("first sync"), true, "joining: says it is this device's first sync");
+  eq(deletionNote({ id: "x", reason: "with", deletedOn: "there" }, 0, false), "Suggested: delete it, as it was deleted and not changed since.", "otherwise: delete");
+  {
+    // The end of a deposit has one id on every device, so the one deleted may not be this very one (BUG-130).
+    const end = settledIds("FD", 1);
+    const first = firstEntryIds(end.deposits[0]!);
+    for (const id of [end.sale, end.entry, end.deposits[0]!, first.opening, first.value]) {
+      eq(deletionNote({ id, reason: "deleted", deletedOn: "there" }, 0, false), "Suggested: delete it, as it was deleted and not changed since. But the other device may have recorded it too and deleted only its own: if this one is right, keep it.", `${id}: says when to keep it`);
+    }
+    eq(deletionNote({ id: end.entry, reason: "deleted", deletedOn: "here" }, 0, false), "Suggested: delete it, as it was deleted and not changed since. But this device may have recorded it too and deleted only its own: if the other device's is right, keep it.", "…and the other way round");
+    eq(deletionNote({ id: end.entry, reason: "edited-after", deletedOn: "there" }, 0, false), "Suggested: keep it. It was changed on this device after it was deleted.", "…but not where keeping it is suggested");
+    for (const id of [firstEntryIds("FD").opening, "imptxn:payout-FD", "0b51c7de-0000-4000-8000-000000000001"]) {
+      eq(deletionNote({ id, reason: "deleted", deletedOn: "there" }, 0, false), "Suggested: delete it, as it was deleted and not changed since.", `${id}: nothing more`);
+    }
+    // On the card of records deleted together, as their rows are out of sight there.
+    const among = (deletedOn: MergeDeletion["deletedOn"], ...list: [string, MergeDeletion["suggestion"]][]): string | undefined =>
+      batchNote(list.map(([id, suggestion]) => ({ id, suggestion, deletedOn })));
+    eq(among("there", ["x", "delete"], [end.sale, "delete"]), "A deposit's payout or renewal is among them, and the other device may have recorded it too and deleted only its own: if this one is right, keep it.", "one of many: the card says it");
+    eq(among("here", [end.entry, "delete"], ["x", "keep"]), "A deposit's payout or renewal is among them, and this device may have recorded it too and deleted only its own: if the other device's is right, keep it.", "…and the other way round");
+    eq(among("there", ["x", "delete"], [end.sale, "keep"], [end.entry, "keep"]), undefined, "…but not when keeping the deposit's is suggested");
+    eq(among("there", ["x", "delete"], [firstEntryIds("FD").opening, "delete"]), undefined, "…nor when none of them is one");
+  }
 
   // Accounts and categories, both ways. The phone deleted account A2 and category cGifts, both
   // unused there; the tablet's new expense uses both.
@@ -659,6 +680,124 @@ section("[deletions] r17 MEDIUM-1: what a restore or a confirmed load brings bac
   const loaded = phone.getState().transactions.find((t) => t.id === "x1")!;
   eq(Date.parse(loaded.updatedAt) > Date.parse(at), true, "a load that brings one back stamps it too");
   eq(phone.getState().transactions.find((t) => t.id === "t1")!.updatedAt, theirs.data.transactions.find((r) => r.id === "t1")!.updatedAt, "and leaves every other record as it came");
+}
+
+section("[deletions] what a restore changes back has the time of the restore, so a merge elsewhere starts on it (BUG-155)");
+{
+  const now = T("03-10");
+  const typed = (amount: number, updatedAt: string): Keyed => ({ ...txn("x"), amount, updatedAt }) as Keyed;
+  const over = (rec: Keyed, was: Keyed, at = now): string => {
+    const r = restoredOver(rec, was, at) as Keyed & { updatedAt?: string; editedAt?: string };
+    // The other device still has what was here, and its clock is right.
+    const { suggestion } = suggestFor(was, r, Date.parse(now) + 60_000);
+    return `${r === rec ? "as in the backup" : (r.updatedAt ?? r.editedAt)}|${suggestion === "theirs" ? "restored" : "other"}`;
+  };
+  const old = typed(100, T("01-05"));
+  eq(over(old, typed(200, T("02-01"))), `${now}|restored`, "changed after the backup: the time of the restore");
+  eq(over(old, typed(200, T("01-05"))), `${now}|restored`, "changed by an older version, which leaves the time as it was: the same");
+  eq(over({ id: "A", name: "Bank" } as Keyed, { id: "A", name: "Renamed" } as Keyed), `${now}|restored`, "changed when no time was kept yet: the same, in the field of such a record");
+  eq(over(old, typed(200, T("01-04"))), "as in the backup|restored", "the backup has the later copy, as after a move to another folder: it wins as it is");
+  const twice = restoredOver(old, restoredOver(old, typed(200, T("02-01")), T("02-20")), now);
+  eq(`${(twice as unknown as Transaction).updatedAt}|${suggestFor(typed(200, T("02-01")), twice, Date.parse(now)).suggestion}`, `${T("02-20")}|theirs`, "restored a second time: the content is the same, and the time of the first restore stays");
+  eq(over(old, old), "as in the backup|other", "nothing changed: nothing written");
+  // The clock of this device is a day behind, or a day ahead. The other device changed the entry a minute ago.
+  eq(over(old, typed(200, now), T("03-09")), `${now.replace(".000Z", ".001Z")}|restored`, "a clock a day behind: just after the copy that it goes over");
+  eq(over(old, typed(200, now), T("03-11")), `${T("03-11")}|restored`, "a clock a day ahead: by that clock, and the other device can still compare it");
+  eq(over(old, typed(200, "2926-01-01T00:00:00.000Z")), `${now}|other`, "a copy dated centuries ahead: its time isn't taken over");
+  eq(over(old, typed(100, "2926-01-01T00:00:00.000Z")), "as in the backup|other", "…also when it says the same: the backup's good time is back");
+  // Written by the app since, and by no person: neither is the restored copy.
+  const byApp = writtenByApp(typed(200, T("01-05")), T("02-01"));
+  const back = restoredOver(old, byApp, now);
+  eq(`${suggestFor(byApp, back, Date.parse(now)).suggestion}|${suggestFor(typed(300, T("03-01")), back, Date.parse(now)).suggestion}`, "theirs|mine", "what only the app changed since: the restored copy is the later one, and an edit on another device still counts for more");
+  eq(suggestFor(typed(300, T("03-01")), restoredOver(old, back, T("03-11")), Date.parse(now)).suggestion, "mine", "…also after the backup was restored again");
+  eq(suggestFor(typed(300, T("03-01")), restoredOver(old, writtenByApp(typed(200, T("02-01")), T("02-02")), now), Date.parse(now)).suggestion, "theirs", "…but not when a person had changed it too");
+  eq(suggestFor(typed(300, T("03-01")), restoredOver(old, typed(200, T("01-05")), now), Date.parse(now)).suggestion, "theirs", "…nor when it was changed by an older version, which leaves the time as it was");
+}
+
+section("[deletions] what a holding shows after a restore is what it showed when the backup was made (BUG-155)");
+{
+  const shows = (s: PortfolioStore): number | null => currentHoldingValue(s.getState().holdingEvents);
+  const wait = (): Promise<void> => new Promise((r) => setTimeout(r, 5));
+  const value = (id: string, amount: number, more: Partial<HoldingEvent> = {}): HoldingEvent => ({ id, holdingId: "H", date: "2026-02-01", type: "valuation", amount, ...more });
+  const make = async (): Promise<PortfolioStore> => {
+    const store = await createPortfolioStore(createMemoryStorage(SCHEMA));
+    await store.saveHolding({ id: "H", name: "Fund", personId: "shared", assetClass: "equity", currency: "INR", incomeMode: "accumulating" });
+    await store.saveHoldingEvent({ id: "b", holdingId: "H", date: "2026-01-01", type: "buy", units: 10, price: 90 });
+    return store;
+  };
+  const back = async (store: PortfolioStore, change: HoldingEvent): Promise<HoldingEvent> => {
+    const backup = await store.exportDocument();
+    await wait();
+    await store.saveHoldingEvent(change);
+    await wait();
+    await store.applyDocument(backup, { dirty: true, recordRemoved: true });
+    return store.getState().holdingEvents.find((e) => e.id === change.id)!;
+  };
+  const one = await make();
+  await one.saveHoldingEvent(value("v", 1000));
+  const v = one.getState().holdingEvents.find((e) => e.id === "v")!;
+  const plain = await back(one, { ...v, amount: 5000 });
+  eq(plain.editedAt! > v.editedAt!, true, "a value typed by hand, corrected and restored: the time of the restore");
+  eq(`${shows(one)}|${(plain as { author?: string }).author}`, `1000|restored ${plain.editedAt} ${v.editedAt}`, "…and its amount, with the time from the backup noted, for a purchase that a merge can bring");
+
+  // 5 more units bought in January, entered after the value of 1,000 was typed: it says nothing of those.
+  await wait();
+  await one.saveHoldingEvent({ id: "late", holdingId: "H", date: "2026-01-20", type: "buy", units: 5, price: 100 });
+  eq(shows(one), null, "(a buy entered later leaves the holding without a value)");
+  const typed = one.getState().holdingEvents.find((e) => e.id === "v")!;
+  const file = await one.exportDocument();
+  const first = await back(one, { ...typed, amount: 1500 });
+  eq(first.editedAt! > typed.editedAt!, true, "restored over a value that knew the buy: the time of the restore");
+  eq(shows(one), null, "…and still the holding has no value, as when the backup was made");
+  await wait();
+  await one.applyDocument(file, { dirty: true, recordRemoved: true });
+  eq(one.getState().holdingEvents.find((e) => e.id === "v")!.editedAt, first.editedAt, "…restored once more: nothing changed, so the time of the first restore stays, as with any record");
+  // Another device saved the 1,000 again as it is, for the 15 units, and its clock is five hours ahead.
+  const ahead = new Date(Date.now() + 5 * 3_600_000).toISOString();
+  await one.applyDocument({ ...file, data: { ...file.data, holdingEvents: file.data.holdingEvents!.map((e) => (e.id === "v" ? { ...typed, editedAt: ahead } : e)) } });
+  eq(shows(one), 1000, "(a value said again for the 15 units on a device whose clock is ahead counts)");
+  await one.applyDocument(file, { dirty: true, recordRemoved: true });
+  eq(`${shows(one)}|${one.getState().holdingEvents.find((e) => e.id === "v")!.editedAt! > ahead}`, "null|true", "…restored over that, it doesn't, and the time is past that copy's, so that device takes it over too");
+
+  // Two copies of one value, as two devices can leave: the one corrected last counts.
+  const two = await make();
+  const createdAt = T("02-01");
+  await two.saveHoldingEvent(value("v1", 1000, { createdAt }));
+  await wait();
+  await two.saveHoldingEvent(value("v2", 2000, { createdAt }));
+  eq(shows(two), 2000, "(of two values with one time, the one saved last counts)");
+  await back(two, value("v1", 3000, { createdAt }));
+  eq(shows(two), 2000, "…also after the other one was changed and restored");
+  const twins = [value("v1", 1000, { createdAt, editedAt: T("02-02") }), value("v2", 2000, { createdAt, editedAt: T("02-03") })] as const;
+  eq(currentHoldingValue([writtenByApp(twins[0], T("03-01")), twins[1]]), 2000, "…and after the app alone wrote the other one again");
+}
+
+section("[deletions] a restore gives what the app fetches or works out no new time: nobody decided on it (BUG-155)");
+{
+  const store = await createPortfolioStore(createMemoryStorage(SCHEMA));
+  const today = "2026-12-23";
+  const read = (note: string, date: string, amount: number): HoldingEvent => ({ id: `auto-H-${date}`, holdingId: "H", date, type: "valuation", amount, note });
+  const lunch = (amount: number): Transaction => ({ id: "c", date: "2026-06-10", type: "expense", accountId: "CC", personId: "shared", amount, currency: "INR", updatedAt: "" });
+  const change = async (amount: number): Promise<void> => {
+    await store.saveTransaction(lunch(amount));
+    await store.reconcileAutopay(today);
+    await store.addValuations([read(AUTO_VALUATION_NOTE, today, amount), read(`${WALLET_VALUATION_NOTE} 1 ETH`, "2026-12-22", amount)]);
+  };
+  const times = (): string[] => {
+    const { transactions, holdingEvents } = store.getState();
+    return [...transactions, ...holdingEvents].map((r) => `${r.id} ${r.amount} ${(r as Transaction).updatedAt ?? (r as HoldingEvent).editedAt}`).sort();
+  };
+  await store.saveAccount({ id: "A", name: "Bank", type: "bank", currency: "INR", personId: "shared", openingBalance: 1000 });
+  await store.saveAccount({ id: "CC", name: "Card", type: "creditcard", currency: "INR", personId: "shared", autopay: { fromAccountId: "A", statementDay: 20, dueDay: 5, dueNextMonth: true, since: "2026-01-01" } });
+  await store.saveHolding({ id: "H", name: "Fund", personId: "shared", assetClass: "equity", currency: "INR", incomeMode: "accumulating" });
+  await change(281);
+  const [backup, was] = [await store.exportDocument(), times()];
+  await new Promise((r) => setTimeout(r, 5));
+  await change(200);
+  await store.applyDocument(backup, { dirty: true, recordRemoved: true });
+  const now = times();
+  eq(was.map((t) => t.split(" ")[1]).join(), "281,281,281,281", "(the lunch, the card's payment of it, a live price and a wallet's value)");
+  eq(now.filter((t, i) => t !== was[i]).map((t) => t.split(" ").slice(0, 2).join(" ")).join(), "c 281", "of the four that changed since, only the lunch has the time of the restore");
 }
 
 section("[deletions] r17 LOW-1: a clock running ahead, or a deletion dated years ahead");

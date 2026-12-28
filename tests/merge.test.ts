@@ -723,7 +723,7 @@ section("[merge] UX H: the ⓘ help names only buttons and labels its screens ha
   const source = (file: string): string => readFileSync(new URL(`../src/features/portfolio/ui/${file}`, import.meta.url), "utf8");
   const named: Array<[keyof typeof SYNC_HELP, string, string[]]> = [
     ["card", "Settings.tsx", ["Sync now", "Pull latest", "Reconnect Google"]],
-    ["status", "sync-readings.ts", ["Synced", "Not checked yet", "Behind", "Syncing", "Offline", "Not connected", "Check failed", "Sync error", "Locked", "No password", "Local only"]],
+    ["status", "sync-readings.ts", ["Synced", "Not sent yet", "Not checked yet", "Behind", "Syncing", "Offline", "Not connected", "Check failed", "Sync error", "Locked", "No password", "Local only"]],
     ["status", "Settings.tsx", ["Reconnect Google", "Pull latest"]],
     ["load", "DiffModal.tsx", ["Not now", "Merge"]],
     ["restore", "DiffModal.tsx", ["Not now"]],
@@ -792,7 +792,7 @@ section("[merge] I-1, BUG-81: the pull review holds card auto-pay from before it
   const controller = readFileSync(new URL("../src/features/portfolio/state/sync-controller.ts", import.meta.url), "utf8");
   ok(controller.includes("const REVIEW_HOLD_MS = 60_000;"), "a look's hold no review takes over lasts a minute, as the docs say");
   ok(
-    /mergeResult\(preview\.plan, choices, deletionChoices, \{\s*asOf: opts\.asOf \?\? todayIso\(\),\s*fx: held\.fx,\s*stamp: \{ updatedAt: new Date\(\)\.toISOString\(\), author: held\.settings\.author \},\s*\}\)/.test(controller),
+    /mergeResult\(preview\.plan, choices, deletionChoices, \{\s*asOf: opts\.asOf \?\? todayIso\(\),\s*fx: held\.fx,\s*fxAt: makeFxAt\(held\.fxRates, held\.fx\.base, held\.fx\),\s*stamp: \{ updatedAt: new Date\(\)\.toISOString\(\), author: held\.settings\.author \},\s*\}\)/.test(controller),
     "a merge works due payments out as of today, with this device's exchange rates, stamped as this device's edit now (through mergeResult, which the merge screen's figures use too)",
   );
 }
@@ -815,7 +815,7 @@ section("[merge] BUG-81: a Merge that records a due card payment says so, and th
   ok(/this\.set\(\{ lastCheck: \{ at: standing\.at, behind \} \}\)/.test(recountBody), "it publishes only the number, at the time of the look it recounts");
   const provider = readFileSync(new URL("../src/features/portfolio/state/PortfolioProvider.tsx", import.meta.url), "utf8");
   ok(
-    /reloaded && active \? Promise\.all\(\[sync\.loadUndo\(\), sync\.recount\(\)\]\)/.test(provider),
+    /void sync\.lookedAtAgain\(\)/.test(provider) && /Promise\.all\(\[this\.loadUndo\(\), this\.recount\(\)\]\)/.test(controllerSource),
     "a tab that reloads another tab's write recounts what is waiting in the folder",
   );
 }
@@ -3230,6 +3230,28 @@ section("[ui] the pill only claims 'synced' about a look that happened");
   eq(looked.pill.label, "Synced · 09:30", "…and one that did is dated from the look");
   const failed = syncSituation({ phase: "ready", lastCheck: { at: "2026-01-01T09:30:00.000Z", unreachable: true } });
   eq(failed.pill.label, "Offline", "a look that FAILED is not a sync time");
+
+  // Something typed here is waiting to go out (BUG-141): "Synced" would say it has gone.
+  const at = "2026-01-01T09:30:00.000Z";
+  const waiting = (status: SyncStatus): string => syncSituation(status, { unsent: true }).pill.label;
+  eq(waiting({ phase: "ready", lastCheck: { at, behind: 0 } }), "Not sent yet", "looked at, with something still to send");
+  eq(syncSituation({ phase: "ready", lastCheck: { at, behind: 0 } }, { unsent: false, formatTime: () => "09:30" }).pill.label, "Synced \u00B7 09:30", "…and with nothing");
+  eq(
+    [
+      waiting({ phase: "syncing", lastCheck: { at, behind: 0 } }),
+      waiting({ phase: "ready", lastCheck: { at, behind: 2 } }),
+      waiting({ phase: "ready", lastCheck: { at, unreachable: true } }),
+      waiting({ phase: "ready" }),
+      waiting({ phase: "ready", needsAuth: true }),
+      waiting({ phase: "error", message: "x" }),
+      waiting({ phase: "ready", problem: { text: "x" }, lastCheck: { at, behind: 0 } }),
+      waiting({ phase: "locked", lastCheck: { at, behind: 0 } }),
+      waiting({ phase: "no-vault" }),
+      waiting({ phase: "local" }),
+    ].join(", "),
+    "Syncing…, Behind: 2 to load, Offline, Not checked yet, Not connected, Sync error, Check failed, Locked, No password, Local only",
+    "everything else is said as before",
+  );
 }
 
 section("[pull] a listing the caller has been holding keeps the caller's timestamp");
@@ -4671,7 +4693,7 @@ section("[merge screen] what the merge does to the money (item F): shown only wh
       /\}, \[open, day, woken\]\);/.test(effect),
     "left open past midnight, or come back to on another day, the figures are worked out for the new day",
   );
-  ok(/import \{ balanceNote, netWorthNote, type BalanceChange, type MergeFigures \} from "\.\/merge-figures";/.test(modal), "(the words under the figures are the tested ones in merge-figures.ts)");
+  ok(/import \{ balanceNote, netWorthNote, type BalanceChange, type CountedLines, type MergeFigures \} from "\.\/merge-figures";/.test(modal), "(the words under the figures are the tested ones in merge-figures.ts)");
   ok(
     /<span className=\{b\.below \? "text-red-600" : undefined\}>\s*\{formatMoney\(b\.amount, currency\)\}\s*\{b\.word\}/.test(modal),
     "a balance below zero is in red with its owed or overdrawn, as on the Accounts tab",

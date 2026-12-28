@@ -86,7 +86,7 @@ import { planMerge, type MergePlan } from "../src/lib/sync/merge";
 import type { Keyed } from "../src/lib/sync/diff";
 import { accruedInterest, compoundValue } from "../src/lib/money/interest";
 import { xirr, type Cashflow } from "../src/lib/money/xirr";
-import { addDaysIso, addMonthsIso, addTenureIso, daysBetweenIso, daysInMonth, ddmmyyyyToIso, formatDdmmyyyy, isoFromParts, isoToDdmmyyyy } from "../src/lib/util/date";
+import { addDaysIso, addMonthsIso, addTenureIso, daysBetweenIso, daysInMonth, ddmmyyyyToIso, formatDdmmyyyy, isoFromParts, isoToDdmmyyyy, typedDateToIso } from "../src/lib/util/date";
 import type { Account, Category, Holding, HoldingEvent, Transaction } from "../src/features/portfolio/model/types";
 import type { FxTable } from "../src/lib/money/currency";
 import { done, eq, near, ok, section } from "./_harness";
@@ -340,14 +340,16 @@ section("[holding] fully-closed position reports realized gain (not —)");
   near(pnl.absoluteGain ?? NaN, 5_000, 1e-9, "realized gain = 15,000 − 10,000");
 }
 
-section("[holding] dividend after the latest valuation marks it stale");
+section("[holding] a dividend after the latest valuation leaves it counting (BUG-131)");
 {
   const events = [
     ev({ type: "buy", date: "2022-01-01", units: 100, price: 100 }),
     ev({ type: "valuation", date: "2023-01-01", amount: 13_000 }),
     ev({ type: "dividend", date: "2023-06-01", amount: 500 }), // after valuation
   ];
-  eq(currentHoldingValue(events), null, "pre-dividend valuation is stale → null");
+  eq(currentHoldingValue(events), 13_000, "still the 13,000");
+  eq(dataQuality(events), "complete", "nothing is missing");
+  eq(holdingPnl(events).absoluteGain, 3_500, "gain = 13,000 + 500 paid out - 10,000 paid");
 }
 
 section("[holding] payout dividend counted as inflow");
@@ -1601,6 +1603,22 @@ section("[date] dd/mm/yyyy <-> ISO (the date field's parsing)");
   eq(ddmmyyyyToIso("29/02/2024"), "2024-02-29", "leap day accepted");
   eq(ddmmyyyyToIso("29/02/2025"), null, "29 Feb in a non-leap year rejected");
   eq(ddmmyyyyToIso("01/01/0130"), null, "an implausibly-ancient typo year (<1900) is rejected");
+  // BUG-133: a year in two digits is this century's.
+  eq(ddmmyyyyToIso("01/11/26"), "2026-11-01", "01/11/26 is 1 November 2026");
+  eq(ddmmyyyyToIso("29/02/24"), "2024-02-29", "a leap day too");
+  eq(ddmmyyyyToIso("29/02/25"), null, "which 2025 doesn't have");
+  eq(ddmmyyyyToIso("01/11/202"), null, "three digits are a year half typed");
+  // The field groups the digits as they come, so a day or month in one digit shifts the rest. None of
+  // these may come out as some other day.
+  for (const typed of ["1/11/2026", "1/1/2026", "5/12/2026", "1/12/1999", "1/11/26", "1/1/26", "11/1/26", "2026-11-01", "2019-12-10"]) eq(ddmmyyyyToIso(formatDdmmyyyy(typed)), null, `"${typed}" isn't read as another day`);
+  // Nor may one come up on the way, key by key: a form changes with each date it is given.
+  for (const typed of ["01/11/2026", "01/11/2019", "1/11/2026", "11/1/2026", "1/12/1999", "2026-11-01", "2012-11-01"]) {
+    const onTheWay = [...typed].map((_, i) => typedDateToIso(formatDdmmyyyy(typed.slice(0, i)))).filter(Boolean);
+    eq(onTheWay.join(), "", `no date on the way to "${typed}"`);
+  }
+  eq(typedDateToIso("01/11/2026"), "2026-11-01", "a whole date counts at its last digit");
+  for (const year of ["21", "26", "49"]) eq(typedDateToIso(`01/11/${year}`), `20${year}-11-01`, `and so does ${year}, which can't be half of a year`);
+  for (const year of ["02", "19", "20", "50", "98"]) eq(typedDateToIso(`01/11/${year}`), null, `${year} has to be typed in full`);
   // Auto-format: typed digits group into dd/mm/yyyy.
   eq(formatDdmmyyyy("30012025"), "30/01/2025", "8 digits grouped with slashes");
   eq(formatDdmmyyyy("3001"), "30/01", "partial grouping mid-type");
@@ -3446,11 +3464,10 @@ section("[merge figures] what a merge does to net worth and balances, as the das
   const deposit = { id: "D", name: "Deposit", personId: "shared", currency: "USD", assetClass: "debt", incomeMode: "payout", fd: { ratePct: 6, compounding: "quarterly", maturityDate: "2025-06-15" }, editedAt: T1 } as unknown as Holding;
   const depositEvents = [
     { id: "do", holdingId: "D", date: "2025-01-15", type: "opening", amount: 10000, createdAt: T1 },
-    { id: "dv", holdingId: "D", date: "2025-01-15", type: "valuation", amount: 10000, createdAt: T1 },
     { id: "dp", holdingId: "D", date: "2025-04-15", type: "dividend", amount: 150, createdAt: T1 },
   ] as unknown as HoldingEvent[];
   const depositHere = { ...stateOf([bank("BANK", 5000)], []), holdings: [deposit], holdingEvents: depositEvents };
-  eq(figuresOf(depositHere, today).total, 5000, "(a payout deposit with an interest payout after its last value: no value, net worth 5,000, as on the dashboard)");
+  eq(figuresOf(depositHere, today).total, 5000, "(a payout deposit that no value was typed for: no value, net worth 5,000, as on the dashboard)");
   let settleIds = 0;
   const settleTools = { newId: () => `s${++settleIds}`, now: T2, author: "other" };
   const settleCtx = { holding: deposit, events: depositEvents, allEvents: depositEvents, accounts: [bank("BANK", 5000)], transactions: [], today };

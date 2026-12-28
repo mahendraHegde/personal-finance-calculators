@@ -10,6 +10,7 @@ import { todayIso } from "../../../lib/util/format";
 import { DB_NAME, SCHEMA } from "../model/schema";
 import { createPortfolioStore } from "./store";
 import { errorWords, reportFailedWrite } from "./failed-writes";
+import { databaseIsNew, followData } from "./had-data";
 import { SyncController } from "./sync-controller";
 import { isAutopayTransaction } from "../domain/autopay";
 import { correctionContext, correctionsConverted, oldCorrections } from "../domain/corrections";
@@ -33,7 +34,8 @@ function fxIsStale(updatedAt: string | undefined): boolean {
   if (!updatedAt) return true; // never fetched
   const t = new Date(updatedAt).getTime();
   if (!Number.isFinite(t)) return true; // corrupt timestamp → refetch
-  return Date.now() - t > FX_MAX_AGE_MS;
+  const age = Date.now() - t;
+  return age < 0 || age > FX_MAX_AGE_MS; // from while the date was ahead (BUG-136), or too old
 }
 
 export function PortfolioProvider({ children }: { children: ReactNode }) {
@@ -43,13 +45,14 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     let active = true;
     let stopAutosave: (() => void) | undefined;
+    let stopFollowing: (() => void) | undefined;
     let stopLooking: (() => void) | undefined;
     let fxTimer: ReturnType<typeof setInterval> | undefined;
     let fxFetching = false;
     (async () => {
       try {
         const adapter = await openIndexedDB(DB_NAME, SCHEMA);
-        const store = await createPortfolioStore(adapter);
+        const store = await createPortfolioStore(adapter, databaseIsNew);
         const sync = new SyncController(store);
         await sync.restoreFromKeystore().catch(() => {});
         const drive = store.getState().settings.drive;
@@ -63,6 +66,7 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
         // before subscribing so we never leak an autosave subscription.
         if (!active) return;
         stopAutosave = sync.startAutosave();
+        stopFollowing = followData(store);
         // Best-effort durable storage so mobile browsers don't evict us.
         void navigator.storage?.persist?.();
         setCtx({ store, sync });
@@ -72,12 +76,7 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
         // looked at again, it reloads the stored data if that changed (one small read otherwise).
         const lookedAtAgain = () => {
           if (!active || document.visibilityState !== "visible") return;
-          void store
-            .reloadIfChangedElsewhere()
-            // The sync status is recounted too: a merge the other tab made took in the snapshot
-            // this tab still counts as waiting.
-            .then((reloaded) => (reloaded && active ? Promise.all([sync.loadUndo(), sync.recount()]) : undefined))
-            .catch(() => undefined);
+          void sync.lookedAtAgain().catch(() => undefined);
         };
         document.addEventListener("visibilitychange", lookedAtAgain);
         window.addEventListener("focus", lookedAtAgain);
@@ -96,7 +95,7 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
           if (!fxIsStale(store.getState().settings.fxUpdatedAt)) return;
           fxFetching = true;
           void fetchUsdRates()
-            .then((table) => (active ? store.cacheFxRates(table) : undefined))
+            .then((table) => (active ? store.cacheFxRates(table, { unasked: true }) : undefined))
             .catch((e: unknown) => reportFailedWrite(e, "Today's exchange rates weren't saved"))
             .finally(() => {
               fxFetching = false;
@@ -111,6 +110,7 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
     return () => {
       active = false;
       stopAutosave?.();
+      stopFollowing?.();
       stopLooking?.();
       if (fxTimer !== undefined) clearInterval(fxTimer);
     };

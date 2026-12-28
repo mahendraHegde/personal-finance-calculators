@@ -9,6 +9,10 @@
 //  - An account reaches a folder and its files only after opening that folder with this app's
 //    picker (the `drive.file` scope). To any other account the folder lists as EMPTY, exactly what
 //    a new folder looks like, and a write into it is refused.
+//  - The files in a folder that is in the bin count as binned too: a listing that asks for live
+//    files is empty, like a new folder's, while an upload into it is still accepted.
+//  - An answer has only the fields the request asked for with `fields`, and a field that Drive
+//    doesn't have is refused. Without `fields`, a file is its id and name.
 //  - The address the app passes as a hint only pre-selects an account in the window. Whoever the
 //    person picks there is who signs in.
 
@@ -43,12 +47,16 @@ interface Folder {
   /** Accounts that have opened it with this app, which is what lets their token reach it. */
   openedBy: Set<string>;
   files: DriveFile[];
+  /** In Drive's bin, and everything in it with it. */
+  trashed?: boolean;
 }
 
 /** A way for Drive to misbehave, for every request or only those whose path matches `only`, and
- *  for good or only the next `times` such requests. */
+ *  for good or only the next `times` such requests. "full": the account has no room left, so
+ *  Drive refuses uploads and goes on answering everything else. "lost-answer": Drive does what it
+ *  is asked, and the connection breaks before the app hears of it. */
 export interface Trouble {
-  kind: "offline" | "server-error" | "rate-limit";
+  kind: "offline" | "server-error" | "rate-limit" | "full" | "lost-answer";
   only?: RegExp;
   times?: number;
 }
@@ -57,6 +65,20 @@ const json = (status: number, body: unknown): Response =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 /** A refusal in the shape Drive uses: the reason is a word inside `error.errors`. */
 const refusal = (status: number, reason: string): Response => json(status, { error: { code: status, errors: [{ reason }] } });
+
+/** The part of an answer that `fields` asks for: "files(id,name)" is the id and name of each file,
+ *  and "user(emailAddress)" the address in `user`. */
+function only(fields: string, answer: unknown): unknown {
+  if (Array.isArray(answer)) return answer.map((a) => only(fields, a));
+  const whole = answer as Record<string, unknown>;
+  if (!/^(\w+(\(\w+(,\w+)*\))?(,|$))+$/.test(fields)) throw new Error(`fake Drive: can't read fields=${fields}`);
+  const part: Record<string, unknown> = {};
+  for (const [, name, inside] of fields.matchAll(/(\w+)(?:\(([^()]*)\))?/g)) {
+    if (!(name in whole)) throw new Error(`fake Drive: no field ${name} here`);
+    part[name] = inside === undefined ? whole[name] : only(inside, whole[name]);
+  }
+  return part;
+}
 
 /** The two parts of an upload the app sends as multipart/related: the file's details, then its
  *  bytes. Read from the bytes, since the second part is binary. */
@@ -148,12 +170,16 @@ export class FakeGoogle {
     return kind ? files.filter((f) => f.appProperties.pfApp === kind) : [...files];
   }
 
-  /** Put a file straight into a folder, as another app or person could. */
+  /** Somebody puts a folder in Drive's bin, or takes it out again. */
+  bin(id: string, trashed = true): void {
+    this.folders.get(id)!.trashed = trashed;
+  }
   /** Somebody deletes every file of one kind from a folder by hand, in Drive itself. */
   discard(id: string, kind: FileKind): void {
     const folder = this.folders.get(id)!;
     folder.files = folder.files.filter((f) => f.appProperties.pfApp !== kind);
   }
+  /** Put a file straight into a folder, as another app or person could. */
   drop(id: string, file: Omit<DriveFile, "id">): DriveFile {
     const made = { ...file, id: `file-${++this.made}` };
     this.folders.get(id)!.files.push(made);
@@ -178,6 +204,9 @@ export class FakeGoogle {
     const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
     const method = init.method ?? "GET";
     const path = url.pathname.replace("/drive/v3", "");
+    const fields = url.searchParams.get("fields");
+    const file = (f: DriveFile, folder: Folder): unknown =>
+      only(fields ?? "id,name", { id: f.id, name: f.name, appProperties: f.appProperties, trashed: f.trashed === true || folder.trashed === true });
     const token = /^Bearer (.+)$/.exec(new Headers(init.headers).get("Authorization") ?? "")?.[1] ?? "";
     const who = this.whose(token);
     const q = url.searchParams.get("q") ?? "";
@@ -199,36 +228,48 @@ export class FakeGoogle {
     if (trouble === "offline") throw new TypeError("fetch failed");
     if (trouble === "server-error") return json(500, { error: { code: 500 } });
     if (trouble === "rate-limit") return refusal(403, "userRateLimitExceeded");
+    if (trouble === "full" && path.startsWith("/upload/")) return refusal(403, "storageQuotaExceeded");
     if (!who) return refusal(401, "authError");
+    if (!/^(\/upload)?\/drive\/v3\//.test(url.pathname)) throw new Error(`fake Drive: no answer for ${method} ${url.pathname}`);
 
-    if (path === "/about") return json(200, { user: { emailAddress: who.email, permissionId: who.id } });
+    if (trouble === "lost-answer") {
+      const still = this.trouble;
+      this.trouble = null;
+      await this.fetch(input, init);
+      this.trouble = still;
+      throw new TypeError("fetch failed");
+    }
+
+    if (path === "/about") return fields ? json(200, only(fields, { user: { emailAddress: who.email, permissionId: who.id } })) : refusal(400, "required");
 
     if (path === "/files" && method === "GET") {
       const folder = this.folders.get(listed);
       const kinds = [...q.matchAll(/value='([^']+)'/g)].map((m) => m[1]);
       // A folder this account hasn't opened is not refused: it simply has nothing in it.
       const live = /trashed = false/.test(q);
-      const seen = folder?.openedBy.has(who.id) ? folder.files.filter((f) => kinds.includes(f.appProperties.pfApp) && !(live && f.trashed)) : [];
+      const seen = folder?.openedBy.has(who.id) ? folder.files.filter((f) => kinds.includes(f.appProperties.pfApp) && !(live && (f.trashed || folder.trashed))) : [];
       const limit = Number(url.searchParams.get("pageSize") ?? 100);
-      return json(200, { files: seen.slice(0, limit).map(({ id, name, appProperties }) => ({ id, name, appProperties })) });
+      const listing = seen.slice(0, limit).map(({ id, name, appProperties, trashed }) => ({ id, name, appProperties, trashed: trashed === true || folder?.trashed === true }));
+      return json(200, only(fields ?? "files(id,name)", { files: listing, nextPageToken: undefined }));
     }
 
     if (upload) {
       const { details, body } = upload;
       const folder = this.folders.get(details.parents?.[0] ?? "");
       if (!folder?.openedBy.has(who.id)) return refusal(404, "notFound");
-      const file: DriveFile = { id: `file-${++this.made}`, name: details.name ?? "", appProperties: details.appProperties ?? {}, body };
-      folder.files.push(file);
-      return json(200, { id: file.id, name: file.name, appProperties: file.appProperties });
+      const made: DriveFile = { id: `file-${++this.made}`, name: details.name ?? "", appProperties: details.appProperties ?? {}, body };
+      folder.files.push(made);
+      return json(200, file(made, folder));
     }
 
     const fileId = /^\/(?:upload\/)?files\/([^/]+)$/.exec(path)?.[1];
     if (fileId) {
       // A folder is a file too: asking for one by id is how the app checks an account can open it.
-      if (method === "GET" && this.folders.get(fileId)?.openedBy.has(who.id)) return json(200, { id: fileId });
+      const folder = this.folders.get(fileId);
+      if (method === "GET" && folder?.openedBy.has(who.id)) return json(200, only(fields ?? "id,name", { id: fileId, name: folder.name, trashed: folder.trashed === true }));
       const found = this.find(fileId, who);
       if (!found) return refusal(404, "notFound");
-      if (method === "GET") return url.searchParams.get("alt") === "media" ? new Response(found.file.body) : json(200, { id: fileId });
+      if (method === "GET") return url.searchParams.get("alt") === "media" ? new Response(found.file.body) : json(200, file(found.file, found.folder));
       if (method === "DELETE") {
         found.folder.files.splice(found.folder.files.indexOf(found.file), 1);
         return new Response(null, { status: 204 });
@@ -237,7 +278,7 @@ export class FakeGoogle {
         const { details, body } = await uploadParts(init);
         found.file.appProperties = { ...found.file.appProperties, ...details.appProperties };
         found.file.body = body;
-        return json(200, { id: fileId });
+        return json(200, file(found.file, found.folder));
       }
     }
     throw new Error(`fake Drive: no answer for ${method} ${path}`);
@@ -416,19 +457,26 @@ export interface Device {
   database: StorageAdapter;
 }
 
+/** What a device writes to and asks through, for a test in which one of the two fails. */
+export interface Wires {
+  database: StorageAdapter;
+  fetch: typeof fetch;
+}
+
 /** The app starting on a device: on a new, empty one, or again on `on` (a reload: the database
  *  and the stored token are still there, nothing that was in memory is). */
-async function start(google: FakeGoogle, on?: Device, restoreKey = false): Promise<Device> {
-  const database = on?.database ?? createMemoryStorage(SCHEMA);
+async function start(google: FakeGoogle, on?: Device, restoreKey = false, wires?: Wires): Promise<Device> {
+  const database = wires?.database ?? on?.database ?? createMemoryStorage(SCHEMA);
+  const fetchImpl = wires?.fetch ?? google.fetch;
   const tokens = on?.tokens ?? memoryStorage();
   const store = await createPortfolioStore(database);
   const window = new FakeWindow(google);
   const picker = new FakePicker(google);
   const sync = new SyncController(store, {
     auth: (clientId, deps) =>
-      new GoogleAuth(clientId, { ...deps, storage: tokens, tokenClient: async () => window.client, fetchImpl: google.fetch, now: () => google.now }),
+      new GoogleAuth(clientId, { ...deps, storage: tokens, tokenClient: async () => window.client, fetchImpl, now: () => google.now }),
     pickFolder: picker.pick,
-    fetchImpl: google.fetch,
+    fetchImpl,
   });
   // Saving in the background is not what these tests are about: a device publishes only when a
   // test asks it to, so every file in a folder can be accounted for. That goes for the save after an
@@ -451,13 +499,13 @@ async function start(google: FakeGoogle, on?: Device, restoreKey = false): Promi
 }
 
 /** A new, empty device with the app's Google client set up and nothing connected. */
-export const device = (google: FakeGoogle): Promise<Device> => start(google);
+export const device = (google: FakeGoogle, wires?: Wires): Promise<Device> => start(google, undefined, false, wires);
 
 /** The app opened once more on `d`, unlocked from the key the browser kept: a reload when the
  *  first is no longer used, a second tab when both are. (The pretend browser keeps ONE key, so
  *  this is for a test with a single vault.) */
-export async function openAgain(google: FakeGoogle, d: Device): Promise<Device> {
-  return start(google, d, true);
+export async function openAgain(google: FakeGoogle, d: Device, wires?: Wires): Promise<Device> {
+  return start(google, d, true, wires);
 }
 
 /** Let work the app started without waiting for it (a look for a note, a tidy-up) finish. */

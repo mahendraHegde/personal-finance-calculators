@@ -196,6 +196,65 @@ section("[file] which column is which (BUG-68)");
   eq(txn("Date,To Whom,Amount", "14/03/2024,Shop,5"), "date=Date, amount=Amount", "\"To Whom\" is a shop, not an owner");
   eq(show(guessTransactionColumns(file("Datum;Text;Betrag\n14.03.2024;Miete;-1.200,00\n"))), "date=Datum, amount=Betrag, note=Text", "names it doesn't know: by what is in the columns");
   eq(show(guessTransactionColumns(file('"03/14/2024","-1200.00","*","","RENT"\n"03/15/2024","5000.00","*","","PAYROLL"\n'))), "date=Column 1, amount=Column 2, note=Column 5", "no names: the same");
+  // What is still to be paid isn't what a row moved (BUG-171). Beside another column the person says which one is the amount.
+  const due = (headings: string): string => show(guessTransactionColumns(file(`${headings}\n13/12/2026,SHOP,500.00,700.00,DR\n14/12/2026,PAY,900.00,300.00,CR\n`)));
+  for (const pair of ["Value,Amount due", "Sum,Amount outstanding", "Amount due,Amount"]) eq(due(`Date,Text,${pair},Dr/Cr`), "date=Date, type=Dr/Cr", `"${pair}": the person is asked for the amount`);
+  for (const name of ["Amount payable", "Amount unpaid", "Amount owing", "Amount pending", "Amount to be paid", "Net payable"]) eq(due(`Date,Text,Value,${name},Dr/Cr`), "date=Date, type=Dr/Cr", `and so with "${name}"`);
+  eq(due("Date,Text,Amount,Amount due,Dr/Cr"), "date=Date, type=Dr/Cr, amount=Amount", "an amount that stands first is taken, as before");
+  eq(txn("Date,Biller,Bill No,Amount due,Balance", "14/03/2026,Water,1042,52.00,948.00"), "date=Date, balance=Balance, amount=Amount due", "in a list of bills it is the amount, beside a bill's number and a balance");
+  eq(txn("Date,Details,Billing Amount,Transaction Amount (USD)", "14/03/2026,Shoes,520.00,6.50"), "date=Date, note=Details, amount=Billing Amount", "other names are read as before");
+  // A date column with a name it doesn't know (BUG-158): what the other names say still counts.
+  const POSTED = "11/13/2026;PAYROLL;2,500.00;Cr\n11/30/2026;BOOKS, ONLINE;40.25;Dr";
+  eq(show(guessTransactionColumns(file(`Posted;Details;Amount;Dr/Cr\n${POSTED}\n`))), "date=Posted, amount=Amount, note=Details, type=Dr/Cr", "only the date has no name: it is found by its cells, and the Dr/Cr column by its name");
+  eq(show(guessTransactionColumns(file(`Posted;Text;Sum;Dr/Cr\n${POSTED}\n`))), "date=Posted, amount=Sum, note=Text, type=Dr/Cr", "nor has the amount, nor the text");
+  eq(
+    show(guessTransactionColumns(file("Posted;Shop;Paid;Currency;Balance;Category\n14/03/2026;Bakery;5.00;EUR;95.00;Food\n15/03/2026;Cinema;7.50;EUR;87.50;Going out\n"))),
+    "date=Posted, amount=Paid, note=Shop, balance=Balance, currency=Currency, category=Category",
+    "the balance, the currency and the category keep their columns, and no other field gets one of them",
+  );
+  eq(show(guessTransactionColumns(file("Posted,Category,Paid\n14/03/2026,Groceries,5.00\n"))), "date=Posted, amount=Paid, category=Category", "a category isn't the note as well");
+  eq(show(guessTransactionColumns(file("Posted,Category,Shop,Paid\n14/03/2026,Groceries,Corner shop,5.00\n"))), "date=Posted, amount=Paid, note=Shop, category=Category", "the longest text that is nothing else is");
+  eq(show(guessTransactionColumns(file("Posted,Text,Credit\n14/03/2026,Wage,5.00\n"))), "date=Posted, amount=Credit, note=Text", "one column of money is the amount, whatever its name");
+  eq(show(guessTransactionColumns(file("Posted,Text,Card amount\n14/03/2026,Tea,5.00\n"))), "date=Posted, amount=Card amount, note=Text", "and it isn't the account as well");
+  eq(show(guessTransactionColumns(file("Posted,Text,Out,Credit\n14/03/2026,Tea,5.00,\n15/03/2026,Wage,,9.00\n"))), "date=Posted, amount=Out, note=Text", "money in without a name for money out is no pair: left for the person, as before");
+  // The amount by its name first, then by its cells. 520 is money out, 3,880 what is left after it.
+  eq(txn("Posted,Description,Balance,Amount,Dr/Cr", "14/03/2026,Shoes,3880.00,520.00,DR"), "date=Posted, amount=Amount, note=Description, balance=Balance, type=Dr/Cr", "a balance before the amount isn't the amount");
+  eq(txn("Posted,Reference,Description,Amount,Dr/Cr", "14/03/2026,100234,Shoes,520.00,DR"), "date=Posted, amount=Amount, note=Description, type=Dr/Cr", "nor is a reference number");
+  eq(txn("Posted,Text,Balance,Sum,Dr/Cr", "14/03/2026,Shoes,3880.00,520.00,DR"), "date=Posted, amount=Sum, note=Text, balance=Balance, type=Dr/Cr", "without its name it is the only column of numbers beside a balance");
+  eq(txn("Posted,Account No,Text,Fee,Sum,Dr/Cr", "14/03/2026,55512345,Shoes,1.00,520.00,DR"), "date=Posted, amount=Account No, note=Text", "beside a fee it isn't certain which one is the amount: the person is asked, as before");
+  eq(txn("Posted,Text,Points,Sum,Dr/Cr", "14/03/2026,Shoes,0,520.00,DR"), "date=Posted, amount=Points, note=Text", "nor beside points, though there are none: a heading alone rules no column out");
+  // Two columns that it could be: only what the cells say, as in v1.2.0, so that the app asks about a row.
+  eq(txn("Posted,Text,Solde,Sum,Dr/Cr", "14/03/2026,Shoes,3880.00,520.00,DR"), "date=Posted, amount=Solde, note=Text", "a balance under a name it doesn't know: the Dr/Cr column is left for the person, as before");
+  eq(txn("Posted,Reference,Text,Sum,Dr/Cr", "14/03/2026,100234,Shoes,520.00,DR"), "date=Posted, amount=Reference, note=Text", "and so with a reference number and no name for the amount");
+  eq(txn("Posted,Text,Balance,Dr/Cr", "14/03/2026,Shoes,3880.00,DR"), "date=Posted, amount=Balance, note=Text", "and when a balance is all there is");
+  eq(txn("Posted,Text,Total points,Sum,Dr/Cr", "14/03/2026,Shoes,12,520.00,DR"), "date=Posted, amount=Total points, note=Text", "\"Total\" is no sure name for the amount: the person is asked");
+  eq(txn("Posted,Text,Total,Cashback amount,Dr/Cr", "14/03/2026,Shoes,520.00,5.20,DR"), "date=Posted, amount=Total, note=Text", "nor is another amount");
+  eq(txn("Posted,Text,Amount,Amount (INR),Dr/Cr", "14/03/2026,Shoes,6.50,520.00,DR"), "date=Posted, amount=Amount, note=Text", "nor a name that two columns have");
+  eq(txn("Posted,Text,Cashback amount,Txn Amt.,Dr/Cr", "14/03/2026,Shoes,5.20,520.00,DR"), "date=Posted, amount=Cashback amount, note=Text", "nor beside one that is called nothing but amount: that can be the one in foreign money");
+  eq(txn("Posted,Text,Card amount,Dr/Cr", "14/03/2026,Shoes,520.00,DR"), "date=Posted, amount=Card amount, note=Text, type=Dr/Cr", "a card's amount is the amount, not the account");
+  // "Amount" and more words can be another figure, like what is still to pay.
+  const two = (headings: string): string => show(guessTransactionColumns(file(`${headings}\n13/12/2026,SHOP,500.00,700.00,DR\n14/12/2026,PAY,900.00,300.00,CR\n`)));
+  eq(two("Posted,Text,Sum,Amount outstanding,Dr/Cr"), "date=Posted, amount=Sum, note=Text", "an amount outstanding beside another column of numbers: the person is asked");
+  eq(two("Posted,Text,Value,Amount due,Dr/Cr"), "date=Posted, amount=Value, note=Text", "and an amount due");
+  eq(two("Posted,Text,Amount,Amount converted,Dr/Cr"), "date=Posted, amount=Amount, note=Text", "two that begin so: either can be the one in the account's money");
+  for (const name of ["Amount", "Amt.", "Txn Amount", "Transaction Amount (INR)", "Amount(in Rs)", "Amount ($)", "Amount in USD", "AMOUNT US$", "Amount in Rupees", "Amount Dr/Cr"]) {
+    eq(two(`Posted,Text,Ref,${name},Dr/Cr`), `date=Posted, amount=${name}, note=Text, type=Dr/Cr`, `"${name}" is nothing but the amount`);
+  }
+  eq(txn("Posted,Text,Balance,Amount paid,Dr/Cr", "14/03/2026,Shoes,3880.00,520.00,DR"), "date=Posted, amount=Amount paid, note=Text, balance=Balance, type=Dr/Cr", "with no other column that it could be, \"Amount paid\" is the amount");
+  // A name that rules a column out, like a foreign amount or a tax, can stand in the name of the amount itself.
+  const cheque = (name: string): string => show(guessTransactionColumns(file(`Posted,Text,${name},Dr/Cr,Cheque No\n13/12/2026,Rent,500.00,DR,100201\n14/12/2026,Pay,900.00,CR,100202\n`)));
+  for (const name of ["Amount in local currency", "Local Currency Amount", "Amount (excl. tax)", "Amount incl. fees", "Total incl. tax", "Net after fees"]) {
+    eq(cheque(name), `date=Posted, amount=${name}, note=Text`, `"${name}" beside a cheque number: the person is asked, and no cheque number is an amount`);
+  }
+  eq(two("Posted,Text,Amount,Total,Dr/Cr"), "date=Posted, amount=Amount, note=Text", "\"Amount\" beside a \"Total\", as with a tax between them: the total can be what was paid");
+  eq(two("Posted,Text,Value,Amount (USD),Dr/Cr"), "date=Posted, amount=Value, note=Text", "and a value beside an amount in dollars can be the one in the account's money");
+  eq(txn("Posted,Text,Betrag,Dr/Cr,Points", "14/03/2026,Shoes,520 Ft,DR,12"), "date=Posted, amount=Points, note=Text", "an amount that can't be read isn't passed over for the points: the person is asked");
+  eq(txn("Posted,Text,Amount,Deposit slip no,Dr/Cr", "14/03/2026,Shoes,520.00,100201,DR"), "date=Posted, amount=Amount, note=Text, type=Dr/Cr", "a deposit slip's number is no money in");
+  eq(txn("Posted,Text,Amount (INR),Closing Balance (INR),Dr/Cr", "14/03/2026,Shoes,520.00,3880.00,DR"), "date=Posted, amount=Amount (INR), note=Text, balance=Closing Balance (INR), type=Dr/Cr", "a balance is never the amount, whatever its money");
+  eq(txn("Posted,Text,Available Balance,Dr/Cr", "14/03/2026,Shoes,3880.00,DR"), "date=Posted, amount=Available Balance, note=Text", "also when nothing else is there");
+  // A name counts when there is something under it.
+  eq(txn("Posted,Text,Remarks,Amount", "14/03/2026,Rent December,,520.00"), "date=Posted, amount=Amount, note=Text", "an empty column isn't the note");
+  eq(txn("Posted,Type,Text,Transaction Type,Amount", "14/03/2026,,Rent December,DR,520.00"), "date=Posted, amount=Amount, note=Text, type=Transaction Type", "and takes no field from one that has something");
 
   const hold = (headers: string, row = headers.replace(/[^,]+/g, "x")): string => show(guessHoldingColumns(file(`${headers}\n${row}\n`)));
   eq(

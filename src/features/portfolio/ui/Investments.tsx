@@ -1,7 +1,7 @@
 // Investments: holdings with XIRR/value/quality, legacy onboarding (opening +
 // valuation), and per-holding event management.
 
-import { useDeferredValue, useMemo, useRef, useState } from "react";
+import { useDeferredValue, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { formatCompactMoney, formatDate, formatMoney, formatMoneyExact, formatPercent, formatSmallMoney, todayIso } from "../../../lib/util/format";
 import { newId } from "../../../lib/util/id";
 import { readNumber } from "../../../lib/util/number";
@@ -85,6 +85,7 @@ import {
   Field,
   FiltersButton,
   FiltersPanel,
+  FormButtons,
   ApproxRatesNote,
   Modal,
   MultiSelect,
@@ -100,6 +101,7 @@ import { DeleteHoldingQuestion } from "./DeleteHoldingQuestion";
 import { useSaleForm } from "./use-sale-form";
 import { reportFailedWrite } from "../state/failed-writes";
 import { failedText, useSaving } from "./use-saving";
+import { useTooSoon } from "./use-too-soon";
 import { FdRepairNotice, SettleFdModal } from "./SettleFd";
 import { repairCandidates } from "../domain/fd-settle";
 import {
@@ -491,7 +493,12 @@ export function Investments({ startImport = false }: { startImport?: boolean }) 
   // without the figure sorted on comes last either way: one showing a dash, or one whose
   // currency has no exchange rate (the note above the list says how many).
   const visible = useMemo(() => sortHoldings(filtered, sortBy, (h) => rows.get(h.id)), [filtered, rows, sortBy]);
-  const detail = state.holdings.find((h) => h.id === detailId) ?? null;
+  // One deleted in another tab or by a sync stays while a form of it is open (`HoldingDetail`), so what
+  // was typed there doesn't go without a word (BUG-137).
+  const storedDetail = state.holdings.find((h) => h.id === detailId) ?? null;
+  const [lastDetail, setLastDetail] = useState<Holding | null>(null);
+  if (storedDetail && storedDetail !== lastDetail) setLastDetail(storedDetail);
+  const detail = storedDetail ?? (lastDetail?.id === detailId ? lastDetail : null);
   const addForHolding = state.holdings.find((h) => h.id === addFor) ?? null;
 
   // Include the Google Finance provider only when Drive is configured (it needs
@@ -881,6 +888,7 @@ export function Investments({ startImport = false }: { startImport?: boolean }) 
       {detail && (
         <HoldingDetail
           holding={detail}
+          deleted={storedDetail === null}
           events={byHolding.get(detail.id) ?? []}
           unread={doubts.unread.get(detail.id)}
           unlisted={doubts.unlisted.get(detail.id)}
@@ -922,10 +930,13 @@ interface SavedWith {
   rest?: HoldingEvent;
 }
 
-/** Save a transaction and what goes with it, all in one write. */
-function saveEvent(store: PortfolioStore, e: HoldingEvent, { link, rest }: SavedWith): Promise<void> {
-  if (link) return store.saveHoldingEventWithLink(e, link);
-  return rest ? store.saveTogether({ holdingEvents: [e, rest] }) : store.saveHoldingEvent(e);
+/** Save a transaction and what goes with it, all in one write. `was`: a stored one, as it was opened. */
+async function saveEvent(store: PortfolioStore, e: HoldingEvent, { link, rest }: SavedWith, was?: HoldingEvent): Promise<void> {
+  if (!store.getState().holdings.some((h) => h.id === e.holdingId)) {
+    throw new Error("The investment was deleted in another tab or on another device, so nothing can be added to it.");
+  }
+  if (link) return store.saveHoldingEventWithLink(e, link, was);
+  return store.saveTogether({ holdingEvents: rest ? [e, rest] : [e] }, was && [{ collection: "holdingEvents", was }]);
 }
 
 function HoldingForm({
@@ -1256,6 +1267,7 @@ function HoldingForm({
   const { saving, failed, save: write } = useSaving();
   // One set of ids while the form is open, so saving again after a failure can't add a second one.
   const [ids] = useState(() => ({ holding: initial?.id ?? newId(), first: newId(), value: newId() }));
+  const [was] = useState(initial ?? undefined); // `initial` follows what is stored, the fields don't
   const save = (): void => {
     if (!name.trim() || cashLinkProblem || qtyError || costError || valueError) return;
     if (Object.keys(fdErrors).length > 0 || maturityError || autoPayError) {
@@ -1268,7 +1280,7 @@ function HoldingForm({
     // Editing an existing holding only updates its properties; its lots/events
     // are managed in the detail view, so skip the onboarding-event creation.
     if (initial) {
-      write(() => store.saveHolding(holding), done);
+      write(() => store.saveHolding(holding, was), done);
       return;
     }
 
@@ -1288,7 +1300,7 @@ function HoldingForm({
   };
 
   return (
-    <Modal title={initial ? "Edit holding" : "Add holding"} onClose={onClose} leave={saving ? "busy" : undefined} wide>
+    <Modal title={initial ? "Edit holding" : "Add holding"} onClose={onClose} leave={saving ? "busy" : undefined} ownNote wide>
       <div className="space-y-3">
         <Field label="Name">
           <TextInput value={name} onChange={setName} placeholder="e.g. Nifty 50 Index Fund" />
@@ -1362,7 +1374,7 @@ function HoldingForm({
                   {!initial && (
                     <>
                       <Field label="Deposit amount" error={shownFdErrors.principal}>
-                        <NumberInput value={invested} onChange={setInvested} placeholder="e.g. 100000" />
+                        <NumberInput currency={currency} value={invested} onChange={setInvested} placeholder="e.g. 100000" />
                       </Field>
                       <Field label="Deposit date" error={shownFdErrors.startDate}>
                         <TextInput value={startDate} onChange={changeStartDate} type="date" />
@@ -1530,14 +1542,14 @@ function HoldingForm({
                 </Field>
               )}
               <Field label="Total cost (what you paid)" error={costError}>
-                <NumberInput value={invested} onChange={setInvested} placeholder="cost basis" />
+                <NumberInput currency={currency} value={invested} onChange={setInvested} placeholder="cost basis" />
               </Field>
               <Field label="Since">
                 <TextInput value={startDate} onChange={changeStartDate} type="date" />
               </Field>
               {!livePriced && (
                 <Field label="Current value" error={valueError}>
-                  <NumberInput value={currentValue} onChange={setCurrentValue} placeholder="value now" />
+                  <NumberInput currency={currency} value={currentValue} onChange={setCurrentValue} placeholder="value now" />
                 </Field>
               )}
             </div>
@@ -1600,7 +1612,7 @@ function HoldingForm({
                 error={triedSave ? autoPayError : undefined}
                 info="What it pays on its maturity date: for a bond or bill, its face value and any last coupon. If you sell part of it before then, change this. If part of it was entered or sold as an amount, without a quantity, any sale before then stops the automatic payout, as the app can't tell what is left."
               >
-                <NumberInput value={autoPayAmount} onChange={setAutoPayAmount} placeholder="e.g. 10000" />
+                <NumberInput currency={currency} value={autoPayAmount} onChange={setAutoPayAmount} placeholder="e.g. 10000" />
               </Field>
             )}
             {showAutoPay && autoPay && (
@@ -1624,7 +1636,7 @@ function HoldingForm({
         )}
 
         <SaveError text={failed} />
-        <div className="flex justify-end gap-2 pt-2">
+        <FormButtons>
           <Button variant="ghost" className="min-h-11" onClick={onClose} disabled={saving}>
             Cancel
           </Button>
@@ -1636,7 +1648,7 @@ function HoldingForm({
           >
             {saving ? "Saving…" : "Save"}
           </Button>
-        </div>
+        </FormButtons>
       </div>
     </Modal>
   );
@@ -1846,7 +1858,7 @@ function HoldingFiguresBlock({
 }) {
   const ccy = holding.currency;
   const tip = [
-    `Value as of: the date of the value shown and where it came from. It is marked old after ${PRICES.LIVE_OLD_DAYS} days for a holding the price refresh can value, ${PRICES.TYPED_OLD_DAYS} days for one you value by hand. A refresh that finds the same value saves nothing, and this device notes when it checked instead (another device doesn't see that note, and it no longer counts once the value is edited).`,
+    `Value as of: the date of the value shown and where it came from. It is marked old after ${PRICES.LIVE_OLD_DAYS} days for a holding the price refresh can value, ${PRICES.TYPED_OLD_DAYS} days for one you value by hand. A refresh that finds the same value saves nothing, and this device notes when it checked instead (another device doesn't see that note, and it no longer counts once the value is edited). A dividend, rent or interest recorded later leaves the value as it is.`,
     "Units held: units bought, including the starting position, minus units sold. When part of the holding was entered as an amount with no units, the units and the price per unit aren't known.",
     "Price per unit: a live price as read, or else the value divided by the units held.",
     "Average buy price: what you paid per unit over all buys and the starting position, fees included. Units entered without a cost are left out, and sales don't change it. It isn't shown when a buy or the starting position has a cost but no units.",
@@ -2030,6 +2042,7 @@ function RefreshBanner({
 
 function HoldingDetail({
   holding,
+  deleted,
   events,
   unread,
   unlisted,
@@ -2039,6 +2052,8 @@ function HoldingDetail({
   onDelete,
 }: {
   holding: Holding;
+  /** It isn't stored any more: this goes too, once no form of it is open. */
+  deleted: boolean;
   events: HoldingEvent[];
   /** Its money is in doubt: no account reads it, or its wallet didn't list it. */
   unread?: UnreadHolding;
@@ -2068,6 +2083,11 @@ function HoldingDetail({
   const [newestFirst, setNewestFirst] = useState(true); // the history list's order
   const [editing, setEditing] = useState(false); // edit holding PROPERTIES via the form
   const [settling, setSettling] = useState(false); // FD settle/redeem flow
+  const typing = editing || adding || editEvent !== null || showQuantity || settling;
+  // Before it is painted: a holding just deleted here must not show for a moment as one that changed.
+  useLayoutEffect(() => {
+    if (deleted && !typing) onClose();
+  }, [deleted, typing, onClose]);
   // What the last Track again / Stop tracking left to say: the change wasn't saved, or the wallet
   // couldn't be read straight after it (the totals are then off until the next refresh). Or that the
   // question before a delete went, as the holding changed.
@@ -2121,6 +2141,7 @@ function HoldingDetail({
     [holding, state, missing],
   );
   const changeTracking = (): void => {
+    document.activeElement?.closest<HTMLElement>('[role="dialog"]')?.focus({ preventScroll: true }); // the button goes off
     setTrackingNote(null);
     if (twins.length > 0 && !confirmBoth) {
       setConfirmBoth(true);
@@ -2165,6 +2186,9 @@ function HoldingDetail({
   // A settled deposit's closing sale: it takes no more transactions (one after it would reopen it).
   const settledSale = settled && holding.fd ? closingSale(events) : undefined;
   const sorted = eventsInOrder(events, newestFirst);
+  // A button that changes something can come up right under the tap: when this opens over the list, when
+  // a line goes, when a form closes, and when one of these buttons was pressed.
+  const tooSoon = useTooSoon(false, `${typing} ${confirmBoth} ${holding.archived} ${unread?.kept} ${sorted.map((e) => e.id)}`);
 
   return (
     <Modal title={holding.name} onClose={onClose} leave={removing ? "busy" : undefined} wide>
@@ -2288,7 +2312,7 @@ function HoldingDetail({
                           if (restsOf(events, e).length > 0) setAskRemove(askRemove === e.id ? null : e.id);
                           else removeEvent(e);
                         }}
-                        disabled={deleting !== null}
+                        disabled={deleting !== null || tooSoon}
                         className="text-xs text-red-500 hover:underline disabled:opacity-60"
                       >
                         {deleting === e.id ? "removing…" : "remove"}
@@ -2337,7 +2361,7 @@ function HoldingDetail({
               This holding would add {formatMoney(pnl.value ?? 0, holding.currency)}, its last value: together {together(state, [{ value: pnl.value ?? 0, currency: holding.currency }, ...twins.map((t) => ({ value: t.value, currency: t.holding.currency }))]).text} in net worth. If only this one should count, stop the other one first.
             </p>
             <div className="mt-2 flex flex-wrap gap-2">
-              <Button variant="ghost" className="min-h-11" onClick={changeTracking}>
+              <Button variant="ghost" className="min-h-11" disabled={tooSoon} onClick={changeTracking}>
                 Count both
               </Button>
               <Button variant="ghost" className="min-h-11" onClick={() => setConfirmBoth(false)}>
@@ -2354,10 +2378,10 @@ function HoldingDetail({
             </p>
             <TwinLines of={unlisted} />
             <div className="mt-2 flex flex-wrap gap-2">
-              <Button variant="ghost" className="min-h-11" onClick={() => answerMissing("gone")}>
+              <Button variant="ghost" className="min-h-11" disabled={tooSoon} onClick={() => answerMissing("gone")}>
                 It's gone
               </Button>
-              <Button variant="ghost" className="min-h-11" onClick={() => answerMissing("keep")}>
+              <Button variant="ghost" className="min-h-11" disabled={tooSoon} onClick={() => answerMissing("keep")}>
                 Keep it at this value
               </Button>
             </div>
@@ -2383,12 +2407,12 @@ function HoldingDetail({
           </Button>
           <div className="flex flex-wrap items-center justify-end gap-2">
             {holding.onchain && (
-              <Button variant="ghost" onClick={changeTracking}>
+              <Button variant="ghost" disabled={tooSoon || (confirmBoth && twins.length > 0)} onClick={changeTracking}>
                 {holding.archived ? (stoppedUnread(holding) ? "Count again" : "Track again") : reads ? "Stop tracking" : "Stop counting"}
               </Button>
             )}
             {unread && !unread.kept && (
-              <Button variant="ghost" onClick={() => answered(answerUnread(store, [unread], "keep"))}>
+              <Button variant="ghost" disabled={tooSoon} onClick={() => answered(answerUnread(store, [unread], "keep"))}>
                 Keep at this value
               </Button>
             )}
@@ -2457,7 +2481,7 @@ function HoldingDetail({
           saleAsAmount={asAmount}
           onClose={() => setEditEvent(null)}
           onSave={async (ev, and) => {
-            await saveEvent(store, ev, and);
+            await saveEvent(store, ev, and, editEvent);
             setEditEvent(null);
             onLivePriceSaved();
           }}
@@ -2628,6 +2652,7 @@ function EventForm({
 
   const deletedToo = initial ? restsOf(state.holdingEvents, initial) : [];
   const { saving, failed, save: write } = useSaving();
+  const tooSoon = useTooSoon(true); // Delete or Save can come up right under the tap on the trade
   const link = source.kind === "open" && payer && isValidIsoDate(date) ? { accountId: payer.id, from: date } : undefined;
   const along: SavedWith = { link, rest: sale.rest };
   /** The entry as Save writes it. */
@@ -2678,7 +2703,7 @@ function EventForm({
   const accountMoved = holding && canSave && okFee ? savedEffect(holding, state.holdingEvents, typed(), along, state.accounts, todayIso(), accountNameIn(state)) : undefined;
 
   return (
-    <Modal title={initial ? "Edit transaction" : "Add transaction"} onClose={onClose} leave={saving ? "busy" : undefined} wide>
+    <Modal title={initial ? "Edit transaction" : "Add transaction"} onClose={onClose} leave={saving ? "busy" : undefined} ownNote wide>
       <div className="space-y-3">
         <div className="grid grid-cols-2 gap-3">
           <Field label="Type">
@@ -2694,7 +2719,7 @@ function EventForm({
         </div>
         {isValidIsoDate(date) && date > todayIso() && (
           // BUG-20: a date after today hides every value before it, and a refresh can't help. A record
-          // other than a value doesn't hide a wallet's (BUG-35).
+          // other than a value doesn't hide a wallet's (BUG-35), and a dividend hides none (BUG-131).
           <p className="text-xs text-amber-700">
             {sale.closes
               ? "This date is after today. The holding counts as closed from now on, not from that day."
@@ -2702,7 +2727,9 @@ function EventForm({
               ? "This date is after today. Until that day this value is the one shown, and Refresh prices won't replace it."
               : holding?.onchain
                 ? "This date is after today. The wallet's value goes on counting, but the return isn't worked out until the wallet is read on or after that day."
-                : "This date is after today. Until that day the holding shows no value (needs value), and Refresh prices can't fill one in."}
+                : type === "dividend"
+                  ? "This date is after today. The holding keeps its value, but its gain counts this payment from now on, not from that day."
+                  : "This date is after today. Until that day the holding shows no value (needs value), and Refresh prices can't fill one in."}
           </p>
         )}
         {sale.above}
@@ -2740,11 +2767,11 @@ function EventForm({
             label={byAmount ? `What the sale brought in (${currency})` : `Amount (${currency})`}
             hint={byAmount ? "Before the fee. This holding, or this part of it, has no quantity, so a sale is an amount." : undefined}
           >
-            <NumberInput value={amount} onChange={setAmount} />
+            <NumberInput currency={currency} value={amount} onChange={setAmount} />
           </Field>
         )}
         <Field label="Fee (optional)" error={nFee !== null && nFee < 0 ? "Can't be below 0" : undefined}>
-          <NumberInput value={fee} onChange={setFee} />
+          <NumberInput currency={currency} value={fee} onChange={setFee} />
         </Field>
         {sale.below}
         {(source.kind === "linked" || (source.kind === "open" && payers.length > 0)) && (
@@ -2839,23 +2866,21 @@ function EventForm({
         )}
         {sale.whyOff && <p className="text-right text-sm text-amber-700">{sale.whyOff}</p>}
         <SaveError text={failed} />
-        <div className="flex items-center justify-between pt-2">
-          {onDelete ? (
-            <Button variant="danger" className="min-h-11" onClick={() => write(onDelete, () => {}, "Not deleted")} disabled={saving}>
+        <FormButtons>
+          {onDelete && (
+            <Button variant="danger" className="order-first min-h-11" onClick={() => write(onDelete, () => {}, "Not deleted")} disabled={saving || tooSoon}>
               Delete
             </Button>
-          ) : (
-            <span />
           )}
           <div className="flex gap-2">
             <Button variant="ghost" className="min-h-11" onClick={onClose} disabled={saving}>
               Cancel
             </Button>
-            <Button className="min-h-11" onClick={save} disabled={!canSave || !okFee || saving}>
+            <Button className="min-h-11" onClick={save} disabled={!canSave || !okFee || saving || tooSoon}>
               {saving ? "Saving…" : "Save"}
             </Button>
           </div>
-        </div>
+        </FormButtons>
       </div>
     </Modal>
   );
@@ -2916,7 +2941,7 @@ function QuantityForm({
   };
 
   return (
-    <Modal title="Set quantity held" onClose={onClose} leave={saving ? "busy" : undefined}>
+    <Modal title="Set quantity held" onClose={onClose} leave={saving ? "busy" : undefined} ownNote>
       <div className="space-y-3">
         <p className="text-xs text-slate-500">
           Sets your starting position in units, in place of the one there is. Buys and sells you record still add
@@ -2948,7 +2973,7 @@ function QuantityForm({
             <NumberInput value={quantity} onChange={setQuantity} placeholder="e.g. 0.085" />
           </Field>
           <Field label="Total cost (optional)" error={costError}>
-            <NumberInput value={cost} onChange={setCost} placeholder="what you paid" />
+            <NumberInput currency={holding.currency} value={cost} onChange={setCost} placeholder="what you paid" />
           </Field>
         </div>
         {dropped.length > 0 && (
@@ -2961,14 +2986,14 @@ function QuantityForm({
         </Field>
         {effect && <p className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800">{effect}</p>}
         <SaveError text={failed} />
-        <div className="flex justify-end gap-2 pt-2">
+        <FormButtons>
           <Button variant="ghost" className="min-h-11" onClick={onClose} disabled={saving}>
             Cancel
           </Button>
           <Button className="min-h-11" onClick={save} disabled={!canSave || saving}>
             {saving ? "Saving…" : "Save"}
           </Button>
-        </div>
+        </FormButtons>
       </div>
     </Modal>
   );

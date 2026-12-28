@@ -11,6 +11,7 @@ import {
   holdingPnl,
   holdingXirr,
   isClosed,
+  isHeld,
   portfolioReturn,
   settlementCredits,
   withFdAccrual,
@@ -26,17 +27,24 @@ import {
   planMarkSale,
   planRepairSale,
   planSettle,
+  renewedInto,
   renewRest,
   repairCandidates,
   repairError,
   settleDateError,
   settleErrors,
+  type PlanTools,
   type SettleContext,
   type SettleRequest,
 } from "../src/features/portfolio/domain/fd-settle";
 import { totalReturn } from "../src/features/portfolio/domain/networth";
+import { keptTwice, maybeTwice, type KeptTwice } from "../src/features/portfolio/domain/recorded-twice";
+import { makeNameResolver, twiceLines, type RecordResolver } from "../src/features/portfolio/ui/merge-labels";
 import type { Account, Holding, HoldingEvent, Transaction } from "../src/features/portfolio/model/types";
 import type { FxTable } from "../src/lib/money/currency";
+import type { Keyed } from "../src/lib/sync/diff";
+import { applyChoices, conflictKey, planMerge, settleDeletions, type ConflictChoice, type DeletionChoice, type MergeContext } from "../src/lib/sync/merge";
+import { formatDate, formatMoneyExact } from "../src/lib/util/format";
 import { done, eq, near, ok, section } from "./_harness";
 
 const TODAY = "2026-12-13";
@@ -611,6 +619,218 @@ section("[fd-settle] repair: a deposit reopened after its settlement");
   eq(`${got.length}|${got[0]?.sale?.id}`, "1|s3", "listed, with its last sale offered to mark");
   eq(repairError({ date: "2025-09-01", amount: 52000 }, ctx({ holding: h, events: evs })), undefined, "adding a settlement is allowed");
   eq(repairError({ date: "2025-09-01", amount: 52000 }, ctx({ holding: h, events: [opening, first, again, { ...last, closes: true }] })), "This deposit already has a settlement sale", "once the last sale is marked, it is refused");
+}
+
+section("[fd-settle] the ids of what settling writes are made from the deposit (BUG-130)");
+{
+  const plain: PlanTools = { newId: (fixed) => fixed, now: "2026-12-13T10:00:00.000Z", author: "Tester" };
+  const paid = planSettle({ mode: "withdraw", date: "2026-01-01", accountId: "BANK", amount: 116665, rate: 1 }, ctx(), plain);
+  eq(`${paid.sale.id}|${paid.txn?.id}|${paid.sale.txnId}`, "settled-FD|payout-FD|payout-FD", "a payout: its sale and its entry");
+  const next = (name: string, amount: number) => ({ name, amount, ratePct: 7, compounding: "annually" as const, startDate: "2026-01-01", maturityDate: "2026-02-01" });
+  const renew = (h: Holding, events: HoldingEvent[], ...deposits: ReturnType<typeof next>[]) =>
+    planSettle({ mode: "renew", date: "2026-01-01", payout: 116665, deposits, rest: { accountId: "BANK", rate: 1 } }, ctx({ holding: h, events }), plain);
+  const two = renew(fd({ incomeMode: "payout" }), [opening], next("One", 60000), next("Two", 50000));
+  const made = (p: typeof two): string[] => [p.sale.id, p.txn!.id, ...p.newHoldings.map((h) => h.id), ...p.newEvents.map((e) => e.id)];
+  eq(new Set(made(two)).size, 8, "a renewal into two that pay their interest out: a sale, the rest's entry, two deposits, and an opening and a value of each, all apart");
+  eq(two.newEvents.map((e) => e.holdingId).join(","), [0, 0, 1, 1].map((i) => two.newHoldings[i]!.id).join(","), "…each of its own deposit");
+  eq(made(renew(fd({ incomeMode: "payout" }), [opening], next("Other name", 1), next("Two", 50000))).join(","), made(two).join(","), "the same ids whatever was typed");
+  ok(!made(renew(fd({ id: "FD-2", incomeMode: "payout" }), [{ ...opening, holdingId: "FD-2" }], next("One", 60000), next("Two", 50000))).some((id) => made(two).includes(id)), "another deposit's are all others");
+  eq(made(two).filter((id) => /^(imptxn|import|autopay|auto-payout|fd-accrual):|^(auto|keep-|gone|w|imp\w*|rest)-/.test(id)).length, 0, "none reads as something the app tells by its id");
+
+  // Renewed every month for ten years, from a deposit with a random id of 36 characters.
+  let h = fd({ id: "0b51c7de-0000-4000-8000-000000000001" });
+  const seenIds = new Set<string>();
+  let longest = 0;
+  for (let i = 0; i < 120; i++) {
+    const p = renew(h, [{ ...opening, holdingId: h.id }], next("Next", 110000));
+    for (const id of made(p)) {
+      seenIds.add(id);
+      longest = Math.max(longest, id.length);
+    }
+    h = p.newHoldings[0]!;
+  }
+  eq(seenIds.size, 480, "ten years of monthly renewals: 480 records, no id twice");
+  ok(longest <= 44, `…and no id grows with them: ${longest} characters at most, a random one has 36`);
+
+  // Taken: a random one, and what hangs on it follows.
+  let n = 0;
+  const taken = planSettle({ mode: "renew", date: "2026-01-01", payout: 116665, deposits: [next("One", 116665)] }, ctx(), { ...plain, newId: (fixed) => (fixed.startsWith("renewed-") ? `random${++n}` : fixed) });
+  eq(`${taken.newHoldings[0]!.id}|${taken.newEvents[0]!.id}|${taken.newEvents[0]!.holdingId}`, "random1|opening-random1|random1", "a new deposit whose id is taken: a random one, which its opening names");
+  eq(planRepairSale({ date: "2026-01-01", amount: 116665 }, ctx({ holding: fd({ archived: true }) }), plain).sale.id, "settled-FD", "a sale added to a deposit settled long ago has the same id as any");
+}
+
+section("[recorded twice] what a merge leaves of both devices, though it may be one thing (BUG-130)");
+{
+  const sale = (over: Partial<HoldingEvent> = {}): HoldingEvent => ({ id: "settled-FD", holdingId: "FD", date: "2026-01-01", type: "sell", amount: 116665, closes: true, note: "Settled", txnId: "payout-FD", ...over });
+  const entry = (over: Partial<Transaction> = {}): Transaction => ({ id: "payout-FD", date: "2026-01-01", type: "income", accountId: "BANK", personId: "p1", amount: 116665, currency: "INR", note: "FD settled: Bank FD", excludeFromReports: true, updatedAt: "", ...over });
+  interface Side extends Record<string, Keyed[]> {
+    transactions: Transaction[];
+    holdings: Holding[];
+    holdingEvents: HoldingEvent[];
+  }
+  /** One device's records: `into` has the amounts of the new deposits that this one was renewed into. */
+  const side = (events: HoldingEvent[], transactions: Transaction[] = [], into: number[] = []): Side => {
+    const made = into.map((amount, i) => ({ id: `${renewedInto("FD")}${i + 1}`, amount }));
+    return {
+      accounts: [bank, usdBank],
+      holdings: [fd({ archived: true }), ...made.map(({ id }) => fd({ id, name: `Next ${id.at(-1)}` }))],
+      holdingEvents: [opening, ...events, ...made.map(({ id, amount }): HoldingEvent => ({ id: `opening-${id}`, holdingId: id, date: "2026-01-01", type: "opening", amount }))],
+      transactions,
+    };
+  };
+  interface Made {
+    choices?: Record<string, ConflictChoice>;
+    deletions?: Record<string, DeletionChoice>;
+    knows?: MergeContext;
+  }
+  const kept = (a: Side, b: Side, { choices = {}, deletions = {}, knows = {} }: Made = {}): KeptTwice[] => {
+    const plan = planMerge(a, b, { now: "2026-02-01T00:00:00.000Z", ...knows });
+    return keptTwice(maybeTwice(a, b, plan), choices, settleDeletions(plan, choices, deletions).choice);
+  };
+  const ids = (list: KeptTwice["here"]): string => list.map((r) => r.record.id.replace(`opening-${renewedInto("FD")}`, "N")).join("+");
+  const said = (a: Side, b: Side, made?: Made): string =>
+    kept(a, b, made).map((t) => `${t.kind}:${[t.here, t.there].map((list, i) => (t.runs === ["here", "there"][i] ? ["FD", ids(list)].filter(Boolean).join("+") : ids(list))).join("/")}`).join(",");
+  const theirs = (...keys: string[]): Made => ({ choices: Object.fromEntries(keys.map((k) => [k, "theirs"])) });
+  /** The other device deleted these: the merge asks, and starts on Delete it. */
+  const gone = (collection: string, ...list: string[]): MergeContext => ({ there: list.map((id) => ({ collection, id, at: "2026-01-20T00:00:00.000Z" })) });
+
+  const paid = side([sale()], [entry()]);
+  const full = side([sale({ txnId: undefined })], [], [116665]);
+  const rest = side([sale()], [entry({ amount: 65 })], [116600]);
+  const random = side([sale({ id: "s9", txnId: "t9" })], [entry({ id: "t9" })]);
+  eq(said(paid, paid), "", "the same payout: nothing");
+  eq(said(paid, side([sale({ amount: 5 })], [entry({ amount: 5 })])), "", "another amount: a choice between two copies, so nothing here");
+  eq(said(paid, side([])) + said(side([]), paid), "", "no end recorded on one of them: nothing");
+  eq(said(paid, side([sale({ txnId: undefined })])), "", "a sale with no entry moves no money: nothing");
+  eq(said(paid, side([sale({ txnId: "gone" })])), "", "nor one whose entry was deleted");
+
+  // Paid out on one, renewed with a rest on the other. The entry says which of the two it is.
+  eq(said(paid, rest), "deposit:payout-FD/N1", "all of it paid out here, and most of it in a new deposit from there");
+  eq(said(paid, rest, theirs("transactions:payout-FD")), "", "…the entry from there instead: it is the renewal, so nothing");
+  eq(said(paid, rest, theirs("holdingEvents:settled-FD")), "deposit:payout-FD/N1", "…its sale alone changes nothing: the money is where it was");
+  eq(said(rest, paid), "", "the other way round, it starts on the renewal: nothing");
+  eq(said(rest, paid, theirs("transactions:payout-FD")), "deposit:N1/payout-FD", "…until the payout from there is chosen");
+  eq(said(paid, full), "deposit:payout-FD/N1", "paid out here, and all of it in a new deposit there: both stay, whatever is chosen");
+  eq(said(paid, full, { knows: gone("transactions", "payout-FD") }), "", "…and the payout was deleted there: nothing");
+  eq(said(paid, full, { knows: gone("transactions", "payout-FD"), deletions: { "transactions:payout-FD": "keep" } }), "deposit:payout-FD/N1", "…until Keep it is chosen for it");
+
+  // Renewed into one on one, into two on the other.
+  const [one, two] = [side([sale()], [entry({ amount: 65 })], [116600]), side([sale()], [entry({ amount: 65 })], [60000, 56600])];
+  eq(said(two, one), "", "renewed into two deposits here and one there: it starts on the two");
+  const first = `holdingEvents:opening-${renewedInto("FD")}1`;
+  eq(said(two, one, theirs(first)), "deposit:N2/N1", "…with the one from there, the second one from here is too much");
+  eq(said(one, two), "deposit:N1/N2", "…and the same when it starts on the one");
+  eq(said(one, two, theirs(first)), "", "…until the two are chosen");
+
+  const three = side([sale()], [entry({ amount: 6665 })], [50000, 40000, 20000]);
+  eq(said(rest, three, theirs(first)), "", "a mix with less money than either device has: nothing is there twice, and the merge asked about both");
+
+  // Taken back on one device after the other had recorded its end in another way: it runs again there.
+  const runs: Side = { ...side([]), holdings: [fd()] };
+  const itself = "holdings:FD";
+  const undone = gone("holdingEvents", "settled-FD");
+  eq(said(full, runs, { knows: undone, ...theirs(itself) }), "deposit:N1/FD", "running again there, and its new deposit from here stays: said");
+  eq(said(full, runs, { knows: undone }), "", "…until it is ended as it is here: nothing");
+  eq(said(full, runs, { knows: undone, deletions: { "holdingEvents:settled-FD": "keep" }, ...theirs(itself) }), "", "…or its sale is kept, as it is worth nothing then");
+  eq(said(rest, runs, { knows: undone, ...theirs(itself) }), "deposit:payout-FD+N1/FD", "…and the same with a rest in the bank");
+  eq(said({ ...paid, holdings: [fd()] }, runs, { knows: undone }), "deposit:payout-FD/FD", "sold here without being archived, as a flat is, and its sale deleted there: the money and the flat both stay");
+  eq(said(runs, full), "", "ended there and running here, and nothing was taken back: the sale comes with the new deposit, so nothing");
+  eq(said(runs, runs), "", "running on both: nothing");
+  eq(said(full, { ...runs, holdings: [fd({ archived: true })] }, { knows: undone, ...theirs(itself) }), "", "no longer counted there: nothing");
+
+  // Records that no id brings together.
+  eq(said(paid, random), "deposit:payout-FD+settled-FD/t9+s9", "two sales of one deposit, one with a random id of an older version");
+  eq(said(paid, random, { knows: gone("holdingEvents", "settled-FD") }), "deposit:payout-FD/t9", "…one of the sales goes: the two entries");
+  eq(said(paid, random, { knows: gone("transactions", "payout-FD") }), "deposit:settled-FD/s9", "…one of the entries goes: the two sales");
+  eq(said(side([sale({ id: "s1", txnId: undefined })]), side([sale({ id: "s2", txnId: undefined })])), "deposit:s1/s2", "two sales that pay into a linked account by themselves");
+  eq(said(paid, side([sale({ txnId: "imptxn:BANK:1" })], [entry({ id: "imptxn:BANK:1" })])), "deposit:payout-FD/imptxn:BANK:1", "tied to the bank's own entry on the other device: both stay");
+  eq(said(paid, side([sale({ txnId: "imptxn:BANK:1" })], [entry({ id: "imptxn:BANK:1" })]), { knows: gone("transactions", "payout-FD") }), "", "…which let the other one go: nothing");
+  eq(said(side([sale()], [entry({ id: "x" })]), side([], [entry({ amount: 5 }), entry({ id: "x" })])), "", "the sale from here and the entry from there are not two of anything");
+  const dollars = side([sale()], [entry({ currency: "USD", accountId: "USDB", amount: 1399.98 })]);
+  eq(said(paid, dollars), "", "the same payout into an account in another currency: a choice, so nothing");
+  const larger = side([sale()], [entry({ amount: 1665 })], [115000]);
+  eq(said(larger, dollars, theirs("transactions:payout-FD")), "deposit:N1/payout-FD", "…and next to a new deposit it is said, though 1,399.98 is less than the rest of 1,665 here");
+  eq(maybeTwice({}, {}, { conflicts: [] }).length + maybeTwice(paid, {}, { conflicts: [] }).length, 0, "nothing on one side, or no such collection: nothing");
+
+  eq(said(side([], [], [116600]), paid), "deposit:N1/payout-FD", "the new deposit was left here when its sale was deleted, and a payout comes from there: said");
+  eq(said(side([], [entry()]), full), "deposit:payout-FD/N1", "…and the same for an entry that was left here");
+
+  // Every way to choose, against the records that the merge would write. Too much is always said, and what
+  // one of the two devices has never is.
+  const shapes = [paid, full, rest, one, two, three, side([sale({ txnId: undefined })], [], [16665, 100000]), runs];
+  const money = (d: Record<string, readonly Keyed[]>): string[] => [
+    // The deposit itself, for as long as it is held.
+    ...(d.holdings as Holding[]).filter((h) => h.id === "FD" && isHeld(h, (d.holdingEvents as HoldingEvent[]).filter((e) => e.holdingId === h.id))).map(() => "FD=116665"),
+    ...(d.transactions as Transaction[]).map((t) => `${t.id}=${t.amount}`),
+    ...(d.holdingEvents as HoldingEvent[]).filter((e) => e.id !== opening.id && e.type !== "sell").map((e) => `${e.id}=${e.amount}`),
+  ].sort();
+  const sum = (list: string[]): number => list.reduce((n, x) => n + Number(x.split("=")[1]), 0);
+  const count = { ways: 0, tooMuch: 0, silent: 0, wrong: [] as string[] };
+  for (const [i, a] of shapes.entries()) {
+    for (const [j, b] of shapes.entries()) {
+      const recordsOf = (d: Side): string[] => [...d.transactions, ...d.holdings, ...d.holdingEvents].map((r) => r.id);
+      const onlyHere = new Set(recordsOf(a).filter((id) => !recordsOf(b).includes(id)));
+      const deleted = Object.entries(a).flatMap(([collection, rows]) => rows.filter((r) => onlyHere.has(r.id)).map((r) => ({ collection, id: r.id, at: "2026-01-20T00:00:00.000Z" })));
+      const plan = planMerge(a, b, { there: deleted, now: "2026-02-01T00:00:00.000Z" });
+      const asks = [...plan.conflicts, ...plan.deletions].map(conflictKey);
+      const maybe = maybeTwice(a, b, plan);
+      for (let way = 0; way < 2 ** asks.length; way++) {
+        const picked = (k: string): boolean => ((way >> asks.indexOf(k)) & 1) === 1;
+        const choices = Object.fromEntries(plan.conflicts.map((c) => [conflictKey(c), picked(conflictKey(c)) ? "theirs" : "mine"] as const));
+        const deletions = Object.fromEntries(plan.deletions.map((d) => [conflictKey(d), picked(conflictKey(d)) ? "delete" : "keep"] as const));
+        const left = money(applyChoices(plan, choices, deletions));
+        const note = keptTwice(maybe, choices, settleDeletions(plan, choices, deletions).choice);
+        const right = [a, b].some((d) => money(d).join() === left.join());
+        count.ways++;
+        if (sum(left) > 116665) count.tooMuch++;
+        if (note.length === 0) count.silent++;
+        const named = note.flatMap((t) => [...t.here, ...t.there]).filter((r) => r.record.type !== "sell").map((r) => `${r.record.id}=${r.record.amount}`).concat(note.flatMap((t) => (t.runs ? "FD=116665" : [])));
+        if ((sum(left) > 116665 && note.length === 0) || (right && note.length > 0) || !named.every((x) => left.includes(x))) count.wrong.push(`${i}/${j}:${way}`);
+      }
+    }
+  }
+  eq(count.wrong.slice(0, 5).join(), "", `every choice in ${shapes.length ** 2} merges, ${count.ways} in all, ${count.tooMuch} of them with too much money: said when it is too much, never when it is what one device has, and naming only what stays`);
+  ok(count.tooMuch > 100 && count.silent > 100, "(there are many of both)");
+
+  const fix = (id: string, over: Partial<Transaction> = {}): Transaction => entry({ id, type: "correction", amount: 100, note: "Balance correction", ...over });
+  const old = (id: string, over: Partial<Transaction> = {}): Transaction => fix(id, { type: "income", ...over });
+  const fixed = (...t: Transaction[]): Side => side([], t);
+  eq(said(fixed(fix("a")), fixed(fix("b", { amount: 100 }))), "correction:a/b", "one account corrected for one day on both");
+  eq(said(fixed(old("a")), fixed(fix("b", { lowersBalance: true, amount: 3 }))), "correction:a/b", "…one in the old form, and the other way by another amount");
+  eq(said(fixed(fix("a")), fixed(fix("a"))), "", "the same one on both: nothing");
+  eq(said(fixed(old("a"), fix("c")), fixed(fix("a"))), "", "the same one, converted on one device: nothing");
+  eq(said(fixed(fix("a")), fixed(entry({ id: "a", amount: 5, excludeFromReports: false }), fix("c"))), "", "…or made into a salary there, next to another correction: nothing");
+  eq(said(fixed(fix("a")), fixed(fix("b", { date: "2026-01-02" }), fix("c", { accountId: "USDB" }))), "", "another day, or another account: nothing");
+  eq(said(fixed(fix("a")), fixed(fix("b")), { knows: gone("transactions", "a") }), "", "one that was deleted on the other device: nothing");
+  eq(said(fixed(fix("a")), fixed(fix("b")), { knows: gone("transactions", "a"), deletions: { "transactions:a": "keep" } }), "correction:a/b", "…until Keep it is chosen for it");
+  eq(said(fixed(entry({ id: "a", excludeFromReports: false })), fixed(entry({ id: "b", excludeFromReports: false }))), "", "two salaries on one day aren't corrections");
+  eq(said(fixed(fix("a"), fix("b")), fixed(fix("c"), fix("d", { date: "2026-01-02" }))), "correction:a+b/c", "several on one device, in one note");
+
+  // What the dialog says of them.
+  const lines = (a: Side, b: Side, made?: Made): string => {
+    const record: RecordResolver = (c, id) => [a, b].flatMap((s) => s[c] ?? []).find((r) => r.id === id);
+    const { about, here, there } = twiceLines(kept(a, b, made)[0]!, { record, name: makeNameResolver(record) });
+    return `${about} | ${here} | ${there}`;
+  };
+  const inr = (n: number): string => formatMoneyExact(n, "INR");
+  eq(lines(paid, rest), `Bank FD | ${inr(116665)} into Bank (INR) | ${inr(116600)} renewed into "Next 1"`, "a deposit: where its money went on each");
+  eq(lines(paid, two), `Bank FD | ${inr(116665)} into Bank (INR) | ${inr(60000)} renewed into "Next 1", ${inr(56600)} renewed into "Next 2"`, "…and into two deposits");
+  eq(lines(side([sale({ id: "s1", txnId: undefined })]), side([sale({ id: "s2", txnId: undefined })])), `Bank FD | ended with ${inr(116665)} | ended with ${inr(116665)}`, "…two sales with no entry");
+  eq(lines(paid, side([sale({ id: "s2", txnId: "u" })], [entry({ id: "u", accountId: "USDB", currency: "USD", amount: 1399.98 })])), `Bank FD | ${inr(116665)} into Bank (INR) | ${formatMoneyExact(1399.98, "USD")} into Dollar account (USD)`, "…with entries, one in another currency: the sales go without saying");
+  eq(lines(paid, runs, { knows: undone, ...theirs(itself) }), `Bank FD | ${inr(116665)} into Bank (INR) | still running`, "…running again on one of them");
+  eq(lines(fixed(fix("a")), fixed(old("b", { type: "expense", amount: 40.5 }))), `Bank (INR), ${formatDate("2026-01-01")} | raised by ${inr(100)} | lowered by ${inr(40.5)}`, "a correction: which way, and by how much");
+
+  // 200,000 entries on each device, all the same but for what each corrected.
+  const many = Array.from({ length: 200_000 }, (_, i) => entry({ id: `m${i}`, type: "expense", amount: 1, note: "Food", excludeFromReports: false }));
+  const [big, other] = [side([sale()], [...many, entry(), fix("a")]), side([sale()], [...many, entry({ id: "x" }), entry(), fix("b")])];
+  const from = performance.now();
+  const maybe = maybeTwice(big, other, { conflicts: [] });
+  const took = performance.now() - from;
+  const tapped = performance.now();
+  for (let i = 0; i < 1000; i++) keptTwice(maybe, {}, {});
+  const tap = (performance.now() - tapped) / 1000;
+  eq(maybe.map((t) => `${t.kind}:${t.parts.length}`).join(), "correction:2", "(among 200,000 entries, only the two corrections are looked at again)");
+  ok(took < 1000 && tap < 1, `the first look takes ${took.toFixed(0)} ms with 200,000 entries on each device (under 1,000), and each tap ${tap.toFixed(3)} ms (under 1)`);
 }
 
 done();

@@ -85,6 +85,60 @@ that keeps the benefit. Never drop something useful just because it takes space.
 - Every input, section and result has an ⓘ explanation in plain language, accurate to what the
   code does and readable on a 390 px wide phone. Update it in the same change as the behaviour.
 
+## Tests
+
+What to write:
+
+- MUST: a change that saves, changes, deletes, syncs, imports or restores data, or that changes a
+  balance, comes with an end-to-end test in the same commit (`e2e/`, see `e2e/README.md`). The test
+  does what a person does on the real screens, then checks the stored records and the balances
+  against figures worked out by hand, also after a reload. If the data syncs, it checks a second
+  device, and a device on the previous release when stored data changes.
+- A bug fix starts with a test that fails without the fix.
+- Unit tests (`tests/`) are for calculations and for rules with many cases: dates, interest,
+  balances, matching, merging. Don't write one that only repeats what an end-to-end test checks.
+- Text, styling and docs need no new test.
+- Few journeys that check a lot, not many small tests. Before writing a new one, look for a journey
+  that can take the extra steps. Add a new one only when none fits, and say why in the commit message.
+- Two tests must not prove the same thing. When a new test covers an old one fully, remove the old
+  one in the same commit and name it in the message. Show first, by breaking the code, that the new
+  one notices.
+
+When a test fails:
+
+- MUST: find the root cause before changing anything, and fix that. Never change a test only to get
+  it green: no loosened check, no changed expected figure, no skip, no retry, no longer wait. A
+  failing test is right until it is shown to be wrong.
+- If the app is wrong, fix the app and leave the test alone. If the test is wrong, say in the commit
+  message what was wrong with it and why the new expectation is right, with the figure worked out by
+  hand again. If the behaviour changed on purpose, the owner has agreed to that change.
+- Fix the cause, not the place where it shows. Then look for the same mistake elsewhere.
+- When the cause can't be found or fixed now, say so and ask the owner. Don't hide it.
+- A test that passes only on a second try has failed.
+
+How a journey works:
+
+- It uses the real built app the way a person does: tap, type, pick files, reload. It never writes to
+  the app's storage or calls its code to set something up. Reading the stored records is allowed,
+  only to check a result. The app has no code that is there only for tests.
+- Mock nothing unless there is no way around it. Allowed today: Google (sign-in, picker, Drive), the
+  price, rate and wallet services, and the clock. A new mock needs a reason in the commit message.
+  A mock is never kinder than the real service: it also refuses, answers late, fails and loses
+  answers, and a request it doesn't know fails the test. What a mock can't prove (real Google, a real
+  iPhone) is on the list in `e2e/README.md` to check by hand before a release.
+- Use the shared setup and the shared safety check (nothing lost, doubled or left pointing at
+  nothing, balances as worked out by hand, devices agree) after every step that changes data.
+- Find elements the way a person does: role and name first, then the visible text inside the right
+  row or dialog. Fix a missing label instead of working around it. Use a test id only when nothing
+  else works. Never select by CSS class or by position in the page.
+- No fixed waits: wait for what the screen, the stored data or the mock Drive should show. Set the
+  time zone and the clock. Random tests print their seed. Each journey has its own browser profiles,
+  Drive and data, and runs beside the others.
+- A known bug that isn't fixed yet is pinned with `untilFixed("BUG-nn", ...)`, which holds the right
+  behaviour. It fails once the bug is fixed: take the wrapper off then, and leave the check.
+- Before a new test is committed it has passed 20 times in a row, and has failed when the thing it
+  checks was broken on purpose.
+
 ## Privacy and security
 
 - This repository is public. Nothing committed (code, tests, fixtures, docs, commit messages,
@@ -136,9 +190,18 @@ figure or a missing feature.
 
 - Gate before calling a change done:
   - `npx tsc -p tsconfig.app.json --noEmit` (the root `tsconfig.json` checks nothing)
-  - `npm test` (each suite prints "ALL CHECKS PASSED"; nothing runs it on a push to `main`, only the
-    deploy of a release tag runs it again)
+  - `npx tsc -p tsconfig.e2e.json --noEmit` when `e2e/` changed
+  - `npm test` (each suite prints "ALL CHECKS PASSED") and `npm run e2e`; `npm run test:long` too
+    when storage, sync or merging changed
   - `npm run lint` and `npm run build`
+
+  `.github/workflows/test.yml` runs the same on every push to `main`, and a release runs it again
+  before it publishes. After a push, look at the run: a red one is the next thing to deal with.
+- Ask the owner before building any fix or change that affects how fast the app is, how much memory,
+  storage or network it uses, or what it stores. Say what it costs, with the figure measured or
+  worked out, and wait for the answer. The same goes when that shows only while building it.
+- Every entry in `docs/BUGS.md` and `docs/BACKLOG.md` says what its change costs in speed and in
+  storage ("none" is an answer). Fill it in when the entry is written, and correct it when it's built.
 - Work on the Portfolio tab (`src/features/portfolio/`) and on items in `docs/BACKLOG.md` or
   `docs/BUGS.md` starts only after the owner approves it, by item id.
 - Mark an item in the same change that finishes it, in both places: the Status line in its section
@@ -155,7 +218,9 @@ figure or a missing feature.
 
 - Only a release deploys. A push to `main` deploys nothing. A tag `vX.Y.Z` on a commit of `main`
   whose `package.json` says `X.Y.Z` runs `.github/workflows/deploy.yml`, which checks the tag,
-  runs the gate (type-check, lint, tests), builds and publishes. A failing step publishes nothing.
+  runs the gate (type-check, lint, unit tests, journeys and the long crash and random tests),
+  builds and publishes. A failing step publishes nothing. Before tagging, go through the list of
+  checks by hand in `e2e/README.md` with the owner.
 - After each push to `main`, ask the owner whether to release it now, and suggest the version: a
   patch bump (1.0.0 to 1.0.1) for fixes only, a minor bump (1.0.0 to 1.1.0) when there is a new
   feature or any change to stored or synced data. A major bump only when the owner asks.

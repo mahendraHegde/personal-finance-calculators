@@ -57,9 +57,9 @@ export const OVERTAKEN_TODAY = "today's value, edited by hand, no longer counts 
  * - the latest value is dated after `day`: a refresh's own mark is written over (it is the one
  *   shown, say from a device whose date is already the next day); one entered by hand is kept,
  *   and the reason names its date;
- * - a buy, sale, dividend or adjustment is dated after that: no value can show before then, so
- *   nothing is written, and the reason names its date. A wallet's value (`wallet`) shows whatever
- *   is recorded beside it (BUG-35), so it is written.
+ * - a buy, sale or adjustment is dated after that: no value can show before then, so nothing is
+ *   written, and the reason names its date. A dividend hides none (BUG-131), and a wallet's value
+ *   (`wallet`) shows whatever is recorded beside it (BUG-35), so it is written.
  * The plans (buildValuations, domain/wallets) and the store's checks inside its lock all decide
  * with this. `events` are the holding's.
  */
@@ -84,7 +84,7 @@ export function refreshTarget(events: readonly HoldingEvent[], holdingId: string
     else slot = { id: autoValuationId(holdingId, latest.date), date: latest.date };
   }
   let after: HoldingEvent | undefined;
-  for (const e of events) if (e.type !== "valuation" && e.date > slot.date && (!after || e.date > after.date)) after = e;
+  for (const e of events) if (e.type !== "valuation" && e.type !== "dividend" && e.date > slot.date && (!after || e.date > after.date)) after = e;
   if (after && !wallet) {
     return { reason: `${ACTIVITY_LABEL[after.type]} is dated ${formatDate(after.date)}, after today, so no value can show before then and today's wasn't saved` };
   }

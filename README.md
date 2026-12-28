@@ -128,7 +128,7 @@ The output will be in the `dist` directory.
 
 ### Deployment
 
-Only a release is deployed. A push to `main` deploys nothing. A tag `vX.Y.Z` on a commit of `main`, whose `package.json` says the same version, runs the GitHub Actions workflow (`.github/workflows/deploy.yml`). It checks the tag, type-checks, lints, runs the tests, builds, and publishes the `dist` directory to the `gh-pages` branch. If any step fails, nothing is published.
+Only a release is deployed. A push to `main` deploys nothing. A tag `vX.Y.Z` on a commit of `main`, whose `package.json` says the same version, runs the GitHub Actions workflow (`.github/workflows/deploy.yml`). It checks the tag, type-checks, lints, runs all tests (the journeys in a browser and the long crash tests too), builds, and publishes the `dist` directory to the `gh-pages` branch. If any step fails, nothing is published.
 
 To release version 1.2.0:
 
@@ -161,15 +161,23 @@ To roll back, open Actions, pick "Deploy to GitHub Pages", choose Run workflow a
 - `src/lib/` – app-agnostic, reusable: `storage/` (pluggable adapters), `money/`, `sync/`,
   `crypto/`, `google/` (Drive + Sheets)
 - `tests/` – framework-free `tsx` test suites (`npm test`)
+  - `crash/`: the app stopped at every write and request, and random months on three devices
+- `e2e/`: journeys through the built app in real browsers, with several devices and a pretend
+  Google Drive (see `e2e/README.md`)
 - `docs/PLAN.md` – design plan, decisions, and divergences
 - `docs/MIGRATION_HISTORY.md` – data-format / crypto migrations (envelope encryption + keyring) and their rationale
 
 ## Testing
 
 ```bash
-npm test          # run all suites (domain, store, storage, prices, backup)
-npx tsc -b        # type-check
+npm test            # the unit tests, and a short set of the crash and random tests
+npm run e2e         # the journeys, in a browser (first: npx playwright install chromium)
+npm run test:long   # all crash and random tests
+npx tsc -b          # type-check
 ```
+
+All of them but the long set run on every push to `main` (`.github/workflows/test.yml`), and all of
+them before a release is published.
 
 ## Contributing
 

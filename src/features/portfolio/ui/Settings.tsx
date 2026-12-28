@@ -1,10 +1,12 @@
 // Settings: display currency, FX refresh + overrides, vault passphrase, local
 // encrypted backup/restore, and Google Drive shared-folder sync.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type Ref } from "react";
+import { createPortal } from "react-dom";
 import { asksForPassword, humanError, syncSituation, SYNC_TONE_COLOR, versionWords } from "./sync-readings";
 import { failedText } from "./use-saving";
-import { isFailedWrite, reportFailedWrite } from "../state/failed-writes";
+import { useTooSoon } from "./use-too-soon";
+import { isFailedWrite, LOST_DATA, reportFailedWrite } from "../state/failed-writes";
 import { readNumber, unreadable } from "../../../lib/util/number";
 import { fetchUsdRates } from "../../../lib/fx/fx-service";
 import { preloadGoogleSignIn, SignInRequiredError } from "../../../lib/google/drive-auth";
@@ -15,7 +17,8 @@ import { makeNameResolver, savedAtText, SYNC_HELP, type DisplayContext, type Rec
 import { InfoTip } from "../../../components/retirement/ui";
 import { isEncryptedFile } from "../../../lib/crypto/codec";
 import { formatDate, formatDateTime, todayIso } from "../../../lib/util/format";
-import { usePortfolio, useSyncStatus } from "../state/context";
+import { useLostHere, usePortfolio, useSyncStatus } from "../state/context";
+import { startNew } from "../state/had-data";
 import { isStaleReview, isWrittenButNotReloaded, type PortfolioState } from "../state/store";
 import { BackupNeedsPasswordError, type MergePreview, type StartupCheck } from "../state/sync-controller";
 import type { ImportBatch, SnapshotDoc } from "../model/types";
@@ -36,7 +39,7 @@ import { DiffModal } from "./DiffModal";
 import { MergeModal } from "./MergeModal";
 import { reviewRestore } from "./restore-review";
 import { ReviewHold } from "./review-hold";
-import { figuresForMerge } from "./merge-figures";
+import { countedForMerge, figuresForMerge } from "./merge-figures";
 import { UndoneLines } from "./ImportShared";
 import { importSummary, UNDO_LIMITS, undoneText, undoQuestion } from "./import-undo";
 import { planUndo } from "../domain/import/undo";
@@ -102,7 +105,10 @@ export function Settings({
   reviewRequest = 0,
   onReviewHandled,
   onReconnect,
+  open,
 }: {
+  /** From `LostHereScreen`: go to the part about Google Drive, or open this backup file. */
+  open?: "drive" | Uint8Array;
   reviewRequest?: number;
   onReviewHandled?: () => void;
   /** Reconnects, and starts what waits for this device to be caught up (the app's shell). */
@@ -110,7 +116,7 @@ export function Settings({
 }) {
   const { state, store, sync } = usePortfolio();
   const status = useSyncStatus();
-  const { pill } = syncSituation(status);
+  const { pill } = syncSituation(status, { unsent: state.dirty });
   // The last merge can be undone while the data counter is the one it left and the device is on
   // the folder it was made on. The store checks both again before it writes anything.
   const undoOffer =
@@ -156,6 +162,7 @@ export function Settings({
     () => (mergePlan && reviewed ? figuresForMerge({ ...reviewed, fx, fxRates }, mergePlan.plan, todayIso) : undefined),
     [mergePlan, reviewed, fx, fxRates],
   );
+  const countedFor = useMemo(() => (mergePlan && reviewed ? countedForMerge({ ...reviewed, fx, fxRates }, mergePlan.plan, todayIso) : undefined), [mergePlan, reviewed, fx, fxRates]);
   /** The Undo merge dialog is open. */
   const [confirmUndo, setConfirmUndo] = useState(false);
   // Why the last Merge was refused, shown inside the merge dialog (the page message is behind it).
@@ -272,6 +279,7 @@ export function Settings({
     [pending, state],
   );
 
+  const makeBackup = useMakeBackup();
   const run = async (label: string, fn: () => Promise<void>): Promise<void> => {
     setBusy(label);
     setMsg(null);
@@ -322,6 +330,20 @@ export function Settings({
     void doRestore(bytes);
   };
 
+  const lostHere = useLostHere();
+  const driveCard = useRef<HTMLDivElement>(null);
+  const restoreInput = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (open === "drive") {
+      driveCard.current?.scrollIntoView();
+      driveCard.current?.focus({ preventScroll: true });
+    } else if (open) {
+      restoreInput.current?.focus(); // the question gives the focus back when it closes
+      onPickedBackup(open);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once for each time it is asked for
+  }, [open]);
+
   const drive = state.settings.drive ?? {};
   // Google's sign-in script is fetched once a client id is there, and never before: a device
   // that doesn't sync asks Google for nothing. The first Connect tap then finds it loaded, and a
@@ -345,6 +367,11 @@ export function Settings({
 
   return (
     <div className="space-y-6">
+      {lostHere && (
+        <p className="rounded-lg bg-amber-50 p-3 text-sm text-amber-800">
+          This browser lost the app's data. To bring it back, restore a backup file or connect your Google Drive folder, both on this page.
+        </p>
+      )}
       {msg && !(msg.untilSignedIn && sync.signedIn()) && (
         <div
           ref={msgRef}
@@ -390,20 +417,24 @@ export function Settings({
         </SectionTitle>
         <p className="mb-3 text-sm text-slate-500">
           {status.phase === "locked"
-            ? "Locked — unlock above to download an encrypted backup."
+            ? state.lost
+              ? "Encrypted with your password, which is asked for first."
+              : "Locked. Unlock above to download an encrypted backup."
             : sync.hasVault()
               ? "Backups are encrypted with your password."
               : "Set a password above to encrypt backups (otherwise they're saved unprotected)."}
         </p>
         <div className="flex flex-wrap gap-2">
           <Button
+            variant={lostHere ? "ghost" : "primary"} // there is nothing to back up
             // Disabled while locked: a configured vault must be unlocked to encrypt
             // the backup — we never emit it as plaintext (exportBackup also refuses).
-            disabled={status.phase === "locked"}
+            // Once the stored data is gone nothing can be unlocked, and it asks for the password.
+            disabled={status.phase === "locked" && !state.lost}
             onClick={() =>
               run("backup", async () => {
                 try {
-                  downloadBackup(await sync.exportBackup());
+                  await makeBackup();
                 } catch (e) {
                   if (!(e instanceof BackupNeedsPasswordError)) throw e;
                   setBackupAsks(e.message);
@@ -413,7 +444,7 @@ export function Settings({
           >
             Download backup
           </Button>
-          <RestoreButton onPicked={onPickedBackup} />
+          <RestoreButton ref={restoreInput} onPicked={onPickedBackup} />
         </div>
       </Card>
 
@@ -421,12 +452,13 @@ export function Settings({
       <ImportDoublesCard />
       <CorrectionsCard />
 
+      <div ref={driveCard} tabIndex={-1} className="scroll-mt-16 outline-none sm:scroll-mt-28">
       <Card>
         <SectionTitle info={SYNC_HELP.card}>Google Drive sync</SectionTitle>
-        <p className="mb-3 text-sm text-slate-500">
+        {!lostHere && <p className="mb-3 text-sm text-slate-500">
           Optional. The app works fully offline with no account — connect Drive only if you want a
           shared, multi-device copy.
-        </p>
+        </p>}
         <div className="mb-2 flex items-center">
           {/* The header pill, verbatim — one reading, not a second one alongside it. This row
               used to pair a PHASE badge with raw `status.message` ("synced v4", "merged"), which
@@ -553,6 +585,7 @@ export function Settings({
           </button>
         )}
       </Card>
+      </div>
 
       <AppVersionCard />
 
@@ -609,6 +642,8 @@ export function Settings({
           busy={busy === "merge"}
           error={mergeError}
           figuresFor={figuresFor}
+          countedFor={countedFor}
+          twice={mergePlan.twice}
           onCancel={() => openMerge(null)}
           onConfirm={(choices, deletionChoices) => {
             const m = mergePlan;
@@ -618,6 +653,7 @@ export function Settings({
               let undoable: boolean;
               let paymentsRecorded: number;
               let converted: number;
+              const counted = countedFor?.(choices, deletionChoices);
               try {
                 ({ publishable, undoable, paymentsRecorded, correctionsConverted: converted } = await sync.commitMerge(
                   m,
@@ -659,6 +695,7 @@ export function Settings({
                   (converted > 0
                     ? ` It gave ${converted === 1 ? "1 balance correction" : `${converted} balance corrections`} still in the old form ${converted === 1 ? "its" : "their"} own type, like the others.`
                     : "") +
+                  (counted?.lines.length ? ` ${counted.what}: ${counted.lines.slice(0, 5).map((line) => line()).join(" ")}${counted.lines.length > 5 ? ` And ${(counted.lines.length - 5).toLocaleString()} more.` : ""} ${counted.toDo}` : "") +
                   (s.conflicts > 0
                     ? ` ${s.conflicts} differed between the devices: you kept ${s.conflicts - theirsChosen} from this one and ${theirsChosen} from the other.`
                     : "") +
@@ -723,20 +760,7 @@ export function Settings({
           }}
         />
       )}
-      {backupAsks && (
-        <PassphraseModal
-          title="Download backup"
-          text={backupAsks}
-          label="Password"
-          action="Download backup"
-          acting="Encrypting…"
-          onClose={() => setBackupAsks(null)}
-          onSubmit={async (p) => {
-            downloadBackup(await sync.exportBackup(p));
-            setBackupAsks(null);
-          }}
-        />
-      )}
+      {backupAsks && <BackupPassword text={backupAsks} makeBackup={makeBackup} onClose={() => setBackupAsks(null)} />}
     </div>
   );
 }
@@ -838,6 +862,132 @@ function PassphraseModal({
         </div>
       </div>
     </Modal>
+  );
+}
+
+/** Makes a backup and hands it to the browser to save. */
+function useMakeBackup(): (passphrase?: string) => Promise<void> {
+  const { store, sync } = usePortfolio();
+  return async (passphrase) => {
+    downloadBackup(await sync.exportBackup(passphrase));
+    store.backupMade();
+  };
+}
+
+/** The password for a backup that can't be made without it (`BackupNeedsPasswordError`). */
+function BackupPassword({ text, makeBackup, onClose }: { text: string; makeBackup: (passphrase: string) => Promise<void>; onClose: () => void }) {
+  return (
+    <PassphraseModal
+      title="Download backup"
+      text={text}
+      label="Password"
+      action="Download backup"
+      acting="Encrypting…"
+      onClose={onClose}
+      onSubmit={async (p) => {
+        await makeBackup(p);
+        onClose();
+      }}
+    />
+  );
+}
+
+/** Stays on every screen once the browser took the app's data away (BUG-140): what is on the screen
+ *  can be the last copy, and a reload throws it away. */
+export function LostDataNotice() {
+  const { lost, backupMade } = usePortfolio().state;
+  const makeBackup = useMakeBackup();
+  const [asks, setAsks] = useState<string | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
+  // Until there is a file, the browser asks before the page is left (where it can: not on an iPhone).
+  const atRisk = lost !== undefined && !backupMade;
+  useEffect(() => {
+    if (!atRisk) return;
+    const ask = (e: BeforeUnloadEvent): void => e.preventDefault();
+    window.addEventListener("beforeunload", ask);
+    return () => window.removeEventListener("beforeunload", ask);
+  }, [atRisk]);
+  if (!lost) return null;
+  const download = (): void => {
+    setFailed(null);
+    makeBackup().catch((e: unknown) => (e instanceof BackupNeedsPasswordError ? setAsks(e.message) : setFailed(failedText(e, "No backup was made"))));
+  };
+  return (
+    <div role="alert" className="border-t border-red-200 bg-red-50 text-red-800">
+      <div className="mx-auto max-w-4xl space-y-2 px-4 py-2 text-xs">
+        <p>
+          {backupMade
+            ? "Backup downloaded. Check that you have the file, then reload the app. If your data isn't there then, open the file in Settings with “Restore from file”. Is the app open in another tab too? Download a backup there as well first: that tab can hold newer changes."
+            : `${LOST_DATA[lost]} This page still has it. Download a backup first, then reload the page.`}{" "}
+          <InfoTip label="What the backup holds" text={LOST_DATA_HELP} large />
+        </p>
+        {failed && <p className="font-medium">{failed}</p>}
+        <div className="flex flex-wrap gap-2">
+          <Button variant={backupMade ? "ghost" : undefined} className="min-h-11" onClick={download}>
+            {backupMade ? "Download again" : "Download backup"}
+          </Button>
+          {backupMade && <ReloadButton />}
+        </div>
+      </div>
+      {/* On the page itself: in the header it would open under the tabs at the bottom. */}
+      {asks && createPortal(<BackupPassword text={asks} makeBackup={makeBackup} onClose={() => setAsks(null)} />, document.body)}
+    </div>
+  );
+}
+
+/** It comes up beside the button that made the backup, partly where that one was. */
+function ReloadButton() {
+  return (
+    <Button className="min-h-11" disabled={useTooSoon()} onClick={() => window.location.reload()}>
+      Reload
+    </Button>
+  );
+}
+
+const LOST_DATA_HELP =
+  "This happens when the site's data is cleared in the browser's settings, when the device runs out of room, or when the browser stops answering. Nothing can be saved in this page any more. The backup holds everything that was saved: accounts, entries, people, categories and investments. As in every backup, this device's settings (currency, Google Drive, exchange rates you typed) aren't in it, nor is the way to undo earlier imports.";
+
+/** In place of every other screen when the app starts empty and didn't empty itself (BUG-150). The ways
+ *  back lead to this one, which does the work. */
+export function LostHereScreen({ inDrive, onFile, onDrive }: { inDrive: boolean; onFile: (bytes: Uint8Array) => void; onDrive: () => void }) {
+  const ways = [
+    <div key="drive" className="space-y-2">
+      <p>
+        {inDrive
+          ? "This device was connected to Google Drive. Connect that folder again and type its password, and your data is back as it was last synced. You need the client ID and the API key again: another device that syncs shows them in Settings."
+          : "If your data is in a Google Drive folder, connect that folder here."}
+      </p>
+      <Button variant={inDrive ? "primary" : "ghost"} className="min-h-11" onClick={onDrive}>
+        Connect Google Drive
+      </Button>
+    </div>,
+    <div key="file" className="space-y-2">
+      <p>If you have a backup file, open it. It brings back everything up to the day it was made.</p>
+      <RestoreButton onPicked={onFile} className="inline-flex min-h-11 items-center" />
+    </div>,
+  ];
+  return (
+    <Card>
+      <SectionTitle>This browser lost the app's data</SectionTitle>
+      <div className="space-y-5 text-sm text-slate-600">
+        <p>What you had in the app isn't on this device any more. A browser can lose it, for example after a crash or when the device runs out of room. Bring it back before you add anything new.</p>
+        {inDrive ? ways : ways.reverse()}
+        <p>Neither of them? If the app is still open with your data in another tab or on another device, download a backup there, in Settings, and open it here.</p>
+        <div className="space-y-2 border-t border-slate-100 pt-4">
+          <p>Or start with an empty app. What is in Google Drive and in backup files stays as it is.</p>
+          <Button
+            variant="ghost"
+            className="min-h-11"
+            onClick={() => {
+              startNew();
+              document.querySelector("h1")?.focus({ preventScroll: true }); // this screen goes, with the focus in it
+            }}
+          >
+            Start new
+          </Button>
+        </div>
+      </div>
+    </Card>
   );
 }
 
@@ -1402,14 +1552,15 @@ function VaultSection() {
   );
 }
 
-function RestoreButton({ onPicked }: { onPicked: (bytes: Uint8Array) => void }) {
+function RestoreButton({ onPicked, className = "", ref }: { onPicked: (bytes: Uint8Array) => void; className?: string; ref?: Ref<HTMLInputElement> }) {
   return (
-    <label className="cursor-pointer rounded-lg bg-slate-100 px-3 py-2 text-sm font-medium text-slate-700 hover:bg-slate-200">
+    <label className={`relative cursor-pointer rounded-lg bg-slate-100 px-3 py-2 text-sm font-medium text-slate-700 outline-blue-600 hover:bg-slate-200 has-focus-visible:outline-2 ${className}`}>
       Restore from file
       <input
+        ref={ref}
         type="file"
         accept=".pfdb,application/json"
-        className="hidden"
+        className="sr-only" // not `hidden`: the keyboard couldn't reach it
         onChange={async (e) => {
           const file = e.target.files?.[0];
           if (!file) return;
@@ -1573,7 +1724,7 @@ const IMPORTS_SHOWN = 10;
 /** Recent CSV imports, each undoable. The list is device-local (never synced/backed up)
  *  and read on demand — it isn't part of the reactive portfolio state. */
 function ImportHistoryCard() {
-  const { store } = usePortfolio();
+  const { state, store } = usePortfolio();
   const [batches, setBatches] = useState<ImportBatch[] | null>(null); // null = loading
   const [busy, setBusy] = useState<string | null>(null); // id being undone
   const [err, setErr] = useState<string | null>(null);
@@ -1628,7 +1779,9 @@ function ImportHistoryCard() {
         </div>
       )}
       {!batches || !shown ? (
-        <p className="text-sm text-slate-400">Loading…</p>
+        <p className="text-sm text-slate-500">
+          {state.lost ? `${LOST_DATA[state.lost]} There is nothing to show here until it is back, and a backup doesn't hold the way to undo earlier imports.` : "Loading…"}
+        </p>
       ) : (
         <ul className="divide-y divide-slate-100">
           {shown.map((b) => (

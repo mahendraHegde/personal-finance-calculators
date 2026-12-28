@@ -31,8 +31,9 @@ import {
 } from "../domain/fd-settle";
 import { linkedAccountOn } from "../domain/cash-link";
 import { firstOwnAccount } from "../domain/lent";
-import { Button, Field, Modal, NumberInput, SaveError, Select, TextInput, UnreadableNote } from "./components";
+import { Button, Field, FormButtons, Modal, NumberInput, SaveError, Select, TextInput } from "./components";
 import { useSaving } from "./use-saving";
+import { useTooSoon } from "./use-too-soon";
 import { accountLabel, canHoldHoldings, displayFx, INTEREST_FREQUENCY_OPTIONS, makeFxAt } from "./helpers";
 
 /** A typed number, NaN when empty or not a number (the domain checks reject NaN). */
@@ -112,6 +113,7 @@ export function SettleFdModal({ holding, onClose, onSettled }: { holding: Holdin
   const [date, setDate] = useState(() => defaultSettleDate(holding, events, today));
   const [tried, setTried] = useState(false);
   const { saving: busy, failed: error, save } = useSaving();
+  const tooSoon = useTooSoon(true); // Settle can come up right under the tap on Record maturity
 
   // Withdrew.
   const [accountId, setAccountId] = useState(defaultAccount);
@@ -398,7 +400,7 @@ export function SettleFdModal({ holding, onClose, onSettled }: { holding: Holdin
                   {link ? (
                     <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-700">{money(link.amount, link.currency)}</div>
                   ) : (
-                    <NumberInput value={shownAmount} onChange={setAmountStr} placeholder="amount credited" />
+                    <NumberInput currency={account?.currency} value={shownAmount} onChange={setAmountStr} placeholder="amount credited" />
                   )}
                 </Field>
                 {account && !sameCcy && (
@@ -427,7 +429,7 @@ export function SettleFdModal({ holding, onClose, onSettled }: { holding: Holdin
               error={shown.payout}
               info="What the deposit paid out on the settle date, after any tax. It starts at the value on that date. The new deposits, and anything left over, must add up to it."
             >
-              <NumberInput value={shownPayout} onChange={setPayoutStr} placeholder="amount paid out" />
+              <NumberInput currency={ccy} value={shownPayout} onChange={setPayoutStr} placeholder="amount paid out" />
             </Field>
 
             {deposits.map((d, i) => {
@@ -449,7 +451,7 @@ export function SettleFdModal({ holding, onClose, onSettled }: { holding: Holdin
                   </Field>
                   <div className="grid grid-cols-2 gap-2">
                     <Field label={`Amount (${ccy})`} error={e.amount} info="How much of the payout went into this deposit.">
-                      <NumberInput value={amountOf(d)} onChange={(v) => setDeposit(i, { amount: v })} placeholder="e.g. 100000" />
+                      <NumberInput currency={ccy} value={amountOf(d)} onChange={(v) => setDeposit(i, { amount: v })} placeholder="e.g. 100000" />
                     </Field>
                     <Field label="Interest rate (% p.a.)" error={e.ratePct} info="The new deposit's yearly interest rate. It starts at the old deposit's.">
                       <NumberInput value={d.rate} onChange={(v) => setDeposit(i, { rate: v })} placeholder="e.g. 7.1" />
@@ -570,22 +572,19 @@ export function SettleFdModal({ holding, onClose, onSettled }: { holding: Holdin
           </>
         )}
 
-        {shown.form && <p className="text-sm text-red-600">{shown.form}</p>}
+        {/* Not beside a refused save that says the same: settled in another tab, for example. */}
+        {shown.form && !(typeof error === "string" && error.includes(shown.form)) && <p className="text-sm text-red-600">{shown.form}</p>}
         {outcome && <p className="rounded-lg bg-blue-50 p-3 text-sm text-blue-900">{outcome}</p>}
 
-        {/* Kept in view at the bottom of a long dialog, so the main button is always reachable. */}
-        <div className="sticky -bottom-5 -mx-5 space-y-2 border-t border-slate-100 bg-white px-5 py-3">
-          <UnreadableNote />
-          <SaveError text={error} />
-          <div className="flex justify-end gap-2">
-            <Button variant="ghost" className="min-h-11" onClick={onClose} disabled={busy}>
-              Cancel
-            </Button>
-            <Button className="min-h-11" onClick={confirm} disabled={busy || (mode === "withdraw" && accounts.length === 0 && !cashLink)}>
-              {busy ? "Settling…" : "Settle"}
-            </Button>
-          </div>
-        </div>
+        <SaveError text={error} />
+        <FormButtons>
+          <Button variant="ghost" className="min-h-11" onClick={onClose} disabled={busy}>
+            Cancel
+          </Button>
+          <Button className="min-h-11" onClick={confirm} disabled={busy || tooSoon || (mode === "withdraw" && accounts.length === 0 && !cashLink)}>
+            {busy ? "Settling…" : "Settle"}
+          </Button>
+        </FormButtons>
       </div>
     </Modal>
   );
@@ -672,6 +671,7 @@ function MarkSaleModal({
   const { holding } = candidate;
   const ccy = holding.currency;
   const { saving: busy, failed: error, save } = useSaving();
+  const tooSoon = useTooSoon(); // it can come up right under the tap on Review
   // The deposit's figures if this sale is marked as the settlement.
   const marked = useMemo(() => {
     const events = state.holdingEvents.filter((e) => e.holdingId === holding.id).map((e) => (e.id === sale.id ? { ...e, closes: true } : e));
@@ -764,7 +764,7 @@ function MarkSaleModal({
           <Button variant={loss ? "primary" : "ghost"} className="min-h-11" onClick={onAddInstead} disabled={busy}>
             Add the settlement
           </Button>
-          <Button variant={loss ? "ghost" : "primary"} className="min-h-11" onClick={confirm} disabled={busy}>
+          <Button variant={loss ? "ghost" : "primary"} className="min-h-11" onClick={confirm} disabled={busy || tooSoon}>
             Mark as settlement
           </Button>
         </div>
@@ -792,6 +792,7 @@ function RepairSaleModal({ candidate, onClose }: { candidate: RepairCandidate; o
   const [cashElsewhere, setCashElsewhere] = useState(true);
   const [tried, setTried] = useState(false);
   const { saving: busy, failed: error, save } = useSaving();
+  const tooSoon = useTooSoon(true); // Add sale can come up right under the tap on Review
   const ccy = holding.currency;
   const sameCcy = entryAccount?.currency === ccy;
 
@@ -814,7 +815,7 @@ function RepairSaleModal({ candidate, onClose }: { candidate: RepairCandidate; o
   };
 
   return (
-    <Modal title={`Sale of ${holding.name}`} onClose={onClose} leave={busy ? "busy" : undefined}>
+    <Modal title={`Sale of ${holding.name}`} onClose={onClose} leave={busy ? "busy" : undefined} ownNote>
       <div className="space-y-4">
         <p className="text-sm text-slate-500">
           {candidate.sale
@@ -879,7 +880,7 @@ function RepairSaleModal({ candidate, onClose }: { candidate: RepairCandidate; o
               label={`Amount paid out (${ccy})`}
               info="What the deposit paid out, after any tax. It starts at the value on the settle date when the app can work that out; after a sale it can't, so type it in."
             >
-              <NumberInput value={shownAmount} onChange={setAmountStr} placeholder="amount paid out" />
+              <NumberInput currency={ccy} value={shownAmount} onChange={setAmountStr} placeholder="amount paid out" />
             </Field>
           </div>
         )}
@@ -929,14 +930,14 @@ function RepairSaleModal({ candidate, onClose }: { candidate: RepairCandidate; o
           </p>
         )}
 
-        <div className="flex justify-end gap-2 pt-2">
+        <FormButtons>
           <Button variant="ghost" className="min-h-11" onClick={onClose} disabled={busy}>
             Cancel
           </Button>
-          <Button className="min-h-11" onClick={confirm} disabled={busy}>
+          <Button className="min-h-11" onClick={confirm} disabled={busy || tooSoon}>
             {busy ? "Adding…" : "Add sale"}
           </Button>
-        </div>
+        </FormButtons>
       </div>
     </Modal>
   );

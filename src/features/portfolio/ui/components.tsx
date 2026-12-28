@@ -5,12 +5,14 @@ import { useContext, useEffect, useId, useImperativeHandle, useLayoutEffect, use
 import { createPortal } from "react-dom";
 import type { ChangeEvent, KeyboardEvent, ReactNode, Ref } from "react";
 import { ChevronDown, ChevronUp, Eye, EyeOff, SlidersHorizontal } from "lucide-react";
-import { ddmmyyyyToIso, formatDdmmyyyy, isoToDdmmyyyy } from "../../../lib/util/date";
+import { ddmmyyyyToIso, formatDdmmyyyy, isoToDdmmyyyy, typedDateToIso } from "../../../lib/util/date";
 import { withoutResidue } from "../../../lib/util/format";
+import { hasNoDecimals } from "../../../lib/money/currency";
 import { numberProblem } from "../../../lib/util/number";
 import { ALL, choiceSummary, normalizeChoice, picker, setPicked, type Choice } from "../domain/choice";
 import { InfoTip } from "../../../components/retirement/ui";
-import { FieldAround, ReportToDialog, UnreadableFields, unreadableText, useProblems } from "./number-fields";
+import { InDialog } from "./in-dialog";
+import { DATE_ID, FieldAround, ReportToDialog, TypedPoints, UnreadableFields, unreadableText, unreadBesideSave, useProblems } from "./number-fields";
 
 export function Button({
   children,
@@ -30,7 +32,7 @@ export function Button({
   disabled?: boolean;
   className?: string;
 }) {
-  // The primary button saves the dialog it is in: off while a number in it can't be read.
+  // The primary button saves the dialog it is in: off while a number or a date in it can't be read.
   const cantRead = useContext(UnreadableFields).size > 0 && variant === "primary";
   const styles: Record<string, string> = {
     primary: "bg-blue-600 text-white hover:bg-blue-700 disabled:bg-blue-300",
@@ -436,11 +438,11 @@ export function Field({
   info?: ReactNode;
 }) {
   // A number in it that can't be read is said first: until it can, the other message is about
-  // something the user didn't type.
+  // something the user didn't type. A date only turns the field red ("") and is said beside Save.
   const [problems, report] = useProblems();
   const around = useMemo(() => ({ label, report }), [label, report]);
-  error = [...problems.values()][0] ?? error;
-  const name = `mb-1 text-xs font-medium ${error ? "text-red-600" : "text-slate-500"}`;
+  error = [...problems.values()][0] || error;
+  const name = `mb-1 text-xs font-medium ${error || problems.size > 0 ? "text-red-600" : "text-slate-500"}`;
   const body = (
     <>
       <FieldAround value={around}>{children}</FieldAround>
@@ -478,6 +480,8 @@ export function Field({
 
 const inputCls =
   "w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none";
+/** The box of a field whose text can't be read. */
+const inputClsWrong = inputCls.replace("border-slate-300", "border-red-400");
 
 export function TextInput({
   value,
@@ -518,8 +522,9 @@ export function TextInput({
 // --- Date field (DD/MM/YYYY display, ISO storage) --------------------------
 /** DD/MM/YYYY date field. Emits an ISO `yyyy-mm-dd` string (or `""` when cleared)
  *  via `onChange` once the input parses to a real date; holds partial/invalid input
- *  locally so keystrokes aren't lost. Parents store/compare the ISO value exactly as
- *  before (this only changes what the user sees and types). */
+ *  locally so keystrokes aren't lost. While it does, the parent still has the last good date, so in a
+ *  dialog Save is off, and the line beside it says why once the field is left (BUG-133). Leaving it
+ *  never changes the form: what moves then is under the next tap. */
 function DateInput({
   value,
   onChange,
@@ -534,6 +539,10 @@ function DateInput({
   clearWhilePartial?: boolean;
 }) {
   const [text, setText] = useState(() => isoToDdmmyyyy(value));
+  const [left, setLeft] = useState(false);
+  const id = `${DATE_ID}${useId()}`;
+  const field = useContext(FieldAround);
+  const inDialog = useContext(ReportToDialog) !== null;
   const emitted = useRef(value);
   useEffect(() => {
     // Resync the display only when `value` changes from OUTSIDE (e.g. an edit form
@@ -546,27 +555,33 @@ function DateInput({
   const handle = (raw: string): void => {
     const formatted = formatDdmmyyyy(raw);
     setText(formatted);
-    const iso = ddmmyyyyToIso(formatted) ?? (clearWhilePartial ? "" : null);
+    setLeft(false);
+    const iso = typedDateToIso(formatted) ?? (clearWhilePartial ? "" : null);
     if (iso !== null && iso !== emitted.current) {
       emitted.current = iso;
       onChange(iso);
     }
   };
-  const dirty = ddmmyyyyToIso(text) === null; // non-empty but not yet a real date
+  const dirty = typedDateToIso(text) === null; // non-empty but not yet a real date
+  // Not said on every key: each date is half typed for a while. A whole one (dd/mm/yyyy) that is
+  // wrong is, at once.
+  const said = inDialog && dirty && (left || text.length === 10);
+  useUnreadable(id, said ? "" : undefined, dirty ? (said ? (field?.label ?? ariaLabel ?? "") : "") : undefined);
   const commit = (): void => {
-    // A partial/invalid entry that never emitted (held) snaps the DISPLAY back to the
-    // committed value (or "" if cleared) — so the field always shows exactly what a
-    // Save would read, never a stray half-typed date.
-    if (dirty) setText(isoToDdmmyyyy(emitted.current));
+    setLeft(true);
+    if (dirty && inDialog) return; // the text stays, for the person to correct
+    // The range above a list has no Save to keep off. There 20 is 2020 now, and text that isn't a
+    // date goes back to the one in use.
+    const iso = ddmmyyyyToIso(text);
+    if (iso !== null && iso !== emitted.current) {
+      emitted.current = iso;
+      onChange(iso);
+    }
+    setText(isoToDdmmyyyy(emitted.current)); // the year in full
   };
   const onKeyDown = (e: KeyboardEvent<HTMLInputElement>): void => {
-    // Enter with a held partial would let the Modal submit the last committed value
-    // while the field shows the half-typed one. Reconcile the display and swallow the
-    // Enter so a submit can only happen once the shown date is real (or cleared).
-    if (e.key === "Enter" && dirty) {
-      commit();
-      e.stopPropagation();
-    }
+    // The Enter goes on to the Modal, which saves if Save is on: not with half a date.
+    if (e.key === "Enter") commit();
   };
   return (
     <input
@@ -574,12 +589,33 @@ function DateInput({
       inputMode="numeric"
       placeholder={placeholder ?? "dd/mm/yyyy"}
       aria-label={ariaLabel}
+      aria-invalid={said ? true : undefined}
+      aria-description={said ? "Type it like 31/12/2026" : undefined}
       value={text}
       onChange={(e: ChangeEvent<HTMLInputElement>) => handle(e.target.value)}
       onBlur={commit}
       onKeyDown={onKeyDown}
-      className={inputCls}
+      className={said ? inputClsWrong : inputCls}
     />
+  );
+}
+
+/** Tells the `Field` around a field what to say under it, and the dialog that Save has to wait for
+ *  it: `named` is what the line beside Save calls it. Before the next key can be pressed, so Enter
+ *  right after a comma finds Save off. */
+function useUnreadable(id: string, problem: string | undefined, named: string | undefined): void {
+  const toField = useContext(FieldAround)?.report;
+  const toDialog = useContext(ReportToDialog);
+  useLayoutEffect(() => {
+    toField?.(id, problem);
+    toDialog?.(id, named);
+  }, [id, problem, named, toField, toDialog]);
+  useLayoutEffect(
+    () => () => {
+      toField?.(id, undefined);
+      toDialog?.(id, undefined);
+    },
+    [id, toField, toDialog],
   );
 }
 
@@ -593,34 +629,27 @@ export function NumberInput({
   onBlur,
   placeholder,
   label,
+  currency,
   disabled,
 }: {
   value: string;
   onChange: (v: string) => void;
   onBlur?: () => void;
   placeholder?: string;
+  /** What an amount of money is in. Not for a rate or a price per unit: those have decimals in
+   *  every currency. */
+  currency?: string;
   /** For a field with no `Field` around it to name it. */
   label?: string;
   disabled?: boolean;
 }) {
   const id = useId();
   const field = useContext(FieldAround);
-  const toDialog = useContext(ReportToDialog);
-  const problem = numberProblem(value);
-  const name = field?.label ?? label ?? "";
-  const toField = field?.report;
-  // Before the next key can be pressed, so Enter right after a comma finds Save off.
-  useLayoutEffect(() => {
-    toField?.(id, problem);
-    toDialog?.(id, problem === undefined ? undefined : name);
-  }, [id, problem, name, toField, toDialog]);
-  useLayoutEffect(
-    () => () => {
-      toField?.(id, undefined);
-      toDialog?.(id, undefined);
-    },
-    [id, toField, toDialog],
-  );
+  const typedPoints = useContext(TypedPoints);
+  const noDecimals = currency !== undefined && hasNoDecimals(currency);
+  const whole = noDecimals && (value.includes(",") || typedPoints?.get(value) === true);
+  const problem = numberProblem(value, whole);
+  useUnreadable(id, problem, problem === undefined ? undefined : (field?.label ?? label ?? ""));
   // Where decimals are written with a comma, a phone's number pad has a comma and no point. Once
   // one was typed, the field asks for the whole keyboard, which has both.
   const [wholeKeyboard, setWholeKeyboard] = useState(false);
@@ -629,17 +658,22 @@ export function NumberInput({
       type="text"
       inputMode={wholeKeyboard ? "text" : "decimal"}
       value={value}
-      placeholder={placeholder}
+      placeholder={noDecimals ? placeholder?.replace(/\.\d+/, "") : placeholder}
       aria-label={field ? undefined : label}
       aria-invalid={problem ? true : undefined}
       aria-describedby={problem && !field ? `${id}-problem` : undefined}
       disabled={disabled}
       onChange={(e: ChangeEvent<HTMLInputElement>) => {
         if (e.target.value.includes(",")) setWholeKeyboard(true);
+        const note = (text: string, byHand: boolean): void => {
+          if (currency && text.includes(".") && !typedPoints?.has(text)) typedPoints?.set(text, byHand);
+        };
+        note(value, false);
+        note(e.target.value, true);
         onChange(e.target.value);
       }}
       onBlur={onBlur}
-      className={problem ? inputCls.replace("border-slate-300", "border-red-400") : inputCls}
+      className={problem ? inputClsWrong : inputCls}
     />
   );
   if (field || !problem) return input;
@@ -653,21 +687,47 @@ export function NumberInput({
   );
 }
 
-/** Why a save failed, beside the button that asked for it (`useSaving`). Nothing when it didn't. */
-export function SaveError({ text }: { text: string | null }) {
-  return text === null ? null : (
-    <p className="break-words text-sm text-red-600" role="alert">
+/** The buttons can be in view while the end of the form isn't (`FormButtons`). */
+const intoView = (e: HTMLElement | null): void => e?.scrollIntoView({ block: "nearest" });
+
+/** Why a save failed, beside the button that asked for it (`useSaving`), or what it asks first. Nothing
+ *  when it went through. */
+export function SaveError({ text }: { text: ReactNode }) {
+  return typeof text !== "string" ? text : (
+    <p ref={intoView} className="break-words text-sm text-red-600" role="alert">
       {text}
     </p>
   );
 }
 
 /** Why the dialog's Save is off, when a number in it can't be read: which field it is, as it may be
- *  scrolled out of sight. Nothing otherwise. `Modal` shows it under its content. */
-export function UnreadableNote({ className = "" }: { className?: string }) {
+ *  scrolled out of sight. Nothing otherwise. `Modal` shows it under its content. For a form with a date
+ *  there is `FormButtons`. */
+function UnreadableNote({ className }: { className: string }) {
   const names = useContext(UnreadableFields);
   if (names.size === 0) return null;
   return <p className={`text-sm text-red-600 ${className}`}>{unreadableText([...names.values()])}</p>;
+}
+
+/** The buttons of a form with a date in it, always at the bottom of the dialog (its `Modal` has
+ *  `ownNote`), and beside them why Save is off. That comes when the date is left, and must not make
+ *  the row higher: the form would move, and a second tap on the same spot could tick a box. A button
+ *  on the other side of it has `order-first`. A screen reader is told of a date here, and of a number
+ *  at its field. */
+export function FormButtons({ children }: { children: ReactNode }) {
+  const { dates, number } = unreadBesideSave(useContext(UnreadableFields));
+  return (
+    <div className="sticky -bottom-5 -mx-5 -mb-5 flex flex-wrap items-center justify-end gap-2 border-t border-slate-100 bg-white px-5 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+      <div className="relative min-h-11 min-w-[4.75rem] flex-1">
+        {(dates || number) && (
+          <p className="absolute inset-x-0 top-1/2 line-clamp-4 -translate-y-1/2 text-right text-xs leading-tight text-red-600">
+            {dates ? <span role="alert">{dates}</span> : number}
+          </p>
+        )}
+      </div>
+      {children}
+    </div>
+  );
 }
 
 export function Select({
@@ -701,17 +761,17 @@ export function Select({
   );
 }
 
-/** Tab goes round inside the dialog instead of out to the page behind it. */
+/** Tab goes round inside the dialog instead of out to the page behind it, also from a place that is no
+ *  stop itself, and stays where it is while nothing in the dialog is on. */
 function keepInside(e: KeyboardEvent<HTMLDivElement>, dialog: HTMLDivElement | null): void {
   const stops = [...(dialog?.querySelectorAll<HTMLElement>("a[href], button, input, select, textarea, [tabindex]") ?? [])].filter(
     (el) => !el.matches(":disabled, [tabindex='-1']") && el.getClientRects().length > 0,
   );
-  const [first, last] = [stops[0], stops[stops.length - 1]];
+  const onward = e.shiftKey ? Node.DOCUMENT_POSITION_PRECEDING : Node.DOCUMENT_POSITION_FOLLOWING;
   const at = document.activeElement;
-  const to = e.shiftKey ? (at === first || at === dialog ? last : undefined) : at === last ? first : undefined;
-  if (!to) return;
+  if (!at || stops.some((el) => at.compareDocumentPosition(el) & onward)) return;
   e.preventDefault();
-  to.focus();
+  stops[e.shiftKey ? stops.length - 1 : 0]?.focus();
 }
 
 /** What a wizard can do with its dialog. */
@@ -729,12 +789,16 @@ export function Modal({
   info,
   leave,
   ownNote = false,
+  waits,
   ref,
 }: {
   title: string;
   children: ReactNode;
   onClose: () => void;
-  /** For a dialog that shows `UnreadableNote` itself, in the bar its buttons are stuck in. */
+  /** True while what is in it has only just come up (`useTooSoon`): all of it is off, but not ×. Nor does
+   *  a tap outside close it, as the one before can have made it smaller. */
+  waits?: boolean;
+  /** For a dialog whose buttons are `FormButtons`: they show why Save is off. */
   ownNote?: boolean;
   /** For a dialog that holds work a stray tap must not lose. "busy": it can't be closed, as something
    *  is being saved. A text: a tap outside, or on ×, asks with that text before it closes. */
@@ -756,6 +820,7 @@ export function Modal({
   const titleId = useId();
   const [asking, setAsking] = useState(false);
   const [unread, reportUnread] = useProblems();
+  const [typedPoints] = useState(() => new Map<string, boolean>());
   const close = (): void => {
     if (leave === "busy") return;
     if (leave === undefined) return onClose();
@@ -763,6 +828,7 @@ export function Modal({
     contentRef.current?.scrollTo({ top: 0 });
   };
   useImperativeHandle(ref, () => ({ close }));
+  const primary = (): HTMLButtonElement | null | undefined => contentRef.current?.querySelector<HTMLButtonElement>('button[data-variant="primary"]:not([disabled])');
 
   // Autofocus the first field when the dialog opens, so you can start typing
   // immediately (standard form UX). Without one the dialog itself gets the focus, so the keyboard
@@ -811,12 +877,10 @@ export function Modal({
     // stop it bubbling — otherwise a parent dialog's handler would also fire on the
     // same keystroke and double-trigger its primary action.
     e.stopPropagation();
-    const primary = contentRef.current?.querySelector<HTMLButtonElement>(
-      'button[data-variant="primary"]:not([disabled])',
-    );
-    if (primary) {
+    const button = primary();
+    if (button) {
       e.preventDefault();
-      primary.click();
+      button.click();
     }
   };
 
@@ -825,11 +889,11 @@ export function Modal({
       // m-0: a parent's space-y would otherwise give the overlay a bottom margin, leaving a strip
       // of the page under it uncovered and tappable.
       className="fixed inset-0 z-50 m-0 flex items-end justify-center bg-black/40 p-0 sm:items-center sm:p-4"
-      onClick={close}
+      onClick={waits ? undefined : close}
     >
       <div
         ref={contentRef}
-        className={`max-h-[90vh] w-full overflow-y-auto rounded-t-2xl bg-white p-5 shadow-xl outline-none sm:rounded-2xl ${wide ? "max-w-2xl" : "max-w-lg"}`}
+        className={`max-h-[90vh] w-full overflow-y-auto rounded-t-2xl bg-white p-5 shadow-xl outline-none sm:rounded-2xl ${wide ? "max-w-2xl" : "max-w-lg"} ${ownNote ? "scroll-pb-32" : ""}`}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
@@ -871,7 +935,11 @@ export function Modal({
         )}
         <ReportToDialog value={reportUnread}>
           <UnreadableFields value={unread}>
-            {children}
+            <InDialog value={{ close: onClose, save: primary }}>
+              <TypedPoints value={typedPoints}>
+                {waits === undefined ? children : <fieldset disabled={waits} className="contents">{children}</fieldset>}
+              </TypedPoints>
+            </InDialog>
             {!ownNote && <UnreadableNote className="mt-3 text-right" />}
           </UnreadableFields>
         </ReportToDialog>

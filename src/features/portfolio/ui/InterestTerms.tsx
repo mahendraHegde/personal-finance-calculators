@@ -149,6 +149,7 @@ export function useInterestTerms(initial: Account | undefined, currency: string,
                 ) : (
                   <Field label={`Band ${i + 1} up to`}>
                     <NumberInput
+                      currency={currency}
                       value={r.upTo}
                       onChange={(v) => setRows(rows.map((x, j) => (j === i ? { ...x, upTo: v } : x)))}
                       placeholder={`e.g. ${i === 0 ? "100000" : "2500000"}`}

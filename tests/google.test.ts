@@ -8,7 +8,7 @@ import { createEncryptedCodec } from "../src/lib/crypto/codec";
 import { deriveKey, newSalt } from "../src/lib/crypto/vault";
 import { GoogleAuth, googleFetch, SignInRequiredError } from "../src/lib/google/drive-auth";
 import { accountOf, canOpen, WrongAccountError, type GoogleAccount } from "../src/lib/google/drive-identity";
-import { folderHasSyncData, parseMoveNotice } from "../src/lib/google/drive-provider";
+import { DriveFullError, DriveSyncProvider, folderHasSyncData, parseMoveNotice } from "../src/lib/google/drive-provider";
 import { SCHEMA } from "../src/features/portfolio/model/schema";
 import { planImport } from "../src/features/portfolio/domain/import/holdings";
 import { NO_ANSWERS, reviewedPlan } from "../src/features/portfolio/domain/import/review";
@@ -4868,6 +4868,295 @@ section("[google/unusable] a device on an older version that counts in fractions
   await add(again, "p4");
   await again.sync.syncNow();
   eq(google.files("F1", "portfolio").filter((f) => Number(f.appProperties.version) > 7.5).length, 1, "what the phone sends next is above the fraction, so the older version sees it");
+}
+
+section("[google/full] a Drive with no room left: the app says so, and waits longer from one try to the next (BUG-139)");
+{
+  const google = pretendGoogle();
+  const b = google.account("b@example.com");
+  google.folder("F1", "Family", b);
+  const phone = await connected(google, b, "F1", ["p1"]);
+  const status = (): string => `${phone.sync.getStatus().phase}: ${phone.sync.getStatus().message}`;
+  const FULL = /^error: Your Google Drive is full.*Your changes are saved on this device.*Free some space.*Sync now/;
+
+  /** Sync, with the app's own try after a failure switched on: how long it waits, in seconds. */
+  let tryAgain = (): void => {};
+  delete (phone.sync as unknown as { scheduleRetry?: unknown }).scheduleRetry;
+  const wait = async (work: () => Promise<unknown>): Promise<number | null> => {
+    const real = globalThis.setTimeout;
+    let seconds: number | null = null;
+    globalThis.setTimeout = ((fn: () => void, ms = 0, ...rest: unknown[]) => {
+      if (ms < 30_000) return real(fn, ms, ...rest);
+      if (ms <= 3600_000) [tryAgain, seconds] = [fn, ms / 1000]; // (the save after an edit is set further off than that here)
+      return real(() => {}, 0);
+    }) as typeof setTimeout;
+    try {
+      await work().catch(() => {});
+    } finally {
+      globalThis.setTimeout = real;
+    }
+    return seconds;
+  };
+
+  await add(phone, "p2");
+  google.trouble = { kind: "full" };
+  const mark = google.requests.length;
+  const waits = [await wait(() => phone.sync.syncNow())];
+  ok(FULL.test(status()), `it says what is the matter, that nothing is lost, and what helps: ${status()}`);
+  const perTry = google.requests.length - mark;
+  // What the timer runs, as it would when the wait is over.
+  for (let i = 0; i < 6; i++) waits.push(await wait(async () => (tryAgain(), await phone.sync.syncNow())));
+  eq(waits.join(","), "30,60,120,240,300,300,300", "it waits 30 s, then twice as long each time, up to 5 minutes");
+  eq(google.requests.length - mark, 7 * perTry, "every try asks the same few things, and there is one upload in each");
+  eq(rows(phone), "p1,p2", "both entries are still here");
+
+  // Something else goes wrong in between: that is said, and tried again as soon as ever.
+  google.trouble = { kind: "rate-limit" };
+  eq(await wait(() => phone.sync.syncNow()), 30, "asked too often, which is a 403 as well: 30 s");
+  ok(/^error: Couldn't sync just now/.test(status()), "…and not called full");
+  google.trouble = { kind: "full" };
+  eq(await wait(() => phone.sync.syncNow()), 30, "full again: from 30 s on");
+  eq(await wait(() => phone.sync.syncNow()), 60, "…and longer");
+
+  // There is room again, and the person taps Sync now.
+  google.trouble = null;
+  eq(await wait(() => phone.sync.syncNow()), null, "room again: sent at once when asked to");
+  eq(`${phone.sync.getStatus().phase} ${await holds(google, b, "F1")}`, "ready p1,p2", "…and all of it arrived");
+  await add(phone, "p3");
+  google.trouble = { kind: "full" };
+  eq(await wait(() => phone.sync.syncNow()), 30, "full another time: from 30 s on, and this time the file sent before is replaced");
+  ok(FULL.test(status()), "…which says the same");
+  google.trouble = null;
+  await phone.sync.syncNow();
+
+  // Tapped in Settings, the button shows the failure itself.
+  await add(phone, "p4");
+  google.trouble = { kind: "full" };
+  const said = humanError(await failure(() => phone.sync.syncNow()));
+  ok(FULL.test(`error: ${said}`), `under Sync now: ${said}`);
+
+  // A new folder: the password's file is the first to go up, and small. It has no room either.
+  google.folder("F2", "New", b);
+  const tablet = await device(google);
+  tablet.window.signsIn(b);
+  tablet.picker.picks("F2");
+  await tablet.sync.connectFolder(API_KEY);
+  await tablet.sync.setupVault(PASSWORD);
+  await add(tablet, "t1");
+  await tablet.sync.syncNow().catch(() => {});
+  ok(FULL.test(`${tablet.sync.getStatus().phase}: ${tablet.sync.getStatus().message}`), "a new folder, where the password's file is the first to go up: the same");
+  eq(`${google.files("F2").length} ${rows(tablet)}`, "0 t1", "…nothing arrived, and the entry is here");
+  google.trouble = null;
+}
+
+section("[google/full] only Drive's own word for it means full (BUG-139)");
+{
+  const google = pretendGoogle();
+  const b = google.account("b@example.com");
+  const answer = async (status: number, body: string): Promise<Error | null> => {
+    globalThis.fetch = async () => new Response(body, { status });
+    const drive = new DriveSyncProvider({ getToken: async () => google.token(b), invalidate: () => {} }, "F1");
+    const meta = { name: "x", version: 1, author: "", deviceId: "d", savedAt: "", schemaVersion: 1 };
+    const all = [() => drive.create(meta, new Uint8Array()), () => drive.update("f", meta, new Uint8Array()), () => drive.putKeyring(1, "k", new Uint8Array())];
+    const failed: (Error | null)[] = [];
+    for (const send of all) failed.push(await failure(send));
+    eq(new Set(failed.map((e) => e instanceof DriveFullError)).size, 1, `(${status} ${body.slice(0, 60)}: a new file, a changed one and a password's file agree)`);
+    return failed[0]!;
+  };
+  const refused = (reason: unknown): string => JSON.stringify({ error: { code: 403, errors: [{ reason }] } });
+  ok((await answer(403, refused("storageQuotaExceeded"))) instanceof DriveFullError, "no room");
+  for (const [status, body] of [[403, refused("userRateLimitExceeded")], [403, refused("dailyLimitExceeded")], [403, refused(7)], [403, "<html>storageQuotaExceeded</html>"], [403, ""], [403, "null"], [403, '{"error":{"errors":[]}}'], [429, refused("rateLimitExceeded")], [500, refused("storageQuotaExceeded")]] as const) {
+    const e = await answer(status, body);
+    ok(e !== null && !(e instanceof DriveFullError) && e.message.includes(String(status)), `${status} ${body.slice(0, 60)}: a failure, not a full Drive`);
+  }
+  globalThis.fetch = google.fetch;
+}
+
+section("[google/unsent] \"Synced\" only once what was typed here has arrived (BUG-141)");
+{
+  const google = pretendGoogle();
+  const b = google.account("b@example.com");
+  google.folder("F1", "Family", b);
+  const label = (d: Device): string => syncSituation(d.sync.getStatus(), { unsent: d.store.getState().dirty, formatTime: () => "now" }).pill.label;
+
+  // Data typed before Drive was ever connected.
+  const phone = await device(google);
+  await add(phone, "p1");
+  phone.window.signsIn(b);
+  phone.picker.picks("F1");
+  await phone.sync.connectFolder(API_KEY);
+  await phone.sync.setupVault(PASSWORD);
+  await phone.sync.startupCheck();
+  eq(`${label(phone)} ${google.files("F1", "portfolio").length}`, "Not sent yet 0", "just connected, with nothing in the folder yet");
+  await phone.sync.syncNow();
+  eq(label(phone), "Synced \u00B7 now", "after the first upload");
+
+  await add(phone, "p2");
+  eq(label(phone), "Not sent yet", "an entry was added");
+  const second = await openAgain(google, phone);
+  await second.sync.startupCheck();
+  eq(label(second), "Not sent yet", "a second tab, opened now, says so too");
+  const upload = google.holdNext(/ \/upload/);
+  const sending = phone.sync.syncNow();
+  await upload.reached;
+  eq(label(phone), "Syncing…", "on its way");
+  await add(phone, "p3");
+  upload.release();
+  await sending;
+  eq(label(phone), "Not sent yet", "the first one arrived, another was added meanwhile");
+  await phone.sync.syncNow();
+  eq(label(phone), "Synced \u00B7 now", "all of it arrived");
+  await second.sync.syncNow();
+  eq(`${label(second)} ${rows(second)}`, "Synced \u00B7 now p1,p2,p3", "and the second tab takes that in when its own turn to send comes");
+
+  google.trouble = { kind: "offline" };
+  await add(phone, "p4");
+  await phone.sync.syncNow().catch(() => {});
+  eq(label(phone), "Sync error", "no connection: said as before");
+  google.trouble = null;
+  await phone.sync.syncNow();
+  eq(label(phone), "Synced \u00B7 now", "…and it arrived after all");
+
+  // A device that only reads: what it loads isn't something it has to send.
+  const tablet = await connected(google, b, "F1");
+  eq(`${label(tablet)} ${rows(tablet)}`, "Synced \u00B7 now p1,p2,p3,p4", "another device, up to date by loading");
+}
+
+section("[google/bin] a folder in Drive's bin: the app says so and sends nothing into it (BUG-143)");
+{
+  const google = pretendGoogle();
+  const b = google.account("b@example.com");
+  google.folder("F1", "Family", b);
+  const phone = await connected(google, b, "F1", ["p1"]);
+  const tablet = await connected(google, b, "F1");
+  const said = (d: Device): string => {
+    const { pill, notices } = syncSituation(d.sync.getStatus(), { unsent: d.store.getState().dirty });
+    return [pill.label, ...notices.filter((n) => n.key !== "applied").map((n) => n.text)].join(" | ");
+  };
+  const BIN = "The folder is in Google Drive's bin. Take it out to go on syncing. Your changes are saved on this device.";
+  /** What Drive was asked while `work` ran, without the look for a note that a device has moved. */
+  const asked = async (work: () => Promise<unknown>): Promise<string> => {
+    const mark = google.requests.length;
+    await work().catch(() => {});
+    await settle();
+    return google.requestsBy(b, mark).map((r) => r.replace(`${b.email}: `, "")).join(", ");
+  };
+  const files = google.files("F1").length;
+
+  google.bin("F1");
+  await add(phone, "p2");
+  eq(await asked(() => phone.sync.syncNow()), "GET /files in F1, GET /files/F1", "a sync lists the folder, finds nothing, and asks about the folder itself");
+  eq(said(phone), `Sync error | ${BIN}`, "…and says what to do");
+  eq(`${google.files("F1").length - files} ${phone.store.getState().dirty} ${rows(phone)}`, "0 true p1,p2", "nothing was sent, and the entry is here, still to be sent");
+  eq(humanError(await failure(() => phone.sync.syncNow())), BIN, "Sync now, tapped in Settings, says it too");
+  eq(await asked(() => tablet.sync.startupCheck()), "GET /files in F1, GET /files/F1", "another device opens the app: the same two questions");
+  eq(said(tablet), `Check failed | ${BIN}`, "…and the same answer, though it has nothing to send");
+  const again = await openAgain(google, phone);
+  await again.sync.startupCheck();
+  eq(said(again), `Check failed | ${BIN}`, "the phone, opened again");
+  eq(humanError(await failure(() => tablet.sync.checkRemote())), BIN, "Pull latest says it");
+  const leaving = await phone.sync.readyToLeave();
+  eq(leaving.ok ? "ok" : leaving.why, BIN, "so does a change of account, which has to save here first");
+
+  // Out of the bin again, after both worked apart.
+  await add(tablet, "t1");
+  google.bin("F1", false);
+  await phone.sync.syncNow();
+  eq(said(phone).startsWith("Synced"), true, "taken out: the phone's next sync goes through");
+  await tablet.sync.startupCheck();
+  await reviewAndMerge(tablet);
+  await tablet.sync.syncNow();
+  await phone.sync.startupCheck();
+  eq(`${rows(phone)} ${rows(tablet)} ${said(tablet).startsWith("Synced")}`, "p1,p2,t1 p1,p2,t1 true", "…and nothing of either is lost");
+
+  // It goes into the bin while a file is on its way there.
+  await add(phone, "p3");
+  const upload = google.holdNext(/ \/upload/);
+  const sending = phone.sync.syncNow().catch(() => {});
+  await upload.reached;
+  google.bin("F1");
+  upload.release();
+  await sending;
+  eq(`${said(phone)} ${phone.store.getState().dirty}`, `Sync error | ${BIN} true`, "binned during the upload: what was sent doesn't count as sent");
+  google.bin("F1", false);
+  await phone.sync.syncNow();
+  eq(await holds(google, b, "F1"), "p1,p2,p3,t1", "…and arrives after all");
+}
+
+section("[google/bin] no password is made or changed for a folder in the bin (BUG-143)");
+{
+  const google = pretendGoogle();
+  const b = google.account("b@example.com");
+  google.folder("F1", "Family", b);
+  const phone = await connected(google, b, "F1", ["p1"]);
+  const files = google.files("F1").length;
+  google.bin("F1");
+  // Not what a sync says there ("Your changes are saved on this device"): the new password isn't.
+  const refused = /^The folder is in Google Drive's bin, so the password wasn't saved\. Take the folder out, then set the password again\.$/;
+  ok(refused.test(text(await failure(() => phone.sync.changePassword("a new password")))), "a new password is refused: no other device would ever see it");
+  await phone.sync.lock();
+  ok(refused.test(text(await failure(() => phone.sync.resetPassword("a new password")))), "a forgotten one isn't reset either: that would start the folder afresh");
+  await phone.sync.unlock(PASSWORD);
+  eq(phone.sync.getStatus().phase, "ready", "the password on record opens the device as it does without a connection");
+  // A device that let go of its key (the folder's password was changed elsewhere).
+  await phone.store.saveSettings({ vaultKeyring: undefined });
+  const bare = await openAgain(google, phone);
+  ok(refused.test(text(await failure(() => bare.sync.setupVault("a new password")))), "nor is one made where the folder's own can't be seen");
+  eq(google.files("F1").length - files, 0, "nothing went into the bin");
+  google.bin("F1", false);
+  await bare.sync.setupVault(PASSWORD);
+  await add(bare, "p2");
+  await bare.sync.syncNow();
+  eq(await holds(google, b, "F1"), "p1,p2", "out of the bin, the folder's password works as before");
+}
+
+section("[google/bin] Drive is asked about the folder only when it looks empty and shouldn't be (BUG-143)");
+{
+  const google = pretendGoogle();
+  const b = google.account("b@example.com");
+  google.folder("F1", "Family", b);
+  google.folder("F2", "New", b);
+  const about = (mark: number): number => google.requestsBy(b, mark).filter((r) => /GET \/files\/F\d$/.test(r)).length;
+  let mark = google.requests.length;
+  const phone = await connected(google, b, "F1", ["p1"]);
+  eq(about(mark), 0, "a new folder is empty, and nothing is asked");
+  await add(phone, "p2");
+  mark = google.requests.length;
+  await phone.sync.syncNow();
+  await settle();
+  eq(google.requestsBy(b, mark).length, 5, "a sync of one entry takes 5 requests, as before");
+  await (await openAgain(google, phone)).sync.startupCheck();
+  eq(about(mark), 0, "and nothing about the folder, when the app opens neither");
+
+  // Somebody deleted every file by hand: the folder is not in the bin, and is filled again.
+  google.discard("F1", "portfolio");
+  await add(phone, "p3");
+  mark = google.requests.length;
+  await phone.sync.syncNow();
+  eq(`${about(mark)} ${await holds(google, b, "F1")}`, "1 p1,p2,p3", "an empty folder that isn't in the bin: asked once, and sent as before");
+
+  // Drive doesn't say.
+  google.discard("F1", "portfolio");
+  await add(phone, "p4");
+  for (const kind of ["offline", "server-error", "rate-limit"] as const) {
+    google.trouble = { kind, only: /^\/files\/F1$/ };
+    await phone.sync.syncNow().catch(() => {});
+    eq(`${phone.sync.getStatus().message?.slice(0, 23)} ${google.files("F1", "portfolio").length}`, "Couldn't sync just now. 0", `${kind}: nothing is sent, as nobody knows where it would go`);
+  }
+  google.trouble = null;
+  const real = globalThis.fetch;
+  globalThis.fetch = async (input, init) => (/\/files\/F1\?/.test(String(input)) ? new Response("{}", { status: 404 }) : real(input, init));
+  await phone.sync.syncNow().catch(() => {});
+  globalThis.fetch = real;
+  eq(google.files("F1", "portfolio").length, 1, "Drive knows no such folder: not a folder in the bin, so it goes on as before (a real one refuses the upload)");
+
+  // On to another folder, with the old one in the bin.
+  google.bin("F1");
+  mark = google.requests.length;
+  phone.picker.picks("F2");
+  await phone.sync.connectFolder(API_KEY);
+  await phone.sync.syncNow();
+  eq(`${phone.sync.getStatus().phase} ${about(mark)} ${await holds(google, b, "F2")}`, "ready 0 p1,p2,p3,p4", "another folder can be picked, and gets everything");
 }
 
 done();

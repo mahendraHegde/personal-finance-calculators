@@ -81,9 +81,9 @@ const SIGNS: Array<[sign: string, currencies: string[]]> = [
   ["us$", ["USD"]], ["s$", ["SGD"]], ["$", DOLLARS], ["₹", ["INR"]], ["rs.", ["INR"]], ["rs", ["INR"]], ["€", ["EUR"]],
   ["£", ["GBP"]], ["¥", ["JPY", "CNY"]], ["฿", ["THB"]], ["dhs", ["AED"]], ["dh", ["AED"]],
 ];
-const CODES = "AED|AUD|BHD|BRL|CAD|CHF|CLP|CNY|DKK|EUR|GBP|HKD|IDR|INR|JPY|KRW|KWD|LKR|MXN|MYR|NOK|NPR|NZD|OMR|PHP|PKR|PLN|QAR|SAR|SEK|SGD|THB|TRY|TWD|USD|VND|ZAR";
+export const CURRENCY_CODES = "AED|AUD|BHD|BRL|CAD|CHF|CLP|CNY|DKK|EUR|GBP|HKD|IDR|INR|JPY|KRW|KWD|LKR|MXN|MYR|NOK|NPR|NZD|OMR|PHP|PKR|PLN|QAR|SAR|SEK|SGD|THB|TRY|TWD|USD|VND|ZAR";
 /** A word needs a character that isn't a letter before it ($1, kept) and after it. */
-const CURRENCY = new RegExp(`(^|[^a-z])(?:us\\$|s\\$|(?:rs\\.?|dhs?|${CODES})(?![a-z]))|[$₹€£¥฿]`, "gi");
+const CURRENCY = new RegExp(`(^|[^a-z])(?:us\\$|s\\$|(?:rs\\.?|dhs?|${CURRENCY_CODES})(?![a-z]))|[$₹€£¥฿]`, "gi");
 const NO_CURRENCY: readonly string[] = [];
 
 /** The currencies a cell or a heading names: "INR" for "Rs. 500" or "Amount (INR)", each dollar for

@@ -27,7 +27,7 @@ Size: S is about a day, M is a few days, L is a week or more. Sizes include test
 
 Data-safety risk: "none" only reads existing data. "low" adds data that stays on one device or a small new write. "medium" changes what is written to synced data or how sync moves. "high" changes the stored format and merge together.
 
-Performance and efficiency impact: what the item does to speed and lightness once it exists. It covers the time to open the app and draw the screens touched, work done on every change or every sync, memory, network requests, and battery and data use on a phone. These ratings are reasoned from the code, not measured, because the app was not run.
+Performance and efficiency impact: what the item does to speed and lightness once it exists. It covers the time to open the app and draw the screens touched, work done on every change or every sync, memory, network requests, and battery and data use on a phone. The ratings of what isn't built are reasoned from the code, not measured. Where an item or a part of it is built, its section says what that costs, and says so where it was measured: with made-up data on a computer, not a phone, which is several times slower.
 - Improves: less work or fewer network requests than today for the same task.
 - Neutral: no change you could measure in everyday use. Any extra work is trivial, or a one-off at a rare moment.
 - Small cost: a measurable extra pass over the data, or a few network requests, but only when you open the section or take the action that needs it. Not felt on a phone holding ten years of data, if built as described.
@@ -58,7 +58,7 @@ What the app costs today, as the baseline for both ratings:
 | B05 | Net worth over time | You: see whether the household is getting richer, month by month | M | none | Small cost | Small (this device only) | Proposed |
 | B06 | Spending answers: parent categories, any period, comparisons | Whoever asks "where did the money go this month" | M | none | Small cost | None | Proposed |
 | B07 | One exchange-rate rule for every total | Households with accounts in more than one currency: totals for the same period agree | S | none | Small cost | None | Proposed |
-| B08 | Import that remembers each bank and suggests categories | Whoever imports statements: far less re-mapping and re-categorising each month | M | low | Small cost | Per device: Small. Synced: Small, in every snapshot | Proposed |
+| B08 | Import that remembers each bank and suggests categories | Whoever imports statements: far less re-mapping and re-categorising each month | M | low | Small cost | Per device: Small. Synced: Small, in every snapshot | Partly done |
 | B09 | Change several transactions at once | Whoever tidies up after an import | M | low | Improves | None | Proposed |
 | B10 | Faster entry on a phone | Whoever adds expenses on the go: fewer taps per entry | S | none | Neutral | Negligible | Proposed |
 | B11 | Holdings: how old each value is, plus figures the app already computes | Whoever reads the Investments screen: stale prices and failed refreshes become visible | M | low | Neutral | Small, but in synced data | Done |
@@ -82,14 +82,14 @@ What the app costs today, as the baseline for both ratings:
 | B29 | Money lent kept as a record only | Whoever wants to see who owes them, and how much, without counting it as wealth: a tick on the person's account leaves it out of net worth | S | low | Neutral | Negligible, but in synced data | Done |
 | B30 | An import review you can trust | Everyone who imports: money in and out, the dates and the balance before and after are shown before anything is saved, and no choice is made for them | M | low | Small cost | None | Done |
 | B31 | Imported money the right way round | Whoever imports a card or bank file: spending comes in as spending, proven by the bank's own running balance where the file has one | M | medium | Small cost | None | Done |
-| B32 | Broker history into a holding you typed | Whoever typed a holding and then imports it: they choose replace or add, with both totals shown, so nothing doubles | M | medium | Neutral | None | Done |
+| B32 | Broker history into a holding you typed | Whoever typed a holding and then imports it: they choose replace or add, with both totals shown, so nothing doubles | M | medium | Neutral | Negligible (this device only) | Done |
 | B33 | An undo that keeps your work | Whoever undoes an import: what they changed since stays, and the app says so | S to M | low | Neutral | Small (this device only) | Done |
 | B34 | Import reads files as banks and brokers write them | Whoever has a file with lines above the header, semicolons, CR and DR or European numbers: it reads, or says why not | M | low | Small cost | None | Done |
 | B35 | The same rows once, and a quick second import | Everyone who imports each month: the setup is remembered, and no row, account or holding is added twice, across devices too | L | medium | Small cost | Small, but in synced data | Done |
 | B36 | Brokers' own words, splits and fees | Whoever imports trades: splits, bonus shares, buybacks and fees come in right | M | low | Neutral | None | Done |
-| B37 | Transfers, card payments and corrections in an import | Whoever imports both the bank and the card file: a card payment is one transfer, not spending and income | M to L | medium | Small cost | None | Done |
+| B37 | Transfers, card payments and corrections in an import | Whoever imports both the bank and the card file: a card payment is one transfer, not spending and income | M to L | medium | Small cost | None: one entry in place of two | Done |
 | B38 | Finding import and understanding it | New users: they learn that import exists, where to get the file, and what each choice means | S | none | Neutral | None | Done |
-| B39 | Wallet holdings to check | Whoever tracks a wallet: money that is no longer read, wasn't found, or counts twice is asked about | M | medium | Neutral | Negligible | Done |
+| B39 | Wallet holdings to check | Whoever tracks a wallet: money that is no longer read, wasn't found, or counts twice is asked about | M | medium | Neutral | Small, but in synced data | Done |
 
 ## B01. Undo for deletes, and a confirmation before deleting a holding
 
@@ -182,6 +182,7 @@ The merge screen also shows, when you tap Show, what the merge does to your mone
 
 **Performance and storage.**
 - Performance: Small cost. Each Replace, Merge or Restore first exports and writes the full data once. It is the same export a snapshot already does (`P/state/store.ts:1486`), so expect a fraction of a second for a few MB. It happens on loads only, never on an edit or a normal save. If the automatic startup load also takes a copy, that cost lands on each start where another device has published.
+- The part that is built (Undo merge): Small cost, at a merge only. One copy is kept, not three, as large as the data, on this device only and never in a snapshot. With 200,000 transactions it is 45 MB of text, about 0.2 s to write as text and 0.2 s to read back (measured on a computer; expect a second or more on a phone). It goes at the next merge, when it is used, or once it can't be used any more. What a merge does to your money is worked out only when you tap Show.
 - Storage: Medium, on this device only. Each copy is as large as your data: three copies of 3 MB of data are about 9 MB in IndexedDB. What keeps it down: a limit on the number of copies, an age limit (the import undo log already uses 30 days, `P/state/store.ts:97-100`), the browser's built-in compression (text like this usually shrinks several times over), and never putting copies in snapshots.
 
 **Done when.**
@@ -214,6 +215,7 @@ The merge screen also shows, when you tap Show, what the merge does to your mone
 
 **Performance and storage.**
 - Performance: Small cost. The Accounts screen would run the balance pass over all transactions. Today only the Dashboard runs it, and only for open sections (`P/ui/Dashboard.tsx:174-186`). It is one pass per data change while the screen is shown, which should be a few milliseconds for 10,000 rows. The running balance is one more pass over a single account's rows, drawn 25 at a time (`P/ui/Expenses.tsx:53`). If balances are hidden until tapped, the pass waits for the tap.
+- The part that is built: Small cost, only while balances are shown. Coming back to Manage takes 148 ms at 200,000 transactions with them shown, against 44 ms with them hidden (measured for B22). Nothing is stored.
 - Storage: None. Every figure is derived.
 
 **Done when.**
@@ -307,7 +309,7 @@ The merge screen also shows, when you tap Show, what the merge does to your mone
 **Risks and what must not break.** No stored data changes. Past totals for accounts in another currency will shift once, to the correct figure. An admitted limit remains: on a fresh device, dates older than the oldest saved rate use a recent one (`P/ui/helpers.ts:134-139`).
 
 **Performance and storage.**
-- Performance: Small cost. Each transaction gets a rate lookup by date. The lookup is a quick search, but it rebuilds a converted rate table on every call (`P/ui/helpers.ts:122-151`). On a ledger of 10,000 rows the totals would redo that 10,000 times for each filter change. Keeping one converted table per rate date removes the repeat, and would also speed up the monthly chart that pays this cost today. The ledger already applies filters at low priority, so ticking and typing stay instant (`P/ui/Expenses.tsx:143-147`). No new network requests.
+- Performance: Small cost. Each transaction gets a rate lookup by date. The lookup is a quick search, but it rebuilds a converted rate table on every call (`P/ui/helpers.ts:122-151`). On a ledger of 10,000 rows the totals would redo that 10,000 times for each filter change. Keeping one converted table per rate date removes the repeat, and would also speed up the monthly chart that pays this cost today. Measured in Node with ten years of daily rates: 10,000 lookups take 113 ms as they are and 3 ms with one table per date; 200,000 take 2.2 s and 0.1 s. So the table per date has to be part of it. The ledger already applies filters at low priority, so ticking and typing stay instant (`P/ui/Expenses.tsx:143-147`). No new network requests.
 - Storage: None. It reads the rates this device already keeps.
 
 **Done when.**
@@ -323,7 +325,7 @@ The merge screen also shows, when you tap Show, what the merge does to your mone
 
 ## B08. Import that remembers each bank and suggests categories
 
-**Status.** Proposed. Since the second check of the import (2026-12-23), parts 1 and 3 are planned in B35 and part 4 in B34. What stays here is part 2, the category suggestions.
+**Status.** Partly done (2026-12-23). Parts 1 and 3 were built in B35 and part 4 in B34. What stays here is part 2, the category suggestions.
 
 **What you get.** The second time you import a file from the same bank, the columns, date format and account are already set. Each row comes with a suggested category, based on how you categorised similar descriptions before, and you review them before saving. Rows that look like something you already entered by hand are flagged.
 
@@ -347,6 +349,7 @@ Files: `P/ui/ImportTransactions.tsx`, `P/domain/import/transactions.ts`, `P/doma
 
 **Performance and storage.**
 - Performance: Small cost, at import time only. Suggestions need a word index over earlier transactions, built once when the import screen opens, then one lookup per imported row. Compared row against row, 200 new rows and 10,000 old ones are 2 million comparisons, so the index is what keeps this light. The duplicate flag needs the same kind of index by account and amount.
+- The parts that are built: Small cost, at an import only. Matching 20,000 rows with 20,000 entries takes 200 ms and reading them 30 ms (measured in Node, see B34 and B35). A remembered file takes under 1 KB on this device, for 30 of them at most, and nothing is synced for it. An entry that was matched carries the file's row, 60 to 230 bytes, in every snapshot.
 - Storage, kept per device: Small. A bank profile is about 0.5 KB in this device's settings. Category suggestions are worked out from existing transactions and store nothing.
 - Storage, synced: Small, but paid in every snapshot. Five profiles are about 3 KB per snapshot, which is about 3 MB across a full folder of 1,000 snapshots.
 
@@ -486,7 +489,7 @@ Files: `P/ui/ImportTransactions.tsx`, `P/domain/import/transactions.ts`, `P/doma
 **Risks and what must not break.** No data risk. A wrong explanation is worse than none, so each text is checked against the calculation it describes. One small marker per figure, no extra buttons.
 
 **Performance and storage.**
-- Performance: Neutral. The explanations are text in the app's code, a few KB once compressed. They are fetched once and then served from the browser's cached copy of the app.
+- Performance: Neutral. The explanations are text in the app's code, a few KB once compressed. They are fetched once and then served from the browser's cached copy of the app. That holds for the part that is built too: a text is drawn only while its ⓘ is open (read in the code, not measured).
 - Storage: None.
 
 **Done when.**
@@ -501,7 +504,7 @@ Files: `P/ui/ImportTransactions.tsx`, `P/domain/import/transactions.ts`, `P/doma
 
 ## B13. Phone navigation, dialogs and charts
 
-**Status.** Partly done (2026-12-19). A tap on a month in the income and expense chart shows its figures, and a dialog's close button has a name and a 44 px target. Left: the Back button, a tap outside a half-filled form, the dialog role, Escape and focus, a tap on the donut chart, and the numbers behind the charts for screen readers.
+**Status.** Partly done (2026-12-19). A tap on a month in the income and expense chart shows its figures, and a dialog's close button has a name and a 44 px target. Since v1.2.0 every dialog has its role, closes with Escape and keeps the Tab key inside, and in the two import wizards Back goes a step back and leaving asks first. Left: the Back button everywhere else, a tap outside any other half-filled form, a tap on the donut chart, and the numbers behind the charts for screen readers.
 
 **What you get.** The phone's Back button closes the open dialog, or returns to the previous tab, and no longer leaves the app. A tap outside a half-filled form does not throw the form away. Charts show their figures on tap and have a list of numbers behind them for screen readers.
 
@@ -516,7 +519,7 @@ Files: `P/ui/ImportTransactions.tsx`, `P/domain/import/transactions.ts`, `P/doma
 **Risks and what must not break.** No data risk. Back handling must not trap anyone in the app, and must not disturb the Google sign-in window. Dashboard sections must still start closed.
 
 **Performance and storage.**
-- Performance: Neutral. History entries live in the browser and involve no data work. The table behind each chart is a few dozen rows.
+- Performance: Neutral. History entries live in the browser and involve no data work. The table behind each chart is a few dozen rows. The part that is built is one listener for keys in an open dialog and one for Back in an open import, and stores nothing (read in the code, not measured).
 - Storage: Negligible. Only if the app reopens on the last tab: one short value on this device. Otherwise None.
 
 **Done when.**
@@ -556,7 +559,7 @@ Files: `P/ui/ImportTransactions.tsx`, `P/domain/import/transactions.ts`, `P/doma
 
 **Performance and storage.**
 - Performance: Neutral for the app. One small request to the app's own site when the app comes back into view, at most every ten minutes, and none while it stays out of view. It is the same check the browser makes on every load. A release takes about two minutes longer for the gate (measured on the development container).
-- Storage: None for your data. The icons add about 36 KB to the browser's cached copy of the app.
+- Storage: None for your data. The icons add about 36 KB to the browser's cached copy of the app. That copy keeps the files of every past release: it grew from 1.33 to 2.58 MB with one update (measured) and is never cleared. A release that met a website in trouble could also spoil it, up to 1.2.0 (BUG-142 in `docs/BUGS.md`).
 
 **Done when.**
 - A failing step stops the deploy: the gate runs before the build and the publish step.
@@ -1191,7 +1194,7 @@ BUG-02 was the only Critical one left, and B32 closed it. Two packages come befo
 
 **Performance and storage.**
 - Performance: Neutral. Measured with 200 wallet holdings and 20,000 entries. Working out what is in doubt takes 1.5 ms when all is well and up to 10.9 ms when all 200 are, once per change of the data, and nothing for people with no wallet. With 400 holdings in two accounts, 200 of them asked about beside another one, it takes 13.2 ms. The plan of a refresh takes 5.6 ms (2.5 ms before), the gain of every holding 1.6 ms (0.4 ms before), the flows of the return 4.2 ms (1.6 ms before). Saving an answer for all 200 takes 33 ms (stop) or 127 ms (keep). No new request to any service.
-- Storage: Negligible. 25 bytes more per value read from a wallet, for the mark of the wallet (ten holdings refreshed every week: 13 kB a year). About 90 bytes per holding that is stopped, 230 bytes per answer "keep" or "gone", and about 45 bytes more when it was kept beside another holding. On the device, not synced: 65 bytes per holding that wasn't found. Nothing for anyone without a wallet.
+- Storage: Small, but in synced data. 25 bytes more per value read from a wallet, for the mark of the wallet (ten holdings refreshed every week: 13 kB a year). About 90 bytes per holding that is stopped, 230 bytes per answer "keep" or "gone", and about 45 bytes more when it was kept beside another holding. On the device, not synced: 65 bytes per holding that wasn't found. Nothing for anyone without a wallet.
 
 **Not included.** Recognising a deposit's own token in one account and the deposit in another as the same money.
 
@@ -1199,17 +1202,19 @@ BUG-02 was the only Critical one left, and B32 closed it. Two packages come befo
 
 ## Considered and not recommended
 
-- **Deletions that carry through a merge.** Done in 2026-12 for BUG-03 and BUG-04: each device remembers what it deleted, its snapshots carry the list, and a merge asks (`src/lib/sync/deletions.ts`, `docs/MIGRATION_HISTORY.md`). Deletions made by an older version still come back.
-- **Thinning out the daily saved values.** One value per holding per refresh day is kept for good (`P/domain/prices.ts:19`). With 45 holdings refreshed weekly that is about 2,300 small records a year, which is not a problem yet. Deleting them in bulk would fill the deletion list (3,000 entries) and push out real deletions. B05 would also start using them.
-- **Automatic bank feeds.** Needs a server, keys and a paid service.
-- **Reminders while the app is closed.** Needs a server to send them. Notices inside the app are covered by B02 and B21.
-- **Reading PDF or spreadsheet statements.** Large libraries and error-prone results. Banks offer CSV; B08 makes that route smoother.
-- **Budgets per category.** New synced data and a new screen. The period comparison in B06 answers "am I spending more than usual" with no new data. Revisit after B06.
-- **Goals inside Portfolio.** The retirement calculator already has linked goals and set-aside pools (`src/types/retirement.ts:13-17`). A second goals system would duplicate it.
-- **Index comparison and target allocation.** Possible without keys, using an index fund's price history from the fund host already in use. It adds settings and charts for something glanced at a few times a year.
-- **Finding a fund or coin by name.** The form sends you to another site to look up a code (`P/ui/Investments.tsx:137-142`). The same two hosts offer search, and the new information sent would be the text you type. Useful, but only on the day a holding is added.
-- **Encrypting the "sync moved" note.** The note is a plain file holding the new account's email address (`src/lib/google/drive-provider.ts:217-231`). It sits in your own Drive folder, visible only to accounts that already have the folder, and a locked device must be able to read it. Little gain. If the address bothers you, the note could drop it and keep only the date.
-- **Two tabs refreshing wallets at once.** The save step already re-reads storage inside the write lock (`P/state/store.ts:700-766`). What remains is request spacing across tabs and a view that lags until reload. Rare with one person per device. A browser lock around the refresh would close it in a few lines if it ever bites.
-- **Receipt token that keeps its value.** If a position answers in full without listing its receipt token, and the token's own balance could not be read, the token keeps its last value (`P/domain/wallets.ts:434`). The same money can count twice until the next good read. It heals by itself. Worth a test and a small fix the next time that file is open, not a backlog item.
-- **Remembering which Dashboard sections were open after a reload.** They start closed each time the app opens, on purpose, so figures are not on show when it is opened near others. Within one open page they now stay as you left them (B22).
-- **Merging without review.** The review step is the guard against data loss.
+The ratings here are reasoned from the code, except where a figure is said to be measured.
+
+- **Deletions that carry through a merge.** Done in 2026-12 for BUG-03 and BUG-04: each device remembers what it deleted, its snapshots carry the list, and a merge asks (`src/lib/sync/deletions.ts`, `docs/MIGRATION_HISTORY.md`). Deletions made by an older version still come back. Performance: Neutral, one look at the list for each record in a merge. Storage: Medium, in synced data: about 106 bytes for each deletion and 3,000 at most, so up to 300 to 430 KB on each device and in every snapshot.
+- **Thinning out the daily saved values.** One value per holding per refresh day is kept for good (`P/domain/prices.ts:19`). With 45 holdings refreshed weekly that is about 2,300 small records a year, which is not a problem yet. Deleting them in bulk would fill the deletion list (3,000 entries) and push out real deletions. B05 would also start using them. Performance: Neutral, as the values are read at each start but there are few. Storage: it would save about 0.5 MB a year for those 45 holdings, and add up to 300 KB of deletions to each snapshot.
+- **Automatic bank feeds.** Needs a server, keys and a paid service. Performance: Small cost, a few requests each time it looks for new entries. Storage: Small, in synced data, about 0.3 KB for each entry as with an import. The keys to the bank would lie on a server.
+- **Reminders while the app is closed.** Needs a server to send them. Notices inside the app are covered by B02 and B21. Performance: Neutral on the device. Storage: Negligible on the device, but the server would have to know what is due and when.
+- **Reading PDF or spreadsheet statements.** Large libraries and error-prone results. Banks offer CSV; B08 makes that route smoother. Performance: Noticeable cost for whoever uses it, as a library for such files has to be loaded first; the whole app is 395 KB compressed today, and a library for PDF may well be as large again (not measured). Storage: None in your data; the browser's copy of the app grows by that library.
+- **Budgets per category.** New synced data and a new screen. The period comparison in B06 answers "am I spending more than usual" with no new data. Revisit after B06. Performance: Small cost, one pass over the month while the section is open. Storage: Small, in synced data, one short record for each category with a budget, in every snapshot.
+- **Goals inside Portfolio.** The retirement calculator already has linked goals and set-aside pools (`src/types/retirement.ts:13-17`). A second goals system would duplicate it. Performance: Small cost, only while the section is open. Storage: Small, in synced data, one record for each goal, in every snapshot.
+- **Index comparison and target allocation.** Possible without keys, using an index fund's price history from the fund host already in use. It adds settings and charts for something glanced at a few times a year. Performance: Small cost, one more request for each index and one more line in a chart, only while it is open. Storage: Small on this device for the prices of the index, and a few bytes for each target in synced data.
+- **Finding a fund or coin by name.** The form sends you to another site to look up a code (`P/ui/Investments.tsx:137-142`). The same two hosts offer search, and the new information sent would be the text you type. Useful, but only on the day a holding is added. Performance: Neutral, one request for each search, after a pause in the typing. Storage: None.
+- **Encrypting the "sync moved" note.** The note is a plain file holding the new account's email address (`src/lib/google/drive-provider.ts:217-231`). It sits in your own Drive folder, visible only to accounts that already have the folder, and a locked device must be able to read it. Little gain. If the address bothers you, the note could drop it and keep only the date. Performance: Neutral. Storage: None, the note stays one small file of about 150 bytes.
+- **Two tabs refreshing wallets at once.** The save step already re-reads storage inside the write lock (`P/state/store.ts:700-766`). What remains is request spacing across tabs and a view that lags until reload. Rare with one person per device. A browser lock around the refresh would close it in a few lines if it ever bites. Performance: Improves a little, as the second tab would send no requests of its own. Storage: None.
+- **Receipt token that keeps its value.** If a position answers in full without listing its receipt token, and the token's own balance could not be read, the token keeps its last value (`P/domain/wallets.ts:434`). The same money can count twice until the next good read. It heals by itself. Worth a test and a small fix the next time that file is open, not a backlog item. Performance: Neutral, one more test at a refresh. Storage: None.
+- **Remembering which Dashboard sections were open after a reload.** They start closed each time the app opens, on purpose, so figures are not on show when it is opened near others. Within one open page they now stay as you left them (B22). Performance: Noticeable cost, as an open section is worked out at each start: with Net worth open the Dashboard takes 737 ms at 200,000 transactions, against 50 ms with all closed (measured for B22). Storage: Negligible, one short setting on this device.
+- **Merging without review.** The review step is the guard against data loss. Performance: Neutral, the same merge without the screen. Storage: None. What it would cost is the check, not time or space.

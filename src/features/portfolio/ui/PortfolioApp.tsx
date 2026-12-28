@@ -5,7 +5,7 @@ import { Boxes, LayoutDashboard, Receipt, Settings as SettingsIcon, TrendingUp }
 import type { LucideIcon } from "lucide-react";
 import { SYNC } from "../../../config";
 import { PortfolioProvider } from "../state/PortfolioProvider";
-import { usePortfolio, useSyncStatus } from "../state/context";
+import { useLostHere, usePortfolio, useSyncStatus } from "../state/context";
 import {
   asksForFoldersPassword,
   refundsCheckSlot,
@@ -22,7 +22,7 @@ import { FailedWriteNotice } from "./FailedWriteNotice";
 import { Expenses } from "./Expenses";
 import { Investments } from "./Investments";
 import { Accounts } from "./Accounts";
-import { Settings } from "./Settings";
+import { LostDataNotice, LostHereScreen, Settings } from "./Settings";
 import { autoRefresh, autoRefreshMayStart } from "./price-refresh";
 import { createPriceProviders } from "../services/price-service";
 import type { StartupCheck } from "../state/sync-controller";
@@ -38,7 +38,7 @@ const TABS: Array<{ id: Tab; label: string; icon: LucideIcon }> = [
 ];
 
 function useSituation(dismissedApplied: number | null = null): SyncSituation {
-  return syncSituation(useSyncStatus(), { dismissedApplied });
+  return syncSituation(useSyncStatus(), { dismissedApplied, unsent: usePortfolio().state.dirty });
 }
 
 /** Text colours by COLOUR NAME, not by meaning — which meaning is which colour is decided once,
@@ -184,10 +184,15 @@ function NoEncryptionBanner({ onFix }: { onFix: () => void }) {
 }
 
 function Shell({ onGating }: { onGating?: (gating: boolean) => void }) {
-  const [{ tab, open }, setPlace] = useState<{ tab: Tab; open?: "import" }>({ tab: "dashboard" });
+  const [{ tab, open }, setPlace] = useState<{ tab: Tab; open?: "import" | "drive" | Uint8Array }>({ tab: "dashboard" });
   const setTab = useCallback((to: Tab, then?: "import"): void => setPlace({ tab: to, open: then }), []);
-  const { sync, store } = usePortfolio();
+  const {
+    sync,
+    store,
+    state: { lost },
+  } = usePortfolio();
   const status = useSyncStatus();
+  const lostHere = useLostHere();
   const [inFlight, setInFlight] = useState(0);
   // The automatic price refresh (B11) runs only once this device has looked at the shared folder
   // and found nothing newer (or has none): one that refreshed while behind would write values a
@@ -346,7 +351,7 @@ function Shell({ onGating }: { onGating?: (gating: boolean) => void }) {
       <div className="min-h-screen bg-slate-50 pb-20 sm:pb-0" inert={checking || undefined}>
       <header className="sticky top-0 z-10 border-b border-slate-200 bg-white">
         <div className="mx-auto flex max-w-4xl items-center justify-between px-4 py-3">
-          <h1 className="text-lg font-bold text-slate-800">Portfolio</h1>
+          <h1 tabIndex={-1} className="text-lg font-bold text-slate-800 outline-none">Portfolio</h1>
           <SyncPill />
         </div>
         {/* Desktop tabs */}
@@ -357,24 +362,44 @@ function Shell({ onGating }: { onGating?: (gating: boolean) => void }) {
             </TabButton>
           ))}
         </nav>
+        <LostDataNotice />
       </header>
 
-      <NoEncryptionBanner onFix={() => setTab("settings")} />
-      <SyncNotice
-        onReview={openReview}
-        onReconnect={reconnect}
-        onSettings={() => setTab("settings")}
-        onDismissApplied={() => setDismissedApplied(status.appliedVersion ?? null)}
-        dismissedApplied={dismissedApplied}
-      />
+      {/* Neither has a button that still works once nothing can be saved here. And a new password isn't
+          what brings lost data back. */}
+      {!lost && !lostHere && <NoEncryptionBanner onFix={() => setTab("settings")} />}
+      {!lost && (
+        <SyncNotice
+          onReview={openReview}
+          onReconnect={reconnect}
+          onSettings={() => setTab("settings")}
+          onDismissApplied={() => setDismissedApplied(status.appliedVersion ?? null)}
+          dismissedApplied={dismissedApplied}
+        />
+      )}
 
       <main className="mx-auto max-w-4xl px-4 py-6">
-        {tab === "dashboard" && <Dashboard />}
-        {tab === "expenses" && <Expenses startImport={open === "import"} />}
-        {tab === "investments" && <Investments startImport={open === "import"} />}
-        {tab === "accounts" && <Accounts />}
+        {lostHere && tab !== "settings" ? (
+          <LostHereScreen
+            inDrive={lostHere === "in-drive"}
+            onFile={(bytes) => setPlace({ tab: "settings", open: bytes })}
+            onDrive={() => setPlace({ tab: "settings", open: "drive" })}
+          />
+        ) : (
+          <>
+            {tab === "dashboard" && <Dashboard />}
+            {tab === "expenses" && <Expenses startImport={open === "import"} />}
+            {tab === "investments" && <Investments startImport={open === "import"} />}
+            {tab === "accounts" && <Accounts />}
+          </>
+        )}
         {tab === "settings" && (
-          <Settings reviewRequest={reviewRequest} onReviewHandled={() => setReviewRequest(0)} onReconnect={reconnect} />
+          <Settings
+            reviewRequest={reviewRequest}
+            onReviewHandled={() => setReviewRequest(0)}
+            onReconnect={reconnect}
+            open={open === "import" ? undefined : open}
+          />
         )}
       </main>
 

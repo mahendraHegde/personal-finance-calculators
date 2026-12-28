@@ -264,6 +264,18 @@ section("[evm] reading wallets: balances on both chains in one call each, prices
   eq(net.log.prices[0]!.slice(PRICE_API.length).split(",").sort().join(","), ["coingecko:ethereum", `base:${USDC_BASE}`, `optimism:${OP}`].sort().join(","), "prices are asked only for what's held");
   ok(r!.positions.every((p) => p.link.kind === "evm-token"), "with only token reads asked for, nothing else is read");
 }
+{
+  // WETH has the same address on both chains, and each chain has its own price for it.
+  const one = { [WETH]: { decimals: 18, symbol: "WETH", balances: { [W1]: 10n ** 18n } } };
+  const values = async (prices: Record<string, number>): Promise<string> => {
+    const net = stubEvm({ chains: { base: { tokens: one }, optimism: { tokens: one } }, prices });
+    const [r] = await readEvmWallets([{ accountId: "e1", address: W1 }], DEFAULT_EVM_TOKENS, { ...net, parts: new Set(["evm-tokens"]) });
+    return ["WETH · Base", "WETH · OP Mainnet"].map((name) => String(r!.positions.find((p) => p.name === name)?.valueUsd)).join(" and ");
+  };
+  eq(await values({ [`base:${WETH}`]: 2000, [`optimism:${WETH}`]: 1990 }), "2000 and 1990", "one address on two chains: each at the price of its own chain");
+  eq(await values({ [`base:${WETH}`]: 2000 }), "2000 and null", "priced on Base only: the other has no value, and not Base's price");
+  eq(await values({ [`optimism:${WETH}`]: 1990 }), "null and 1990", "priced on OP Mainnet only: the other has no value");
+}
 
 const aWETH = `0x${"a1".repeat(20)}`;
 const dWETH = `0x${"d1".repeat(20)}`;

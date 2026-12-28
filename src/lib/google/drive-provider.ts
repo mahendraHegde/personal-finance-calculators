@@ -6,7 +6,7 @@ import { countable, type SnapshotMeta, type SyncProvider } from "../sync/types";
 import { compareKeyringNewestFirst } from "../crypto/keyring";
 import { getJson, isRecord } from "../util/http";
 import { googleFetch, type TokenSource } from "./drive-auth";
-import { bearer } from "./drive-identity";
+import { bearer, refusalReason } from "./drive-identity";
 
 const FILES = "https://www.googleapis.com/drive/v3/files";
 const UPLOAD = "https://www.googleapis.com/upload/drive/v3/files";
@@ -138,13 +138,42 @@ export async function folderHasSyncData(token: string, folderId: string, fetchIm
   throw new Error("Drive didn't finish listing the folder");
 }
 
+/** The account's Google storage has no room for another file. Trying again helps only once the person
+ *  has made some, so this says so. Its message is the whole explanation, ready to show. */
+export class DriveFullError extends Error {
+  constructor() {
+    super(
+      "Your Google Drive is full, so nothing can be sent there. Your changes are saved on this device. Free some space in your Google account (mail and photos count too), then tap Sync now in Settings.",
+    );
+    this.name = "DriveFullError";
+  }
+}
+
+/** The folder is in Drive's bin. Nothing in it is listed there, so it looks empty, and Drive still
+ *  takes a file into it that no other device would ever see. Its message is ready to show. */
+export class FolderInBinError extends Error {
+  constructor() {
+    super("The folder is in Google Drive's bin. Take it out to go on syncing. Your changes are saved on this device.");
+    this.name = "FolderInBinError";
+  }
+}
+
+/** What an upload that Drive refused fails with: `what` and the status, unless the account is full. */
+async function uploadError(res: Response, what: string): Promise<Error> {
+  if (res.status === 403 && (await refusalReason(res)) === "storageQuotaExceeded") return new DriveFullError();
+  return new Error(`${what} failed: ${res.status}`);
+}
+
 export class DriveSyncProvider implements SyncProvider {
   private readonly auth: TokenSource;
   private readonly folderId: string;
+  private readonly syncedHere: () => boolean;
 
-  constructor(auth: TokenSource, folderId: string) {
+  /** `syncedHere`: has this device sent to the folder, or loaded from it? Then it can't be empty. */
+  constructor(auth: TokenSource, folderId: string, syncedHere: () => boolean = () => false) {
     this.auth = auth;
     this.folderId = folderId;
+    this.syncedHere = syncedHere;
   }
 
   /** A token Google refuses is dropped and the request fails: never a popup in the background
@@ -175,8 +204,19 @@ export class DriveSyncProvider implements SyncProvider {
     return files;
   }
 
+  /** The snapshots in the folder. None of them where this device has synced before: Drive is asked
+   *  whether the folder is in its bin. Only then, so that a normal sync asks nothing more. An answer
+   *  that doesn't come fails the listing: "empty" would have the caller send its data there. */
   async list(): Promise<SnapshotMeta[]> {
-    return (await this.queryFiles(APP_TAG_VALUE)).map(fileToMeta);
+    const files = await this.queryFiles(APP_TAG_VALUE);
+    if (files.length === 0 && this.syncedHere()) {
+      const res = await this.req(`${FILES}/${encodeURIComponent(this.folderId)}?fields=trashed`);
+      // 404: no such folder for this account. Drive refuses the upload itself.
+      if (!res.ok && res.status !== 404) throw new Error(`Drive folder check failed: ${res.status}`);
+      const folder: unknown = res.ok ? await res.json() : null;
+      if (isRecord(folder) && folder.trashed === true) throw new FolderInBinError();
+    }
+    return files.map(fileToMeta);
   }
 
   // -- keyring (envelope encryption) ---------------------------------------
@@ -216,7 +256,7 @@ export class DriveSyncProvider implements SyncProvider {
       headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
       body,
     });
-    if (!res.ok) throw new Error(`Drive keyring create failed: ${res.status}`);
+    if (!res.ok) throw await uploadError(res, "Drive keyring create");
     const f = (await res.json()) as DriveFile;
     return { id: f.id, version: finiteNum(f.appProperties?.version) };
   }
@@ -301,7 +341,7 @@ export class DriveSyncProvider implements SyncProvider {
       { method: "POST", headers: { "Content-Type": `multipart/related; boundary=${boundary}` }, body },
       TRANSFER_MS,
     );
-    if (!res.ok) throw new Error(`Drive create failed: ${res.status}`);
+    if (!res.ok) throw await uploadError(res, "Drive create");
     return fileToMeta((await res.json()) as DriveFile);
   }
 
@@ -313,7 +353,7 @@ export class DriveSyncProvider implements SyncProvider {
       { method: "PATCH", headers: { "Content-Type": `multipart/related; boundary=${boundary}` }, body },
       TRANSFER_MS,
     );
-    if (!res.ok) throw new Error(`Drive update failed: ${res.status}`);
+    if (!res.ok) throw await uploadError(res, "Drive update");
   }
 
   async remove(id: string): Promise<void> {

@@ -4,7 +4,7 @@
 // hides those until tapped). Its button opens the question for that one account, which says what
 // each answer changes. Nothing changes without an answer.
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { formatDate, formatMoneyExact, todayIso } from "../../../lib/util/format";
 import { InfoTip } from "../../../components/retirement/ui";
 import { answerStands, isUnsaid, withAnswer } from "../domain/owed";
@@ -14,8 +14,10 @@ import { Button, Modal } from "./components";
 import { ownerLabel } from "./helpers";
 import { effectLines, openingEffect } from "./opening-effect";
 import { humanError } from "./sync-readings";
+import { useTooSoon } from "./use-too-soon";
 
-export function OwedQuestions() {
+/** `onWindow`: told when the question opens and closes, for the buttons of the page behind it. */
+export function OwedQuestions({ onWindow }: { onWindow?: (open: boolean) => void }) {
   const { state, store } = usePortfolio();
   const asked = useMemo(() => state.accounts.filter(isUnsaid).sort((a, b) => a.name.localeCompare(b.name)), [state.accounts]);
   const [opened, setOpened] = useState<string | null>(null);
@@ -38,6 +40,8 @@ export function OwedQuestions() {
     setOpened(null);
     setNotice(`${state.accounts.find((a) => a.id === opened)?.name ?? "The account"} was changed elsewhere while its question was open, so nothing was changed here.`);
   }
+  const isOpen = open !== undefined;
+  useEffect(() => onWindow?.(isOpen), [onWindow, isOpen]);
 
   const answer = async (a: Account, owed: boolean): Promise<void> => {
     setOpened(null);
@@ -112,6 +116,7 @@ function OwedDialog({ account: a, onAnswer, onClose }: { account: Account; onAns
   const today = todayIso();
   const lines = useMemo(() => effectLines(openingEffect(state, withAnswer(a, true), today)), [state, a, today]);
   const card = a.type === "creditcard";
+  const tooSoon = useTooSoon(); // an answer can come up right under the tap on "Check"
   return (
     <Modal title={`${a.name}: do you owe this?`} onClose={onClose}>
       <div className="space-y-4 text-sm text-slate-600 [overflow-wrap:anywhere]">
@@ -128,7 +133,7 @@ function OwedDialog({ account: a, onAnswer, onClose }: { account: Account; onAns
               <li key={l}>{l}</li>
             ))}
           </ul>
-          <Button variant="ghost" className="mt-3 min-h-11 w-full" onClick={() => onAnswer(true)}>
+          <Button variant="ghost" className="mt-3 min-h-11 w-full" disabled={tooSoon} onClick={() => onAnswer(true)}>
             Yes, I owe it
           </Button>
         </div>
@@ -138,7 +143,7 @@ function OwedDialog({ account: a, onAnswer, onClose }: { account: Account; onAns
             {card ? "You had paid the card too much, or got a refund" : "You had paid back more than you owed"}, so they owe you. No figure
             changes, and the app won't ask about it again.
           </p>
-          <Button variant="ghost" className="mt-3 min-h-11 w-full" onClick={() => onAnswer(false)}>
+          <Button variant="ghost" className="mt-3 min-h-11 w-full" disabled={tooSoon} onClick={() => onAnswer(false)}>
             No, it's in my favour
           </Button>
         </div>

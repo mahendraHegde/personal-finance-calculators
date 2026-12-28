@@ -39,7 +39,7 @@ import { accountBalances, accountBalancesByPerson, totalReturn } from "../src/fe
 import type { Account, Holding, HoldingEvent, Transaction } from "../src/features/portfolio/model/types";
 import type { FxTable } from "../src/lib/money/currency";
 import { formatDate, formatMoneyExact } from "../src/lib/util/format";
-import { accountNameIn } from "../src/features/portfolio/ui/helpers";
+import { accountNameIn, currencyInUse } from "../src/features/portfolio/ui/helpers";
 import type { PortfolioState } from "../src/features/portfolio/state/store";
 import { entriesSaved, newRestId } from "../src/features/portfolio/domain/sale";
 import { done, eq, near, ok, section } from "./_harness";
@@ -589,6 +589,27 @@ section("[cash-link] automatic payout at maturity: a fixed deposit");
   // Recorded after the opening the same day, so it stands for it.
   const opened: HoldingEvent = { ...opening, createdAt: "2025-01-01T09:00:00.000Z" };
   eq(autoPayoutOf({ ...fd, incomeMode: "payout" }, [opened, valued], [bank], "2026-03-01")?.amount, 100000, "with a value typed in: it pays that");
+  // Interest recorded after that value: it may still have it in it, so nothing is paid by itself (BUG-131
+  // keeps the value counting in net worth, and no account may change by it).
+  const interest = (date: string, over: Partial<HoldingEvent> = {}): HoldingEvent => ({ id: `i-${date}`, holdingId: "FD1", date, type: "dividend", amount: 50, createdAt: `${date}T12:00:00.000Z`, ...over });
+  for (const incomeMode of ["payout", "accumulating"] as const) {
+    const income: Holding = { ...fd, incomeMode };
+    const how = incomeMode === "payout" ? "paid out" : "said to be reinvested";
+    const state = (...more: HoldingEvent[]): string => {
+      const s = autoPayoutState(income, [opened, valued, ...more], [bank], "2026-03-01");
+      return typeof s === "string" ? s : String(Math.round(s.amount));
+    };
+    eq(state(interest("2025-07-01")), "amount", `interest ${how}, recorded after the value: nothing`);
+    eq(state(interest("2025-01-01")), "amount", `interest ${how}, later the same day: nothing`);
+    eq(state(interest("2025-01-01", { createdAt: undefined })), "amount", `interest ${how}, the same day, order not known: nothing`);
+    eq(state(interest("2026-01-01")), "amount", `interest ${how}, on the day it matures: nothing`);
+    eq(state(interest("2026-01-02")), incomeMode === "payout" ? "100000" : "110000", `interest ${how}, after that day: it pays its value`);
+    const newer: HoldingEvent = { ...valued, id: "v3", date: "2025-08-01", amount: 99000, createdAt: "2025-08-01T10:00:00.000Z" };
+    eq(state(interest("2025-07-01"), newer), "99000", `interest ${how}, and a value typed after it: it pays that`);
+    const all = [opened, valued, interest("2025-07-01")];
+    eq(cashMovements([income], all, [bank], "2026-03-01").map((m) => m.amount).join(), "-100000,50", `interest ${how}: the account has the deposit and the interest, and no payout`);
+    eq(currentHoldingValue(withPayoutOrAccrual(income, all, [bank], "2026-03-01")), 100000, "and the deposit still counts with its value");
+  }
   // A renewal typed in by hand: money put in on the maturity date.
   const topUp: HoldingEvent = { id: "o2", holdingId: "FD1", date: "2026-01-01", type: "opening", amount: 5000 };
   eq(autoPayoutState(fd, [opening, topUp], [bank], "2026-03-01"), "added", "money put in on the day: nothing");
@@ -710,6 +731,21 @@ section("[cash] another link, or other terms: by how much each account's balance
   const other0 = [{ ...earning[0]!, openingBalance: 0 }, ...earning.slice(1)];
   eq(says(open, { ...open, cashAccountId: undefined, cashLinkFrom: undefined }, other0), interest, "the same with money that came from another holding");
   ok(interest !== undefined && interest !== "Saved like this, the balance of River Bank goes up by ₹1,50,000.", "an account that earns interest: with what that adds");
+}
+
+section("[135] an account's currency can't be changed while a holding's money moves through it");
+{
+  const usedBy = (holdings: Holding[], account: Account = broker): boolean => currencyInUse({ transactions: [], holdings }, account);
+  const linked = stock({ accountId: undefined });
+  ok(usedBy([linked]), "a holding kept elsewhere, or nowhere, that takes its money from it");
+  ok(usedBy([{ ...linked, archived: true }]), "an archived one too: its trades still count in the balance");
+  ok(usedBy([stock({ cashAccountId: undefined })]), "one kept in it, as before");
+  ok(!usedBy([stock({ accountId: "OTHER", cashAccountId: "OTHER" })]) && !usedBy([]), "not one that has nothing to do with it");
+  // On v1.2.0 it could be made a dollar account. The link then counts for nothing, and going back to
+  // rupees is the way out.
+  const changed: Account = { ...broker, currency: "USD" };
+  eq(cashMovements([linked], [ev({ id: "b", date: "2025-02-01", type: "buy", units: 1, price: 100 })], [changed], "2025-03-01").length, 0, "changed to dollars before: the holding's trades move nothing in it");
+  ok(!usedBy([linked], changed), "so it can be changed back");
 }
 
 done();

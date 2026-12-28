@@ -78,19 +78,25 @@ export function formatDdmmyyyy(raw: string): string {
 }
 
 /** `dd/mm/yyyy` → ISO `yyyy-mm-dd`; `""` when cleared; `null` when partial/invalid.
- *  Requires a REAL calendar date (rejects 31/02, month 0/13, etc.). */
+ *  Requires a REAL calendar date (rejects 31/02, month 0/13, etc.). A year in two digits is one of
+ *  this century: 26 is 2026 (BUG-133). */
 export function ddmmyyyyToIso(text: string): string | null {
   if (text === "") return "";
   const [d, mo, y] = text.split("/");
-  if (!d || !mo || !y || y.length !== 4) return null;
+  if (!d || !mo || !y || (y.length !== 4 && y.length !== 2)) return null;
   const dd = Number(d);
   const mm = Number(mo);
-  const yyyy = Number(y);
+  const yyyy = Number(y.length === 2 ? `20${y}` : y);
   if (![dd, mm, yyyy].every(Number.isInteger)) return null;
   if (yyyy < 1900 || yyyy > 9999) return null; // reject typos like 0130 → year 130
   if (mm < 1 || mm > 12 || dd < 1 || dd > daysInMonth(yyyy, mm)) return null;
   return `${String(yyyy).padStart(4, "0")}-${String(mm).padStart(2, "0")}-${String(dd).padStart(2, "0")}`;
 }
+
+/** The same for text that is still being typed. Of the years in two digits only 21 to 49 count: 19 and
+ *  20 can be half of a year, 02 and 99 come up on the way to 1/12/2026 and 1/12/1999, typed without a
+ *  zero, and 98 is more likely 1998. */
+export const typedDateToIso = (text: string): string | null => (text.length === 8 && !/(2[1-9]|[34]\d)$/.test(text) ? null : ddmmyyyyToIso(text));
 
 /** ISO `yyyy-mm-dd` → `dd/mm/yyyy` for display; `""` for a non-ISO/empty value. */
 export function isoToDdmmyyyy(iso: string): string {

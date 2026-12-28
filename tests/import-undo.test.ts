@@ -2582,6 +2582,72 @@ for (const first of ["phone", "laptop"] as const) {
   eq(books(phone, laptop), "99500 0 t 500*1|99500 0 t 500*1", "100,000 less the 500 that the laptop's file has, on both");
 }
 
+section("[undo] BUG-157: two devices import one file, and the undo takes out what it created on either of them");
+{
+  const TWO_BANKS = "Date,Note,Amount,Bank,Cat,Sub,Who\n2026-01-05,Shop,-500,HDFC,Food,Dining,Ravi\n2026-01-06,Wage,900,HDFC,Pay,,Ravi\n2026-01-07,Bus,-20,Salary bank,Travel,,Asha\n";
+  /** Both import a bank's and a broker's file, not knowing of the other's, and are then combined. */
+  const imported = async (first: "phone" | "laptop"): Promise<[Device, Device]> => {
+    const [phone, laptop] = await devices(plain);
+    for (const [i, d] of [phone, laptop].entries()) {
+      await bring(d.store, "bank.csv", TWO_BANKS, CREATE);
+      await bringHoldings(d.store, "broker.csv", [buy("GOLD", "2026-11-02", 5, 20)]);
+      await d.store.savePerson({ id: `own${i}`, name: `Own ${i}` }); // so that there is something to combine
+      await later();
+    }
+    await allSync(...(first === "phone" ? ([phone, laptop] as const) : ([laptop, phone] as const)));
+    return [phone, laptop];
+  };
+  const undoBoth = async (d: Device): Promise<string> => {
+    const said = [];
+    for (const { id } of await d.store.listImportBatches()) said.push(text((await d.store.undoImportBatch(id))!));
+    return said.sort().join(" ");
+  };
+  const left = ({ store }: Device): string => {
+    const { accounts, people, categories, holdings, holdingEvents, transactions } = store.getState();
+    return [names(accounts), names(people), names(categories), names(holdings), holdingEvents.length + transactions.length].join("|");
+  };
+  const NOTHING_KEPT = "Import undone. Took out 1 investment transaction and 1 holding. Import undone. Took out 3 transactions, 1 account, 4 categories and 1 person.";
+  for (const first of ["phone", "laptop"] as const) {
+    for (const on of [0, 1] as const) {
+      const both = await imported(first);
+      eq(both.map(left).join(" "), Array(2).fill("HDFC,Salary bank|Asha,Own 0,Own 1,Ravi|Dining,Food,Pay,Travel|GOLD|4").join(" "), "(combined: everything is there once)");
+      const name = `${first} first, undone on the ${["phone", "laptop"][on]}`;
+      eq(await undoBoth(both[on]), NOTHING_KEPT, `${name}: nobody changed anything, so nothing is kept`);
+      await allSync(both[on], both[1 - on]!);
+      eq(both.map(left).join(" "), Array(2).fill("Salary bank|Asha,Own 0,Own 1|||0").join(" "), `${name}: and it is gone from both`);
+    }
+  }
+  // A change by a person on either device still keeps each of them, also when it has the time of the merge.
+  for (const by of [0, 1] as const) {
+    const [phone, laptop] = await imported("phone");
+    const { store } = [phone, laptop][by];
+    const s = store.getState();
+    const [bankMade, person, category, gold] = [s.accounts.find((a) => a.name === "HDFC")!, s.people.find((p) => p.name === "Ravi")!, s.categories.find((c) => c.name === "Pay")!, s.holdings[0]!];
+    const RealDate = Date;
+    const at = RealDate.parse(gold.editedAt!);
+    globalThis.Date = class extends RealDate {
+      constructor(...a: unknown[]) {
+        super(...((a.length === 0 ? [at] : a) as [number]));
+      }
+      static now = (): number => at;
+    } as DateConstructor;
+    try {
+      await store.saveAccount({ ...bankMade, openingBalance: 7000, openingBalanceDate: "2025-12-31" });
+      await store.savePerson({ ...person, name: "Ravi K" });
+      await store.saveCategory({ ...category, name: "Wages" });
+      await store.saveHolding({ ...gold, notes: "In the safe" });
+    } finally {
+      globalThis.Date = RealDate;
+    }
+    eq(store.getState().holdings[0]!.editedAt, gold.editedAt, "(saved at the very time that the merge gave it)");
+    await allSync(laptop, phone);
+    const said = await undoBoth(phone);
+    eq(left(phone), "HDFC,Salary bank|Asha,Own 0,Own 1,Ravi K|Wages|GOLD|0", `changed on the ${["phone", "laptop"][by]}: each of the four stays, and the other three categories go`);
+    ok(/you changed it after the import/.test(said) && /“HDFC”/.test(said) && /“Ravi K”/.test(said) && /“Wages”/.test(said) && /“GOLD”/.test(said), "and each is named");
+    eq(balance(phone.store, bankMade.id), 7000, "with the 7,000 that was typed for the account");
+  }
+}
+
 section("[marks] both import one file, and one loads the other's snapshot, as nothing differs: it still says that it imported it");
 {
   const [phone, laptop] = await devices(cardLunch);

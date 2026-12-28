@@ -12,7 +12,7 @@ import { isLentAccount, isRecordOnly, lentEffect, lentEntry, UNTRACKED_CASH, typ
 import { isAssetAccount } from "../domain/networth";
 import type { Account } from "../model/types";
 import { usePortfolio } from "../state/context";
-import { Button, Field, Modal, NumberInput, SaveError, Select, TextInput } from "./components";
+import { Button, Field, FormButtons, Modal, NumberInput, SaveError, Select, TextInput } from "./components";
 import { accountLabel, categoryOptions, displayFx, makeFxAt } from "./helpers";
 import { useSaving } from "./use-saving";
 
@@ -109,14 +109,21 @@ export function LentDialog({ account, onClose }: { account: Account; onClose: ()
     if (dateError || amountError || !other) return;
     const entry = lentEntry({ action, lent: account, other, amount, date, note, id, categoryId: categoryId || undefined });
     if (!entry) return;
-    // The account as stored now, so a change synced in while the dialog was open is kept. In one
-    // write with the entry: both are there, or neither.
-    const current = state.accounts.find((a) => a.id === account.id) ?? account;
-    write(() => store.saveTogether({ transactions: [entry], ...(canArchive && archive ? { accounts: [{ ...current, archived: true }] } : {}) }), onClose);
+    // Of the account only that it is archived, so a change made or synced in while the dialog was open
+    // is kept. In one write with the entry: both are there, or neither.
+    const archived = canArchive && archive;
+    write(
+      () =>
+        store.saveTogether(
+          { transactions: [entry], accounts: archived ? [{ ...account, archived }] : [] },
+          archived ? [{ collection: "accounts", was: account, only: true }] : [],
+        ),
+      onClose,
+    );
   };
 
   return (
-    <Modal title={`Money lent to ${who}`} onClose={onClose} leave={busy ? "busy" : undefined}>
+    <Modal title={`Money lent to ${who}`} onClose={onClose} leave={busy ? "busy" : undefined} ownNote>
       <div className="space-y-3">
         <p className="text-sm text-slate-700">
           {owes(owedNow, true)}
@@ -149,7 +156,7 @@ export function LentDialog({ account, onClose }: { account: Account; onClose: ()
             </Field>
           ) : (
             <Field label={`Amount (${account.currency})`} error={triedSave ? amountError : undefined}>
-              <NumberInput value={amountText} onChange={setAmountText} placeholder="e.g. 5000" />
+              <NumberInput currency={account.currency} value={amountText} onChange={setAmountText} placeholder="e.g. 5000" />
             </Field>
           )}
         </div>
@@ -202,14 +209,14 @@ export function LentDialog({ account, onClose }: { account: Account; onClose: ()
         {what && <p className="rounded-md bg-slate-50 px-3 py-2 text-xs text-slate-600">{what}</p>}
         {after !== null && <p className="text-xs text-slate-500">After this, {owes(after, false)}.</p>}
         <SaveError text={error} />
-        <div className="flex justify-end gap-2 pt-2">
+        <FormButtons>
           <Button variant="ghost" className="min-h-11" onClick={onClose} disabled={busy}>
             Cancel
           </Button>
           <Button className="min-h-11" onClick={save} disabled={busy}>
             {busy ? "Saving…" : "Save"}
           </Button>
-        </div>
+        </FormButtons>
       </div>
     </Modal>
   );

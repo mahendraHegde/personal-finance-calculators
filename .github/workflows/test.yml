@@ -1,0 +1,83 @@
+name: Test
+
+# Everything that has to pass before a change counts as done (see "Process" in CLAUDE.md). It runs
+# on every push to main, by hand on any branch, and as the first part of a release (deploy.yml).
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      long:
+        description: The long crash and random tests as well
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Types, lint, unit and crash tests, build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type-check
+        run: npx tsc -p tsconfig.app.json --noEmit && npx tsc -p tsconfig.e2e.json --noEmit
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Unit tests, short crash and random tests
+        run: npm test
+
+      - name: Long crash and random tests
+        if: inputs.long
+        run: npm run test:long
+
+      - name: Build
+        run: npm run build
+
+  journeys:
+    name: Journeys in a real browser
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The tags too: the journeys also use the release before this one, built from its tag.
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install the browser
+        run: npx playwright install --with-deps chromium
+
+      - name: Journeys
+        run: npm run e2e
+
+      # What every device showed when a journey failed. Made-up data only.
+      - name: Keep the report of a failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: journeys-report
+          path: e2e/.report
+          if-no-files-found: ignore
+          retention-days: 14

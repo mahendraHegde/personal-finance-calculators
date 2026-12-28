@@ -2,7 +2,7 @@
 
 import { useDeferredValue, useMemo, useState } from "react";
 import type { BadgeTone } from "./components";
-import { formatDate, formatMoney, todayIso, withoutResidue } from "../../../lib/util/format";
+import { formatDate, formatMoney, formatMoneyExact, todayIso, withoutResidue } from "../../../lib/util/format";
 import { tryConvert, type FxTable } from "../../../lib/money/currency";
 import { readNumber } from "../../../lib/util/number";
 import { newId } from "../../../lib/util/id";
@@ -21,9 +21,10 @@ import {
   type TxnSort,
 } from "../domain/transactions";
 import { NO_CATEGORY, paidCurrency, sharedMembers } from "../domain/choice";
-import { formatRate, fxEntry, postedAmounts, transferEntry, type TransferEntry } from "../domain/fx-entry";
+import { formatRate, fxEntry, movedAmount, postedAmounts, transferEntry, type TransferEntry } from "../domain/fx-entry";
 import { isAutopayTransaction } from "../domain/autopay";
 import { correctionContext, txnKind } from "../domain/corrections";
+import { newestOnOrBefore, snapshotDates, sortedByDate } from "../domain/fx-history";
 import { firstOwnAccount, isRecordOnly } from "../domain/lent";
 import { usePortfolio } from "../state/context";
 import type { Category, HoldingEventType, Transaction, TxnType } from "../model/types";
@@ -36,6 +37,7 @@ import {
   Field,
   FiltersButton,
   FiltersPanel,
+  FormButtons,
   Modal,
   MultiSelect,
   type MultiOption,
@@ -64,6 +66,7 @@ import {
 } from "./helpers";
 import { useKeptState } from "./screen-memory";
 import { useSaving } from "./use-saving";
+import { useTooSoon } from "./use-too-soon";
 
 const PAGE = 25;
 /** Owner-select value for "split between some people" (never a person id). */
@@ -678,7 +681,7 @@ export function Expenses({ startImport = false }: { startImport?: boolean }) {
         <TransactionForm
           initial={editing}
           onClose={() => setShowForm(false)}
-          onSave={(t) => store.saveTransaction(t)}
+          onSave={(t) => store.saveTransaction(t, editing ?? undefined)}
           onDelete={editing ? () => store.deleteTransaction(editing.id) : undefined}
         />
       )}
@@ -737,18 +740,18 @@ function ExtraRow({ row, holdingName }: { row: AccountExtraRow; holdingName?: st
 }
 
 /** A typed rate, or the amount it follows from, that is far from today's. */
-function RateWarning({ kind, from, to, liveRate }: { kind: "inverted" | "far"; from: string; to: string; liveRate: number }) {
+function RateWarning({ kind, from, to, liveRate, source }: { kind: "inverted" | "far"; from: string; to: string; liveRate: number; source: string }) {
   return (
     <p className="mt-1 rounded-md bg-amber-50 px-2 py-1 text-xs text-amber-800" role="status">
       {kind === "inverted"
         ? `This looks like the rate the other way round (${from} per ${to}). Here 1 ${from} is about ${formatRate(liveRate)} ${to}.`
-        : `This is far from today's rate (1 ${from} ≈ ${formatRate(liveRate)} ${to}). Check it before saving.`}
+        : `This is far from the ${source} (1 ${from} ≈ ${formatRate(liveRate)} ${to}). Check it before saving.`}
     </p>
   );
 }
 
 /** Where a transfer's amount received comes from, and what changing the amount sent does to it. */
-function transferHint(t: TransferEntry, twoCurrencies: boolean): string {
+function transferHint(t: TransferEntry, twoCurrencies: boolean, source: string): string {
   if (t.by === "none") {
     return t.shownRate === ""
       ? "No amount received is saved, and no rate is known for that day, so balances leave this transfer out. Type what arrived."
@@ -757,7 +760,7 @@ function transferHint(t: TransferEntry, twoCurrencies: boolean): string {
   if (!twoCurrencies) return "What arrived, as saved with this transfer. It changes with the amount sent.";
   if (t.by === "stored") return "The rate this transfer was saved with. Change the amount sent and what arrived follows. Or edit the rate or the amount received; the other follows.";
   if (t.by === "live" && t.shownRate === "") return "No live rate for these two currencies: type the rate, or what arrived.";
-  if (t.by === "live") return "From the live rate. Banks usually differ a little: type your bank's rate, or what arrived.";
+  if (t.by === "live") return `From the ${source}. Banks usually differ a little: type your bank's rate, or what arrived.`;
   return "Edit the rate or the amount received; the other follows.";
 }
 
@@ -774,6 +777,7 @@ function TransactionForm({
 }) {
   const { state } = usePortfolio();
   const { saving, failed, save: write } = useSaving();
+  const tooSoon = useTooSoon(true); // Delete or Save can come up right under the tap on the entry
   // One id for the whole time the form is open, so saving again after a failure can't add a second
   // entry (BUG-33).
   const [id] = useState(() => initial?.id ?? newId());
@@ -807,12 +811,20 @@ function TransactionForm({
   const account = state.accounts.find((a) => a.id === accountId);
   const currency =
     account?.currency ?? (initial && accountId === initial.accountId ? initial.currency : undefined) ?? firstAccount?.currency ?? state.settings.displayCurrency;
-  // "" = paid in the account's own currency (follows the account when it changes).
-  const [payCcy, setPayCcy] = useState<string>(foreignInitial ? initial!.originalCurrency! : "");
+  // False once a stored entry is moved to an account in another currency. Also when its own account
+  // got another one on another device, where nothing was recorded on it yet.
+  const inOwnCurrency = !initial || currency === initial.currency;
+  // The currency `amount` is in, when it isn't the account's: what the merchant charged, or the
+  // stored entry's own (BUG-132). "" = the account's, whichever that is.
+  const [payCcy, setPayCcy] = useState<string>(foreignInitial ? initial!.originalCurrency! : inOwnCurrency ? "" : initial!.currency);
   // A bank rarely charges exactly the live rate, so the user can fix EITHER the rate or the charged
   // total; the other follows. Only one is held at a time, as typed (null = not set), so neither
   // field rewrites itself mid-keystroke. With neither set, the live rate is used.
-  const [chargedOverride, setChargedOverride] = useState<string | null>(foreignInitial ? String(initial!.amount) : null);
+  // What the bank charged for the stored purchase, when the form is at it, or back at it: the same two
+  // currencies and the same amount paid.
+  const storedCharge = (accountIn: string | undefined, paidIn: string): string | null =>
+    foreignInitial && accountIn === initial!.currency && paidIn === initial!.originalCurrency && readNumber(amount) === initial!.originalAmount ? String(initial!.amount) : null;
+  const [chargedOverride, setChargedOverride] = useState<string | null>(storedCharge(currency, payCcy));
   const [rateOverride, setRateOverride] = useState<string | null>(null);
   // Category is stored as a single leaf id; the form edits it as parent + sub.
   const initialCat = state.categories.find((c) => c.id === initial?.categoryId);
@@ -825,7 +837,11 @@ function TransactionForm({
   // only one is held at a time). With neither, `transferEntry` follows the stored transfer, or the
   // live rate for a new one. Given up when an account in another currency is picked.
   const [transferRate, setTransferRate] = useState<string | null>(null);
-  const [received, setReceived] = useState<string | null>(null);
+  const storedTo = state.accounts.find((a) => a.id === initial?.transferToAccountId)?.currency;
+  const [received, setReceived] = useState<string | null>(() => {
+    const arrived = initial?.transferToAmount ?? (storedTo === initial?.currency ? initial?.amount : undefined);
+    return inOwnCurrency || initial?.type !== "transfer" || arrived === undefined ? null : String(arrived);
+  });
   const forgetReceived = (): void => {
     setTransferRate(null);
     setReceived(null);
@@ -845,15 +861,21 @@ function TransactionForm({
     // (moving a payment between two USD cards); only a different currency re-suggests it.
     if (acc?.currency !== currency) {
       forgetReceived();
-      setChargedOverride(null);
+      setChargedOverride(storedCharge(acc?.currency, payCcy));
       setRateOverride(null);
+      // A stored entry is money that moved, so its amount stays in the currency it is in and the new
+      // account's side is worked out. What a transfer brought to the other account stays too. In a new
+      // entry the amount is only a number so far.
+      if (initial && payCcy === "") setPayCcy(currency);
+      if (initial && type === "transfer" && acc?.currency !== initial.currency) setReceived((transfer ? transfer.shownReceived : amountShown) || null);
     }
   };
   // Leaving a foreign payment (back to the account's currency, or to a transfer) keeps the
   // money that actually moved: the amount becomes what the account was charged, rather than
-  // the merchant's number silently relabelled in the account's currency (AED 150 → USD 150).
+  // the merchant's number silently relabelled in the account's currency (AED 150 → USD 150). While
+  // the charge isn't known, it has to be typed.
   const toAccountCurrency = (): void => {
-    if (isForeign && fx.charged !== null) setAmount(fx.shownCharge);
+    if (isForeign) setAmount(fx.shownCharge);
     setPayCcy("");
     setChargedOverride(null);
     setRateOverride(null);
@@ -866,13 +888,39 @@ function TransactionForm({
     .sort((a, b) => a.name.localeCompare(b.name))
     .map((a) => ({ value: a.id, label: accountLabel(state, a, { currency: true }) }));
 
-  const amountNum = readNumber(amount) ?? Number.NaN;
+  const { fx: shownFx, base: shownBase } = displayFx(state);
+  // The rate to suggest, and where it is from: the newest one, or, for a stored entry in an account in
+  // another currency, that of its own day, when the money moved: from the last list by then, else the
+  // first one there is.
+  const lists = sortedByDate(state.fxRates);
+  const newest = lists[lists.length - 1];
+  const list = inOwnCurrency ? newest : lists[Math.max(newestOnOrBefore(snapshotDates(state.fxRates), date), 0)];
+  const ofDay = (l: { date: string } | undefined): string => (l && l.date !== todayIso() ? `app's rate of ${formatDate(l.date)}` : "live rate");
+  const suggested = (from: string, to: string): { rate: number | null; source: string } => {
+    const one = { amount: 1, currency: from };
+    const then = list !== newest ? tryConvert(one, to, list) : null;
+    if (then !== null) return { rate: then, source: ofDay(list) };
+    const byHand = from in state.settings.fxOverrides || to in state.settings.fxOverrides;
+    return { rate: tryConvert(one, to, state.fx), source: byHand ? "rate you set in Settings" : ofDay(newest) };
+  };
+
+  const dest = state.accounts.find((a) => a.id === transferTo);
+  // A transfer or correction has no paid-in currency: moved to an account in another one, its amount
+  // is worked out in that. When a transfer is within that currency now, it is what arrived.
+  const moved = !flow && payCcy !== "" && payCcy !== currency;
+  const amountShown = !moved
+    ? amount
+    : type === "transfer" && dest?.currency === currency && received !== null
+      ? received
+      : movedAmount(amount, suggested(payCcy, currency).rate);
+  const amountNum = readNumber(amountShown) ?? Number.NaN;
+  const wasAmount = moved ? readNumber(amount) : null;
 
   // --- Paid in another currency (income/expense only; transfers have their own target amount) ---
   const paidIn = flow && payCcy ? payCcy : currency;
   const isForeign = paidIn !== currency;
   // Live rate: 1 paid-currency unit = ? account-currency units (null when no rate is known).
-  const liveRate = isForeign ? tryConvert({ amount: 1, currency: paidIn }, currency, state.fx) : null;
+  const { rate: liveRate, source } = suggested(paidIn, currency);
   // Rate and charge, either of which the user may fix (see fxEntry).
   const fx = fxEntry({ amount, rateOverride, chargedOverride, liveRate });
   // What would be saved: null while a foreign payment has no valid charge.
@@ -893,9 +941,7 @@ function TransactionForm({
     ...(people.length >= 2 || isSplit ? [{ value: SPLIT, label: "Split between…" }] : []),
   ];
   // --- Transfer between two currencies: the rate and the amount received (see transferEntry) ---
-  const dest = state.accounts.find((a) => a.id === transferTo);
   const isCrossCurrency = type === "transfer" && !!dest && dest.currency !== currency;
-  const storedTo = state.accounts.find((a) => a.id === initial?.transferToAccountId)?.currency;
   const storedTransfer =
     initial?.type === "transfer" && storedTo !== undefined
       ? { from: initial.currency, to: storedTo, sent: initial.amount, received: initial.transferToAmount }
@@ -905,25 +951,24 @@ function TransactionForm({
   const sameWithReceived =
     type === "transfer" && !!dest && dest.currency === currency && storedTransfer?.received !== undefined && storedTransfer.from === currency && storedTransfer.to === currency;
   const rateOn = (table: FxTable): number | null => (dest ? tryConvert({ amount: 1, currency }, dest.currency, table) : null);
-  const { fx: shownFx, base: shownBase } = displayFx(state);
-  const transferLive = rateOn(state.fx);
+  const transferLive = suggested(currency, dest?.currency ?? currency);
   const transfer =
     dest && (isCrossCurrency || sameWithReceived)
       ? transferEntry({
-          amount,
+          amount: amountShown,
           from: currency,
           to: dest.currency,
           rateTyped: transferRate,
           receivedTyped: received,
           stored: storedTransfer,
-          liveRate: transferLive,
+          liveRate: transferLive.rate,
           dayRate: rateOn(makeFxAt(state.fxRates, shownBase, shownFx)(date)),
         })
       : null;
   const canSave =
     accountId !== "" &&
     date !== "" && // a transaction must be dated (the date field holds a partial silently)
-    amount.trim() !== "" &&
+    amountShown.trim() !== "" &&
     Number.isFinite(amountNum) && // rejects "", Infinity, NaN ("1e999", "1.2.3")
     amountNum > 0 &&
     (type !== "transfer" || (transferTo !== "" && transferTo !== accountId)) &&
@@ -985,7 +1030,7 @@ function TransactionForm({
   }
 
   return (
-    <Modal title={initial ? "Edit transaction" : "Add transaction"} onClose={onClose} leave={saving ? "busy" : undefined} wide>
+    <Modal title={initial ? "Edit transaction" : "Add transaction"} onClose={onClose} leave={saving ? "busy" : undefined} ownNote wide>
       <div className="space-y-3">
         <Field label="Type">
           <Select
@@ -1005,8 +1050,19 @@ function TransactionForm({
           <Field label="Date">
             <TextInput value={date} onChange={setDate} type="date" />
           </Field>
-          <Field label={`Amount (${paidIn})`}>
-            <NumberInput value={amount} onChange={setAmount} placeholder="0.00" />
+          <Field
+            label={`Amount (${paidIn})`}
+            hint={wasAmount === null ? undefined : `Was ${formatMoneyExact(wasAmount, payCcy)}. ${amountShown === "" ? `No rate is known, so type it in ${currency}.` : "Type the exact amount if you know it."}`}
+          >
+            <NumberInput
+              currency={paidIn}
+              value={amountShown}
+              onChange={(v) => {
+                setAmount(v);
+                if (moved) setPayCcy("");
+              }}
+              placeholder="0.00"
+            />
           </Field>
         </div>
         <Field label="Account">
@@ -1020,7 +1076,7 @@ function TransactionForm({
                 onChange={(v) => {
                   if (v === "") return toAccountCurrency();
                   setPayCcy(v);
-                  setChargedOverride(null); // re-suggest the charge for the new currency
+                  setChargedOverride(storedCharge(currency, v)); // re-suggested for a new currency
                   setRateOverride(null);
                 }}
                 options={payOptions}
@@ -1046,11 +1102,12 @@ function TransactionForm({
                     liveRate === null && rateOverride === null && chargedOverride === null
                       ? `No live ${paidIn}→${currency} rate: enter the rate, or the amount from your statement.`
                       : rateOverride === null && chargedOverride === null
-                        ? "From the live rate. Banks usually differ a little: enter your bank's rate above, or the exact amount here."
+                        ? `From the ${source}. Banks usually differ a little: enter your bank's rate above, or the exact amount here.`
                         : "Edit the rate or this amount; the other follows."
                   }
                 >
                   <NumberInput
+                    currency={currency}
                     value={fx.shownCharge}
                     onChange={(v) => {
                       setChargedOverride(v);
@@ -1059,7 +1116,7 @@ function TransactionForm({
                     placeholder="amount charged"
                   />
                 </Field>
-                {fx.warning && liveRate !== null && <RateWarning kind={fx.warning} from={paidIn} to={currency} liveRate={liveRate} />}
+                {fx.warning && liveRate !== null && <RateWarning kind={fx.warning} from={paidIn} to={currency} liveRate={liveRate} source={source} />}
               </div>
             )}
           </div>
@@ -1094,6 +1151,7 @@ function TransactionForm({
                   )}
                   <Field label={`Amount received (${dest.currency})`}>
                     <NumberInput
+                      currency={dest.currency}
                       value={transfer.shownReceived}
                       onChange={(v) => {
                         setReceived(v);
@@ -1103,9 +1161,9 @@ function TransactionForm({
                     />
                   </Field>
                 </div>
-                <p className="mt-1 text-xs text-slate-400">{transferHint(transfer, isCrossCurrency)}</p>
-                {transfer.warning && transferLive !== null && (
-                  <RateWarning kind={transfer.warning} from={currency} to={dest.currency} liveRate={transferLive} />
+                <p className="mt-1 text-xs text-slate-400">{transferHint(transfer, isCrossCurrency, transferLive.source)}</p>
+                {transfer.warning && transferLive.rate !== null && (
+                  <RateWarning kind={transfer.warning} from={currency} to={dest.currency} liveRate={transferLive.rate} source={transferLive.source} />
                 )}
               </div>
             )}
@@ -1200,23 +1258,21 @@ function TransactionForm({
           </label>
         )}
         <SaveError text={failed} />
-        <div className="flex items-center justify-between pt-2">
-          {onDelete ? (
-            <Button variant="danger" className="min-h-11" onClick={() => write(onDelete, onClose, "Not deleted")} disabled={saving}>
+        <FormButtons>
+          {onDelete && (
+            <Button variant="danger" className="order-first min-h-11" onClick={() => write(onDelete, onClose, "Not deleted")} disabled={saving || tooSoon}>
               Delete
             </Button>
-          ) : (
-            <span />
           )}
           <div className="flex gap-2">
             <Button variant="ghost" className="min-h-11" onClick={onClose} disabled={saving}>
               Cancel
             </Button>
-            <Button className="min-h-11" onClick={save} disabled={!canSave || saving}>
+            <Button className="min-h-11" onClick={save} disabled={!canSave || saving || tooSoon}>
               {saving ? "Saving…" : "Save"}
             </Button>
           </div>
-        </div>
+        </FormButtons>
       </div>
     </Modal>
   );

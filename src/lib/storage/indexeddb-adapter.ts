@@ -180,13 +180,53 @@ class IdbCollection<T extends Entity> implements Collection<T> {
   }
 }
 
+/** How often `lookAgain` tries before it fails, how long it waits between, and how long for an
+ *  answer: a failed save waits for it, and some browsers never answer once their data is lost. */
+const LOOKS = 3;
+const LOOK_AGAIN_AFTER_MS = 300;
+const LOOK_LIMIT_MS = 3_000;
+
 class IdbStorage implements StorageAdapter {
   private readonly db: IDBDatabase;
   private readonly schema: StorageSchema;
+  onEnded?: () => void;
 
   constructor(db: IDBDatabase, schema: StorageSchema) {
     this.db = db;
     this.schema = schema;
+    // Sent when the browser closes the connection itself, not for a `close()` of ours.
+    db.onclose = () => this.onEnded?.();
+  }
+
+  async lookAgain(name: string): Promise<Entity[] | null> {
+    // While Chrome is still removing the data it ends a new connection too, so once isn't enough.
+    for (let left = LOOKS - 1; ; left--) {
+      try {
+        return await this.look(name);
+      } catch (e) {
+        if (left === 0) throw e;
+        await new Promise((r) => setTimeout(r, LOOK_AGAIN_AFTER_MS));
+      }
+    }
+  }
+
+  private look(name: string): Promise<Entity[] | null> {
+    return new Promise((resolve, reject) => {
+      const req = indexedDB.open(this.db.name);
+      setTimeout(() => reject(new Error("The browser didn't answer.")), LOOK_LIMIT_MS);
+      let gone = false;
+      // Only a database that isn't there is upgraded here. Taken back, none is made.
+      req.onupgradeneeded = () => {
+        gone = true;
+        req.transaction!.abort();
+      };
+      req.onerror = () => (gone ? resolve(null) : reject(reason(req.error)));
+      req.onsuccess = () => {
+        const db = req.result;
+        const rows = db.objectStoreNames.contains(name) ? new IdbCollection<Entity>(db, name).getAll() : Promise.resolve(null);
+        rows.finally(() => db.close()).then(resolve, reject);
+      };
+    });
   }
 
   collection<T extends Entity>(name: string): Collection<T> {

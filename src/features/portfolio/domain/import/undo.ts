@@ -94,8 +94,9 @@ export interface UndoPlan {
 type Row = Transaction | HoldingEvent;
 type CreatedField = "createdHoldingIds" | "createdAccountIds" | "createdCategoryIds" | "createdPersonIds";
 
-/** Set by the app or by a later import, so not a person's change. */
-const NOT_AN_EDIT = new Set(["editedAt", "importSymbols"]);
+/** Set by the app or by a later import, so not a person's change. `author` is another one when a merge
+ *  kept the copy of another device that imported the same file (BUG-157, see `writtenByApp`). */
+const NOT_AN_EDIT = new Set(["editedAt", "author", "importSymbols"]);
 
 /** v1.1.0 gave what an import created its edit time this long after the record's own time at most, in ms.
  *  On a slower device it reads as edited, and stays. */

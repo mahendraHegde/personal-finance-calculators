@@ -26,6 +26,7 @@ import {
   type MergePlan,
 } from "../../../lib/sync/merge";
 import { beforeForgotten, combineDeletions, deletionKey, everDeleted, laterForgotten } from "../../../lib/sync/deletions";
+import { maybeTwice, type MaybeTwice } from "../domain/recorded-twice";
 import { recordRefs, recordWhole } from "../domain/references";
 
 /** Has this device never pulled or merged in its folder (a new device, or one just moved there)?
@@ -60,6 +61,8 @@ export interface MergePreview {
   /** What the merged snapshot already holds (its provenance, widened with its author's own files
    *  in the listing), so the commit records exactly what the preview counted. */
   inherit?: SnapshotProvenance;
+  /** What the merge may keep from both devices although it is the same thing, by the choices made (BUG-130). */
+  twice?: MaybeTwice[];
 }
 import {
   createDekCodec,
@@ -86,7 +89,7 @@ import {
 import { clearVaultKey, loadVaultKey, nameVaultKey, saveVaultKey } from "../../../lib/crypto/keystore";
 import { GoogleAuth, pickFolder, SignInRequiredError, type AuthDeps, type Grant, type TokenSource } from "../../../lib/google/drive-auth";
 import { canOpen, WrongAccountError, type GoogleAccount } from "../../../lib/google/drive-identity";
-import { DriveSyncProvider, folderHasSyncData, parseMoveNotice, type MoveNotice } from "../../../lib/google/drive-provider";
+import { DriveFullError, DriveSyncProvider, FolderInBinError, folderHasSyncData, parseMoveNotice, type MoveNotice } from "../../../lib/google/drive-provider";
 import { SheetsOracle } from "../../../lib/google/sheets-oracle";
 import { isNetworkFailure } from "../../../lib/util/http";
 import { newId } from "../../../lib/util/id";
@@ -95,6 +98,7 @@ import { docSchemaVersion, SCHEMA } from "../model/schema";
 import type { AppSettings, SnapshotDoc, SnapshotProvenance } from "../model/types";
 import { todayIso } from "../../../lib/util/format";
 import { mergeResult } from "./merge-result";
+import { makeFxAt } from "../domain/fx-history";
 import { alignFor, deletionsFor, isUndoGone, isWrittenButNotReloaded, madeAgain, recomputedFields, remembered, sameStay, stayIn, SyncTargetChangedError, type PortfolioStore, type SyncStay, type SyncTargetIds, type VersionFingerprint } from "./store";
 import { indexedDbUndoKeeper, timedUndoKeeper, type MergeUndoKeeper, type MergeUndoMark } from "./merge-undo";
 
@@ -457,13 +461,22 @@ const KEY_UNSURE =
 /** A backup needs the password first: the key is one as in `KEY_UNSURE`, and nobody could open a file
  *  sealed with it if it is the wrong one. The message is the question. */
 export class BackupNeedsPasswordError extends Error {
-  constructor() {
+  /** `lost`: the stored data is gone, so nothing that has to be written first can be offered. */
+  constructor(lost = false) {
     super(
-      "This device can't tell whether the key it keeps is the one your password opens, and a backup made with another key couldn't be opened. " +
+      lost
+        ? "Enter your password, and the backup is sealed with it."
+        : "This device can't tell whether the key it keeps is the one your password opens, and a backup made with another key couldn't be opened. " +
         "Enter your password, and the backup is made so that it opens. If you have forgotten it, close this and use “Change password” first.",
     );
   }
 }
+
+/** With the folder in Drive's bin, setting or changing a password stops before anything of it is saved, so
+ *  this says so, instead of what a sync says there ("Your changes are saved on this device"). */
+const passwordNotSaved = (e: unknown): never => {
+  throw e instanceof FolderInBinError ? new Error("The folder is in Google Drive's bin, so the password wasn't saved. Take the folder out, then set the password again.") : e;
+};
 
 /** Said when the new password was saved on the device and Google didn't confirm it after that. */
 const NEW_PASSWORD_HERE =
@@ -724,6 +737,8 @@ export class SyncController {
   private autosaveTimer: ReturnType<typeof setTimeout> | null = null;
   private autosaveDebounceMs: number = SYNC.AUTOSAVE_DEBOUNCE_MS;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  /** How many syncs in a row found the person's Google Drive full: how long the next try waits. */
+  private foundFull = 0;
   /** Whether this session's key has been checked against the folder's newest snapshot, when the
    *  folder has one it can be checked against (see `runSync`). */
   private sessionVerified = false;
@@ -884,7 +899,7 @@ export class SyncController {
   /** Set the passphrase (first-time on this device). Joins an existing folder
    *  vault if one is present, else mints a fresh one. */
   async setupVault(passphrase: string): Promise<void> {
-    await this.openVault(passphrase, true);
+    await this.openVault(passphrase, true).catch(passwordNotSaved);
     this.passwordGiven();
   }
 
@@ -1509,7 +1524,7 @@ export class SyncController {
    *  nothing in there. Else it would become the folder's key in place of the one that does. */
   private async keyIsFolders(provider: DriveSyncProvider, remote: Keyring | null): Promise<boolean> {
     if (remote && this.keyKnown) return true;
-    const files = (await provider.list()).sort((a, b) => b.version - a.version); // the likeliest first
+    const files = (await provider.list().catch(passwordNotSaved)).sort((a, b) => b.version - a.version); // the likeliest first
     for (const file of files) {
       const bytes = await provider.download(file.id);
       if (await this.codec?.decode(bytes).then(() => true, () => false)) return true;
@@ -1661,7 +1676,7 @@ export class SyncController {
     // and point the user at a non-destructive recovery. Let a transport error
     // propagate (never reset blind).
     if (at.provider) {
-      const folderMax = (await at.provider.list()).reduce((m, x) => Math.max(m, x.version), 0);
+      const folderMax = (await at.provider.list().catch(passwordNotSaved)).reduce((m, x) => Math.max(m, x.version), 0);
       // Stored watermark: a sibling tab may have pulled since this tab loaded, and refusing a
       // reset on a stale reading sends the user down a recovery path they don't need.
       if (folderMax > (await this.store.persistedSyncState()).lastSyncedVersion) {
@@ -1953,6 +1968,7 @@ export class SyncController {
           why: `This device isn't connected as ${who} right now. Close this and tap Reconnect first, so it can save its latest changes to the current folder and leave a note for your other devices.`,
         };
       }
+      if (e instanceof DriveFullError || e instanceof FolderInBinError) return { ok: false, why: e.message };
       return { ok: false, why: "Couldn't reach the current folder just now, so this device's latest changes may not be saved there." };
     }
     const check = this.status.lastCheck;
@@ -2179,7 +2195,7 @@ export class SyncController {
    *  for a fresh-device unlock. */
   private rebuildProvider(): void {
     const stay = stayIn(this.store.getState().settings);
-    const make = this.deps.provider ?? ((auth, id) => new DriveSyncProvider(auth, id));
+    const make = this.deps.provider ?? ((auth, id) => new DriveSyncProvider(auth, id, () => this.store.getState().settings.lastSyncedVersion > 0));
     this.provider = this.auth && stay ? make(this.auth, stay.folderId) : null;
   }
 
@@ -2773,6 +2789,7 @@ export class SyncController {
       // Only while the device is still on this stay: see the top of this method.
       const doc = await this.store.exportForPublish(on.stay);
       const meta = await engine.push(doc, this.sessionStartIso, new Date().toISOString());
+      this.foundFull = 0;
 
       // TOCTOU guard: the pre-push list() and the push() aren't atomic on Drive, so ANOTHER
       // WRITER (another device, or another tab on this profile) could have written within that
@@ -2843,13 +2860,17 @@ export class SyncController {
       // Any other THROWN error here is a transport/unexpected failure (the intentional
       // data-loss guard and conflict path use `return`, not throw).
       const authNeeded = e instanceof SignInRequiredError;
+      const full = e instanceof DriveFullError;
+      this.foundFull = full ? this.foundFull + 1 : 0;
       this.set({
         phase: "error",
         message: authNeeded
           ? `${SYNC_TEXT.authExpired}. Tap Reconnect to resume syncing.`
           : isDiskFull(e)
             ? "Your browser has no room left on this device, so this sync didn't finish. Your changes are saved on this device. Free some space, then tap Sync now in Settings. “Download backup” there still works."
-            : "Couldn't sync just now. Your changes are saved on this device, and syncing will try again.",
+            : full || e instanceof FolderInBinError
+              ? e.message
+              : "Couldn't sync just now. Your changes are saved on this device, and syncing will try again.",
         detail: String(e),
         needsAuth: authNeeded,
       });
@@ -2857,13 +2878,13 @@ export class SyncController {
       // stays durable meanwhile) — but do NOT auto-retry a sign-in failure: it
       // can't succeed without the user, and looping would churn + flicker the
       // Reconnect button. The user's Reconnect click resumes sync.
-      if (!authNeeded) this.scheduleRetry();
+      if (!authNeeded) this.scheduleRetry(full ? Math.min(SYNC.AUTOSAVE_RETRY_MS * 2 ** (this.foundFull - 1), SYNC.FULL_RETRY_MAX_MS) : undefined);
       throw e;
     }
   }
 
   /** Retry a transient sync failure later (local data is safe regardless). */
-  private scheduleRetry(): void {
+  private scheduleRetry(afterMs: number = SYNC.AUTOSAVE_RETRY_MS): void {
     if (this.retryTimer) clearTimeout(this.retryTimer);
     this.retryTimer = setTimeout(() => {
       if (this.engine && this.store.getState().dirty) {
@@ -2871,7 +2892,7 @@ export class SyncController {
           /* surfaced via status; a further failure reschedules another retry */
         });
       }
-    }, SYNC.AUTOSAVE_RETRY_MS);
+    }, afterMs);
   }
 
   /** Look at the shared folder ONCE, on app start, before the user can touch anything.
@@ -3233,6 +3254,12 @@ export class SyncController {
       // retry scheduled — before the user had done anything at all.
       const needsAuth = e instanceof SignInRequiredError;
       this.set({ needsAuth });
+      // Drive answered, and there is something for the person to do. A run nobody waits for any more
+      // says nothing, as above.
+      if (e instanceof FolderInBinError) {
+        this.set({ problem: { text: e.message } });
+        return { kind: "unavailable" };
+      }
       // Same rule as the timeout: a token that expires mid-DOWNLOAD leaves the listing standing.
       // `needsAuth` still tells the user what to fix; the count tells them what is at stake.
       if (looked && !listed) unreachable();
@@ -3306,6 +3333,18 @@ export class SyncController {
     const nav = (globalThis as { navigator?: { onLine?: boolean } }).navigator;
     if (nav?.onLine === false) return [];
     return (await this.devicesBefore(from).catch(() => null)) ?? [];
+  }
+
+  private caughtUpSeen = 0;
+
+  /** This tab is looked at again: load what another tab wrote meanwhile, and bring the sync status up to
+   *  it, also when a price refresh or a card's payment loaded it before. Not at every look: another tab
+   *  can be in the middle of a merge, and `loadUndo` would remove the copy that its undo needs. */
+  async lookedAtAgain(): Promise<void> {
+    await this.store.reloadIfChangedElsewhere();
+    if (this.store.caughtUp === this.caughtUpSeen) return;
+    this.caughtUpSeen = this.store.caughtUp;
+    await Promise.all([this.loadUndo(), this.recount()]);
   }
 
   /** This tab just reloaded data another tab wrote (BUG-83), such as a merge: recount the newest
@@ -3537,6 +3576,7 @@ export class SyncController {
       recomputed: recomputedFields,
       align: alignFor(local.data, doc.data),
     });
+    const twice = maybeTwice(local.data, doc.data, plan);
     const watermark = base.lastSyncedVersion;
     const seenKey = docFileId ? snapshotKey({ id: docFileId, version: doc.version }) : null;
 
@@ -3562,7 +3602,7 @@ export class SyncController {
       // No folder configured/reachable at all: we cannot see what else exists, so we make no
       // claim. (An engine that lists an EMPTY folder is different — that IS evidence.)
       ackBlocked = "unavailable";
-      return { doc, plan, base, seenRemoteVersion, seenKey, outstandingOthers, ackBlocked, listing, inherit };
+      return { doc, plan, base, seenRemoteVersion, seenKey, outstandingOthers, ackBlocked, listing, inherit, twice };
     }
     try {
       const sessionFileId = this.engine.getSessionFileId();
@@ -3611,6 +3651,7 @@ export class SyncController {
     }
     return {
       inherit,
+      twice,
       listing,
       doc,
       plan,
@@ -3643,6 +3684,7 @@ export class SyncController {
       const { data, paymentsRecorded, correctionsConverted } = mergeResult(preview.plan, choices, deletionChoices, {
         asOf: opts.asOf ?? todayIso(),
         fx: held.fx,
+        fxAt: makeFxAt(held.fxRates, held.fx.base, held.fx),
         stamp: { updatedAt: new Date().toISOString(), author: held.settings.author },
       });
       // What the merge replaces, read in one lock, and kept so the merge can be undone (item B).
@@ -3854,27 +3896,36 @@ export class SyncController {
    *
    *  A key that isn't known to be the password file's (`keyKnown`) seals nothing here: the file is
    *  sealed with the key `passphrase` opens (`BackupNeedsPasswordError` without one). Asked for here
-   *  and not by locking the device: unlocking writes, and this has to work on a full disk. */
+   *  and not by locking the device: unlocking writes, and this has to work on a full disk.
+   *
+   *  Once the browser took the stored data away (`lost`), it is made from what this tab holds. A
+   *  locked device then asks for the password here: it can't be unlocked, as that writes. */
   async exportBackup(passphrase?: string): Promise<Uint8Array> {
+    const lost = await this.store.lostData();
     // The file carries the password file on record beside data sealed with this tab's key: they
     // have to be the same key, or the backup opens with no password at all.
-    await this.caughtUp();
+    if (!lost) await this.caughtUp();
     const doc = await this.store.exportDocument();
     const { vaultKeyring, vaultKdf } = this.store.getState().settings;
     // A vault is configured (envelope keyring OR a legacy v1 salt) — never silently
     // emit PLAINTEXT for it. If it's locked on this device (no DEK / not yet
     // migrated), require unlock rather than exporting the data in the clear.
     if (vaultKeyring || vaultKdf) {
-      if (!this.dek || !vaultKeyring) {
+      if (!lost && (!this.dek || !vaultKeyring)) {
         throw new Error("Unlock with your password first to export an encrypted backup.");
       }
       const held = this.dek;
       let dek = held;
-      if (!this.keyKnown) {
-        if (passphrase === undefined) throw new BackupNeedsPasswordError();
+      if (!dek || !vaultKeyring || !this.keyKnown || (lost && this.dekId !== vaultKeyring.dekId)) {
+        if (passphrase === undefined) throw new BackupNeedsPasswordError(lost);
+        if (!vaultKeyring) {
+          const key = await deriveKey(passphrase, vaultKdf!);
+          if (!(await this.verifyLegacy(key, vaultKdf!, null))) throw new Error(WRONG_PASSWORD.device);
+          return createEncryptedCodec<SnapshotDoc>(key, vaultKdf!).encode(doc);
+        }
         dek = await this.unwrapOrThrow(passphrase, vaultKeyring);
         // The very key this tab holds: known from now on, and not asked about again.
-        if ((await keyPrint(dek)) === (await keyPrint(held))) this.keyShown(held, vaultKeyring.dekId);
+        if (held && (await keyPrint(dek)) === (await keyPrint(held))) this.keyShown(held, vaultKeyring.dekId);
       }
       return encodeBackup(dek, doc, {
         dekId: vaultKeyring.dekId,

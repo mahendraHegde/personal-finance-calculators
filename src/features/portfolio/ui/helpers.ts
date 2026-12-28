@@ -11,23 +11,26 @@ import type {
   Account,
   AutopayTerms,
   DataQuality,
-  FxRateSnapshot,
   Holding,
   HoldingEvent,
   InterestFrequency,
   Owner,
   Transaction,
 } from "../model/types";
+import { isAutopayTransaction } from "../domain/autopay";
 import { sharedMembers } from "../domain/choice";
-import { newestOnOrBefore, snapshotDates, sortedByDate } from "../domain/fx-history";
+import { correctionContext, txnKind } from "../domain/corrections";
+import { makeFxAt } from "../domain/fx-history";
 import { accountBalancesByPerson, isAssetAccount, sumAccountBalances } from "../domain/networth";
-import { withoutResidue } from "../../../lib/util/format";
+import { formatDate, withoutResidue } from "../../../lib/util/format";
 import { cashMovements, withAutoPayouts } from "../domain/cash-link";
 import { currentHoldingValue, withFdAccrual } from "../domain/holdings";
 import type { InterestCredit } from "../../../lib/money/interest";
 import { isAmountOrder, type TxnSort } from "../domain/transactions";
 import { openingToSave, type OpeningSide } from "../domain/owed";
 import { isValueOrder, type HoldingSort } from "../domain/holding-filter";
+
+export { makeFxAt };
 
 /** Badge styling + label for a holding's data-quality classification. */
 export const QUALITY_TONE: Record<DataQuality, BadgeTone> = {
@@ -129,43 +132,6 @@ export function displayFx(state: PortfolioState): { fx: FxTable; base: CurrencyC
   }
 }
 
-/** Build a per-date FX resolver from cached rate snapshots: for a given date it
- *  uses the newest snapshot on or before that date (else the earliest available,
- *  else the current table), rebased to `base`. Lets historical charts use
- *  period-appropriate rates instead of today's. */
-export function makeFxAt(
-  fxRates: readonly FxRateSnapshot[],
-  base: CurrencyCode,
-  current: FxTable,
-): (date: string) => FxTable {
-  const sorted = sortedByDate(fxRates);
-  const dates = snapshotDates(fxRates);
-  return (date: string): FxTable => {
-    // The newest snapshot on or before the target, by binary search: O(log n) per call, so
-    // pricing a long transaction history against many daily snapshots stays linearithmic. The
-    // same search tells returns whether a date's rate is exact (fx-history rateIsExact).
-    const idx = newestOnOrBefore(dates, date);
-    // For a date BEFORE the earliest cached snapshot we fall back to that earliest
-    // one (there is no better data — the rate cache is device-local and never
-    // back-filled). KNOWN LIMITATION: on a fresh device, or for transactions older
-    // than the first cached rate, historical foreign-currency amounts are converted
-    // at a recent-ish rate, so the multi-currency trend for old years is only
-    // approximate. USD-base (or single-currency) data is unaffected.
-    const snap = idx >= 0 ? sorted[idx] : sorted[0];
-    if (!snap) return current;
-    // The newest snapshot period (today / future) uses `current`, which carries the
-    // user's manual FX OVERRIDES — so a date-accurate conversion for "now" matches
-    // net worth. Older dates use their historical snapshot: overrides are present-day
-    // corrections and must NOT be applied retroactively.
-    if (idx === sorted.length - 1) return current;
-    try {
-      return rebase({ base: snap.base, rates: snap.rates }, base);
-    } catch {
-      return current;
-    }
-  };
-}
-
 export function ownerLabel(state: PortfolioState, owner: Owner): string {
   if (owner === SHARED) return "Shared";
   return state.people.find((p) => p.id === owner)?.name ?? "Unknown";
@@ -201,6 +167,35 @@ export function accountLabel(
 
 /** An account's name for a sentence, with its owner when another account has the same name. */
 export const accountNameIn = (state: PortfolioState) => (a: Account): string => (state.accounts.some((x) => x.id !== a.id && x.name === a.name) ? accountLabel(state, a) : a.name);
+
+/** An entry for a sentence: "Shoes on Dec 15, 2026". */
+export const entryNameIn = (t: Pick<Transaction, "note" | "date">): string => `${t.note || "An entry"} on ${formatDate(t.date)}`;
+
+/** What to do about entries in another currency than their account, whose bare numbers the balance counts (BUG-154). First
+ *  that a right balance stays as it is: the numbers can be the bank's, or a correction was made for them, and then an
+ *  entry that is opened and saved makes the balance wrong. A correction's form would work its amount out in the other
+ *  currency. `arrived`: transfers of which what arrived counts so, which is a field of its own in the form. */
+export function toPutRight(state: Pick<PortfolioState, "accounts" | "holdingEvents">, entries: readonly Transaction[], arrived: readonly Transaction[] = []): string {
+  const ctx = correctionContext(state.accounts, state.holdingEvents);
+  const payments = entries.some(isAutopayTransaction);
+  const corrections = entries.some((t) => txnKind(t, ctx) === "correction");
+  const some = entries.some((t) => txnKind(t, ctx) !== "correction" && !isAutopayTransaction(t));
+  // On two accounts one balance can be right and the other one not.
+  const several = new Set([...entries.map((t) => t.accountId), ...arrived.map((t) => t.transferToAccountId)]).size > 1;
+  const when = several ? "Where" : "If";
+  const open = `open ${entries.length + arrived.length === 1 ? "the entry" : several ? "each one of that account" : "each one"}, `;
+  return [
+    `${when} the balance is what the bank shows, there is nothing to do. ${when} it isn't, ${
+      some ? `${open}set its amount in the account's currency to what the bank shows, and save it` : arrived.length > 0 ? `${open}type what arrived under "Amount received", and save it` : "use Correct balance on the account"
+    }.`,
+    some && arrived.length > 0 && 'For what arrived on a transfer, type that under "Amount received".',
+    corrections && "Leave a balance correction as it is.",
+    payments && "A card's automatic payment can't be opened.",
+    (corrections || payments) && (some || arrived.length > 0) && "If the balance still isn't what the bank shows then, use Correct balance on the account.",
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
 
 /** Look up an account by id and label it, or a fallback ("—") when missing. */
 export function accountLabelById(
@@ -350,6 +345,16 @@ export function subcategoryOptions(
       .sort((a, b) => a.name.localeCompare(b.name))
       .map((c) => ({ value: c.id, label: c.name })),
   ];
+}
+
+/** Is anything recorded in the currency of this account: an entry, a holding kept in it, or one whose
+ *  cash moves through it (BUG-135)? A linked holding in another currency moves nothing in it, so an
+ *  account whose currency was changed by mistake can be changed back. */
+export function currencyInUse(state: Pick<PortfolioState, "transactions" | "holdings">, { id, currency }: Pick<Account, "id" | "currency">): boolean {
+  return (
+    state.transactions.some((t) => t.accountId === id || t.transferToAccountId === id) ||
+    state.holdings.some((h) => h.accountId === id || (h.cashAccountId === id && h.currency === currency))
+  );
 }
 
 /** Count what references a person / account / category, as a human summary +
