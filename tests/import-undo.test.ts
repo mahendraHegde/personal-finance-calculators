@@ -38,6 +38,22 @@ import { done, eq, ok, section } from "./_harness";
 
 const TODAY = "2026-12-23";
 const later = (): Promise<void> => new Promise((r) => setTimeout(r, 3));
+/** Run `f` with the clock at noon on `day`, from where it runs on, for what depends on the day it is. */
+async function onDay<T>(day: string, f: () => Promise<T>): Promise<T> {
+  const RealDate = Date;
+  const ahead = RealDate.parse(`${day}T12:00:00`) - RealDate.now();
+  globalThis.Date = class extends RealDate {
+    constructor(...a: unknown[]) {
+      super(...((a.length === 0 ? [RealDate.now() + ahead] : a) as [number]));
+    }
+    static now = (): number => RealDate.now() + ahead;
+  } as DateConstructor;
+  try {
+    return await f();
+  } finally {
+    globalThis.Date = RealDate;
+  }
+}
 const bank = (id: string, name: string, extra: Partial<Account> = {}): Account => ({ id, name, type: "bank", currency: "INR", personId: "p1", ...extra });
 const newStore = async (db: StorageAdapter = createMemoryStorage(SCHEMA)): Promise<PortfolioStore> => {
   const store = await createPortfolioStore(db);
@@ -1435,10 +1451,15 @@ section("[undo] a card payment in each file: what was there before is there agai
   eq(`${double.now}|${sureDoubles(double.store.getState().transactions).length}`, "99000 0 | 100000 0 | 99000 1000 | 98000 1000|1", "the row is an entry by then: the two are shown as one row that is there twice");
   // November's, and then the card is set to pay on the 28th: that is five days from now, so nothing is written yet.
   const nov: Files = { nov: ["Date,Note,Amount\n2026-11-10,Shoes,-1000\n2026-12-05,PAYMENT RECEIVED,1000\n", card], back: ["Date,Note,Amount\n2026-11-12,Refund,1000\n", card] };
-  const { store: moved } = await run(nov, "nov back");
-  await moved.saveAccount({ ...moved.getState().accounts.find((a) => a.id === "CC")!, autopay: { fromAccountId: "A1", statementDay: 20, dueDay: 28, dueNextMonth: true, since: "2026-01-01" } });
-  await moved.undoImportBatch((await moved.listImportBatches())[0]!.id);
-  eq(moved.getState().transactions.map((t) => t.date).join(), "2026-11-10", "a payment that isn't due yet is not written by an undo");
+  const undoneOn = (day: string): Promise<string> =>
+    onDay(day, async () => {
+      const { store: moved } = await run(nov, "nov back");
+      await moved.saveAccount({ ...moved.getState().accounts.find((a) => a.id === "CC")!, autopay: { fromAccountId: "A1", statementDay: 20, dueDay: 28, dueNextMonth: true, since: "2026-01-01" } });
+      await moved.undoImportBatch((await moved.listImportBatches())[0]!.id);
+      return moved.getState().transactions.map((t) => t.date).join();
+    });
+  eq(await undoneOn(TODAY), "2026-11-10", "a payment that isn't due yet is not written by an undo");
+  eq(await undoneOn("2026-12-28"), "2026-11-10,2026-12-28", "on the 28th it is due, and written");
 
   // A statement in parts. 600 and 400 are the 1,000 that was typed. While auto-pay records that payment, for
   // whatever amount, the typed one stays out: next to 400 it would pay the bill a second time.

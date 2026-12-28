@@ -251,7 +251,9 @@ test("forms don't save something else than what was typed", async ({ world }) =>
     await app.openEntry(phone, "Museum");
     await app.choice(phone, "Paid in").selectOption({ label: "CLP (account)" });
     await expect(app.field(phone, /^Amount/)).toHaveValue("9505.4");
-    await app.field(phone, /^Amount/).press("End");
+    // The end of the field: the End key only scrolls the page on a Mac.
+    await app.field(phone, /^Amount/).press("ControlOrMeta+a");
+    await app.field(phone, /^Amount/).press("ArrowRight");
     await app.field(phone, /^Amount/).press("Backspace");
     expect(await app.canSave(phone), "Save, with 9505. pesos").toBe(false);
     await app.field(phone, /^Amount/).press("4");

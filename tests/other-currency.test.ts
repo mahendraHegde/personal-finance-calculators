@@ -19,6 +19,7 @@ import { toPutRight } from "../src/features/portfolio/ui/helpers";
 import type { FxTable } from "../src/lib/money/currency";
 import type { Keyed } from "../src/lib/sync/diff";
 import { newerHere, planMerge, writtenByApp, type ConflictChoice, type MergePlan } from "../src/lib/sync/merge";
+import { formatDate } from "../src/lib/util/format";
 import { API_KEY, device, openAgain, pretendGoogle, type Device } from "./_fake-google";
 import { done, eq, ok, section } from "./_harness";
 
@@ -68,17 +69,17 @@ section("[154] an entry of one device meets its account in another currency from
   const here = [account("spare", "INR", { editedAt: EARLY }), account("chest", "INR", { editedAt: EARLY }), ...kept];
   const there = [account("spare", "USD", { editedAt: LATE }), account("chest", "USD", { editedAt: LATE }), ...kept];
   const cases: [string, Transaction, string][] = [
-    ["1,200 rupees", entry({ note: "Shoes" }), "Shoes on Dec 15, 2026, spare: \u20B91,200 counts as $1,200."],
-    ["1,650 rupees that the bank took for 20 dollars", entry({ amount: 1650, originalAmount: 20, originalCurrency: "USD" }), "An entry on Dec 15, 2026, spare: \u20B91,650 counts as $1,650."],
-    ["a salary", entry({ type: "income", amount: 80_000 }), "An entry on Dec 15, 2026, spare: \u20B980,000 counts as $80,000."],
-    ["a correction", entry({ type: "correction", lowersBalance: true, amount: 800 }), "An entry on Dec 15, 2026, spare: \u20B9800 counts as $800."],
+    ["1,200 rupees", entry({ note: "Shoes" }), `Shoes on ${formatDate("2026-12-15")}, spare: \u20B91,200 counts as $1,200.`],
+    ["1,650 rupees that the bank took for 20 dollars", entry({ amount: 1650, originalAmount: 20, originalCurrency: "USD" }), `An entry on ${formatDate("2026-12-15")}, spare: \u20B91,650 counts as $1,650.`],
+    ["a salary", entry({ type: "income", amount: 80_000 }), `An entry on ${formatDate("2026-12-15")}, spare: \u20B980,000 counts as $80,000.`],
+    ["a correction", entry({ type: "correction", lowersBalance: true, amount: 800 }), `An entry on ${formatDate("2026-12-15")}, spare: \u20B9800 counts as $800.`],
     ["for reporting only: it counts in no balance", entry({ excludeFromBalance: true }), ""],
-    ["sent to a rupee account", move("spare", "purse", { amount: 1001 }), "An entry on Dec 15, 2026, spare to purse: \u20B91,001 counts as $1,001."],
-    ["sent to a dollar account, where 12 arrived", move("spare", "dollars", { amount: 1000, transferToAmount: 12 }), "An entry on Dec 15, 2026, spare to dollars: \u20B91,000 counts as $1,000."],
+    ["sent to a rupee account", move("spare", "purse", { amount: 1001 }), `An entry on ${formatDate("2026-12-15")}, spare to purse: \u20B91,001 counts as $1,001.`],
+    ["sent to a dollar account, where 12 arrived", move("spare", "dollars", { amount: 1000, transferToAmount: 12 }), `An entry on ${formatDate("2026-12-15")}, spare to dollars: \u20B91,000 counts as $1,000.`],
     ["came from a rupee account: what arrives goes by the rate", move("purse", "spare", { amount: 800 }), ""],
-    ["came from a dollar account: 790 rupees arrived", move("dollars", "spare", { amount: 10, currency: "USD", transferToAmount: 790 }), "An entry on Dec 15, 2026, dollars to spare: the \u20B9790 that arrived counts as $790."],
-    ["came from pounds: 780 rupees arrived", move("pounds", "spare", { amount: 5, currency: "GBP", transferToAmount: 780 }), "An entry on Dec 15, 2026, pounds to spare: the \u20B9780 that arrived counts as $780."],
-    ["between two accounts that both changed", move("spare", "chest", {}), "An entry on Dec 15, 2026, spare to chest: \u20B91,200 counts as $1,200."],
+    ["came from a dollar account: 790 rupees arrived", move("dollars", "spare", { amount: 10, currency: "USD", transferToAmount: 790 }), `An entry on ${formatDate("2026-12-15")}, dollars to spare: the \u20B9790 that arrived counts as $790.`],
+    ["came from pounds: 780 rupees arrived", move("pounds", "spare", { amount: 5, currency: "GBP", transferToAmount: 780 }), `An entry on ${formatDate("2026-12-15")}, pounds to spare: the \u20B9780 that arrived counts as $780.`],
+    ["between two accounts that both changed", move("spare", "chest", {}), `An entry on ${formatDate("2026-12-15")}, spare to chest: \u20B91,200 counts as $1,200.`],
     ["on another account", entry({ accountId: "purse" }), ""],
     ["in dollars on a rupee account that no device changed: the Dashboard names that one", entry({ accountId: "purse", currency: "USD" }), ""],
   ];
@@ -92,7 +93,7 @@ section("[154] an entry of one device meets its account in another currency from
   const inDollars = { accounts: there, transactions: [entry({ id: "b", note: "Tea", amount: 10, currency: "USD" }), move("dollars", "spare", { id: "d", note: "Back", amount: 20, currency: "USD", transferToAmount: 20 })] };
   const mine = { accounts: here, transactions: [entry({ id: "c" }), move("dollars", "spare", { id: "e", amount: 10, currency: "USD", transferToAmount: 790 })] };
   const keep: Record<string, ConflictChoice> = { "accounts:spare": "mine", "accounts:chest": "mine" };
-  eq(named(mine, inDollars, keep), "Back on Dec 15, 2026, dollars to spare: the $20 that arrived counts as \u20B920. Tea on Dec 15, 2026, spare: $10 counts as \u20B910.", "keeping rupees: the ones of the device with dollars, by date and then by name");
+  eq(named(mine, inDollars, keep), `Back on ${formatDate("2026-12-15")}, dollars to spare: the $20 that arrived counts as \u20B920. Tea on ${formatDate("2026-12-15")}, spare: $10 counts as \u20B910.`, "keeping rupees: the ones of the device with dollars, by date and then by name");
   eq(named(inDollars, mine, { "accounts:spare": "theirs", "accounts:chest": "theirs" }), named(mine, inDollars, keep), "   the same on the other device");
   eq(countedForMerge({} as never, planOf(mine, mine), () => TODAY), undefined, "every account in one currency on both: not even worked out");
 }
@@ -108,10 +109,10 @@ section("[154] the balance is the one that v1.2.0 shows, also after a person set
   const inRupees = [row(800, "Shoes", "INR"), row(40, "Tea", "INR")];
   // The figures are those of v1.2.0 for the same records. Converting gave 800,000, 866,360 and, with the rows left alone, -29,500.
   const cases: [string, Transaction[], Transaction[], string, string][] = [
-    ["only the laptop has the file, and its balance was set to 10,000", [shoes, tea, balance(10_840)], [], "spare 10000.00", "Balance correction on Dec 15, 2026, spare: $10,840 counts as \u20B910,840. Shoes on Dec 15, 2026, spare: $800 counts as \u20B9800. Tea on Dec 15, 2026, spare: $40 counts as \u20B940."],
-    ["both have the file", [shoes, tea, balance(10_840)], inRupees, "spare 10000.00", "Balance correction on Dec 15, 2026, spare: $10,840 counts as \u20B910,840."],
-    ["500 in cash typed beside the file", [shoes, tea, hand({ id: "h", note: "Cash", amount: 500 }), balance(11_340)], inRupees, "spare 10000.00", "Balance correction on Dec 15, 2026, spare: $11,340 counts as \u20B911,340. Cash on Dec 15, 2026, spare: $500 counts as \u20B9500."],
-    ["10 typed over the row of 800", [{ ...shoes, amount: 10, updatedAt: "2026-12-22T08:00:00.000Z", author: "Asha" }, tea], inRupees, "spare -50.00", "Shoes on Dec 15, 2026, spare: $10 counts as \u20B910."],
+    ["only the laptop has the file, and its balance was set to 10,000", [shoes, tea, balance(10_840)], [], "spare 10000.00", `Balance correction on ${formatDate("2026-12-15")}, spare: $10,840 counts as \u20B910,840. Shoes on ${formatDate("2026-12-15")}, spare: $800 counts as \u20B9800. Tea on ${formatDate("2026-12-15")}, spare: $40 counts as \u20B940.`],
+    ["both have the file", [shoes, tea, balance(10_840)], inRupees, "spare 10000.00", `Balance correction on ${formatDate("2026-12-15")}, spare: $10,840 counts as \u20B910,840.`],
+    ["500 in cash typed beside the file", [shoes, tea, hand({ id: "h", note: "Cash", amount: 500 }), balance(11_340)], inRupees, "spare 10000.00", `Balance correction on ${formatDate("2026-12-15")}, spare: $11,340 counts as \u20B911,340. Cash on ${formatDate("2026-12-15")}, spare: $500 counts as \u20B9500.`],
+    ["10 typed over the row of 800", [{ ...shoes, amount: 10, updatedAt: "2026-12-22T08:00:00.000Z", author: "Asha" }, tea], inRupees, "spare -50.00", `Shoes on ${formatDate("2026-12-15")}, spare: $10 counts as \u20B910.`],
   ];
   for (const [what, onLaptop, onPhone, balances, lines] of cases) {
     const laptop = { accounts: [account("spare", "USD", { editedAt: EARLY })], transactions: onLaptop };
@@ -134,7 +135,7 @@ section("[154] a card that got another currency on another device: what it owes 
   eq(`${after(merge(mine, theirs))} | ${after(merge(theirs, mine))}`, "bank 8800.00, card 0.00 | bank 8800.00, card 0.00", "the bank paid 1,200, and the card owes nothing");
   eq(
     named(mine, theirs),
-    "Flight on Nov 5, 2026, card: \u20B9800 counts as $800. Statement auto-pay on Nov 20, 2026, bank to card: $800 counts as \u20B9800. Hotel on Dec 5, 2026, card: \u20B9400 counts as $400. Statement auto-pay on Dec 20, 2026, bank to card: $400 counts as \u20B9400.",
+    `Flight on ${formatDate("2026-11-05")}, card: \u20B9800 counts as $800. Statement auto-pay on ${formatDate("2026-11-20")}, bank to card: $800 counts as \u20B9800. Hotel on ${formatDate("2026-12-05")}, card: \u20B9400 counts as $400. Statement auto-pay on ${formatDate("2026-12-20")}, bank to card: $400 counts as \u20B9400.`,
     "its purchases are named, and the payments, which follow the card's currency",
   );
 }
@@ -406,7 +407,7 @@ section("[154] one row of a file that both devices imported, while they had its 
       eq(result(a, b, "USD"), "800 USD | asked nothing | named nothing", "   the account stays in dollars: then so does the row");
     }
   }
-  const NAMED = "Shoes on Dec 15, 2026, spare: $800 counts as \u20B9800.";
+  const NAMED = `Shoes on ${formatDate("2026-12-15")}, spare: $800 counts as \u20B9800.`;
   const edited = (t: Transaction, more: Partial<Transaction>): Transaction => ({ ...t, updatedAt: NOW, author: "Asha", ...more });
   const [p, l] = [row("INR", EARLY), row("USD", LATE)];
   const both = (a: Transaction, b: Transaction): string => (["mine", "theirs"] as const).map((c) => result({ accounts: phone, transactions: [a] }, { accounts: laptop, transactions: [b] }, "INR", c)).join("; ");
@@ -415,7 +416,7 @@ section("[154] one row of a file that both devices imported, while they had its 
   eq(both(old(p), old(l)), `800 INR | asked currency | named nothing; 800 USD | asked currency | named ${NAMED}`, "from v1.1.0, which doesn't say that the app wrote them: asked, as in v1.2.0");
   // The laptop's import had the direction the other way round, or took the row for a transfer.
   eq(both(p, { ...l, type: "income" }), `800 INR | asked currency+type | named nothing; 800 USD | asked currency+type | named ${NAMED}`, "money in on one device and out on the other: asked, and the number stays");
-  eq(both(p, { ...l, type: "transfer", transferToAccountId: "purse" }).replace(/asked \S+/g, "asked"), "800 INR | asked | named nothing; 800 USD | asked | named Shoes on Dec 15, 2026, spare to purse: $800 counts as \u20B9800.", "   the same for a transfer on one of them");
+  eq(both(p, { ...l, type: "transfer", transferToAccountId: "purse" }).replace(/asked \S+/g, "asked"), `800 INR | asked | named nothing; 800 USD | asked | named Shoes on ${formatDate("2026-12-15")}, spare to purse: $800 counts as \u20B9800.`, "   the same for a transfer on one of them");
   // Put in another category on each device: that is asked, and the currency isn't in question.
   eq(both({ ...p, categoryId: "food" }, { ...l, categoryId: "clothes" }), "800 INR | asked categoryId | named nothing; 800 INR | asked categoryId | named nothing", "another category on each: asked about that only, and 800 rupees either way");
 
@@ -442,14 +443,14 @@ section("[154] what the merge says before it is done");
   const [shoes, tea] = [entry({ note: "Shoes" }), entry({ id: "t", note: "Tea", amount: 40 })];
   const one = shown(mine(shoes), theirs);
   const says =
-    "After merging, 1 entry counts in another currency than it is in. The merge leaves its amount as it is, and the balance takes the number for the account's currency. If the balance is what the bank shows, there is nothing to do. If it isn't, open the entry, set its amount in the account's currency to what the bank shows, and save it. Shoes on Dec 15, 2026, spare: \u20B91,200 counts as $1,200. ";
+    `After merging, 1 entry counts in another currency than it is in. The merge leaves its amount as it is, and the balance takes the number for the account's currency. If the balance is what the bank shows, there is nothing to do. If it isn't, open the entry, set its amount in the account's currency to what the bank shows, and save it. Shoes on ${formatDate("2026-12-15")}, spare: \u20B91,200 counts as $1,200. `;
   ok(one.includes(says), "one: that the number counts as it is, which entry and account, and what to do");
   ok(one.indexOf(says) > one.lastIndexOf("Other device"), "   below the choices, which don't move when the list changes with one of them");
   ok(one.includes("Differences: 1 from the other device, 0 from this one. Another currency: 1 entry, listed above. Check the balance after merging."), "   and beside the count of the differences, which is always in sight");
   const two = shown(mine(shoes, tea), theirs);
   ok(two.includes("After merging, 2 entries count in another currency than they are in. The merge leaves their amounts as they are") && two.includes("open each one, set its amount") && two.includes("Another currency: 2 entries, listed above. Check the balance after merging."), "two");
   const pounds = shown({ accounts: [...mine().accounts, account("quid", "GBP")], transactions: [move("quid", "spare", { note: "Pounds in", amount: 5, currency: "GBP", transferToAmount: 800 })] }, { ...theirs, accounts: [...theirs.accounts, account("quid", "GBP")] });
-  ok(pounds.includes(`If it isn't, open the entry, type what arrived under "Amount received", and save it. Pounds in on Dec 15, 2026, quid to spare: the \u20B9800 that arrived counts as $800. `), "what arrived on a transfer: the field to change is another one");
+  ok(pounds.includes(`If it isn't, open the entry, type what arrived under "Amount received", and save it. Pounds in on ${formatDate("2026-12-15")}, quid to spare: the \u20B9800 that arrived counts as $800. `), "what arrived on a transfer: the field to change is another one");
   ok(!/another currency/i.test(shown(mine(), theirs)), "none: not a word");
   ok(shown(mine(shoes), theirs).includes("only on this device (kept as-is)"), "and it is kept as it is, as the dialog says");
 }

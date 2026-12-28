@@ -107,7 +107,7 @@ section("[values] BUG-160: a live price when no trade is left");
     const list = [...events];
     const pnl = holdingPnl(list);
     eq(`${currentHoldingValue(list)}|${pnl.value}|${pnl.absoluteGain}|${dataQuality(list)}|${valueAge(true, list, "2026-12-08")}`, "null|null|null|needs-valuation|null", `${what}: no value`);
-    ok(/^The price of Dec 8, 2026 doesn't count, as no buy or starting position is left/.test(overtakenText(list) ?? ""), "and the reason is there");
+    ok(overtakenText(list)?.startsWith(`The price of ${formatDate("2026-12-08")} doesn't count, as no buy or starting position is left`) === true, "and the reason is there");
   }
   // What a person typed is ordinary for something that has no units, and so is what a wallet held.
   eq(currentHoldingValue([typed("2026-12-02")]), 700, "a value typed, and nothing bought: 700");
