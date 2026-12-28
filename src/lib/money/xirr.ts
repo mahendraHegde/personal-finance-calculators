@@ -113,3 +113,29 @@ export function xirr(cashflows: Cashflow[], guess = 0.1): number | null {
   const result = (lo + hi) / 2;
   return Number.isFinite(result) ? result : null;
 }
+
+const MS_PER_DAY = MS_PER_YEAR / 365;
+
+/** Under this many days a return per year says little: 2% in a day reads as 137,640% a year. */
+const YEARLY_MIN_DAYS = 30;
+/** The highest one shown, 1,000% a year. Above it the dates are nearly always the reason, such as
+ *  the gain of many years on something entered with the day it was typed in. */
+const YEARLY_MAX = 10;
+
+/** The return per year to show for investments: `xirr`, or null when the money was in for fewer than
+ *  30 days (first flow to last) or the rate is above 1,000% a year. A rate within a millionth of 0 is
+ *  0: the solver ends just beside it, which would show as -0.0%. */
+export function yearlyReturn(cashflows: Cashflow[]): number | null {
+  let first = Infinity;
+  let last = -Infinity;
+  for (const c of cashflows) {
+    if (!Number.isFinite(c.amount) || c.amount === 0) continue; // left out by `xirr` too
+    const t = toMs(c.date);
+    if (t < first) first = t;
+    if (t > last) last = t;
+  }
+  if (last - first < YEARLY_MIN_DAYS * MS_PER_DAY) return null;
+  const rate = xirr(cashflows);
+  if (rate === null || rate > YEARLY_MAX) return null;
+  return Math.abs(rate) < 1e-6 ? 0 : rate;
+}

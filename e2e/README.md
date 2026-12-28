@@ -63,7 +63,7 @@ Google, the price, rate and wallet services and the clock are pretended, and the
 computer. So before a release, on real devices and with the real Drive:
 
 1. Save a backup file on every device. Note the net worth and the number of entries.
-2. Update one device. The figures are the ones noted. If not, stop, and don't sync. Four exceptions:
+2. Update one device. The figures are the ones noted. If not, stop, and don't sync. Five exceptions:
    - Net worth is lower by an investment that has a price but no buy or starting position left. Its
      card says that the price doesn't count (BUG-160).
    - Net worth is higher by an investment that had a dividend, rent or interest after its last value.
@@ -72,6 +72,8 @@ computer. So before a release, on real devices and with the real Drive:
      no longer count (BUG-136).
    - A card's automatic payment is another one where a transfer in another currency went into the card
      (BUG-162).
+   - The yearly return of an investment changes when its value is old. It goes up to today now, and is a
+     dash in the first 30 days and above 1,000% a year (BUG-176).
 3. Add an entry there and sync. On a second device that isn't updated yet, sync: the entry arrives.
 4. On an iPhone (Safari, and the app on the home screen): open it, add an entry, close it, open it
    without a connection. The entry is there. After the release, open it twice with a connection and

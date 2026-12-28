@@ -287,6 +287,59 @@ test("a deposit that pays out, and a flat that is let", async ({ world }) => {
     // 108,500 in the bank and 61,000 at 80 rupees to a dollar: 2,118.75. Without the flat 1,356.25.
     await expect(phone.page.getByRole("main")).toContainText("Net worth (USD)$2.1K");
   });
+
+  // Two more, bought today for 60,000 each and valued by hand. A year goes by (BUG-176).
+  const says = (label: string, rate: string): RegExp => new RegExp(`${label}\\s*${rate.replace(".", "\\.")}`);
+  const showsReturn = async (name: string, rate: string): Promise<void> => {
+    const main = phone.page.getByRole("main");
+    await app.go(phone, "Investments");
+    await main.getByRole("textbox", { name: /^Search name/ }).fill(name);
+    await expect(main.getByText(/^XIRR /), `${name} in the list`).toHaveText(`XIRR ${rate}`);
+    await expect(main, `the return of all in the list, which is ${name} alone`).toContainText(says("Blended XIRR", rate));
+    await app.openHolding(phone, name);
+    await expect(app.dialog(phone), `${name} in its window`).toContainText(says("XIRR", rate));
+    await app.close(phone);
+    await main.getByRole("textbox", { name: /^Search name/ }).fill("");
+  };
+  await test.step("a shop that is let and a barn that isn't", async () => {
+    for (const name of ["Shop", "Barn"]) {
+      await app.addHolding(phone, { name, currency: "INR", kind: "Real estate", paysOut: true, cost: "60000", since: "17/12/2026", value: "60000", cashThrough: "City Bank" });
+    }
+    await world.days(14);
+    await app.trade(phone, "Barn", { type: "Update current value", amount: "61000" });
+  });
+
+  await test.step("the barn's yearly return shows from day 30 on", async () => {
+    await showsReturn("Barn", "—"); // 1,000 in 14 days would be 53.9% a year
+    await world.days(16);
+    await showsReturn("Barn", "22.3%"); // (61,000 / 60,000) ^ (365 / 30) - 1
+  });
+
+  await test.step("a year on", async () => {
+    await app.trade(phone, "Shop", { type: "Update current value", amount: "60000" });
+    await world.days(335);
+    await app.trade(phone, "Shop", { type: "Dividend received", amount: "1500" });
+  });
+  book.balances["City Bank"] = 110_000;
+  book.investments = { Flat: 61_000, Shop: 60_000, Barn: 61_000 };
+  await safe(book, phone);
+
+  // On day 365, so the return is what came in for what was paid: 1,500 / 60,000 and 1,000 / 60,000.
+  for (const when of ["at once", "after a reload"]) {
+    await test.step(`their yearly return goes up to today, ${when}`, async () => {
+      const main = phone.page.getByRole("main");
+      if (when === "after a reload") await phone.reload();
+      const yearly = { Shop: "2.5%", Barn: "1.7%" };
+      for (const [name, rate] of Object.entries(yearly)) await showsReturn(name, rate);
+      await app.go(phone, "Dashboard");
+      const section = app.button(main, /^Holdings/);
+      await section.click();
+      for (const [name, rate] of Object.entries(yearly)) {
+        await expect(main.getByRole("row", { name: new RegExp(`^${name} `) }), `${name} on the Dashboard`).toContainText(rate);
+      }
+      await section.click();
+    });
+  }
 });
 
 // Half of 15/12/2026 is 15/12/20. A form that took it for a date in 2020 would drop what goes with

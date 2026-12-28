@@ -68,7 +68,7 @@ for (const { zone, times } of PLACES) {
       await store.saveHoldingEvent({ id: "top", holdingId: "fd", date: todayIso(), type: "buy", units: 1, price: 5000 });
       near(value() ?? -1, base + 5000, 1e-12, "with 5,000 put in just now: 5,000 more, at once");
       ok(dataQuality(withFdAccrual(fd, store.getState().holdingEvents, day)) !== "needs-valuation", "and it doesn't ask for a value");
-      ok(holdingXirr(withFdAccrual(fd, store.getState().holdingEvents, day)) !== null, "its return shows too");
+      ok(holdingXirr(withFdAccrual(fd, store.getState().holdingEvents, day), { asOf: day }) !== null, "its return shows too");
       near(fdValueOn(fd, store.getState().holdingEvents, day) ?? -1, base + 5000, 1e-12, "settled that evening, it pays that");
       // A value typed now, from the bank's page, then another top-up a moment later.
       await store.saveHoldingEvent({ id: "typed", holdingId: "fd", date: todayIso(), type: "valuation", amount: 112000 });

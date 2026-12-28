@@ -44,7 +44,7 @@ section("[23] everything: the holding closes, and its gain counts");
   eq(currentHoldingValue(sold), null, "worth nothing any more: the old value of 150,000 doesn't stay in net worth");
   eq(holdingPnl(sold).absoluteGain, 59000, "160,000 less the fee of 1,000 and the cost of 100,000: 59,000");
   // 159,000 / 100,000 over 507 days: 1.59 ^ (365 / 507) - 1.
-  near(holdingXirr(sold)!, Math.pow(1.59, 365 / 507) - 1, 1e-6, "its yearly return");
+  near(holdingXirr(sold, { asOf: "2026-12-24" })!, Math.pow(1.59, 365 / 507) - 1, 1e-6, "its yearly return");
   const r = portfolioReturn([holding()], new Map([["h", sold]]), "INR", () => inr, "2026-12-24");
   eq(`${r.included}|${r.absoluteGain}|${r.value}`, "1|59000|0", "in the returns: the gain, and no value");
   eq(holdingPnl([cost, ev("sell", "2026-06-01", { amount: 0, closes: true })]).absoluteGain, -100000, "everything lost: a sale of 0 closes it at -100,000");

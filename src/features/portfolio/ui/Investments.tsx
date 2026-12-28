@@ -143,6 +143,7 @@ import {
   personOptions,
   QUALITY_LABEL,
   QUALITY_TONE,
+  XIRR_HELP,
 } from "./helpers";
 import { createLatestOnly } from "../../../lib/util/latest";
 import { humanError } from "./sync-readings";
@@ -336,7 +337,7 @@ export function Investments({ startImport = false }: { startImport?: boolean }) 
         // sold-out position's. Its XIRR is the realized one once its closing sale is on record
         // (from the sale, as for a sold-out position); without that sale it is "—" too.
         const value = archived ? null : currentHoldingValue(events);
-        const xirr = countsInReturns(h, raw) ? holdingXirr(events) : null;
+        const xirr = countsInReturns(h, raw) ? holdingXirr(events, { asOf: today }) : null;
         const baseValue = value === null ? null : tryConvert({ amount: value, currency: h.currency }, fxCtx.base, nowFx);
         // A holding is "inactive" (out of the Active view) when it's a fully-exited
         // position OR has been settled/archived:
@@ -652,7 +653,11 @@ export function Investments({ startImport = false }: { startImport?: boolean }) 
               )}
             />
             <StatCard
-              label="Blended XIRR"
+              label={
+                <>
+                  Blended XIRR <InfoTip label="XIRR" text={`Blended: of all the investments in this list together. Each one's own is beside its value. ${XIRR_HELP}`} large />
+                </>
+              }
               value={formatPercent(summary.agg.xirr)}
               valueClass={
                 summary.agg.xirr === null || summary.agg.xirr === 0 ? "text-slate-800" : summary.agg.xirr > 0 ? "text-emerald-600" : "text-red-600"
@@ -2170,7 +2175,7 @@ function HoldingDetail({
   const paidOut = typeof payout === "string" ? null : payout;
   const accrued = withPayoutOrAccrual(holding, events, state.accounts, todayIso());
   const pnl = holdingPnl(accrued);
-  const xirr = holdingXirr(accrued);
+  const xirr = holdingXirr(accrued, { asOf: todayIso() });
   // B11: the figures beside the value, how old it is, and why the last refresh didn't read it.
   const fig = holdingFigures(accrued);
   const readers = walletAccounts(state.accounts, state.holdings);
@@ -2215,7 +2220,9 @@ function HoldingDetail({
             <div className="font-semibold text-slate-800">{formatMoney(pnl.invested, holding.currency)}</div>
           </div>
           <div className="rounded-lg bg-slate-50 p-2">
-            <div className="text-xs text-slate-400">XIRR</div>
+            <div className="text-xs text-slate-400">
+              XIRR <InfoTip label="XIRR" text={XIRR_HELP} large />
+            </div>
             <div className="font-semibold text-slate-800">{settled && !countsInReturns(holding, events) ? "—" : formatPercent(xirr)}</div>
           </div>
         </div>

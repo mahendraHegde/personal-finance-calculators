@@ -1803,6 +1803,8 @@ Exchange rates (BUG-136), on this device only: with a date that is behind, rates
 
 A dividend after a value (BUG-131): such a holding shows its value again, so at the update the net worth of somebody who has one goes up by it. No record changes. 1.1.0 and 1.2.0 go on showing such a holding without a value, so net worth differs between a device on this version and one on an older version until both are updated. A price refresh on this version also saves a price where an older one skipped the holding, because of a payment dated later. A price refresh on an older device can still write a price over a value typed the same day when a dividend came after it, and that price then syncs.
 
+The yearly return of an investment (BUG-176) goes up to today, and not to the day of its last value. So at the update it changes for an investment whose value is old. 1.1.0 and 1.2.0 go on showing the old figure from the same records, or a dash when a payment came in after the value or when the only value is from the day of the purchase. It is a dash with fewer than 30 days between the purchase and today (or the last payment, once it is sold), and above 1,000% a year, and so is the blended return, where 1.1.0 and 1.2.0 can show a figure. The order of the list by return follows it. Nothing else goes by it: the value, the gain and net worth are the same.
+
 The offline copy (BUG-142): the cache has the same name and the same addresses, so a rollback to 1.1.0 or 1.2.0 works with what this version kept, and this version with what they kept. Tried in a browser in both directions.
 
 An open form (BUG-137) and cleared data (BUG-140):
@@ -1871,7 +1873,7 @@ The merge code of v1.1.0 and v1.2.0 was run on data that this version restored: 
 
 ## 2026-12: A price with nothing left to price, the undo of an import, and the columns of a file (no format change)
 
-Nothing is converted, no field is new, and no account balance changes. Net worth goes down at the update for those affected.
+Nothing is converted, no field is new, and no account balance changes, with one exception: a fixed deposit that is paid out by itself at maturity and has a live price but no starting position or purchase any more. Its payout was worked out from that price and is no longer made. Net worth goes down at the update for those affected.
 
 An investment whose last buy was taken out by hand or by an undo (BUG-160): the last live price stays in its history, but its amount doesn't count any more, as it was for units that are gone. The investment has no value until there is a buy, an opening or a typed value again. Old and new code gave the same figures for 900,000 random histories but for these. 1.1.0 and 1.2.0 go on counting the old amount, from the same records, so net worth differs between a device on this version and one on an older version until both are updated. In a merge none of this is a difference.
 

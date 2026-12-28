@@ -955,7 +955,7 @@ export function StatCard({
   valueClass = "text-slate-800",
   title,
 }: {
-  label: string;
+  label: ReactNode;
   value: string;
   sub?: ReactNode;
   /** Override the value colour (e.g. green/red for a gain). */

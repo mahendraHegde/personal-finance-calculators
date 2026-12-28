@@ -227,7 +227,7 @@ section("[holding] legacy opening + valuation → estimated since-inception XIRR
     ev({ type: "opening", date: "2020-01-01", amount: 100_000 }),
     ev({ type: "valuation", date: "2024-01-01", amount: 200_000 }),
   ];
-  const r = holdingXirr(events);
+  const r = holdingXirr(events, { asOf: "2024-01-01" });
   // actual/365 day count over a span that includes a leap day → tol a touch loose.
   near(r ?? NaN, Math.pow(2, 0.25) - 1, 5e-3, "≈18.9% since-inception");
   eq(dataQuality(events), "cost-estimate", "data quality = cost-estimate");
@@ -237,7 +237,7 @@ section("[holding] legacy opening + valuation → estimated since-inception XIRR
 section("[holding] value-only (no cost) → XIRR null, quality value-only");
 {
   const events = [ev({ type: "valuation", date: "2024-01-01", amount: 50_000 })];
-  eq(holdingXirr(events), null, "no cost basis → XIRR null");
+  eq(holdingXirr(events, { asOf: "2024-06-01" }), null, "no cost basis → XIRR null");
   eq(dataQuality(events), "value-only", "data quality = value-only");
 }
 
@@ -252,7 +252,7 @@ section("[holding] complete history (buys) → quality complete + accumulating s
   const pnl = holdingPnl(events);
   near(pnl.invested, 16_000, 1e-9, "invested = 16,000");
   near(pnl.absoluteGain ?? NaN, 4_000, 1e-9, "absolute gain = 4,000 (no dividends needed)");
-  const r = holdingXirr(events);
+  const r = holdingXirr(events, { asOf: "2024-01-01" });
   ok(r !== null && r > 0, "positive XIRR computed");
 }
 
@@ -304,7 +304,7 @@ section("[holding] XIRR is null for an OPEN position with a stale valuation");
     ev({ type: "sell", date: "2023-01-01", units: 100, price: 160 }), // +16,000, 100 units still held
   ];
   eq(currentHoldingValue(events), null, "value null (stale)");
-  eq(holdingXirr(events), null, "XIRR null too — no confident wrong number");
+  eq(holdingXirr(events, { asOf: "2023-06-01" }), null, "XIRR null too — no confident wrong number");
 }
 
 section("[holding] XIRR null for opening+adjustment with no real value");
@@ -313,7 +313,7 @@ section("[holding] XIRR null for opening+adjustment with no real value");
     ev({ type: "opening", date: "2020-01-01", amount: 100_000 }),
     ev({ type: "adjustment", date: "2021-01-01", amount: 5_000 }),
   ];
-  eq(holdingXirr(events), null, "no closing valuation / not closed → XIRR null");
+  eq(holdingXirr(events, { asOf: "2022-01-01" }), null, "no closing valuation / not closed → XIRR null");
 }
 
 section("[holding] valuation stale after a sell is NOT double-counted");
@@ -325,7 +325,7 @@ section("[holding] valuation stale after a sell is NOT double-counted");
   ];
   eq(currentHoldingValue(events), null, "stale valuation → null current value");
   eq(holdingPnl(events).value, null, "pnl value null (no phantom closing inflow)");
-  const x = holdingXirr(events);
+  const x = holdingXirr(events, { asOf: "2024-01-01" });
   ok(x !== null && x > 0, "realized XIRR from buy+sell only");
 }
 
@@ -352,6 +352,56 @@ section("[holding] a dividend after the latest valuation leaves it counting (BUG
   eq(holdingPnl(events).absoluteGain, 3_500, "gain = 13,000 + 500 paid out - 10,000 paid");
 }
 
+section("[holding] the yearly return goes up to the day it is for, not to that of the last value (BUG-176)");
+{
+  // A year of 365 days, so the return is what came in for what was paid.
+  const bought = ev({ type: "opening", date: "2026-01-01", amount: 60_000, createdAt: "2026-01-01T09:00:00Z" });
+  const day365 = { asOf: "2027-01-01" };
+  const paid = (amount: number) => ev({ type: "dividend", date: "2027-01-01", amount });
+  near(holdingXirr([bought, ev({ type: "valuation", date: "2026-01-01", amount: 60_000, createdAt: "2026-01-01T10:00:00Z" }), paid(1_500)], day365) ?? NaN, 0.025, 1e-9, "valued on the day it was bought: 1,500 / 60,000");
+  near(holdingXirr([bought, ev({ type: "valuation", date: "2026-01-31", amount: 55_000 }), paid(2_000)], day365) ?? NaN, -0.05, 1e-9, "worth 5,000 less, 2,000 paid out: -3,000 / 60,000");
+  // Sold for 66,000 after a year. It ended there: 10%, whenever it is looked at.
+  const sold = [bought, ev({ type: "valuation", date: "2026-06-01", amount: 63_000 }), ev({ type: "sell", date: "2027-01-01", amount: 66_000, closes: true })];
+  for (const asOf of ["2027-01-01", "2030-01-01"]) near(holdingXirr(sold, { asOf }) ?? NaN, 0.1, 1e-9, `sold, and looked at on ${asOf}`);
+}
+
+section("[holding] no yearly return in the first 30 days, nor above 1,000% a year (BUG-176)");
+{
+  // Bought and valued on one day, as when "Since" is left empty.
+  const added = (cost: number, value: number) => [
+    ev({ type: "opening", date: "2026-01-01", amount: cost, createdAt: "2026-01-01T09:00:00Z" }),
+    ev({ type: "valuation", date: "2026-01-01", amount: value, createdAt: "2026-01-01T10:00:00Z" }),
+  ];
+  const blended = (events: HoldingEvent[], asOf: string) =>
+    portfolioReturn([{ id: "h1", name: "Flat", personId: "p", assetClass: "realestate", currency: "INR", incomeMode: "accumulating" }], new Map([["h1", events]]), "INR", () => ({ base: "INR", rates: {} }), asOf);
+  const shows = (events: HoldingEvent[], asOf: string, want: number | null, what: string) => {
+    for (const [where, got] of [["its own", holdingXirr(events, { asOf })], ["blended", blended(events, asOf).xirr]] as const) {
+      if (want === null) eq(got, null, `${what}: none (${where})`);
+      else near(got ?? NaN, want, 1e-6, `${what} (${where})`);
+    }
+  };
+  const small = added(50_000, 51_000);
+  shows(small, "2026-01-02", null, "2% up after a day");
+  shows(small, "2026-01-30", null, "after 29 days");
+  shows(small, "2026-01-31", Math.pow(1.02, 365 / 30) - 1, "after 30 days: 1.02 ^ (365 / 30) - 1");
+  shows(added(50_000, 49_000), "2026-01-30", null, "2% down after 29 days");
+  shows(added(50_000, 45_000), "2026-01-31", Math.pow(0.9, 365 / 30) - 1, "10% down after 30 days: 0.9 ^ (365 / 30) - 1");
+  // Worth twice its cost: 2 ^ (365 / days) - 1 is 10 at 105.5 days.
+  const twice = added(3_000_000, 6_000_000);
+  shows(twice, "2026-04-16", null, "twice its cost after 105 days, 1,013% a year");
+  shows(twice, "2026-04-17", Math.pow(2, 365 / 106) - 1, "after 106 days, 988% a year");
+  eq(blended(twice, "2026-01-02").absoluteGain, 3_000_000, "the gain shows from the first day");
+  // Worth what it cost: 0 at any age, and not the -0.0% (in red) of a solver that ends just below it.
+  const even = added(60_000, 60_000);
+  const off = Array.from({ length: 300 }, (_, i) => new Date(Date.UTC(2026, 0, 31 + i)).toISOString().slice(0, 10)).filter((d) => holdingXirr(even, { asOf: d }) !== 0 || blended(even, d).xirr !== 0);
+  eq(off.length, 0, "worth what it cost: 0 on each of 300 days");
+  shows(added(60_000, 60_030), "2027-01-01", 0.0005, "30 on 60,000 in a year is a return, not 0");
+  // Sold: what counts is how long it was held, not when it is looked at.
+  const sold = (date: string) => [ev({ type: "opening", date: "2026-01-01", amount: 60_000 }), ev({ type: "sell", date, amount: 61_000, closes: true })];
+  shows(sold("2026-01-11"), "2027-01-01", null, "sold after 10 days");
+  shows(sold("2026-01-31"), "2027-01-01", Math.pow(61 / 60, 365 / 30) - 1, "sold after 30 days");
+}
+
 section("[holding] payout dividend counted as inflow");
 {
   const noDiv = [
@@ -363,8 +413,8 @@ section("[holding] payout dividend counted as inflow");
     ev({ type: "dividend", date: "2023-01-01", amount: 1_000 }),
     ev({ type: "valuation", date: "2024-01-01", amount: 11_000 }),
   ];
-  const a = holdingXirr(noDiv) ?? 0;
-  const b = holdingXirr(withDiv) ?? 0;
+  const a = holdingXirr(noDiv, { asOf: "2024-01-01" }) ?? 0;
+  const b = holdingXirr(withDiv, { asOf: "2024-01-01" }) ?? 0;
   ok(b > a, "dividend inflow raises XIRR");
 }
 
@@ -1057,7 +1107,7 @@ section("[fd] accrues from the opening principal at read time");
   const pnl = holdingPnl(augmented);
   near(pnl.value!, 1100, 1e-6, "pnl.value = accrued");
   near(pnl.absoluteGain!, 100, 1e-6, "gain = 1100 − 1000");
-  ok(holdingXirr(augmented) !== null, "XIRR solvable (accrued value is the closing inflow)");
+  ok(holdingXirr(augmented, { asOf: "2024-01-01" }) !== null, "XIRR solvable (accrued value is the closing inflow)");
 }
 
 section("[fd] a manual valuation RE-BASES (overrides) the accrual");

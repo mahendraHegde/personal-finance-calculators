@@ -83,8 +83,8 @@ export const isValueOrder = (order: HoldingSort): boolean => order === "value-de
  *  currency and its since-inception XIRR. A null value: no price, a closed or settled holding
  *  (the card shows a dash), or a value in a currency with no exchange rate (the card shows the
  *  value in its own currency, but there is nothing to compare it with). A null XIRR: no cost on
- *  record, a return that can't be worked out, or a settled holding; a sold-out holding keeps the
- *  return it made. */
+ *  record, a return that can't be worked out or isn't shown (`yearlyReturn`: under 30 days, or above
+ *  1,000% a year), or a settled holding; a sold-out holding keeps the return it made. */
 export interface HoldingRank {
   baseValue: number | null;
   xirr: number | null;

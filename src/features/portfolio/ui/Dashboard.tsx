@@ -40,6 +40,8 @@ import {
   QUALITY_TONE,
   holdingValuesToday,
   scanBalances,
+  NO_RETURN_NOTE,
+  XIRR_HELP,
 } from "./helpers";
 import { forgetKept, HOLDINGS_LIST_KEYS, useKeptState } from "./screen-memory";
 import { OwedQuestions } from "./OwedQuestion";
@@ -109,7 +111,7 @@ function computeHeavy(
       return {
         holding: h,
         value: native === null ? null : tryConvert({ amount: native, currency: h.currency }, base, fx),
-        xirr: holdingXirr(events),
+        xirr: holdingXirr(events, { asOf: today }),
         quality: dataQuality(events),
       };
     })
@@ -523,6 +525,7 @@ export function Dashboard() {
                   ? ` (${heavy.ret.total - heavy.ret.included} skipped — no cost basis or no fresh value)`
                   : ""}
                 . Compare it to your expected inflation to see your real growth.
+                {heavy.ret.xirr === null && ` ${NO_RETURN_NOTE}`}
               </p>
               <ApproxRatesNote count={heavy.ret.approximate} what={["holding", "holdings"]} fetching={rateHistory.fetching} />
             </div>
@@ -716,7 +719,9 @@ export function Dashboard() {
                     <th className="pb-2">Holding</th>
                     <th className="pb-2">Owner</th>
                     <th className="pb-2 text-right">Value ({base})</th>
-                    <th className="pb-2 text-right">XIRR</th>
+                    <th className="pb-2 text-right">
+                      XIRR <InfoTip label="XIRR" text={XIRR_HELP} large />
+                    </th>
                     <th className="pb-2 text-right">Quality</th>
                   </tr>
                 </thead>

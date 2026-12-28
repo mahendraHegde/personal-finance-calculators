@@ -30,6 +30,18 @@ import { isAmountOrder, type TxnSort } from "../domain/transactions";
 import { openingToSave, type OpeningSide } from "../domain/owed";
 import { isValueOrder, type HoldingSort } from "../domain/holding-filter";
 
+/** When a yearly return is a dash although the cost and the value are known: the two limits of
+ *  `yearlyReturn`, and a loss so steep that `xirr` finds no rate (worth 0, or 90% down in 45 days). */
+export const NO_RETURN_NOTE = "The return is a dash with fewer than 30 days to count, above 1,000% a year, and after a total or very steep loss.";
+
+/** What the yearly return of an investment says, wherever it is shown. */
+export const XIRR_HELP =
+  "XIRR is the return per year. It counts what you paid, what you got back and when, and the last value, up to today. " +
+  "The older that value is, the less exact the return: add a new one from time to time. " +
+  "Once everything is sold or settled, it goes up to the last payment. " +
+  `${NO_RETURN_NOTE} Have you had the investment for longer? Then check the date of its first entry. ` +
+  "It is a dash too when the cost or the value isn't known.";
+
 export { makeFxAt };
 
 /** Badge styling + label for a holding's data-quality classification. */

@@ -148,7 +148,7 @@ section("BUG-35: a record added after the reading leaves the reading in net wort
   eq(overtakenReadingText(ev), `The value is from ${formatDate("2026-12-01")}, before a buy dated ${formatDate("2026-12-01")} was added. It counts until the wallet is read after it, or you add a new value, and the return isn't worked out until then`, "and the card says so");
   // The buy cost 100 x $90 = $9,000. Set against the reading before it, the gain would be a guess.
   eq(holdingPnl(ev).absoluteGain, null, "no gain is worked out from a value that may not have the buy in it");
-  eq(holdingXirr(ev), null, "…and no yearly return");
+  eq(holdingXirr(ev, { asOf: "2026-12-02" }), null, "…and no yearly return");
   eq(holdingNativeFlows([sol], new Map([[sol.id, ev]]), "2026-12-02").included.length, 0, "…and the holding stays out of the portfolio's return");
   eq(overtakenBy(ev), undefined, "the card doesn't ask for a new value to be typed");
 
@@ -583,7 +583,7 @@ section("BUG-21: kept at its value");
   await b.saveHoldingEvent({ id: "b1", holdingId: usdc.id, date: "2026-12-02", type: "buy", units: 500, price: 1, createdAt: "2026-12-02T10:00:00.000Z" });
   await answer(b, [usdc], "keep", acct({ wallet: undefined }));
   const evU = eventsOf(b, usdc.id);
-  ok(currentHoldingValue(evU) === 2500 && holdingPnl(evU).absoluteGain === null && holdingXirr(evU) === null, "kept with a buy recorded after the last reading: $2,500 counts, and no gain is made up");
+  ok(currentHoldingValue(evU) === 2500 && holdingPnl(evU).absoluteGain === null && holdingXirr(evU, { asOf: todayIso() }) === null, "kept with a buy recorded after the last reading: $2,500 counts, and no gain is made up");
 }
 
 section("BUG-21: moving the address to another account");

@@ -5,7 +5,7 @@
 // (per-date FX) is a later enhancement.
 
 import type { Cashflow } from "../../../lib/money/xirr";
-import { xirr } from "../../../lib/money/xirr";
+import { yearlyReturn } from "../../../lib/money/xirr";
 import { tryConvert } from "../../../lib/money/currency";
 import type { CurrencyCode, FxTable } from "../../../lib/money/currency";
 import { compoundValue } from "../../../lib/money/interest";
@@ -687,14 +687,12 @@ export function dataQuality(events: HoldingEvent[]): DataQuality {
  *   sell/dividend→ inflow  (positive)
  *   adjustment   → signed inflow (its amount sign)
  *   valuation    → not a flow; the latest one seeds the closing value
- * A final inflow equal to current value is appended at `asOf` (defaults to the
- * latest valuation date) to represent liquidation — that's what makes XIRR a
- * since-inception return.
+ * A final inflow equal to current value is appended at `asOf` to represent
+ * liquidation: that's what makes XIRR a since-inception return. `asOf` is the day the
+ * figure is for, not the day of the value: payments that came in after the value are
+ * counted, so the time in which they came has to be as well (BUG-176).
  */
-export function holdingCashflows(
-  events: HoldingEvent[],
-  opts: { asOf?: string | number | Date } = {},
-): Cashflow[] {
+export function holdingCashflows(events: HoldingEvent[], opts: { asOf: string | number | Date }): Cashflow[] {
   const sorted = [...events].sort(byDate);
   const flows: Cashflow[] = [];
 
@@ -721,33 +719,24 @@ export function holdingCashflows(
   }
 
   const value = currentHoldingValue(sorted);
-  if (value !== null) {
-    let asOf = opts.asOf;
-    if (asOf === undefined) {
-      const lastVal = [...sorted].reverse().find((e) => e.type === "valuation");
-      asOf = lastVal?.date ?? sorted[sorted.length - 1]?.date;
-    }
-    if (asOf !== undefined) flows.push({ date: asOf, amount: value });
-  }
+  if (value !== null) flows.push({ date: opts.asOf, amount: value });
   return flows;
 }
 
 /**
- * Since-inception XIRR (native currency), or null when it can't be computed
+ * Since-inception XIRR (native currency) up to `asOf`, or null when it can't be computed
  * HONESTLY. We only return a number when there's a real basis for one:
  *   - a current/fresh valuation exists (it becomes the closing inflow), OR
  *   - the position is fully closed (realized return from buy/sell cashflows).
  * For an open position with a STALE/missing valuation, or just an
  * opening+adjustment with no value, we return null instead of a confident wrong
  * number, as currentHoldingValue / holdingPnl already show a dash. The same for a
- * wallet reading from before a later record (`overtakenReading`).
+ * wallet reading from before a later record (`overtakenReading`). Null too when the
+ * figure would say little (`yearlyReturn`: under 30 days, or above 1,000% a year).
  */
-export function holdingXirr(
-  events: HoldingEvent[],
-  opts: { asOf?: string | number | Date } = {},
-): number | null {
+export function holdingXirr(events: HoldingEvent[], opts: { asOf: string | number | Date }): number | null {
   if ((currentHoldingValue(events) === null && !isClosed(events)) || overtakenReading(events)) return null;
-  return xirr(holdingCashflows(events, opts));
+  return yearlyReturn(holdingCashflows(events, opts));
 }
 
 /** Total invested (sum of outflows) and absolute gain vs current value. With `convert`, every
@@ -891,8 +880,8 @@ export function holdingNativeFlows(
     // value, or fully closed). We deliberately DON'T gate on the standalone
     // per-holding XIRR being solvable: a holding bought today at today's price has a
     // 0-day span (its own IRR is null), yet it's valid and its money + flows belong
-    // in the portfolio: the single xirr() solves once ANY flow in the combined
-    // series has a nonzero span. `invested > 0` excludes value-only holdings; the
+    // in the portfolio: the blended return shows once the combined series spans the
+    // 30 days that `yearlyReturn` asks for. `invested > 0` excludes value-only holdings; the
     // value-or-closed check excludes stale open positions, and so does the last one: a wallet
     // reading from before a later record.
     if (!(holdingPnl(events).invested > 0 && (currentHoldingValue(events) !== null || isClosed(events)) && !overtakenReading(events))) continue;
@@ -979,7 +968,7 @@ export function portfolioReturn(
 ): PortfolioReturn {
   const r = holdingReturnFlows(holdings, eventsByHolding, base, fxAt, asOf, exact, prebuilt);
   return {
-    xirr: r.flows.length >= 2 ? xirr(r.flows) : null,
+    xirr: yearlyReturn(r.flows),
     invested: r.invested,
     value: r.value,
     absoluteGain: r.gainKnown ? r.gain : null,
