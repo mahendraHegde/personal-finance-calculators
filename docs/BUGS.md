@@ -4,7 +4,7 @@
 
 An audit of the Portfolio (investment) app at commit 3b065d6, the version that is deployed. The aim was to find and document problems, not to fix them. No source or test file was changed.
 
-There are 175 entries: 3 Critical, 41 High, 73 Medium and 58 Low. 124 are fixed and 50 are still open. 1 stays as it is, as the owner decided. BUG-80 and BUG-81 were added on 2026-12-18 by a later review of sync, BUG-82 and BUG-83 on 2026-12-19, and BUG-84 on 2026-12-19 while measuring B22 on the large test data. BUG-85 to BUG-107 were added on 2026-12-23 by a second check of the CSV import, which also ran every open import entry again on v1.1.0. All of them still happened there. `docs/BACKLOG.md` groups them into B30 to B38, which fixed them the same day. BUG-108 and BUG-109 were added on 2026-12-24 by the last review of what a deletion leaves behind. BUG-110 to BUG-125 were added on 2026-12-25 and 2026-12-26 by the reviews of the changes planned as v1.2.0, and are open. BUG-126 to BUG-129 were added on 2026-12-26 by the review before that release. BUG-130 to BUG-149 were added on 2026-12-26, after it, by a round of tests that use the app in a browser as a person does. All of them were seen there. BUG-130 to BUG-143 were fixed on 2026-12-26 and 2026-12-27. BUG-150 and BUG-151 were added the same day, each the cause of a journey that failed now and then: one in the browser, when the app is killed in the middle of a write, and one in the app, when "Review now" is tapped twice. BUG-152 was seen the same day, while testing what a lost answer from Drive does. BUG-153 to BUG-156 were found while the first 14 of them were fixed. BUG-157 to BUG-159 were found on 2026-12-27, while the journeys for broker files, bank files and wallets were written, and BUG-160 the same day, while checking what BUG-157 leaves behind. BUG-161 to BUG-174 were found the same day by the reviews of the fixes for BUG-150 to BUG-160. BUG-175 was found on 2026-12-28 by the first run of the journeys on GitHub, and fixed that day. What to fix first is in "Order of work" below the summary. Several entries are small and share one cause, so the number of separate fixes is lower than the number of entries.
+There are 180 entries: 3 Critical, 42 High, 73 Medium and 62 Low. 124 are fixed and 55 are still open. 1 stays as it is, as the owner decided. BUG-80 and BUG-81 were added on 2026-12-18 by a later review of sync, BUG-82 and BUG-83 on 2026-12-19, and BUG-84 on 2026-12-19 while measuring B22 on the large test data. BUG-85 to BUG-107 were added on 2026-12-23 by a second check of the CSV import, which also ran every open import entry again on v1.1.0. All of them still happened there. `docs/BACKLOG.md` groups them into B30 to B38, which fixed them the same day. BUG-108 and BUG-109 were added on 2026-12-24 by the last review of what a deletion leaves behind. BUG-110 to BUG-125 were added on 2026-12-25 and 2026-12-26 by the reviews of the changes planned as v1.2.0, and are open. BUG-126 to BUG-129 were added on 2026-12-26 by the review before that release. BUG-130 to BUG-149 were added on 2026-12-26, after it, by a round of tests that use the app in a browser as a person does. All of them were seen there. BUG-130 to BUG-143 were fixed on 2026-12-26 and 2026-12-27. BUG-150 and BUG-151 were added the same day, each the cause of a journey that failed now and then: one in the browser, when the app is killed in the middle of a write, and one in the app, when "Review now" is tapped twice. BUG-152 was seen the same day, while testing what a lost answer from Drive does. BUG-153 to BUG-156 were found while the first 14 of them were fixed. BUG-157 to BUG-159 were found on 2026-12-27, while the journeys for broker files, bank files and wallets were written, and BUG-160 the same day, while checking what BUG-157 leaves behind. BUG-161 to BUG-174 were found the same day by the reviews of the fixes for BUG-150 to BUG-160. BUG-175 was found on 2026-12-28 by the first run of the journeys on GitHub, and fixed that day. BUG-176 to BUG-180 were found the same day by the reviews before the next release, and are open. What to fix first is in "Order of work" below the summary. Several entries are small and share one cause, so the number of separate fixes is lower than the number of entries.
 
 **In scope.** Everything under `src/features/portfolio/` and the libraries it uses (`src/lib/money`, `fx`, `prices`, `sync`, `storage`, `crypto`, `google`, `solana`, `evm`, `util`), and how `src/App.tsx` mounts it. The retirement calculator was out of scope.
 
@@ -204,61 +204,71 @@ There are 175 entries: 3 Critical, 41 High, 73 Medium and 58 Low. 124 are fixed 
 | BUG-173 | A double press on the bin of a row in the retirement calculator removes the next row too | Retirement calculator | Low | Confirmed in the browser | S | Low | Needs OK: the bins are off for a second after each. One timer | Yes, small |
 | BUG-174 | A merge asks about one entry again and again, on three devices, after a correction, a deletion and the same file again | Sync, merge, import | Medium | Confirmed by probe | S to M | Medium (which copy a merge suggests) | Needs OK: up to 65 bytes on such a record, and a merge changes its time | Yes, after BUG-148 |
 | BUG-175 | Help that nobody asked for opens when an ⓘ comes up under a resting mouse, and can cover the × of the window | Every screen with an ⓘ | Low | Confirmed in the browser | S | Low | None | Fixed |
+| BUG-176 | The yearly return of an investment is far too high once rent, a dividend or interest came in after its last value | Returns, investments, Dashboard | High | Confirmed by probe and in the browser | S | Low to Medium (returns of holdings with an old value change) | None | Yes, before v1.3.0 |
+| BUG-177 | Help can stay open after the page was scrolled with the mouse wheel | Every screen with an ⓘ | Low | Confirmed in the browser | S | Low | None | Yes, small |
+| BUG-178 | The journey for a broker's file fails when the browser has a wider font | Tests | Low | Confirmed in the browser | S | Low | None | Yes, small |
+| BUG-179 | A device that never synced isn't told that the folder it picks is in Drive's bin | Sync, Google Drive | Low | By reading only | S | Low | One request more when such a device connects | Later |
+| BUG-180 | A deposit can be left unarchived beside its closing sale, after a restore on one of three devices | Sync, restore, deposits | Low | Confirmed by probe | S to M | Medium (what a merge suggests) | None | Later |
 
 ## Order of work
 
 Everything that is still open, first things first. Ordered by the harm it does in ordinary use. An entry marked "Needs OK" in the summary waits for that answer.
 
-1. **BUG-25.** The rest of a partly fixed entry: a balance is wrong when older entries are typed later. Needs OK.
-2. **BUG-144.** A corrected price abroad leaves the balance as it was.
-3. **BUG-145.** An old entry that shouldn't move money does so after an edit.
-4. **BUG-146.** A payout corrected in the bank's list leaves the deposit with the old figure.
-5. **BUG-150.** The app now says it when the browser has lost the data. A second copy on the device is still missing, so somebody with neither Drive nor a backup file loses everything. Rare. Needs OK.
-6. **BUG-30.** A person can lose the way into an old backup because of a wrong sentence. A change of text.
-7. **BUG-52.** An entry dated ahead changes today's balance. Needs OK.
-8. **BUG-28.** A card is paid twice for some days when it was paid by hand first. Needs OK, all devices together.
-9. **BUG-113.** A deposit pays out without its interest after a part was taken out. Needs OK.
-10. **BUG-147.** One wrong answer of a free service changes every total.
-11. **BUG-161.** A wallet's question that stays after the coins were found. The wrong answer takes them out of the total until the next good refresh. Small.
-12. **BUG-154.** The app names the entries whose account has another currency, and changes none. The merge could ask once for each account which currency was meant. Rare. Needs OK.
-13. **BUG-36.** Returns show a loss that never happened, for people who move coins between positions.
-14. **BUG-116.** An imported row can be left out, though the review lists it.
-15. **BUG-115.** Rare ways to write an amount are read wrongly in an import.
-16. **BUG-148.** A merge picks the older name in advance, for a category deleted on one device and renamed on the other.
-17. **BUG-174.** With three devices, a merge can ask the same question for ever. Picking the other answer once ends it, and no entry is lost. Needs OK.
-18. **BUG-152.** Sending stops after a broken connection, with a wrong reason. Rare, and nothing is lost.
-19. **BUG-31.** After a restore, sync can only go on in a roundabout way. Needs OK and care.
-20. **BUG-165.** Nothing says that a restore is running, or that it is done. Small.
-21. **BUG-173.** Two presses on a bin in the retirement calculator remove two rows. One timer. Needs OK.
-22. **BUG-39.** One damaged file makes a device give up its key. Rare.
-23. **BUG-124.** Undoing an import can bring a card payment back for too much. Rare, and hard to fix.
-24. **BUG-125.** The same place as BUG-124, rarer.
-25. **BUG-121.** A payment can move between two paying accounts. Needs an unusual history.
-26. **BUG-159.** Money at Kamino is missing from a new wallet without a word, until the next good refresh. Whether the real service ever answers that way isn't known.
-27. **BUG-122.** One kind of card file can't be imported.
-28. **BUG-120.** A wrong figure on the review, next to an answer that wasn't chosen.
-29. **BUG-170.** Small points on screens: a wrong word, small buttons, where the keyboard goes on.
-30. **BUG-123.** A small change of estimated interest isn't explained.
-31. **BUG-110.** A damaged backup is accepted. Files that the app wrote are fine.
-32. **BUG-112.** Only after a password reset that was cut short.
-33. **BUG-111.** Only with a full list of 3,000 deletions.
-34. **BUG-109.** Only for folders from July 2026 or before.
-35. **BUG-117.** No harm today. To be fixed before the next new field on an entry.
-36. **BUG-149.** The same for categories; together with BUG-117.
-37. **BUG-114.** Typing is slow in two forms with very large data.
-38. **BUG-151.** A question that comes twice. Its answer is refused, so nothing is lost.
-39. **BUG-118.** One kind of old entry can't be edited.
-40. **BUG-56.** A detour for editing a first deposit.
-41. **BUG-54.** A fee that is typed and not used.
-42. **BUG-53.** Three rare cases of the yearly return.
-43. **BUG-72.** A review that shows 50 rows of each kind only.
-44. **BUG-75.** Needs an unusual choice in a merge.
-45. **BUG-78.** A mistyped address shows an empty wallet.
-46. **BUG-79.** Small points about wallets.
-47. **BUG-77.** Not seen in real use.
-48. **BUG-55.** Needs two price refreshes at the same moment.
-49. **BUG-76.** Not seen in real use.
-50. **BUG-119.** Tests only; nothing a person can notice.
+1. **BUG-176.** A wrong return on every investment with rent or interest after its last value. New since v1.2.0, so it holds up the next release.
+2. **BUG-25.** The rest of a partly fixed entry: a balance is wrong when older entries are typed later. Needs OK.
+3. **BUG-144.** A corrected price abroad leaves the balance as it was.
+4. **BUG-145.** An old entry that shouldn't move money does so after an edit.
+5. **BUG-146.** A payout corrected in the bank's list leaves the deposit with the old figure.
+6. **BUG-150.** The app now says it when the browser has lost the data. A second copy on the device is still missing, so somebody with neither Drive nor a backup file loses everything. Rare. Needs OK.
+7. **BUG-30.** A person can lose the way into an old backup because of a wrong sentence. A change of text.
+8. **BUG-52.** An entry dated ahead changes today's balance. Needs OK.
+9. **BUG-28.** A card is paid twice for some days when it was paid by hand first. Needs OK, all devices together.
+10. **BUG-113.** A deposit pays out without its interest after a part was taken out. Needs OK.
+11. **BUG-147.** One wrong answer of a free service changes every total.
+12. **BUG-161.** A wallet's question that stays after the coins were found. The wrong answer takes them out of the total until the next good refresh. Small.
+13. **BUG-154.** The app names the entries whose account has another currency, and changes none. The merge could ask once for each account which currency was meant. Rare. Needs OK.
+14. **BUG-36.** Returns show a loss that never happened, for people who move coins between positions.
+15. **BUG-116.** An imported row can be left out, though the review lists it.
+16. **BUG-115.** Rare ways to write an amount are read wrongly in an import.
+17. **BUG-148.** A merge picks the older name in advance, for a category deleted on one device and renamed on the other.
+18. **BUG-174.** With three devices, a merge can ask the same question for ever. Picking the other answer once ends it, and no entry is lost. Needs OK.
+19. **BUG-152.** Sending stops after a broken connection, with a wrong reason. Rare, and nothing is lost.
+20. **BUG-31.** After a restore, sync can only go on in a roundabout way. Needs OK and care.
+21. **BUG-165.** Nothing says that a restore is running, or that it is done. Small.
+22. **BUG-173.** Two presses on a bin in the retirement calculator remove two rows. One timer. Needs OK.
+23. **BUG-39.** One damaged file makes a device give up its key. Rare.
+24. **BUG-124.** Undoing an import can bring a card payment back for too much. Rare, and hard to fix.
+25. **BUG-125.** The same place as BUG-124, rarer.
+26. **BUG-121.** A payment can move between two paying accounts. Needs an unusual history.
+27. **BUG-178.** A release can be held up by a test that depends on a font.
+28. **BUG-159.** Money at Kamino is missing from a new wallet without a word, until the next good refresh. Whether the real service ever answers that way isn't known.
+29. **BUG-122.** One kind of card file can't be imported.
+30. **BUG-120.** A wrong figure on the review, next to an answer that wasn't chosen.
+31. **BUG-170.** Small points on screens: a wrong word, small buttons, where the keyboard goes on.
+32. **BUG-177.** Help that stays on the screen after scrolling with a mouse, until Escape or a click.
+33. **BUG-123.** A small change of estimated interest isn't explained.
+34. **BUG-110.** A damaged backup is accepted. Files that the app wrote are fine.
+35. **BUG-112.** Only after a password reset that was cut short.
+36. **BUG-111.** Only with a full list of 3,000 deletions.
+37. **BUG-179.** A folder in the bin, picked on a new device. Whether Google offers one isn't known.
+38. **BUG-109.** Only for folders from July 2026 or before.
+39. **BUG-180.** Needs three devices, a deleted payout and a restore. The money is right.
+40. **BUG-117.** No harm today. To be fixed before the next new field on an entry.
+41. **BUG-149.** The same for categories; together with BUG-117.
+42. **BUG-114.** Typing is slow in two forms with very large data.
+43. **BUG-151.** A question that comes twice. Its answer is refused, so nothing is lost.
+44. **BUG-118.** One kind of old entry can't be edited.
+45. **BUG-56.** A detour for editing a first deposit.
+46. **BUG-54.** A fee that is typed and not used.
+47. **BUG-53.** Three rare cases of the yearly return.
+48. **BUG-72.** A review that shows 50 rows of each kind only.
+49. **BUG-75.** Needs an unusual choice in a merge.
+50. **BUG-78.** A mistyped address shows an empty wallet.
+51. **BUG-79.** Small points about wallets.
+52. **BUG-77.** Not seen in real use.
+53. **BUG-55.** Needs two price refreshes at the same moment.
+54. **BUG-76.** Not seen in real use.
+55. **BUG-119.** Tests only; nothing a person can notice.
 
 ## The bugs in detail
 
@@ -4516,6 +4526,114 @@ Area: Every screen with an ⓘ. Severity: Low. Confidence: Confirmed in the brow
 **Stored data.** None.
 
 **Status. Fixed** (2026-12-28). As suggested, once until the mouse leaves, so help that opened under the mouse and was sent away with Escape stays away. A tap, a click and the keyboard open it as before. Left: a mouse that rests on the ⓘ and then moves on it opens the help, also on its way to the ×. In a window up to about 410 px wide the help can then cover the × until the mouse is off both. The charts that show figures under the mouse are left as they are: they cover nothing. Test: "help opens when the mouse moves on it, not when it comes up under the mouse" (`e2e/journeys/investments.spec.ts`).
+
+### BUG-176. The yearly return of an investment is far too high once rent, a dividend or interest came in after its last value
+
+Area: Returns, investments, Dashboard. Severity: High. Confidence: Confirmed by probe and in the browser. Effort: S. Fix risk: Low to Medium (returns of holdings with an old value change). Worth fixing: Yes, before v1.3.0.
+
+- **Performance and storage.** None: the same calculation with another date at its end. Nothing stored. The return shown changes at the update for a holding whose last value is old. The owner was told so and wants it fixed (2026-12-28).
+
+**What happens.** The return of one holding is worked out as if it was sold for its last value on the day of that value. Payments that came in later are counted too, but not the time in which they came. Up to v1.2.0 a payment after the value took the value away, so a dash was shown. Since BUG-131 the value goes on counting, and the wrong return shows.
+
+**Steps.** A flat bought for 60,000 on 15/11/2026, with a value of 60,000 typed on 15/12/2026. Record a rent of 250 every 30 days, six times ("Dividend received"). Look at it on 13/06/2027.
+
+**Expected vs actual.** Expected: about 4.4% a year (1,500 on 60,000 is 2.5%, in 210 days). Actual: 32.0% in the list, in its window and in the table on the Dashboard. "Blended XIRR" over the same list says 4.4%. With 12 rents and a value typed two weeks after the purchase it is 132.0% where 5.0% is right. With a value typed on the day of the purchase it can be a dash or a huge number. The other way round: bought for 60,000, valued at 55,000 and six rents gives a loss that is several times too large.
+
+**The same without a payment, also in v1.2.0.** Bought for 60,000 on 01/01/2026 and valued at 61,000 on 15/01/2026: on 28/12/2026 the return is still 53.9%. Up to that day it is 1.7%, which is what the blended figure goes by.
+
+**How likely.** Every month for anyone who values something by hand and records its rent or interest. They see it at the update, without doing anything.
+
+**What is right.** The value, the gain, balances, net worth, the blended return, the portfolio's return and the import into the retirement calculator. A holding read from a wallet has no return until the next reading (`overtakenReading`).
+
+**Where.** `holdingCashflows` in `P/domain/holdings.ts:694` ends the flows on the day of the last valuation when no `asOf` is given. `holdingXirr` is called without one in `P/ui/Investments.tsx:339` (the list and its sorting by return), `P/ui/Investments.tsx:2173` (the holding's window) and `P/ui/Dashboard.tsx:112`. `portfolioReturn` and `src/utils/portfolioImport.ts` pass it.
+
+**Suggested fix.** Pass today in those three places, as the blended return does. Better, make `asOf` something that `holdingXirr` can't be called without, so that the next caller can't forget it. The explanations of the return say up to which day it goes.
+
+**To look at.** A position that was sold out or settled ends with its sale and must keep its return. A value or a payment dated after today. The return is worked out again when the day changes with the app open.
+
+**Tests.** With figures from a formula: bought for 60,000, a value of 60,000 typed 30 days later, one payment of 1,500 on day 365, looked at on that day: exactly 2.5%. Without a payment and with a value of 61,000 typed after 14 days, looked at on day 365: 1,000 / 60,000, so 1.67%. The flat in `e2e/journeys/investments.spec.ts` can check that the list, the window and the Dashboard say the same as the blended figure.
+
+**Effort and risk.** S. Low to Medium.
+
+**Stored data.** None.
+
+### BUG-177. Help can stay open after the page was scrolled with the mouse wheel
+
+Area: Every screen with an ⓘ. Severity: Low. Confidence: Confirmed in the browser. Effort: S. Fix risk: Low. Worth fixing: Yes, small.
+
+- **Performance and storage.** None.
+
+**What happens.** While help is open, a scroll puts it in its new place (`show`). A scroll that takes the ⓘ away from under the mouse closes the help first, and the scroll event that follows opens it again, before its listener is gone. The mouse is nowhere near it then, so nothing closes it. Several can be open at once.
+
+**Steps.** With a mouse: hover an ⓘ until its help opens, then turn the wheel. With one step of 400 px it stayed open 14 times out of 14, with eight steps of 50 px 4 times out of 14. The same in v1.2.0, at 390 and 1280 px.
+
+**Expected vs actual.** Expected: the help closes when the mouse is no longer on it. Actual: it stays on the screen.
+
+**What brings it back.** Escape, or a click elsewhere.
+
+**Where.** `InfoTip` in `src/components/retirement/ui.tsx:80`.
+
+**Suggested fix.** A scroll only moves help that is still open: it does nothing once the mouse has left. A variant like that gave 0 out of 14 in both cases. Help opened by a tap or the keyboard goes on moving with the page.
+
+**Effort and risk.** S. Low.
+
+**Stored data.** None.
+
+### BUG-178. The journey for a broker's file fails when the browser has a wider font
+
+Area: Tests. Severity: Low. Confidence: Confirmed in the browser. Effort: S. Fix risk: Low. Worth fixing: Yes, small.
+
+- **Performance and storage.** None.
+
+**What happens.** With Verdana as the font of the whole app, "a broker's file: read, imported again, corrected by hand and undone" (`e2e/journeys/broker.spec.ts:104`) fails each time: the click on "Alpha Works" in the list of investments hits the card or the bar at the bottom instead, until it gives up after 10 seconds. With this Mac's font, with Courier New and on GitHub it passes. A font that changes there could turn it red, and a red journey stops a release.
+
+**Why.** Not found yet. The list is scrolled to its end when it happens. Measured right after the click gave up, the name is in the middle of the screen with nothing over it, so a person can press it.
+
+**Where.** `openHolding` in `e2e/support/screens.ts:388`, or what the page does while it is scrolled there.
+
+**Suggested fix.** Find the cause first: something moves while the click is made. If it is the page, that is what to fix. No longer wait and no retry.
+
+**Effort and risk.** S. Low.
+
+**Stored data.** None.
+
+### BUG-179. A device that never synced isn't told that the folder it picks is in Drive's bin
+
+Area: Sync, Google Drive. Severity: Low. Confidence: By reading only. Effort: S. Fix risk: Low. Worth fixing: Later.
+
+- **Performance and storage.** Needs OK: one small request more when a device that never synced finds an empty folder.
+
+**What happens.** Since BUG-143 the app asks whether an empty folder is in the bin, but only on a device that has synced there before. A new device that is pointed at a folder in the bin finds it empty, sends its data there and says "Synced". No other device would see it.
+
+**How likely.** Not known: whether Google's window for picking a folder offers one that is in the bin wasn't tried.
+
+**What brings it back.** The data is on the device. Taking the folder out of the bin brings back what was sent.
+
+**Where.** `DriveSyncProvider.list` in `src/lib/google/drive-provider.ts:212`.
+
+**Suggested fix.** Ask once when a folder is connected, too.
+
+**Effort and risk.** S. Low.
+
+**Stored data.** None.
+
+### BUG-180. A deposit can be left unarchived beside its closing sale, after a restore on one of three devices
+
+Area: Sync, restore, deposits. Severity: Low. Confidence: Confirmed by probe. Effort: S to M. Fix risk: Medium (what a merge suggests). Worth fixing: Later.
+
+- **Performance and storage.** None.
+
+**What happens.** A deposit's payout is synced and then deleted on another device. The first device records it again. A third one restores a backup from between the two. With every suggestion accepted, the merges keep the deposit from the backup, which isn't archived, and the newer sale and bank entry beside it. Each is asked about. Devices with v1.2.0 alone end like this too.
+
+**What is right.** By reading: the money. A deposit with a closing sale counts as closed, archived or not, and "Settle it" isn't offered.
+
+**Where.** `restoredOver` and `suggestFor` in `src/lib/sync/merge.ts`, and `keptTwice` in `P/domain/recorded-twice.ts`.
+
+**Suggested fix.** None tried. The merge could take the archived deposit when it keeps its closing sale.
+
+**Effort and risk.** S to M. Medium.
+
+**Stored data.** None.
 
 ## Already in the backlog, not repeated as bugs
 
