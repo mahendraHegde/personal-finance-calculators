@@ -37,6 +37,7 @@ export function InfoTip({
 }) {
   const [anchor, setAnchor] = useState<TipAnchor | null>(null);
   const [top, setTop] = useState<number | null>(null);
+  const [hovered, setHovered] = useState(false);
   const wrap = useRef<HTMLSpanElement>(null);
   const bubble = useRef<HTMLSpanElement>(null);
   const id = useId();
@@ -85,12 +86,32 @@ export function InfoTip({
       window.removeEventListener("resize", show);
     };
   }, [open]);
+
+  // When the help goes away under the mouse (Escape), the browser doesn't say that the mouse left.
+  useEffect(() => {
+    if (!hovered) return;
+    const onMove = (e: MouseEvent) => {
+      if (!wrap.current?.contains(e.target as Node)) setHovered(false);
+    };
+    document.addEventListener("mousemove", onMove);
+    return () => document.removeEventListener("mousemove", onMove);
+  }, [hovered]);
+
   return (
     <span
       ref={wrap}
       className="relative inline-flex align-middle"
-      onMouseEnter={show}
-      onMouseLeave={hide}
+      // When the mouse moves on it, once until it leaves. Not when the ⓘ comes up under a mouse that
+      // rests, as in a window that opens there: nobody asked for the help then (BUG-175).
+      onMouseMove={(e) => {
+        if (hovered || (e.movementX === 0 && e.movementY === 0)) return;
+        setHovered(true);
+        show();
+      }}
+      onMouseLeave={() => {
+        setHovered(false);
+        hide();
+      }}
       // Close when focus leaves the ⓘ AND its bubble.  Tabbing into a bubble
       // taller than the screen lets arrow keys scroll it.
       onBlur={(e) => {

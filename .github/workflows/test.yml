@@ -72,12 +72,15 @@ jobs:
       - name: Journeys
         run: npm run e2e
 
-      # What every device showed when a journey failed. Made-up data only.
+      # What every device showed when a journey failed. Made-up data only, and the last commit's message
+      # and author, which are public already.
       - name: Keep the report of a failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: journeys-report
           path: e2e/.report
+          # The folder's name starts with a dot: without this nothing in it is kept.
+          include-hidden-files: true
           if-no-files-found: ignore
           retention-days: 14

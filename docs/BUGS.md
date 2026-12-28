@@ -4,7 +4,7 @@
 
 An audit of the Portfolio (investment) app at commit 3b065d6, the version that is deployed. The aim was to find and document problems, not to fix them. No source or test file was changed.
 
-There are 174 entries: 3 Critical, 41 High, 73 Medium and 57 Low. 123 are fixed and 50 are still open. 1 stays as it is, as the owner decided. BUG-80 and BUG-81 were added on 2026-12-18 by a later review of sync, BUG-82 and BUG-83 on 2026-12-19, and BUG-84 on 2026-12-19 while measuring B22 on the large test data. BUG-85 to BUG-107 were added on 2026-12-23 by a second check of the CSV import, which also ran every open import entry again on v1.1.0. All of them still happened there. `docs/BACKLOG.md` groups them into B30 to B38, which fixed them the same day. BUG-108 and BUG-109 were added on 2026-12-24 by the last review of what a deletion leaves behind. BUG-110 to BUG-125 were added on 2026-12-25 and 2026-12-26 by the reviews of the changes planned as v1.2.0, and are open. BUG-126 to BUG-129 were added on 2026-12-26 by the review before that release. BUG-130 to BUG-149 were added on 2026-12-26, after it, by a round of tests that use the app in a browser as a person does. All of them were seen there. BUG-130 to BUG-143 were fixed on 2026-12-26 and 2026-12-27. BUG-150 and BUG-151 were added the same day, each the cause of a journey that failed now and then: one in the browser, when the app is killed in the middle of a write, and one in the app, when "Review now" is tapped twice. BUG-152 was seen the same day, while testing what a lost answer from Drive does. BUG-153 to BUG-156 were found while the first 14 of them were fixed. BUG-157 to BUG-159 were found on 2026-12-27, while the journeys for broker files, bank files and wallets were written, and BUG-160 the same day, while checking what BUG-157 leaves behind. BUG-161 to BUG-174 were found the same day by the reviews of the fixes for BUG-150 to BUG-160. What to fix first is in "Order of work" below the summary. Several entries are small and share one cause, so the number of separate fixes is lower than the number of entries.
+There are 175 entries: 3 Critical, 41 High, 73 Medium and 58 Low. 124 are fixed and 50 are still open. 1 stays as it is, as the owner decided. BUG-80 and BUG-81 were added on 2026-12-18 by a later review of sync, BUG-82 and BUG-83 on 2026-12-19, and BUG-84 on 2026-12-19 while measuring B22 on the large test data. BUG-85 to BUG-107 were added on 2026-12-23 by a second check of the CSV import, which also ran every open import entry again on v1.1.0. All of them still happened there. `docs/BACKLOG.md` groups them into B30 to B38, which fixed them the same day. BUG-108 and BUG-109 were added on 2026-12-24 by the last review of what a deletion leaves behind. BUG-110 to BUG-125 were added on 2026-12-25 and 2026-12-26 by the reviews of the changes planned as v1.2.0, and are open. BUG-126 to BUG-129 were added on 2026-12-26 by the review before that release. BUG-130 to BUG-149 were added on 2026-12-26, after it, by a round of tests that use the app in a browser as a person does. All of them were seen there. BUG-130 to BUG-143 were fixed on 2026-12-26 and 2026-12-27. BUG-150 and BUG-151 were added the same day, each the cause of a journey that failed now and then: one in the browser, when the app is killed in the middle of a write, and one in the app, when "Review now" is tapped twice. BUG-152 was seen the same day, while testing what a lost answer from Drive does. BUG-153 to BUG-156 were found while the first 14 of them were fixed. BUG-157 to BUG-159 were found on 2026-12-27, while the journeys for broker files, bank files and wallets were written, and BUG-160 the same day, while checking what BUG-157 leaves behind. BUG-161 to BUG-174 were found the same day by the reviews of the fixes for BUG-150 to BUG-160. BUG-175 was found on 2026-12-28 by the first run of the journeys on GitHub, and fixed that day. What to fix first is in "Order of work" below the summary. Several entries are small and share one cause, so the number of separate fixes is lower than the number of entries.
 
 **In scope.** Everything under `src/features/portfolio/` and the libraries it uses (`src/lib/money`, `fx`, `prices`, `sync`, `storage`, `crypto`, `google`, `solana`, `evm`, `util`), and how `src/App.tsx` mounts it. The retirement calculator was out of scope.
 
@@ -203,6 +203,7 @@ There are 174 entries: 3 Critical, 41 High, 73 Medium and 57 Low. 123 are fixed 
 | BUG-172 | A double press on a line of the list also answers for that holding in its window, and one on "delete" in Manage archives | Investments, wallets, Manage | Medium | Confirmed in the browser | S | Low | Seven buttons are off for a second. No timer more | Fixed |
 | BUG-173 | A double press on the bin of a row in the retirement calculator removes the next row too | Retirement calculator | Low | Confirmed in the browser | S | Low | Needs OK: the bins are off for a second after each. One timer | Yes, small |
 | BUG-174 | A merge asks about one entry again and again, on three devices, after a correction, a deletion and the same file again | Sync, merge, import | Medium | Confirmed by probe | S to M | Medium (which copy a merge suggests) | Needs OK: up to 65 bytes on such a record, and a merge changes its time | Yes, after BUG-148 |
+| BUG-175 | Help that nobody asked for opens when an ⓘ comes up under a resting mouse, and can cover the × of the window | Every screen with an ⓘ | Low | Confirmed in the browser | S | Low | None | Fixed |
 
 ## Order of work
 
@@ -4489,6 +4490,32 @@ Area: Sync, merge, import. Severity: Medium. Confidence: Confirmed by probe. Eff
 **Stored data.** Up to about 65 bytes on such a record, in the field `author` that is there already. Edit times change.
 
 Test: "[three devices] BUG-174, open" in `tests/two-devices.test.ts`. It passes while the bug is there, and says what to turn round once it is fixed.
+
+### BUG-175. Help that nobody asked for opens when an ⓘ comes up under a resting mouse, and can cover the × of the window
+
+Area: Every screen with an ⓘ. Severity: Low. Confidence: Confirmed in the browser. Effort: S. Fix risk: Low. Worth fixing: Yes.
+
+- **Performance and storage.** None. One comparison when the mouse moves on an ⓘ, and one listener more from then until it has left.
+
+**What happens.** An ⓘ opens its help when the mouse comes on it. A browser also says that the mouse came on something when that thing appears under a mouse that didn't move. So the help opened by itself in a window that opened with an ⓘ in the place that was just clicked. The help of "Figures" is 288 px wide and over 500 px high, so on a narrow screen it can lie over the window's ×.
+
+**Steps.** With a mouse, a window of 390x844: click an investment in the list low enough that the page scrolls to it, or where "Figures" comes up in its window.
+
+**Expected vs actual.** Expected: the window opens, and nothing is over it. Actual: the help of "Figures" is open. With the fonts of GitHub's machines it covered the ×, and a click there did nothing.
+
+**How likely.** Only with a mouse. On a phone there is none that rests.
+
+**What brings it back.** Moving the mouse away from the ⓘ and the help. In Chrome, Escape didn't help when the help lay over its own ⓘ: it opened again at once.
+
+**Where.** `InfoTip` in `src/components/retirement/ui.tsx` (`onMouseEnter`).
+
+**Suggested fix.** Open on the first movement of the mouse on the ⓘ, not when it appears there.
+
+**Effort and risk.** S. Low.
+
+**Stored data.** None.
+
+**Status. Fixed** (2026-12-28). As suggested, once until the mouse leaves, so help that opened under the mouse and was sent away with Escape stays away. A tap, a click and the keyboard open it as before. Left: a mouse that rests on the ⓘ and then moves on it opens the help, also on its way to the ×. In a window up to about 410 px wide the help can then cover the × until the mouse is off both. The charts that show figures under the mouse are left as they are: they cover nothing. Test: "help opens when the mouse moves on it, not when it comes up under the mouse" (`e2e/journeys/investments.spec.ts`).
 
 ## Already in the backlog, not repeated as bugs
 

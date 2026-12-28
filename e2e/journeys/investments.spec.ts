@@ -208,6 +208,55 @@ test("a deposit that pays out, and a flat that is let", async ({ world }) => {
   book.investments = { Flat: 60_000 };
   await safe(book, phone);
 
+  // On a computer: the mouse rests where a window brings its help up, which can lie over the window's \u00D7 (BUG-175).
+  await test.step("help opens when the mouse moves on it, not when it comes up under the mouse", async () => {
+    const { page } = phone;
+    const { mouse, keyboard } = page;
+    const help = app.dialog(phone).getByRole("button", { name: 'What is "Figures"?' });
+    const tip = page.getByRole("tooltip");
+    await app.openHolding(phone, "Flat");
+    const at = (await help.boundingBox())!;
+    const [x, y] = [at.x + at.width / 2, at.y + at.height / 2];
+    await app.close(phone);
+    await mouse.move(x, y);
+    await page.getByRole("main").getByRole("button", { name: "View & history" }).press("Enter");
+    await expect.poll(() => help.evaluate((e) => e.parentElement!.matches(":hover")), "the help is under the mouse").toBe(true);
+    await mouse.move(x, y); // the same place: some browsers say so again, as Safari does after a scroll
+    // Time for the help to be drawn, if it opened.
+    await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+    await expect(tip, "nobody asked").toHaveCount(0);
+
+    await mouse.move(x + 3, y + 2);
+    await expect(tip, "the mouse moved on it").toBeVisible();
+    await keyboard.press("Escape");
+    await expect(tip, "sent away").toHaveCount(0);
+    await mouse.move(x, y, { steps: 3 });
+    await expect(tip, "and it stays away").toHaveCount(0);
+    await mouse.click(x, y);
+    await expect(tip, "a press on it").toBeVisible();
+    await mouse.move(x, 1);
+    await expect(tip, "the mouse left").toHaveCount(0);
+
+    await mouse.move(x, y);
+    await expect(tip, "it came back from above").toBeVisible();
+    await mouse.move(1, y);
+    await expect(tip, "and left again").toHaveCount(0);
+    await mouse.move(x, y);
+    await expect(tip, "it came back from the side").toBeVisible();
+
+    // Sent away while the mouse reads it: the help is gone from under the mouse.
+    const text = (await tip.boundingBox())!;
+    await mouse.move(text.x + text.width - 20, text.y + text.height - 20);
+    await expect(tip, "it can be read").toBeVisible();
+    await keyboard.press("Escape");
+    await expect(tip, "sent away").toHaveCount(0);
+    await mouse.move(1, 1);
+    await mouse.move(x, y);
+    await expect(tip, "the next time it opens again").toBeVisible();
+    await mouse.move(1, 1);
+    await app.close(phone);
+  });
+
   await test.step("the payout's entry in the bank says that it belongs to the deposit", async () => {
     await app.openEntry(phone, "FD settled: Year deposit");
     const form = await app.dialog(phone).innerText();
