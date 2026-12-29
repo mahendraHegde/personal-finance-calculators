@@ -27,7 +27,8 @@ const TYPES: Record<string, string> = {
 const NO_ANSWER = /^Failed to load resource: net::ERR_/;
 
 export type Row = Record<string, unknown> & { id: string };
-/** Everything the app has stored: collection, id, record. */
+/** Everything the app has stored: collection, id, record. The rules of recurring payments lie in the
+ *  store of the settings (docs/MIGRATION_HISTORY.md), and are the collection `recurring` here. */
 export type Stored = Record<string, Record<string, Row>>;
 
 export class Device {
@@ -260,9 +261,9 @@ export class Device {
     }
   }
 
-  /** What is on the device's disk, or one collection of it, read and never written. */
-  stored(only?: string): Promise<Stored> {
-    return this.page.evaluate(async (only) => {
+  /** What is on the device's disk, or one store of it, read and never written. */
+  async stored(only?: string): Promise<Stored> {
+    const all: Stored = await this.page.evaluate(async (only) => {
       const db = await new Promise<IDBDatabase>((yes, no) => {
         const asked = indexedDB.open("portfolio");
         asked.onsuccess = () => yes(asked.result);
@@ -280,6 +281,12 @@ export class Device {
       db.close();
       return all;
     }, only);
+    if (all.settings) {
+      const rules = Object.entries(all.settings).filter(([id]) => id.startsWith("recurring:"));
+      all.recurring = Object.fromEntries(rules);
+      for (const [id] of rules) delete all.settings[id];
+    }
+    return all;
   }
 
   /** From here on the browser may note this in its console: the journey itself breaks something. */

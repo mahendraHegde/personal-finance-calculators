@@ -14,10 +14,15 @@ export const Collections = {
   holdingEvents: "holdingEvents",
   fxRates: "fxRates",
   settings: "settings",
+  recurring: "recurring",
   // Device-local only: a short log of CSV imports so each can be undone. Stripped from
   // backups AND Drive sync (see store.stripLocal) — ephemeral, no long-term value.
   importBatches: "importBatches",
 } as const;
+
+/** PERSISTED: every id of a recurring rule and of its entries begins with this, on every device. Never
+ *  change it. It has to sort after "app", the id of the settings row (see SCHEMA). */
+export const RECURRING_PREFIX = "recurring:";
 
 // NO secondary indexes: the store loads each collection fully into memory on
 // init() (plain getAll by id) and does ALL filtering/sorting/grouping/aggregation
@@ -28,6 +33,11 @@ export const Collections = {
 // them (note: a transactions [accountId,date] index must also cover transfer
 // DESTINATIONS, which the old account_date index missed). The adapter's generic
 // index/pagination machinery stays — it's exercised by lib.test's own schema.
+//
+// The recurring rules are kept in the store of `settings`, not in one of their own: a new store needs a
+// higher version, and then an older copy of the app in the same browser (another tab, a roll back) can't
+// open its own data any more. An older copy reads only the first row there, which stays the settings row
+// "app", keeps the store as it is on a restore, a merge and a load, and never sends any of it.
 export const SCHEMA: StorageSchema = {
   version: 3,
   collections: [
@@ -39,6 +49,7 @@ export const SCHEMA: StorageSchema = {
     { name: Collections.holdingEvents },
     { name: Collections.fxRates },
     { name: Collections.settings },
+    { name: Collections.recurring, within: { store: Collections.settings, prefix: RECURRING_PREFIX } },
     { name: Collections.importBatches },
   ],
 };
@@ -51,12 +62,18 @@ export const SCHEMA: StorageSchema = {
  *  would stop an older copy in the same browser from opening its own data. */
 export const CORRECTIONS_DOC_VERSION = 4;
 
-/** The newest `schemaVersion` this build reads. */
-export const KNOWN_DOC_VERSION = CORRECTIONS_DOC_VERSION;
+/** The same once the data holds a recurring rule, which copies before it was there don't know. v1.2.0 and
+ *  v1.3.0 refuse such a file for its version and for the collection alike, and say to update the app.
+ *  v1.1.0, which doesn't look at the collections, then loads it only after the person has reviewed it. */
+export const RECURRING_DOC_VERSION = 5;
 
-/** The `schemaVersion` a document of `data` carries: `CORRECTIONS_DOC_VERSION` when it holds a
- *  correction of its own type, otherwise `SCHEMA.version`, which older copies load as before. */
+/** The newest `schemaVersion` this build reads. */
+export const KNOWN_DOC_VERSION = RECURRING_DOC_VERSION;
+
+/** The `schemaVersion` a document of `data` carries: the lowest one that says what is in it. Without a rule
+ *  and a correction of its own type that is `SCHEMA.version`, which older copies load as before. */
 export function docSchemaVersion(data: Record<string, readonly Entity[]>): number {
+  if (data[Collections.recurring]?.length) return RECURRING_DOC_VERSION;
   const txns = (data[Collections.transactions] ?? []) as readonly { type?: unknown }[];
   return txns.some((t) => t.type === "correction") ? CORRECTIONS_DOC_VERSION : SCHEMA.version;
 }

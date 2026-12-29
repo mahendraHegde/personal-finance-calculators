@@ -242,3 +242,5 @@ figure or a missing feature.
 - Never roll back past: v1.2.0 (an entry notes which row of an imported file it stands for: an older
   copy drops that note when it edits the entry, and can change or remove a card payment that the
   bank's file has).
+- Never roll back past: v1.4.0 (recurring payments: an older copy adds none, and once there is a rule
+  it can't load the sync folder or a backup).

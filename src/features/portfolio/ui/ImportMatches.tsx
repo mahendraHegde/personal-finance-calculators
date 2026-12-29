@@ -5,8 +5,10 @@
 import { useState, type ReactNode } from "react";
 import { formatDate, formatMoneyExact } from "../../../lib/util/format";
 import { isAutopayTransaction, parseAutopayId } from "../domain/autopay";
+import { isRecurringTransaction } from "../domain/recurring";
 import { autopays, importTxnIdPrefix } from "../domain/import/matches";
 import { answerSame, itIsThisOne, joinable, lookAlikes, olderAnswers, sameGroup, type Covered, type Group, type ReviewState } from "../domain/import/review";
+import type { NotInFile } from "../domain/import/not-in-file";
 import type { TxnImportPlan } from "../domain/import/transactions";
 import { isAssetAccount } from "../domain/networth";
 import type { Account, ID, Transaction } from "../model/types";
@@ -14,6 +16,7 @@ import type { PortfolioState } from "../state/store";
 import { Field, Select } from "./components";
 import { accountLabel, categoryPath, plural } from "./helpers";
 import { Question, type Answer } from "./ImportShared";
+import { daysText, notInFileText } from "./import-figures";
 
 const FEW = 5;
 
@@ -111,6 +114,8 @@ function sentence(t: Transaction, name: (id: ID | undefined) => string): ReactNo
 function origin(state: PortfolioState, t: Transaction): string {
   const from = isAutopayTransaction(t)
     ? "recorded by the card's auto-pay"
+    : isRecurringTransaction(t)
+      ? "added as a recurring payment"
     : t.id.startsWith(importTxnIdPrefix(t.accountId))
       ? "from an earlier import"
       : t.type === "transfer"
@@ -176,7 +181,7 @@ export function SameQuestion({ state, plan, answers, onAnswers, accounts }: Prop
   return (
     <GroupQuestion<"same" | "different">
       title={n === 1 ? "1 row looks like an entry you already have. Is it the same one?" : `${n} rows look like entries you already have. Are they the same?`}
-      intro={`The account, the amount and the direction are the same, and the days are ${sameDay ? "the same too" : "close"}.`}
+      intro={`The account, the amount and the direction are the same, and ${daysText(rows)}.`}
       items={rows.map((m) => ({
         n: m.n,
         lines: [<>In the file: {sentence(m.row, name)}</>, <>Already here: {sentence(m.stored, name)} ({origin(state, m.stored)})</>],
@@ -195,6 +200,42 @@ export function SameQuestion({ state, plan, answers, onAnswers, accounts }: Prop
         { value: "different", label: n === 1 ? "A different payment: import it too" : "Different payments: import them too", detail: "Both the entry you have and the file's row are then there." },
       ]}
     />
+  );
+}
+
+/** "Not in this file: Netflix, ₹649 on Feb 5, 2027." Only said: no answer is needed. */
+export function NotInFileNotice({ list }: { list: readonly NotInFile[] }) {
+  return (
+    <>
+      {notInFileText(list).map((box) => (
+        <NoticeBox key={box.advice} {...box} />
+      ))}
+    </>
+  );
+}
+
+function NoticeBox({ title, lines, advice }: ReturnType<typeof notInFileText>[number]) {
+  const [all, setAll] = useState(false);
+  const shown = all ? lines : lines.slice(0, FEW);
+  return (
+    <div className="rounded-lg bg-amber-50 p-3 text-xs text-amber-800">
+      <p className="text-sm font-medium">{title}</p>
+      {lines.length === 1 ? (
+        <p className="mt-1">{lines[0]}</p>
+      ) : (
+        <ul className="mt-1 list-disc space-y-1 pl-4">
+          {shown.map((l, i) => (
+            <li key={i}>{l}</li>
+          ))}
+        </ul>
+      )}
+      {lines.length > shown.length && (
+        <button type="button" className="min-h-11 text-sm text-blue-700" onClick={() => setAll(true)}>
+          Show the other {lines.length - shown.length}
+        </button>
+      )}
+      <p className="mt-1">{advice}</p>
+    </div>
   );
 }
 

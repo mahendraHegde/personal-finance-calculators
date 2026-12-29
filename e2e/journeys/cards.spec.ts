@@ -1,6 +1,7 @@
 // A credit card that a bank account pays by itself: each statement is paid once, with what it
 // says, whichever device records it.
 
+import * as rec from "../support/recurring";
 import * as app from "../support/screens";
 import { type Book, holds, safe } from "../support/safety";
 import * as sync from "../support/sync";
@@ -23,7 +24,19 @@ test("a card's statements over two months, on two devices", async ({ world }) =>
   });
   await app.addEntry(phone, { amount: "1000", date: "02/12/2026", account: "Red Card", note: "Shoes" });
   await app.addEntry(phone, { type: "Income", amount: "100", date: "09/12/2026", account: "Red Card", note: "Refund" });
-  const book: Book = { balances: { "City Bank": 100_000, "Red Card": -900 }, entries: { Shoes: 1_000, Refund: 100 } };
+  // Another card with a bank of its own. A recurring expense is paid with it from January on.
+  await app.addAccount(phone, { name: "Savings", currency: "INR", opening: "20000", asOf: "01/11/2026" });
+  await app.addAccount(phone, { name: "Blue Card", type: "credit card", currency: "INR", autoPay: { from: "Savings", closes: "20", paid: "5" } });
+  await rec.addRule(phone, { name: "Music", amount: "300", every: "Every month", first: "17/01/2027", account: "Blue Card" });
+  // What that bank pays for the card on 5 January, as the person knows it. The app has none of its purchases yet.
+  await rec.addRule(phone, { name: "Card bill", amount: "900", every: "Every month", first: "05/01/2027", last: "05/01/2027", account: "Savings" });
+  const music: Record<string, number> = {};
+  const bill: Record<string, number> = {};
+  const book: Book = {
+    balances: { "City Bank": 100_000, "Red Card": -900, Savings: 20_000, "Blue Card": 0 },
+    entries: { Shoes: 1_000, Refund: 100 },
+    recurring: { Music: music, "Card bill": bill },
+  };
   await safe(book, phone);
   await sync.shareFrom(world, phone);
   await sync.join(world, laptop);
@@ -33,8 +46,9 @@ test("a card's statements over two months, on two devices", async ({ world }) =>
     await world.days(30);
     await untilPaid(world);
   });
+  bill["2027-01-05"] = 900;
   book.entries["Statement auto-pay"] = 900;
-  book.balances = { "City Bank": 99_100, "Red Card": 0 };
+  book.balances = { "City Bank": 99_100, "Red Card": 0, Savings: 19_100, "Blue Card": 0 };
   await safe(book, phone);
   await safe(book, laptop);
 
@@ -45,8 +59,8 @@ test("a card's statements over two months, on two devices", async ({ world }) =>
     await app.addEntry(phone, { amount: "50", date: "13/01/2027", account: "Red Card", note: "Cinema" });
   });
   // The payment follows its statement, 1,000 - 100 + 300, and nothing newer.
-  await safe({ balances: { "City Bank": 98_800, "Red Card": 0 }, entries: { ...book.entries, Forgotten: 300, "Statement auto-pay": 1_200 } }, laptop);
-  await safe({ balances: { "City Bank": 99_100, "Red Card": -750 }, entries: { ...book.entries, Dinner: 700, Cinema: 50 } }, phone);
+  await safe({ ...book, balances: { ...book.balances, "City Bank": 98_800 }, entries: { ...book.entries, Forgotten: 300, "Statement auto-pay": 1_200 } }, laptop);
+  await safe({ ...book, balances: { ...book.balances, "Red Card": -750 }, entries: { ...book.entries, Dinner: 700, Cinema: 50 } }, phone);
 
   await test.step("they are combined", async () => {
     await phone.offline(false);
@@ -60,16 +74,45 @@ test("a card's statements over two months, on two devices", async ({ world }) =>
     await sync.load(world, phone);
   });
   Object.assign(book.entries, { Forgotten: 300, Dinner: 700, Cinema: 50, "Statement auto-pay": 1_200 });
-  book.balances = { "City Bank": 98_800, "Red Card": -750 };
+  Object.assign(book.balances, { "City Bank": 98_800, "Red Card": -750 });
   await safe(book, phone, laptop);
 
-  await test.step("the statement of 20 January is paid on 5 February", async () => {
+  await test.step("the blue card's file has a purchase of that amount: auto-pay now pays for it, in place of the bill", async () => {
+    await app.startImport(phone, "Blue Card", "blue.csv", "Date,Description,Debit,Credit\n18/12/2026,COAT,900.00,\n");
+    await app.reviewImport(phone);
+    await app.answer(phone, /^Yes, count them in the balance/);
+    await app.answer(phone, /^Auto-pay's: take the other out/);
+    expect(await app.doImport(phone)).toContain("Imported 1 transaction, took out 1");
+    await app.finish(phone, "Done");
+    await sync.sent(world, phone);
+    await sync.asSuggested(world, laptop);
+  });
+  // The 900 left the bank once, before the import and after it.
+  const once: Book = { ...book, entries: { ...book.entries, COAT: 900, "Statement auto-pay": [1_200, 900] }, recurring: { Music: music, "Card bill": {} } };
+  await safe(once, phone, laptop);
+  await rec.nothingAsked(laptop);
+
+  await test.step("that import is undone: the bill is there again, and auto-pay pays for a tea of that statement alone", async () => {
+    await app.addEntry(phone, { amount: "20", date: "19/12/2026", account: "Blue Card", note: "Tea" });
+    expect(await app.undoLastImport(phone)).toBe("Import undone. Took out 1 transaction. Put back 1 entry.");
+    await sync.sent(world, phone);
+    await sync.asSuggested(world, laptop);
+  });
+  Object.assign(book.entries, { Tea: 20, "Statement auto-pay": [1_200, 20] });
+  book.balances.Savings = 19_080;
+  await safe(book, phone, laptop);
+  await rec.nothingAsked(laptop);
+
+  await test.step("the statements of 20 January are paid on 5 February", async () => {
     await world.days(28);
     await untilPaid(world);
   });
-  book.entries["Statement auto-pay"] = [1_200, 750];
-  book.balances = { "City Bank": 98_050, "Red Card": 0 };
+  // The music of 17 January is on the blue card's statement: one opening adds it, and then what pays for it.
+  music["2027-01-17"] = 300;
+  book.entries["Statement auto-pay"] = [1_200, 20, 750, 300];
+  book.balances = { "City Bank": 98_050, "Red Card": 0, Savings: 19_080 - 300, "Blue Card": 0 };
   await safe(book, phone);
+  await rec.stop(phone, "Music"); // nothing goes to the blue card any more
 
   await test.step("auto-pay is switched off while another tab stays open, which nobody looks at again: it pays nothing", async () => {
     await app.addEntry(phone, { amount: "400", date: "11/02/2027", account: "Red Card", note: "Lamp" });
@@ -87,7 +130,7 @@ test("a card's statements over two months, on two devices", async ({ world }) =>
     await other.page.close();
   });
   Object.assign(book.entries, { Lamp: 400, Vase: 30 });
-  book.balances = { "City Bank": 98_020, "Red Card": -400 };
+  Object.assign(book.balances, { "City Bank": 98_020, "Red Card": -400 });
   await safe(book, phone);
 });
 

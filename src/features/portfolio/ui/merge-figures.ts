@@ -12,8 +12,9 @@ import type { CashMovement } from "../domain/cash-link";
 import { isClosed } from "../domain/holdings";
 import { isRecordOnly } from "../domain/lent";
 import { netWorth } from "../domain/networth";
+import { parseRecurringId, withDueRecurring } from "../domain/recurring";
 import { Collections } from "../model/schema";
-import type { Account, Category, Holding, HoldingEvent, Person, Transaction } from "../model/types";
+import type { Account, Category, Holding, HoldingEvent, Person, RecurringRule, Transaction } from "../model/types";
 import { countedAfter } from "../domain/other-currency";
 import { mergeResult } from "../state/merge-result";
 import type { PortfolioState } from "../state/store";
@@ -78,6 +79,7 @@ export function stateAfterMerge(state: PortfolioState, data: Record<string, Keye
     transactions: take<Transaction>(Collections.transactions, state.transactions),
     holdings: take<Holding>(Collections.holdings, state.holdings),
     holdingEvents: take<HoldingEvent>(Collections.holdingEvents, state.holdingEvents),
+    recurring: take<RecurringRule>(Collections.recurring, state.recurring),
   };
 }
 
@@ -90,7 +92,8 @@ const AUTOPAY_PASSES = 10;
  *  itself only adds or updates due payments, so a pass can still remove one the merged data no
  *  longer owes (a refund that came with the other device's records), and the next pass can then
  *  record another (under card terms the merge changed). The figures are of the data once that has
- *  settled, which is what the dashboard then shows. `hints`: what an
+ *  settled, which is what the dashboard then shows. When a payment goes that a recurring rule was left to,
+ *  the rule's own is added again. `hints`: what an
  *  import tells auto-pay, for the pass it is written with. */
 export function afterAutopay(state: PortfolioState, asOf: string, hints?: AutopayHints): PortfolioState {
   let s = state;
@@ -110,6 +113,9 @@ export function afterAutopay(state: PortfolioState, asOf: string, hints?: Autopa
     }
     next.push(...puts.values());
     s = { ...s, transactions: next };
+    if (s.recurring.some((r) => Object.values(r.settled ?? {}).some((id) => gone.has(id)))) {
+      s = { ...s, transactions: withDueRecurring(s.recurring, s.accounts, next, asOf, "", s)?.transactions ?? next };
+    }
   }
   return s;
 }
@@ -382,6 +388,18 @@ export function changeText(before: number, after: number, currency: string, word
 /** Names in a sentence: all of them up to four, else the first three and how many more. */
 export const listedNames = (names: readonly string[]): string =>
   names.length <= 4 ? names.join(", ") : `${names.slice(0, 3).join(", ")} and ${(names.length - 3).toLocaleString()} more`;
+
+/** The payments that differ, and that the app works out again by itself: a card's, and a recurring one's. */
+export function workedOutNote({ workedOut = [] }: Pick<MergePlan, "workedOut">): string {
+  const recurring = workedOut.filter((id) => parseRecurringId(id)).length;
+  const cards = workedOut.length - recurring;
+  const nothing = "once the merge is written, so there's nothing to choose.";
+  const said: string[] = [];
+  if (cards > 0) said.push(` That includes ${cards === 1 ? "1 automatic card payment" : `${cards} automatic card payments`} whose amount or currency differs: auto-pay works both out again from the card's charges ${nothing}`);
+  if (recurring === 1) said.push(` That includes 1 payment of a recurring one that differs: it goes by what is set for that recurring payment ${nothing}`);
+  if (recurring > 1) said.push(` That includes ${recurring} payments of recurring ones that differ: they go by what is set for those recurring payments ${nothing}`);
+  return said.join("");
+}
 
 /** The line under the net worth figure: the change, or why there is no figure. */
 export function netWorthNote(f: MergeFigures): string {

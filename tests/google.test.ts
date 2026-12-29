@@ -4458,7 +4458,7 @@ section("[google/unusable] a snapshot this app can't use is not loaded, nothing 
 {
   const cases: [string, (doc: AnyDoc) => unknown, string][] = [
     ["in a later format", () => '{"format":"pfdb-v3","iv":"AAAA","ciphertext":"AAAA"}', NEWER_SNAPSHOT],
-    ["from a newer version of the app", (doc) => ({ ...doc, schemaVersion: 5 }), NEWER_SNAPSHOT],
+    ["from a newer version of the app", (doc) => ({ ...doc, schemaVersion: 6 }), NEWER_SNAPSHOT],
     ["without a version", (doc) => ({ ...doc, version: undefined }), `A snapshot in the shared folder has no usable version number, ${SAVE_AGAIN}`],
     ["with one record twice", withRows((all) => [...all, all[0]]), DAMAGED_SNAPSHOT],
   ];

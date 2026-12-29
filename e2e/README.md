@@ -6,7 +6,7 @@ are in `CLAUDE.md` under "Tests".
 
 ```bash
 npx playwright install chromium   # once
-npm run e2e                       # all of them, 17 minutes with one worker, less with the usual three
+npm run e2e                       # all of them, 20 to 40 minutes with two workers, by how busy the machine is
 npm run e2e -- sync               # one file
 npm run e2e -- -g "tablet"        # one journey, by a part of its name
 npm run e2e -- sync --headed      # and watch it
@@ -20,9 +20,10 @@ one. The first run builds that release from its tag, which takes a minute more.
 | File | What it goes through | What it would notice |
 |---|---|---|
 | `everyday` | Entries of every kind, changed, corrected, deleted; forms with odd input; double presses; two tabs; an account whose currency changed on another device | A wrong balance, a value saved that wasn't typed |
-| `cards` | Two months of card statements with auto-pay, on two devices, also when each has its own exchange rates | A payment recorded twice, late or never |
+| `recurring` | Recurring expenses and income of every kind over half a year; a payment that is there already; three devices that add, stop, change and delete the same ones; a date that is a year ahead, two tabs, a phone that dies while it adds them | A payment added twice, never, with a wrong date or price, or back after it was deleted |
+| `cards` | Two months of card statements with auto-pay, on two devices, also when each has its own exchange rates, and a card with recurring expenses: one is paid with it, and one is the bank's payment for it until the card's file comes | A payment recorded twice, late or never |
 | `investments` | A fund, a coin with a live price, one whose trades are taken out again, a deposit, a flat that is let | A wrong value, a payout or rent that gets lost |
-| `import` | A bank's files that overlap, matching, undo. Files of two banks and a card, each written in its own way, and files that can't be used | Rows doubled or lost, an undo that takes too much, a wrong sign, date or amount, a card payment that counts twice |
+| `import` | A bank's files that overlap, matching, undo. Files of two banks and a card, each written in its own way, and files that can't be used. A recurring payment that the bank has with another amount | Rows doubled or lost, an undo that takes too much, a wrong sign, date or amount, a card payment or a recurring one that counts twice |
 | `broker` | A broker's file with trades of all kinds, read again, corrected by hand, undone; the same file on two devices | Wrong units or cost, trades doubled, an estimate of what was there before that is lost |
 | `wallets` | Two crypto wallets over some days, coins that come and go, services that are down, too busy, late, or answer with an error or with nothing, two devices | Money that drops to 0 because a service failed, a value typed by hand that is lost, a wallet counted twice |
 | `sync` | Devices that were offline, a merge, its undo, a tablet away for months, a device on the release before | Lost, doubled or returning records, devices that don't agree |
@@ -35,12 +36,15 @@ After every step that changes data, `safe()` compares each device with the journ
 entry by hand-worked amount (and by date, account and category where the book has them), every balance, nothing doubled, nothing that points at something gone,
 the same on all devices, and all of it once more after a reload. For imports from a broker and for
 wallets the book also has the net worth, and of every investment its units, cost, value and history.
+Of every recurring expense or income the book has each payment by its due date. A device that has one
+the book doesn't know, two entries for one due date, or one entry that stands for two, fails the check.
 
 In a journey a phone dies at the first sign of a write on its disk, during an import, a merge and a
 restore. What a journey can't do is stop the app at every single write and every single request.
 `tests/crash/` does that without a browser: `interrupted.test.ts` breaks each of them in turn for
-twelve actions, and `random.test.ts` lets three devices live through months of random changes, merges
-and faults. A short set is part of `npm test`. `npm run test:long` runs all of it, as a release does.
+sixteen actions, and `random.test.ts` lets three devices live through months of random changes, merges
+and faults. In `random-files.test.ts` two devices import the same files of a bank and a card, and take
+some of them back. A short set is part of `npm test`. `npm run test:long` runs all of it, as a release does.
 
 ## How it is organised
 
@@ -50,6 +54,7 @@ and faults. A short set is part of `npm test`. `npm run test:long` runs all of i
 | `devices.ts` | One device: open, close, kill, go offline, update, read what it stored |
 | `screens.ts` | What a person does: add an entry, import a file, make a backup |
 | `sync.ts` | What a person does with Drive: join, send, load, combine |
+| `recurring.ts` | What a person does with recurring expenses and income: add, pause, stop, answer what is asked |
 | `safety.ts` | `safe()`, the check after each step, and `untilFixed()` for known bugs |
 | `google.ts`, `services.ts`, `wallets.ts`, `internet.ts` | The pretend Google, the price and rate services, the ones that say what a crypto wallet holds, and the wire between |
 | `builds.ts` | Builds this code, the release before it and a made-up one after it, before the first journey |

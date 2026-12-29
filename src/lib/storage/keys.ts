@@ -2,7 +2,7 @@
 // Ordering follows the IndexedDB key sort: numbers < strings, arrays compared
 // element-wise — so the in-memory adapter behaves like the IndexedDB one.
 
-import type { IndexKey, QueryRange } from "./types";
+import type { CollectionSpec, IndexKey, QueryRange, StorageSchema } from "./types";
 
 /** Pull an index key out of a record by keyPath. Returns undefined if any
  *  component is missing (matches IndexedDB: such records are not indexed). */
@@ -64,4 +64,35 @@ export function inRange(key: IndexKey, range: QueryRange): boolean {
     if (c > 0 || (c === 0 && range.upperOpen)) return false;
   }
   return true;
+}
+
+/** The store that a collection's records are in. */
+export const storeOf = (spec: CollectionSpec): string => spec.within?.store ?? spec.name;
+
+/** The ids that are the collection's own in a store that it shares (`CollectionSpec.within`), or undefined
+ *  when it has a store to itself. Two collections kept in one store would each need a range of their own. */
+export function ownKeys(schema: StorageSchema, name: string): QueryRange | undefined {
+  const own = schema.collections.find((c) => c.name === name)?.within;
+  if (own) return { lower: own.prefix, upper: `${own.prefix}\uffff` };
+  const guest = schema.collections.find((c) => c.within?.store === name)?.within;
+  return guest && { upper: guest.prefix, upperOpen: true };
+}
+
+/** `range` and `own` together, or null when no key is in both. */
+export function narrowed(range: QueryRange | undefined, own: QueryRange | undefined): QueryRange | undefined | null {
+  if (!own) return range;
+  if (!range) return own;
+  if (range.index) throw new Error("a collection in a shared store has no index");
+  if (range.equals !== undefined) return inRange(range.equals, own) ? range : null;
+  const out: QueryRange = { ...range };
+  if (own.lower !== undefined && (out.lower === undefined || compareKeys(out.lower, own.lower) < 0)) Object.assign(out, { lower: own.lower, lowerOpen: own.lowerOpen });
+  if (own.upper !== undefined && (out.upper === undefined || compareKeys(out.upper, own.upper) > 0)) Object.assign(out, { upper: own.upper, upperOpen: own.upperOpen });
+  if (out.lower === undefined || out.upper === undefined) return out;
+  const c = compareKeys(out.lower, out.upper);
+  return c > 0 || (c === 0 && (out.lowerOpen || out.upperOpen)) ? null : out;
+}
+
+/** A record put into the wrong collection of a shared store would be read as one of the other's. */
+export function refuseForeign(id: IndexKey, own: QueryRange | undefined): void {
+  if (own && !inRange(id, own)) throw new Error("this record's id belongs to another collection");
 }

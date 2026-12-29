@@ -125,3 +125,15 @@ export async function loadSame(world: World, d: Device): Promise<void> {
   await app.finish(d, "Load it");
   await sent(world, d);
 }
+
+/** Open the app where another device has sent something, and do what it suggests: it loads that by itself,
+ *  or it asks, and then its own suggestions are taken as they are. */
+export async function asSuggested(world: World, d: Device): Promise<void> {
+  await d.reload();
+  const suggested = app.button(app.dialog(d), /^(Bring this device up to date|Load this snapshot|Merge( and keep both)?)$/);
+  await expect(async () => {
+    if (await suggested.isVisible()) await suggested.click({ timeout: 500 });
+    expect((await versions(world, d)).behind).toBeLessThanOrEqual(0);
+  }).toPass({ timeout: 20_000 });
+  await sent(world, d);
+}

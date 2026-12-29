@@ -14,6 +14,7 @@ import { countable } from "../../../lib/sync/types";
 import { diffCollections, type Keyed } from "../../../lib/sync/diff";
 import { todayIso } from "../../../lib/util/format";
 import { DAY_MS } from "../../../lib/util/date";
+import { isWholeRule } from "../model/rule-shape";
 import { Collections, docSchemaVersion } from "../model/schema";
 import type {
   Account,
@@ -27,13 +28,14 @@ import type {
   ImportChange,
   Owner,
   Person,
+  RecurringRule,
   SnapshotDoc,
   SnapshotProvenance,
   Transaction,
 } from "../model/types";
 import { createPortfolioRepo, type PortfolioRepo } from "../repo/portfolio-repo";
 import { alignMarks, sharedRows } from "../domain/balance-checks";
-import { cantGo, rowsPassedOn } from "../domain/import/doubles";
+import { cantGo, standingFor } from "../domain/import/doubles";
 import { isValidIsoDate, lastSaved, latestValuation, netUnits, restoredValue, unitsIncomplete } from "../domain/holdings";
 import { isUnsaid, withAnswer } from "../domain/owed";
 import { buySource, cashLinkError, cashMovements, isAutoPayout } from "../domain/cash-link";
@@ -46,6 +48,8 @@ import { isAutoMark, refreshTarget } from "../domain/prices";
 import { alignWalletMarks, countAgain, foundAgain, withoutPairs, type WalletWrites } from "../domain/wallet-watch";
 import { stoppedUnread, type WalletPlan } from "../domain/wallets";
 import { AUTOPAY_WORKED_OUT, desiredAutopayTransfers, inPayersFile, isAutopayTransaction, isWorkedOutPayment, olderPayments, planAutopayReconcile, withArrived, type AutopayHints } from "../domain/autopay";
+import { afterDeletion, deletedPayment, dueByAll, FOLLOWS_RULE, goingOn, hasPayments, isRecurringTransaction, isUntouched, joinSettled, leftToAnother, parseRecurringId, pausedFrom, planRecurring, recurringState, restoredWords, ruleByEntry, saying, settledAs, stoppedAfter, touchedWins, withDueRecurring, withoutPayments, withPaymentsBack } from "../domain/recurring";
+import { archivingStops, checkedRule, currencyHeld, namedByRules } from "../domain/recurring-rules";
 import { alignMoney, currenciesOf, type Currencies } from "../domain/other-currency";
 import type { ImportPlan } from "../domain/import/holdings";
 import { quantitySet, type TypedQuantity } from "../domain/set-quantity";
@@ -68,6 +72,11 @@ export interface PortfolioState {
   transactions: Transaction[];
   holdings: Holding[];
   holdingEvents: HoldingEvent[];
+  /** The recurring expenses and income (`domain/recurring`), stopped ones too. */
+  recurring: RecurringRule[];
+  /** The payments of them that the app added by itself since it was opened, until the person dismisses the
+   *  line about it. In memory only. One can be gone from `transactions` by now. */
+  recurringAdded?: ID[];
   fxRates: FxRateSnapshot[];
   settings: AppSettings;
   /** USD-anchored table (latest cached rates + manual overrides). */
@@ -176,10 +185,11 @@ const EDIT_STAMPED: ReadonlySet<string> = new Set([
   Collections.categories,
   Collections.holdings,
   Collections.holdingEvents,
+  Collections.recurring,
 ]);
 
 /** Every kind of record that a person edits. */
-const EDITED = [Collections.people, Collections.accounts, Collections.categories, Collections.transactions, Collections.holdings, Collections.holdingEvents] as const;
+const EDITED = [Collections.people, Collections.accounts, Collections.categories, Collections.transactions, Collections.holdings, Collections.holdingEvents, Collections.recurring] as const;
 
 /** Stamps `editedAt: now` on every record of those kinds that a local write puts, in the batch
  *  and in the in-memory patch alike (the patch's lists are the collections' new contents), so a
@@ -227,6 +237,7 @@ const REMEMBERED = new Set<string>([
   Collections.transactions,
   Collections.holdings,
   Collections.holdingEvents,
+  Collections.recurring,
   ROW_MARK,
   ROW_DELETED,
   DELETED_BEFORE,
@@ -255,6 +266,37 @@ export function deletionsFor(list: readonly Deletion[], data: Record<string, rea
   });
 }
 
+/** What a merge of these two sides has to know of recurring payments that nobody edited. `byItself`: one that
+ *  a device has, or added, without knowing that it was deleted on the other. `refs`: one that gets its category from
+ *  its rule needs only the rule's, not the one that it has, which may have been merged into another. `lists`: what
+ *  both say was deleted. */
+export function recurringIn(local: Record<string, readonly Keyed[]>, remote: Record<string, readonly Keyed[]>, lists: readonly Deletion[]): Required<Pick<MergeContext, "byItself" | "refs">> {
+  const sides = [local, remote];
+  const rules = new Map<string, RecurringRule[]>();
+  for (const r of sides.flatMap((data) => (data[Collections.recurring] ?? []) as RecurringRule[])) rules.set(r.id, [...(rules.get(r.id) ?? []), r]);
+  const today = todayIso();
+  const ruleOf = (id: string): RecurringRule[] => rules.get(parseRecurringId(id)?.ruleId ?? "") ?? [];
+  let entries: Set<string> | undefined; // read only for a payment that one of them deleted
+  const there = (id: ID): boolean => (entries ??= new Set(sides.flatMap((data) => (data[Collections.transactions] ?? []).map((t) => t.id)))).has(id);
+  const byHand = deletedPayment(lists);
+  /** One that went with its rule: what becomes of the rule goes for it too. */
+  const withRule = (id: ID): boolean => ruleOf(id).length < 2 && lists.some((d) => d.collection === Collections.recurring && d.id === parseRecurringId(id)?.ruleId);
+  return {
+    byItself: (collection, record, at, goes) =>
+      collection === Collections.transactions && isUntouched(record as Transaction)
+        ? afterDeletion(record as Transaction, byHand({ collection, id: record.id, at }) || withRule(record.id) ? at : undefined, ruleOf(record.id), today, {
+            isThere: (id) => there(id) && !goes(collection, id),
+            isDeleted: (id) => lists.some((d) => d.id === id && byHand(d)),
+          })
+        : undefined,
+    refs: (collection, record) => {
+      const refs = recordRefs(collection, record);
+      const of = collection === Collections.transactions && isUntouched(record as Transaction) ? parseRecurringId(record.id) : undefined;
+      return of && dueByAll(of.due, ruleOf(record.id), today) ? refs.filter(([to]) => to !== Collections.categories) : refs;
+    },
+  };
+}
+
 /** Did the app make `record` again by itself, with nobody asking for it, since a deletion at `deleted`? Then a
  *  device that knows of the deletion loads it without a question (`rowsBack` in lib/sync/merge): a card's payment
  *  that each device records (one in the payer's file is a record like others), and the day's value that the next
@@ -267,22 +309,32 @@ export function madeAgain(collection: string, record: Keyed, deleted: number): b
 
 /** The fields of a record the app works out again by itself once a merge or a load is written
  *  (`MergeContext.recomputed`): a card's automatic payment's amount and currency, which auto-pay
- *  brings up to date from the card's charges on its next pass, a moment after the data changes.
+ *  brings up to date from the card's charges on its next pass, a moment after the data changes, and what a
+ *  recurring payment has from its rule.
  *  Only when both copies are payments it manages. */
 export function recomputedFields(collection: string, mine: Keyed, theirs: Keyed): ReadonlySet<string> | undefined {
   if (collection !== Collections.transactions) return undefined;
   const both = [mine, theirs] as unknown as Transaction[];
+  if (both.every(isUntouched)) return FOLLOWS_RULE;
   return both.every((t) => isWorkedOutPayment(t) && !inPayersFile(t)) ? AUTOPAY_WORKED_OUT : undefined;
 }
 
 /** What a merge keeps of both copies of a record (`MergeContext.align`): the rows of files that it stands
- *  for, the names that files use for a holding, when an entry of a holding was first recorded, and what the app
- *  worked out by itself with a device's rates. */
+ *  for, the names that files use for a holding, when an entry of a holding was first recorded, what the app
+ *  worked out by itself with a device's rates, and which payments of a recurring rule are settled. */
 export function alignFor(local: Record<string, Keyed[]>, remote: Record<string, Keyed[]>): NonNullable<MergeContext["align"]> {
   const by = new Map([Collections.transactions, Collections.holdingEvents].map((c) => [c as string, alignMarks(local[c] ?? [], remote[c] ?? [], isAutopayTransaction)]));
   const [here, there] = [local, remote].map((side) => valuesOf((side[Collections.holdingEvents] ?? []) as HoldingEvent[])) as [Values, Values];
   const [onMine, onTheirs] = [local, remote].map((side) => currenciesOf((side[Collections.accounts] ?? []) as Account[])) as [Currencies, Currencies];
-  return (collection, mine, theirs) => {
+  let entries: Set<string> | undefined; // read only when two devices named two entries for one payment
+  const isThere = (id: ID): boolean => (entries ??= new Set([local, remote].flatMap((side) => (side[Collections.transactions] ?? []).map((t) => t.id)))).has(id);
+  return (collection, ours, others) => {
+    if (collection === Collections.recurring) {
+      const both = [ours, others] as RecurringRule[] as [RecurringRule, RecurringRule];
+      const said = joinSettled(...both, isThere);
+      return both.some((r) => r.settled || r.resettled) ? (both.map((r) => saying(r, said) as Keyed) as [Keyed, Keyed]) : [ours, others];
+    }
+    const [mine, theirs] = collection === Collections.transactions ? touchedWins(ours as Transaction, others as Transaction) : [ours, others];
     if (collection === Collections.holdings) {
       const importSymbols = [...new Set([mine, theirs].flatMap((h) => (h as Holding).importSymbols ?? []))].sort();
       return importSymbols.length > 0 ? [{ ...mine, importSymbols }, { ...theirs, importSymbols }] : [mine, theirs];
@@ -342,6 +394,8 @@ export function withFirstTime(a: HoldingEvent, b: HoldingEvent, valuesA: readonl
  *  device with a merge. `revived`: the records of `data`, in its order, with a later time on those that this
  *  device had deleted. */
 function restoredRecords(data: Record<string, Entity[]>, revived: Record<string, Entity[]>, before: Record<string, Entity[]>, now: string): Record<string, Entity[]> {
+  const entries = new Set((data[Collections.transactions] ?? []).map((t) => t.id));
+  const isThere = (id: ID): boolean => entries.has(id);
   return Object.fromEntries(
     Object.entries(revived).map(([collection, rows]) => {
       const there = new Map((before[collection] ?? []).map((r) => [r.id, r]));
@@ -350,7 +404,8 @@ function restoredRecords(data: Record<string, Entity[]>, revived: Record<string,
         const e = collection === Collections.holdingEvents ? (data[collection]![i] as HoldingEvent) : undefined;
         const byApp = was && (isAutopay(collection, r.id) || (e && isAutoMark(e) && isAutoMark(was as unknown as HoldingEvent)));
         const asIs = !was || (byApp && diffCollections([was], [r]).modified.length > 0);
-        const next = asIs ? r : (restoredOver(r, was, now) as Entity);
+        const as = was && collection === Collections.recurring ? (restoredWords(r as unknown as RecurringRule, was as unknown as RecurringRule, isThere) as Entity) : r;
+        const next = asIs ? r : (restoredOver(as, was, now) as Entity);
         return e?.type === "valuation" && next !== (e as Entity) ? (restoredValue(next as unknown as HoldingEvent, e) as unknown as Entity) : next;
       });
       return [collection, restored];
@@ -372,7 +427,7 @@ export function deletionsAfter(
 
 /** `deletionsAfter`, and the newest time the cap cut off (`cutAt`), when it cut anything. `byImport`:
  *  an import or its undo deletes, which one entry alone doesn't show (`Deletion.undone`). `rowsOf`: the rows
- *  of files an entry stood for (`Deletion.rows`). `marks`: see `marksMoved`. */
+ *  of files an entry stood for (`Deletion.rows`). `marks`: see `marksMoved`. `rules`: as they are after the write. */
 export function deletionsAfterCut(
   stored: readonly Deletion[] | undefined,
   ops: readonly BatchOp[],
@@ -380,6 +435,7 @@ export function deletionsAfterCut(
   byImport?: Built["byImport"],
   rowsOf?: (collection: string, id: string) => string[] | undefined,
   marks: readonly Deletion[] = [],
+  rules: readonly RecurringRule[] = [],
 ): { list: Deletion[]; cutAt?: string } | undefined {
   // The LAST op on a record decides: a delete then a put of one id leaves it existing.
   const last = new Map<string, { collection: string; id: string; put?: Entity }>();
@@ -388,6 +444,8 @@ export function deletionsAfterCut(
     const id = op.op === "put" ? op.value.id : op.id;
     last.set(deletionKey(op.collection, id), { collection: op.collection, id, ...(op.op === "put" ? { put: op.value } : {}) });
   }
+  /** Payments that another entry is: one that goes for that one was deleted by nobody. */
+  const forAnother = new Set(ops.some((o) => o.op === "delete" && o.collection === Collections.transactions) ? rules.flatMap(leftToAnother) : []);
   const added: Deletion[] = [];
   const put = new Set<string>();
   for (const e of last.values()) {
@@ -397,7 +455,7 @@ export function deletionsAfterCut(
     }
     if (!remembered(e.collection, e.id, byImport !== undefined)) continue;
     const rows = rowsOf?.(e.collection, e.id);
-    added.push({ collection: e.collection, id: e.id, at: now, ...(isAutopay(e.collection, e.id) ? { undone: true } : {}), ...(rows?.length ? { rows } : {}) });
+    added.push({ collection: e.collection, id: e.id, at: now, ...(isAutopay(e.collection, e.id) || (e.collection === Collections.transactions && forAnother.has(e.id)) ? { undone: true } : {}), ...(rows?.length ? { rows } : {}) });
   }
   if (byImport && deletedAt(added).get(now)?.size === 1) for (const d of added) d.undone = true;
   const list = stored ?? [];
@@ -628,6 +686,7 @@ export class PortfolioStore {
       transactions: [],
       holdings: [],
       holdingEvents: [],
+      recurring: [],
       fxRates: [],
       settings: defaultSettings(),
       fx: USD_ONLY,
@@ -726,7 +785,7 @@ export class PortfolioStore {
 
   // -- lifecycle -----------------------------------------------------------
   async init(): Promise<void> {
-    const [people, accounts, categories, transactions, holdings, holdingEvents, storedRates, settingsRows] =
+    const [people, accounts, categories, transactions, holdings, holdingEvents, recurring, storedRates, settingsRows] =
       await Promise.all([
         this.repo.people.getAll(),
         this.repo.accounts.getAll(),
@@ -734,6 +793,7 @@ export class PortfolioStore {
         this.repo.transactions.getAll(),
         this.repo.holdings.getAll(),
         this.repo.holdingEvents.getAll(),
+        this.storedRules(),
         this.repo.fxRates.getAll(),
         this.adapter.collection<AppSettings>(Collections.settings).getAll(),
       ]);
@@ -758,6 +818,7 @@ export class PortfolioStore {
       transactions,
       holdings,
       holdingEvents,
+      recurring,
       fxRates,
       settings,
       fx: this.computeFx(fxRates, settings),
@@ -888,7 +949,7 @@ export class PortfolioStore {
       const cut = deletionsAfterCut(base.deletions, built.byImport === "unshared" ? ops.filter((o) => o.op === "put") : ops, now, built.byImport, (collection, id) => {
         const was = goes.get(deletionKey(collection, id));
         return was && rowsGone(was);
-      }, marks);
+      }, marks, (patch.recurring as RecurringRule[] | undefined) ?? this.state.recurring);
       // What the cap cut off is forgotten: remember up to when (see `deletionsForgottenBefore`).
       const forgotten = cut?.cutAt !== undefined ? laterForgotten(base.deletionsForgottenBefore, cut.cutAt) : undefined;
       const settings = await this.nextSettings(
@@ -981,7 +1042,7 @@ export class PortfolioStore {
    *  belong to nothing. */
   private async pointsAtSomething(collection: string, record: Entity): Promise<void> {
     for (const [c, id] of recordRefs(collection, record)) {
-      if (id === SHARED || (await this.adapter.collection(c).get(id))) continue;
+      if (id === SHARED || c === Collections.recurring || (await this.adapter.collection(c).get(id))) continue;
       const what = { [Collections.people]: "person", [Collections.accounts]: "account", [Collections.categories]: "category" }[c] ?? "investment";
       throw new Error(what === "investment" ? "The investment it belongs to was deleted in another tab or on another device, so it can't be saved." : `The ${what} it names was deleted too. Pick another one, then save again.`);
     }
@@ -1000,7 +1061,8 @@ export class PortfolioStore {
     },
     opened?: readonly Opened[],
   ): Promise<void> {
-    await this.commit(() => {
+    await this.commit(async () => {
+      await this.fitsRules(w.accounts ?? []);
       const now = new Date().toISOString();
       const transactions = (w.transactions ?? []).map((t) => ({ ...t, updatedAt: now, author: this.state.settings.author }));
       const entries = entriesSaved(this.state.holdingEvents, w.holdingEvents ?? [], now);
@@ -1045,18 +1107,21 @@ export class PortfolioStore {
   /** Archive one, or bring it back. Only that changes, on the record as it is stored now. */
   async setArchived(collection: "people" | "accounts" | "categories", was: Person | Account | Category, archived: boolean): Promise<void> {
     const rec = { ...was, archived };
-    await this.commit(() => ({
-      ops: [{ collection, op: "put", value: rec }],
-      patch: { [collection]: this.replace<Entity>(this.state[collection], rec) },
-      opened: [{ collection, was, only: true }],
-    }));
+    await this.commit(async () => {
+      if (collection === Collections.accounts) await this.fitsRules([rec as Account]);
+      return {
+        ops: [{ collection, op: "put", value: rec }],
+        patch: { [collection]: this.replace<Entity>(this.state[collection], rec) },
+        opened: [{ collection, was, only: true }],
+      };
+    });
   }
   async deletePerson(id: string): Promise<void> {
     // Refuse to orphan owned rows (there's no ownership-reassign UI, so they'd
     // be stuck rendering as "Unknown"). The check runs INSIDE the commit thunk so
     // it reads post-serialization state — a row referencing this person added by a
     // concurrent commit is seen, so the guard can't be raced into orphaning.
-    await this.commit(() => {
+    await this.commit(async () => {
       if (!this.state.people.some((p) => p.id === id)) return GONE_ALREADY;
       const referenced =
         this.state.accounts.some((a) => a.personId === id) ||
@@ -1067,6 +1132,7 @@ export class PortfolioStore {
           "This person owns accounts, holdings, or transactions, or shares in a split one. Reassign or remove them first.",
         );
       }
+      await this.freeOfRules({ personId: id });
       return {
         ops: [{ collection: Collections.people, op: "delete", id }],
         patch: { people: this.state.people.filter((x) => x.id !== id) },
@@ -1074,13 +1140,33 @@ export class PortfolioStore {
     });
   }
 
+  /** A recurring payment names what the entries to come are for. As stored: another tab may have just added one. */
+  private async freeOfRules(what: Parameters<typeof namedByRules>[1]): Promise<void> {
+    const by = namedByRules(await this.storedRules(), what);
+    if (by) throw new Error(by);
+  }
+
+  /** Can the recurring payments still be recorded on these accounts as they are saved? */
+  private async fitsRules(accounts: readonly Account[]): Promise<void> {
+    const rules = accounts.length > 0 ? await this.storedRules() : [];
+    if (rules.length === 0) return;
+    for (const a of accounts) {
+      const archives = a.archived && !(await this.repo.accounts.get(a.id))?.archived;
+      const held = currencyHeld(rules, a) ?? (archives ? archivingStops(rules, a.id, todayIso()) : undefined);
+      if (held) throw new Error(held);
+    }
+  }
+
   // -- accounts ------------------------------------------------------------
   async saveAccount(a: Account, was?: Account): Promise<void> {
-    await this.commit(() => ({
-      ops: [{ collection: Collections.accounts, op: "put", value: a }],
-      patch: { accounts: this.replace(this.state.accounts, a) },
-      opened: openedAs(Collections.accounts, was),
-    }));
+    await this.commit(async () => {
+      await this.fitsRules([a]);
+      return {
+        ops: [{ collection: Collections.accounts, op: "put", value: a }],
+        patch: { accounts: this.replace(this.state.accounts, a) },
+        opened: openedAs(Collections.accounts, was),
+      };
+    });
   }
   /** The owner's answer to "do you owe this?", asked about a card or loan whose opening balance is
    *  above 0 (BUG-01): the amount turned into a debt, or marked as really in their favour. `amount`
@@ -1108,7 +1194,7 @@ export class PortfolioStore {
     // Recorded auto-pay transfers count too (BUG-11): they are the card's payment
     // history, and deleting them would show the card owing everything ever paid. A
     // payer that has none yet can go; a card's auto-pay naming it is then cleared.
-    await this.commit(() => {
+    await this.commit(async () => {
       if (!this.state.accounts.some((a) => a.id === id)) return GONE_ALREADY;
       const references = (t: Transaction): boolean => t.accountId === id || t.transferToAccountId === id;
       const usedByTxn = this.state.transactions.some((t) => references(t) && !isAutopayTransaction(t));
@@ -1124,6 +1210,7 @@ export class PortfolioStore {
       if (this.state.transactions.some((t) => references(t) && isAutopayTransaction(t))) {
         throw new Error("This account has card auto-payments on record, which are part of the card's history. Archive it instead of deleting it.");
       }
+      await this.freeOfRules({ accountId: id });
       // Any card that paid FROM this account now has a dangling payer — clear its
       // auto-pay config so it doesn't silently reference a deleted account.
       const orphanedCards = this.state.accounts.filter((a) => a.id !== id && a.autopay?.fromAccountId === id);
@@ -1158,7 +1245,7 @@ export class PortfolioStore {
   async deleteCategory(id: string): Promise<void> {
     // Checked inside the commit thunk (post-serialization state) so a concurrently
     // added referencing transaction / subcategory is seen and not orphaned.
-    await this.commit(() => {
+    await this.commit(async () => {
       if (!this.state.categories.some((c) => c.id === id)) return GONE_ALREADY;
       // Refuse to orphan history: transactions referencing this category would
       // lose their label and collapse under "Unknown" in filters/rollups.
@@ -1169,6 +1256,7 @@ export class PortfolioStore {
       if (this.state.categories.some((c) => c.parentId === id)) {
         throw new Error("This category has subcategories — remove them first.");
       }
+      await this.freeOfRules({ categoryId: id });
       return {
         ops: [{ collection: Collections.categories, op: "delete", id }],
         patch: { categories: this.state.categories.filter((x) => x.id !== id) },
@@ -1188,7 +1276,8 @@ export class PortfolioStore {
       if (!source) {
         // Another tab did it first (`commit` works this out again then), or deleted an empty one.
         const there = (id: string, at: string | undefined): boolean => !moving!.has(id) || at === targetId;
-        if (moving && this.state.transactions.every((t) => there(t.id, t.categoryId)) && this.state.categories.every((c) => there(c.id, c.parentId))) return { ops: [], patch: {} };
+        const moved = this.state.recurring.every((r) => r.terms.every((t) => t.categoryId !== sourceId));
+        if (moving && moved && this.state.transactions.every((t) => there(t.id, t.categoryId)) && this.state.categories.every((c) => there(c.id, c.parentId))) return { ops: [], patch: {} };
         throw new Error("Source category not found");
       }
       if (!target) throw new Error("Target category not found");
@@ -1207,8 +1296,11 @@ export class PortfolioStore {
       const author = this.state.settings.author;
       const movedTxns = this.state.transactions
         .filter((t) => t.categoryId === sourceId)
-        .map((t): Transaction => ({ ...t, categoryId: targetId, updatedAt: now, author }));
+        // A recurring payment that nobody edited still isn't (its rule gets the new category too).
+        .map((t): Transaction => (isUntouched(t) ? writtenByApp({ ...t, categoryId: targetId }, now) : { ...t, categoryId: targetId, updatedAt: now, author }));
       const reparented = children.map((c): Category => ({ ...c, parentId: targetId }));
+      const inTerms = (r: RecurringRule): boolean => r.terms.some((t) => t.categoryId === sourceId);
+      const rules = this.state.recurring.map((r) => (inTerms(r) ? { ...r, terms: r.terms.map((t) => (t.categoryId === sourceId ? { ...t, categoryId: targetId } : t)) } : r));
 
       // Nothing actually changes? (no txns, no children) — still delete the source.
       const movedIds = new Set(movedTxns.map((t) => t.id));
@@ -1217,6 +1309,7 @@ export class PortfolioStore {
       const ops: BatchOp[] = [
         ...movedTxns.map((t): BatchOp => ({ collection: Collections.transactions, op: "put", value: t })),
         ...reparented.map((c): BatchOp => ({ collection: Collections.categories, op: "put", value: c })),
+        ...rules.filter((r, i) => r !== this.state.recurring[i]).map((value): BatchOp => ({ collection: Collections.recurring, op: "put", value })),
         { collection: Collections.categories, op: "delete", id: sourceId },
       ];
       const txnById = new Map(movedTxns.map((t) => [t.id, t]));
@@ -1228,6 +1321,7 @@ export class PortfolioStore {
           categories: this.state.categories
             .filter((c) => c.id !== sourceId)
             .map((c) => (reparentedIds.has(c.id) ? catById.get(c.id)! : c)),
+          recurring: rules,
         },
       };
     });
@@ -1236,6 +1330,9 @@ export class PortfolioStore {
   // -- transactions --------------------------------------------------------
   async saveTransaction(t: Transaction, was?: Transaction): Promise<void> {
     await this.commit(() => {
+      const is = isRecurringTransaction(t) ? this.state.transactions.find((x) => x.id === t.id) : undefined;
+      // Opened and saved as it was: a payment that the app added is still the app's, and goes on with its rule.
+      if (is && diffCollections([is], [t]).modified.length === 0) return { ops: [], patch: {} };
       const rec = { ...t, updatedAt: new Date().toISOString(), author: this.state.settings.author };
       return {
         ops: [{ collection: Collections.transactions, op: "put", value: rec }],
@@ -1275,35 +1372,42 @@ export class PortfolioStore {
       const [out, kept] = [list.find((x) => x.id === goes), list.find((x) => x.id === stays)];
       done = out !== undefined && kept !== undefined && goes !== stays && (kind === "holdingEvents" || cantGo(out as Transaction, kept as Transaction) === null);
       if (!done) return { ops: [], patch: {} };
-      const rows = rowsPassedOn(out!, kept!, list);
-      const next = { ...kept!, ...(rows.length > 0 ? { importedAs: [...new Set([...(kept!.importedAs ?? []), ...rows])] } : {}) };
-      const ops: BatchOp[] = [
-        { collection: Collections[kind], op: "delete", id: goes },
-        { collection: Collections[kind], op: "put", value: next },
-      ];
-      if (kind === "holdingEvents") {
-        // The value typed for what the sale left is of the sale that stays from now on.
-        const rests = kept!.type === "sell" ? restsOf(this.state.holdingEvents, out as HoldingEvent) : [];
-        const moved = rests.map((e): HoldingEvent => ({ ...e, id: movedRestId(e, stays) }));
-        ops.push(...rests.map((e): BatchOp => ({ collection: kind, op: "delete", id: e.id })), ...moved.map((value): BatchOp => ({ collection: kind, op: "put", value })));
-        const left = this.replace(this.state.holdingEvents, next as HoldingEvent).filter((e) => e.id !== goes && !rests.includes(e));
-        return { ops, noted: true, read: this.state, patch: { holdingEvents: [...left, ...moved] } };
-      }
-      // A deposit's closing sale that named the entry as its money names the one that stays.
-      const now = new Date().toISOString();
-      const named = this.state.holdingEvents.filter((e) => e.txnId === goes).map((e) => writtenByApp({ ...e, txnId: stays }, now));
-      ops.push(...named.map((value): BatchOp => ({ collection: Collections.holdingEvents, op: "put", value })));
-      return {
-        ops,
-        noted: true,
-        read: this.state,
-        patch: {
-          transactions: this.replace(this.state.transactions, next as Transaction).filter((x) => x.id !== goes),
-          ...(named.length > 0 ? { holdingEvents: this.state.holdingEvents.map((e) => named.find((n) => n.id === e.id) ?? e) } : {}),
-        },
-      };
+      if (kind === "transactions") return this.leftTo(out as Transaction, kept as Transaction);
+      const next = standingFor(kept as HoldingEvent, out as HoldingEvent, this.state.holdingEvents);
+      // The value typed for what the sale left is of the sale that stays from now on.
+      const rests = next.type === "sell" ? restsOf(this.state.holdingEvents, out as HoldingEvent) : [];
+      const moved = rests.map((e): HoldingEvent => ({ ...e, id: movedRestId(e, stays) }));
+      const left = this.replace(this.state.holdingEvents, next).filter((e) => e.id !== goes && !rests.includes(e));
+      const ops: BatchOp[] = [...[goes, ...rests.map((e) => e.id)].map((id): BatchOp => ({ collection: kind, op: "delete", id })), ...[next, ...moved].map((value): BatchOp => ({ collection: kind, op: "put", value }))];
+      return { ops, noted: true, read: this.state, patch: { holdingEvents: [...left, ...moved] } };
     });
     return done;
+  }
+  /** The write that takes the entry `out` out as `kept` is the same payment. What went by the first one goes by the
+   *  other from then on: its rows of files, a recurring payment that it was or was said to be, and a deposit's closing
+   *  sale that named it as its money. */
+  private leftTo(out: Transaction, kept: Transaction): Built {
+    const { transactions, holdingEvents, recurring } = this.state;
+    const now = new Date().toISOString();
+    const next = standingFor(kept, out, transactions);
+    const named = holdingEvents.filter((e) => e.txnId === out.id).map((e) => writtenByApp({ ...e, txnId: kept.id }, now));
+    const rules = this.rulesWithout(new Set([out.id]), now, new Map([[out.id, kept.id]]));
+    return {
+      ops: [
+        { collection: Collections.transactions, op: "delete", id: out.id },
+        { collection: Collections.transactions, op: "put", value: next },
+        ...rules.ops,
+        ...named.map((value): BatchOp => ({ collection: Collections.holdingEvents, op: "put", value })),
+      ],
+      noted: true,
+      read: this.state,
+      patch: {
+        transactions: this.replace(transactions, next).filter((x) => x.id !== out.id),
+        ...(named.length > 0 ? { holdingEvents: holdingEvents.map((e) => named.find((n) => n.id === e.id) ?? e) } : {}),
+        ...rules.patch,
+      },
+      ...(recurring.length > 0 ? { byApp: true as const } : {}),
+    };
   }
   /** Two entries marked as one row of a file (`sureDoubles`) are two payments after all: `first` stops
    *  standing for that row, so nothing says they are one any more. */
@@ -1327,14 +1431,165 @@ export class PortfolioStore {
       return { ops: next.map((value): BatchOp => ({ collection: Collections[kind], op: "put", value })), noted: true, patch: { [kind]: list.map((x) => byId.get(x.id) ?? x) } };
     });
   }
+  /** A payment of a recurring rule stays deleted: the rule says so in the same write. */
   async deleteTransaction(id: string): Promise<void> {
-    await this.commit(() => ({
-      ops: [{ collection: Collections.transactions, op: "delete", id }],
-      patch: { transactions: this.state.transactions.filter((x) => x.id !== id) },
-    }));
+    await this.commit(() => this.takingOut(id));
   }
 
-  /** Bring the managed credit-card auto-pay transfers in line with each card's
+  /** The write that deletes an entry. */
+  private takingOut(id: ID): Built {
+    const rules = this.rulesWithout(new Set([id]), new Date().toISOString());
+    return {
+      ops: [{ collection: Collections.transactions, op: "delete", id } as BatchOp, ...rules.ops],
+      patch: { transactions: this.state.transactions.filter((x) => x.id !== id), ...rules.patch },
+      noted: rules.noted,
+      byApp: true, // another tab may have just said that this entry is a payment of a rule
+    };
+  }
+
+  // -- recurring payments --------------------------------------------------
+  // All of them work on what is stored (`byApp`): a tab that is behind reads that first, as what is due
+  // follows from every rule and entry together.
+
+  /** The stored rules, but for one that can't be read (`isWholeRule`): it stays where it is. */
+  private async storedRules(): Promise<RecurringRule[]> {
+    return (await this.repo.recurring.getAll()).filter(isWholeRule);
+  }
+
+  /** The rules that say so when these entries go (`withoutPayments`), as part of the write that takes them out. */
+  private rulesWithout(gone: ReadonlySet<ID>, now: string, by?: ReadonlyMap<ID, ID>): { ops: BatchOp[]; patch: Partial<PortfolioState>; noted?: ReadonlySet<string> } {
+    const changed = withoutPayments(this.state.recurring, this.state.transactions, gone, todayIso(), now, by);
+    if (changed.length === 0) return { ops: [], patch: {} };
+    return this.putRules(changed);
+  }
+
+  /** Rules that the app writes with their own time (`writtenByApp`). */
+  private putRules(rules: readonly RecurringRule[]): { ops: BatchOp[]; patch: Pick<PortfolioState, "recurring">; noted: ReadonlySet<string> } {
+    const next = new Map(rules.map((r) => [r.id, r]));
+    return {
+      ops: rules.map((value): BatchOp => ({ collection: Collections.recurring, op: "put", value })),
+      patch: { recurring: this.state.recurring.map((r) => next.get(r.id) ?? r) },
+      noted: new Set(next.keys()),
+    };
+  }
+
+  private ruleNow(id: ID): RecurringRule {
+    const r = this.state.recurring.find((x) => x.id === id);
+    if (!r) throw new Error("It was deleted in another tab or on another device, so nothing was changed.");
+    return r;
+  }
+
+  /** Store the rule that `change` makes, with what is due by it until today in the same write. Nothing is
+   *  written when it gives the stored one back. */
+  private async changeRule(change: () => RecurringRule, opened?: Opened[]): Promise<void> {
+    await this.commit(() => {
+      const { recurring, accounts, transactions } = this.state;
+      const wanted = change();
+      const is = recurring.find((r) => r.id === wanted.id);
+      if (is !== undefined && wanted === is) return { ops: [], patch: {} };
+      const today = todayIso();
+      // What was answered or deleted since the form was opened is no part of the form.
+      const rule = checkedRule(is ? saying(wanted, joinSettled(is, wanted)) : wanted, is, this.state, today);
+      const rules = this.replace(recurring, rule);
+      const due = withDueRecurring(rules, accounts, transactions, today, new Date().toISOString(), { ...this.state, only: rule.id });
+      const stored = due?.rules.find((r) => r.id === rule.id) ?? rule;
+      return {
+        ops: [
+          // An edit of the person, also when the app settled something in it by the way.
+          { collection: Collections.recurring, op: "put", value: stored === rule ? rule : { ...stored, author: rule.author } },
+          ...(due?.put.transactions ?? []).map((value): BatchOp => ({ collection: Collections.transactions, op: "put", value })),
+        ],
+        patch: { recurring: due?.rules ?? rules, ...(due ? { transactions: due.transactions } : {}) },
+        opened,
+        byApp: true,
+      };
+    });
+  }
+
+  /** A new recurring payment, or a changed one, and what is due by it. It refuses one that can't be recorded
+   *  (`checkedRule`). */
+  async saveRecurring(rule: RecurringRule, was?: RecurringRule): Promise<void> {
+    await this.changeRule(() => rule, openedAs(Collections.recurring, was));
+  }
+
+  /** `from`: the first day without a payment. One that is paused already stays as it is. */
+  async pauseRecurring(id: ID, from: string): Promise<void> {
+    await this.changeRule(() => {
+      const is = this.ruleNow(id);
+      if (recurringState(is, todayIso()) === "stopped") throw new Error(`${is.name} is stopped, so there is nothing to pause.`);
+      return is.pauses?.some((p) => p.to === undefined && p.from <= from) ? is : pausedFrom(is, from);
+    });
+  }
+
+  /** Go on after a pause, or after it was stopped. Nothing is added for the time between. */
+  async resumeRecurring(id: ID, today: string): Promise<void> {
+    await this.changeRule(() => {
+      const is = this.ruleNow(id);
+      return recurringState(is, today) === "active" ? is : goingOn(is, today);
+    });
+  }
+
+  /** `last`: the last day on which one can be due. The recorded ones stay. */
+  async stopRecurring(id: ID, last: string): Promise<void> {
+    await this.changeRule(() => stoppedAfter(this.ruleNow(id), last));
+  }
+
+  /** Only one without a payment on record: with one the entries would belong to nothing. */
+  async deleteRecurring(id: ID): Promise<void> {
+    await this.commit(() => {
+      const { recurring, transactions } = this.state;
+      const is = recurring.find((r) => r.id === id);
+      if (!is) return GONE_ALREADY;
+      if (hasPayments(is, transactions)) throw new Error(`${is.name} has payments on record, so it can't be deleted. Stop it instead: the payments stay.`);
+      return { ops: [{ collection: Collections.recurring, op: "delete", id }], patch: { recurring: recurring.filter((r) => r.id !== id) }, byApp: true };
+    });
+  }
+
+  /** The answer to a `RecurringAsk`: the entry that is this payment, or that it is another one. Nothing is
+   *  written when it was answered already. */
+  async answerRecurring(ruleId: ID, due: string, answer: { same: ID } | "add"): Promise<void> {
+    await this.commit(() => {
+      const { recurring, accounts, transactions } = this.state;
+      const now = new Date().toISOString();
+      const is = this.ruleNow(ruleId);
+      const plan = planRecurring(recurring, accounts, transactions, todayIso(), { ...this.state, only: ruleId });
+      const payment = plan.asks.find((a) => a.due === due)?.payment ?? plan.toAdd.find((p) => p.date === due);
+      if (!payment) return { ops: [], patch: {}, byApp: true };
+      if (answer === "add") {
+        // The rule notes that this one is the payment, or the same question would come up again with both there.
+        const value = writtenByApp(payment, now);
+        const said = this.putRules([settledAs(is, due, payment.id, now)]);
+        return { ...said, ops: [...said.ops, { collection: Collections.transactions, op: "put", value }], patch: { ...said.patch, transactions: [...transactions, value] }, byApp: true };
+      }
+      if (!transactions.some((t) => t.id === answer.same)) throw new Error("That entry isn't there any more, so nothing was changed.");
+      if (recurring.some((r) => Object.values(r.settled ?? {}).includes(answer.same))) throw new Error("That entry is another recurring payment already, so nothing was changed.");
+      return { ...this.putRules([settledAs(is, due, answer.same, now)]), byApp: true };
+    });
+  }
+
+  /** The answer to a `RecurringStray`: the entry goes, or it is the person's own from now on. Of one that is there
+   *  twice (`same`, `alike`) the rule notes which entry is the payment: `otherId`, the one that the question named, or
+   *  with "keep" its own, and nothing is asked about it again. */
+  async answerRecurringStray(entryId: ID, answer: "delete" | "keep", otherId?: ID): Promise<void> {
+    await this.commit(() => {
+      const { recurring, accounts, transactions } = this.state;
+      const is = transactions.find((t) => t.id === entryId);
+      if (!is) return GONE_ALREADY;
+      const stray = planRecurring(recurring, accounts, transactions, todayIso(), this.state).strays.find((s) => s.entry.id === entryId);
+      if (otherId !== undefined && stray?.other?.id !== otherId) throw new Error("That entry was changed or deleted meanwhile, so nothing was changed.");
+      if (answer === "delete") return stray?.other ? this.leftTo(is, stray.other) : this.takingOut(entryId);
+      if (stray?.other) return { ...this.putRules([settledAs(stray.rule, stray.due, entryId, new Date().toISOString())]), byApp: true };
+      const rec: Transaction = { ...is, updatedAt: new Date().toISOString(), author: this.state.settings.author };
+      return { ops: [{ collection: Collections.transactions, op: "put", value: rec }], patch: { transactions: this.replace(this.state.transactions, rec) }, byApp: true };
+    });
+  }
+
+  dismissRecurringAdded(): void {
+    this.emit({ recurringAdded: undefined });
+  }
+
+  /** Add the recurring payments that fell due by `asOf` (`domain/recurring`), and then, as those count in a
+   *  card's statement, bring the managed credit-card auto-pay transfers in line with each card's
    *  config as of `asOf`: create newly-due payoffs, update ones whose statement
    *  amount changed, and delete any no longer wanted (auto-pay turned off, a cycle
    *  now fully credited, config narrowed). Deterministic ids make this idempotent —
@@ -1343,25 +1598,32 @@ export class PortfolioStore {
    *  change; NOT called from inside another commit (that would deadlock the lock).
    */
   async reconcileAutopay(asOf: string): Promise<void> {
+    let added: ID[] = [];
     await this.commit(() => {
       // The DECISION (create-gate, update-if-changed, delete-by-desire) is a pure
       // domain function so it's testable without the store; here we just stamp and
       // persist it.
       const now = new Date().toISOString();
       const fxAt = makeFxAt(this.state.fxRates, this.state.fx.base, this.state.fx);
+      const recurring = withDueRecurring(this.state.recurring, this.state.accounts, this.state.transactions, asOf, now, this.state);
+      added = recurring?.added ?? [];
+      const held = recurring?.transactions ?? this.state.transactions;
       // What arrived on the card has to be stored before its payment is (BUG-162): one write for both.
-      const known = withArrived(this.state.accounts, this.state.transactions, asOf, fxAt, now);
+      const known = withArrived(this.state.accounts, held, asOf, fxAt, now);
       const desired = desiredAutopayTransfers(this.state.accounts, known, asOf, this.state.fx);
       const existing = known.filter(isAutopayTransaction);
       const { toPut, toDeleteIds } = planAutopayReconcile(existing, desired, asOf);
       // Nothing changed → true no-op (commit skips the version bump on empty ops).
-      if (toPut.length === 0 && toDeleteIds.length === 0 && known === this.state.transactions) return { ops: [], patch: {} };
+      if (toPut.length === 0 && toDeleteIds.length === 0 && known === held && !recurring) return { ops: [], patch: {} };
 
       const author = this.state.settings.author;
       const puts = new Map<string, Transaction>(toPut.map((d) => [d.id, { ...d, updatedAt: now, author }]));
       const deletes = new Set(toDeleteIds);
+      // By place in the list: what fell due is at its end.
       const arrived = known.filter((t, i) => t !== this.state.transactions[i]);
+      const rules = recurring?.put.rules.length ? this.putRules(recurring.put.rules) : undefined;
       const ops: BatchOp[] = [
+        ...(rules?.ops ?? []),
         ...arrived.map((value): BatchOp => ({ collection: Collections.transactions, op: "put", value })),
         ...[...puts.values()].map(
           (rec): BatchOp => ({ collection: Collections.transactions, op: "put", value: rec }),
@@ -1382,8 +1644,13 @@ export class PortfolioStore {
         }
       }
       for (const rec of puts.values()) next.push(rec);
-      return { ops, patch: { transactions: next }, byApp: true };
+      // A payment that goes, and that a recurring one was left to: that one is due again, in the same write.
+      const again = this.state.recurring.some((r) => Object.values(r.settled ?? {}).some((id) => deletes.has(id))) ? withDueRecurring(this.state.recurring, this.state.accounts, next, asOf, now, this.state) : undefined;
+      ops.push(...(again?.put.transactions ?? []).map((value): BatchOp => ({ collection: Collections.transactions, op: "put", value })));
+      added = [...added, ...(again?.added ?? [])];
+      return { ops, patch: { transactions: again?.transactions ?? next, ...rules?.patch }, noted: rules?.noted, byApp: true };
     });
+    if (added.length > 0) this.emit({ recurringAdded: [...(this.state.recurringAdded ?? []), ...added] });
   }
 
   // -- holdings & events ---------------------------------------------------
@@ -2119,8 +2386,11 @@ export class PortfolioStore {
       const rowsOf = new Map<string, string[]>();
       const createdAt = this.nextBatchAt();
       const paidBy: NonNullable<ImportBatch["paidBy"]> = {};
+      /** The ones that a recurring payment goes for: its rule names them, so they are written with it. */
+      const forRules = new Set<string>();
       for (const { entry, payment, rows } of plan.paid ?? []) {
         if (out.has(entry)) paidBy[entry] = { payment, since: createdAt };
+        if (out.has(entry) && isRecurringTransaction({ id: entry })) forRules.add(payment);
         if (out.has(entry) || !storedById.has(landed(entry))) rowsOf.set(payment, [...(rowsOf.get(payment) ?? []), ...rows.map(landed)]);
       }
       const unpaid = new Set(rowsOf.keys());
@@ -2146,7 +2416,7 @@ export class PortfolioStore {
           const older = comesBefore(t.id);
           if (older) addedPayments.push(t.id);
           if (!rows?.length) {
-            if (older) payments.push({ ...t, updatedAt: now, author });
+            if (older || (forRules.has(t.id) && !storedById.has(t.id))) payments.push({ ...t, updatedAt: now, author });
             continue;
           }
           const { record, change } = changeRecord(t, { importedAs: [...new Set([...(t.importedAs ?? []), ...rows])] });
@@ -2176,6 +2446,21 @@ export class PortfolioStore {
       }
       for (const t of [...changed, ...payments]) ops.push({ collection: Collections.transactions, op: "put", value: t });
       for (const t of removedTransactions) ops.push({ collection: Collections.transactions, op: "delete", id: t.id });
+      // A recurring payment that goes is the card's payment that it went for. And a new row that isn't one of them
+      // was said to be another payment: the rule notes it, or the app would ask the same under Transactions.
+      const added = new Set(addedTransactionIds);
+      const apart = (plan.apart ?? []).filter((id) => storedById.has(id) && isRecurringTransaction({ id }));
+      const recurring = out.size + apart.length > 0 ? await this.storedRules() : [];
+      const rules = withoutPayments(recurring, storedTxns, out, todayIso(), now, new Map(Object.entries(paidBy).map(([id, p]) => [id, p.payment])));
+      for (const id of apart) {
+        const { ruleId, due } = parseRecurringId(id)!;
+        const at = rules.findIndex((r) => r.id === ruleId);
+        const is = at < 0 ? recurring.find((r) => r.id === ruleId) : rules[at];
+        // Another entry that it names stays the payment, unless it is one of the rows that were just answered.
+        const by = is?.settled?.[due];
+        if (is && (by === undefined || added.has(by))) rules.splice(at < 0 ? rules.length : at, 1, settledAs(is, due, id, now));
+      }
+      for (const value of rules) ops.push({ collection: Collections.recurring, op: "put", value });
       written = {
         transactions: records.length,
         changed: changed.length,
@@ -2249,6 +2534,7 @@ export class PortfolioStore {
             ...records,
             ...payments.filter((t) => !storedById.has(t.id)),
           ],
+          ...(rules.length > 0 ? { recurring: recurring.map((r) => rules.find((x) => x.id === r.id) ?? r) } : {}),
         },
       };
     });
@@ -2352,7 +2638,7 @@ export class PortfolioStore {
   async undoImportBatch(batchId: string): Promise<UndoResult | null> {
     let result: UndoResult | null = null;
     await this.commit(async () => {
-      const [batches, people, accounts, categories, transactions, holdings, holdingEvents, row] = await Promise.all([
+      const [batches, people, accounts, categories, transactions, holdings, holdingEvents, recurring, row] = await Promise.all([
         this.importBatches(),
         this.repo.people.getAll(),
         this.repo.accounts.getAll(),
@@ -2360,24 +2646,31 @@ export class PortfolioStore {
         this.repo.transactions.getAll(),
         this.repo.holdings.getAll(),
         this.repo.holdingEvents.getAll(),
+        this.storedRules(),
         this.settingsRow(),
       ]);
+      const now = new Date().toISOString();
       const settings = row ?? this.state.settings;
       const batch = batches.find((b) => b.id === batchId);
       const unshared = batch?.version !== undefined && batch.version > Math.max(settings.sharedVersion ?? 0, settings.lastSyncedVersion);
       const plan =
         batch &&
-        planUndo(batch, batches, { people, accounts, categories, transactions, holdings, holdingEvents }, settings.importAliases, {
-          now: new Date().toISOString(),
+        planUndo(batch, batches, { people, accounts, categories, transactions, holdings, holdingEvents, recurring }, settings.importAliases, {
+          now,
           today: todayIso(),
           fx: this.state.fx,
           unshared,
         });
       if (!plan) return { ops: [], patch: {} };
       result = plan.result;
+      // Its payments that the import had taken out are there again. One can be there already, as auto-pay no
+      // longer recorded it.
+      const was = new Set(recurring.length > 0 ? transactions.map((t) => t.id) : []);
+      for (const t of batch.removedTransactions ?? []) was.delete(t.id);
+      const rules = withPaymentsBack(recurring, recurring.length > 0 ? plan.after.transactions.flatMap((t) => (was.has(t.id) ? [] : [t.id])) : [], now);
       return {
-        ops: plan.ops,
-        patch: plan.after,
+        ops: [...plan.ops, ...rules.map((value): BatchOp => ({ collection: Collections.recurring, op: "put", value }))],
+        patch: { ...plan.after, ...(rules.length > 0 ? { recurring: recurring.map((r) => rules.find((x) => x.id === r.id) ?? r) } : {}) },
         noted: true,
         settings: () => ("aliases" in plan ? { importAliases: plan.aliases } : {}),
         byImport: unshared ? "unshared" : "listed",
@@ -2483,6 +2776,11 @@ export class PortfolioStore {
     delete out[Collections.settings];
     delete out[Collections.fxRates];
     delete out[Collections.importBatches]; // device-local undo log — never backed up or synced
+    // With a rule that can't be read no device could read the document. Without any it is the one that copies
+    // from before them write and read.
+    const rules = out[Collections.recurring]?.filter(isWholeRule);
+    if (rules) out[Collections.recurring] = rules;
+    if (!out[Collections.recurring]?.length) delete out[Collections.recurring];
     return out;
   }
 
@@ -2509,15 +2807,17 @@ export class PortfolioStore {
   /** The same document from what this tab holds, which is every record that was stored when it last
    *  read or wrote: the type asks for each collection a snapshot carries. */
   private documentInMemory(): SnapshotDoc {
-    const { people, accounts, categories, transactions, holdings, holdingEvents, version } = this.state;
-    const data: Record<Exclude<keyof typeof Collections, "settings" | "fxRates" | "importBatches">, Entity[]> = {
+    const { people, accounts, categories, transactions, holdings, holdingEvents, recurring, version } = this.state;
+    const all: Record<Exclude<keyof typeof Collections, "settings" | "fxRates" | "importBatches">, Entity[]> = {
       people,
       accounts,
       categories,
       transactions,
       holdings,
       holdingEvents,
+      recurring,
     };
+    const data = this.stripLocal(all);
     return { schemaVersion: docSchemaVersion(data), version, data, ...withDeletions(this.rowsLeft(undefined, data)) };
   }
 
@@ -2745,14 +3045,20 @@ export class PortfolioStore {
         const at = now;
         const before = this.stripLocal(await this.adapter.exportAll());
         Object.assign(incoming, restoredRecords(asGiven, incoming, before, now));
+        const payments = this.paymentsAfterRestore(before, incoming, now);
+        if (payments.changed.length > 0) incoming[Collections.transactions] = [...(incoming[Collections.transactions] ?? []), ...payments.changed];
         const marksIn = (d: Record<string, Entity[]>): Marks => ({ transactions: (d[Collections.transactions] ?? []) as Transaction[], holdingEvents: (d[Collections.holdingEvents] ?? []) as HoldingEvent[] });
         const after = marksIn(incoming);
         const rowsGone = goneWith(after);
+        const paymentOf = ruleByEntry((before[Collections.recurring] ?? []) as RecurringRule[]);
         for (const [collection, rows] of Object.entries(before)) {
           for (const r of rows) {
-            if (present(collection, r.id) || !remembered(collection, r.id)) continue;
+            if (present(collection, r.id) || !remembered(collection, r.id) || payments.again.has(r.id)) continue;
             const stoodFor = rowsGone(r);
-            removed.push({ collection, id: r.id, at, ...(stoodFor.length > 0 ? { rows: stoodFor } : {}) });
+            // Nobody deleted a payment that the rules here don't have due: it is, once a rule has it due again. Nor
+            // an entry of the person's own that is one.
+            const byRule = collection === Collections.transactions && (isRecurringTransaction(r) || paymentOf(r) !== undefined);
+            removed.push({ collection, id: r.id, at, ...(byRule ? { undone: true } : {}), ...(stoodFor.length > 0 ? { rows: stoodFor } : {}) });
           }
         }
         // One row alone wasn't deleted by hand either: the next import of its file may bring it in again.
@@ -2836,6 +3142,38 @@ export class PortfolioStore {
     });
   }
 
+  /** The payments of rules in `before` that the restored `data` doesn't have, and that its rules have due: the app
+   *  adds them by itself, so nobody is told that they were deleted. One that nobody had changed is only in `again`,
+   *  as the next pass adds it. One that somebody had is in `changed` too, as the rule has it: written by the
+   *  restore, so that another device with their copy asks, and starts on this one (BUG-155). */
+  private paymentsAfterRestore(before: Record<string, Entity[]>, data: Record<string, Entity[]>, now: string): { again: ReadonlySet<ID>; changed: Entity[] } {
+    const list = <T>(name: string): T[] => (data[name] ?? []) as unknown as T[];
+    const rules = new Map(list<RecurringRule>(Collections.recurring).map((r) => [r.id, r]));
+    const again = new Set<ID>();
+    const changed: Entity[] = [];
+    if (rules.size === 0) return { again, changed };
+    const here = new Set(list<Transaction>(Collections.transactions).map((t) => t.id));
+    const today = todayIso();
+    let toAdd: Map<ID, Transaction> | undefined;
+    for (const t of (before[Collections.transactions] ?? []) as Transaction[]) {
+      const of = parseRecurringId(t.id);
+      const rule = of && rules.get(of.ruleId);
+      // One of a day to come is added on that day.
+      if (!of || !rule || here.has(t.id) || !dueByAll(of.due, [rule], of.due > today ? of.due : today)) continue;
+      if (isUntouched(t)) {
+        again.add(t.id);
+        continue;
+      }
+      // Not when the app would ask first whether another entry is this payment.
+      toAdd ??= new Map(planRecurring([...rules.values()], list<Account>(Collections.accounts), list<Transaction>(Collections.transactions), today, { people: list<Person>(Collections.people), categories: list<Category>(Collections.categories), fx: this.state.fx }).toAdd.map((p) => [p.id, p]));
+      const payment = toAdd.get(t.id);
+      if (!payment) continue;
+      again.add(t.id);
+      changed.push(restoredOver(payment, t, now) as Entity);
+    }
+    return { again, changed };
+  }
+
   /** `data` with each record that this device had deleted given an edit time after the deletion
    *  (see `revived`). Writing one brings it back: a restore, a snapshot loaded with it, or a merge
    *  that keeps it. That is a decision made now, newer than the deletion, so a device that still
@@ -2847,12 +3185,15 @@ export class PortfolioStore {
     now: string,
   ): Record<string, Entity[]> {
     if (list.length === 0) return data;
-    const at = new Map(list.map((d) => [deletionKey(d.collection, d.id), d.at]));
+    const listed = new Map(list.map((d) => [deletionKey(d.collection, d.id), d]));
     const out: Record<string, Entity[]> = {};
     for (const [collection, rows] of Object.entries(data)) {
       out[collection] = rows.map((r) => {
-        const deletedAt = at.get(deletionKey(collection, r.id));
-        return deletedAt === undefined ? r : (revived(r, deletedAt, now) as Entity);
+        const deleted = listed.get(deletionKey(collection, r.id));
+        if (!deleted) return r;
+        const back = revived(r, deleted.at, now) as Entity;
+        // A payment that had gone with its rule, and nobody had deleted it, goes on with the rule.
+        return back !== r && deleted.undone && isUntouched(r as Transaction) ? writtenByApp(r, new Date(updatedAt(back)!).toISOString()) : back;
       });
     }
     return out;

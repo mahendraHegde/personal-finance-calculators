@@ -1,6 +1,7 @@
 // Several devices on one Google Drive folder: whatever each did while it was alone, all of it is
 // there once afterwards, on every device.
 
+import * as rec from "../support/recurring";
 import * as app from "../support/screens";
 import { type Book, holds, safe, shownBalances, SOON, untilFixed } from "../support/safety";
 import * as sync from "../support/sync";
@@ -346,9 +347,7 @@ test("a tablet that was away for months, and one payout recorded on two devices"
   await test.step("a device on the release before reads what the restore wrote", async () => {
     const old = await world.device("old", "previous");
     await sync.join(world, old);
-    // It doesn't know that the 1,000 was typed for 10 units, and counts it for the 15 (docs/MIGRATION_HISTORY.md).
-    const holdings = { ...restored.holdings, "World Fund": { ...restored.holdings!["World Fund"], value: 1_000 } };
-    await safe({ ...restored, holdings, netWorth: { Asha: restored.netWorth!.Asha + 1_000 / 80 } }, old);
+    await safe(restored, old);
   });
 });
 
@@ -395,4 +394,27 @@ test("one device still has the release before this one", async ({ world }) => {
   book.balances["City Bank"] -= 100 + 80;
   Object.assign(book.entries, { Lunch: 600, Taxi: 80 });
   await safe(book, phone, laptop);
+
+  const netflix = { "2026-12-05": 649 };
+  await test.step("the laptop adds a recurring expense, which the old one can't read: it says so, keeps what it has and takes a new entry", async () => {
+    await rec.addRule(laptop, { name: "Netflix", amount: "649", every: "Every month", first: "05/12/2026", account: "City Bank" });
+    await sync.send(world, laptop);
+    await phone.reload();
+    await expect(phone.page.getByText(/made by a newer version of the app.*update the app on this device first/).first()).toBeVisible();
+    await app.addEntry(phone, { amount: "40", date: "15/12/2026", account: "City Bank", note: "Bus" });
+    await world.minutes(1);
+  });
+  const balance = book.balances["City Bank"];
+  await safe({ balances: { "City Bank": balance - 40 }, entries: { ...book.entries, Bus: 40 } }, phone);
+  await sync.load(world, laptop);
+  await safe({ ...book, balances: { "City Bank": balance - 649 }, recurring: { Netflix: netflix } }, laptop);
+
+  await test.step("the old one is updated, and combines", async () => {
+    phone.publish("current");
+    await sync.startMerge(phone);
+    await sync.finishMerge(phone);
+    await sync.sent(world, phone);
+    await sync.load(world, laptop);
+  });
+  await safe({ balances: { "City Bank": balance - 649 - 40 }, entries: { ...book.entries, Bus: 40 }, recurring: { Netflix: netflix } }, phone, laptop);
 });

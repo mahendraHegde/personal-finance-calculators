@@ -78,6 +78,12 @@ export interface IndexSpec {
 export interface CollectionSpec {
   name: string;
   indexes?: IndexSpec[];
+  /** Kept in the store of another collection of the schema rather than in one of its own, so that a new
+   *  collection needs no higher `version`, which an older copy of the app in the same browser couldn't open.
+   *  Every id of it begins with `prefix`, and those of the other collection sort before that, so an older
+   *  copy that reads the first record there still finds its own. To what is above the adapter they are two
+   *  collections: neither shows the other's records or clears them (`ownKeys`). Neither has an index. */
+  within?: { store: string; prefix: string };
 }
 
 export interface StorageSchema {

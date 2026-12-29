@@ -9,8 +9,10 @@ import { formatDate, formatDateTime, formatMoneyExact, parseStoredDate } from ".
 import { correctionSign } from "../domain/corrections";
 import { isSettledId } from "../domain/fd-settle";
 import type { KeptTwice, Recorded } from "../domain/recorded-twice";
-import type { Account, HoldingEvent, Transaction } from "../model/types";
+import { dueDates, parseRecurringId, recurringTxnId } from "../domain/recurring";
+import type { Account, HoldingEvent, RecurringRule, RecurringTerms, Transaction } from "../model/types";
 import { shownBalance } from "./helpers";
+import { everyText } from "./recurring-form";
 
 /** Human names for the storage collections — "transactions", not "txn rows". */
 const COLLECTION_LABEL: Record<string, { one: string; many: string }> = {
@@ -20,6 +22,7 @@ const COLLECTION_LABEL: Record<string, { one: string; many: string }> = {
   people: { one: "person", many: "people" },
   holdings: { one: "investment", many: "investments" },
   holdingEvents: { one: "investment transaction", many: "investment transactions" },
+  recurring: { one: "recurring payment", many: "recurring payments" },
   fxRates: { one: "exchange-rate snapshot", many: "exchange-rate snapshots" },
   settings: { one: "setting", many: "settings" },
 };
@@ -127,12 +130,13 @@ export function editedLabels(mine: Keyed, theirs: Keyed, now?: number): { mine: 
 /** The line under a record one device deleted, in the merge dialog: why it is kept, or what is
  *  suggested and why. First match wins. `usedBy`: how many records staying in the merge point at
  *  it, which keeps it whatever is chosen. `comesBackWhole`: its suggestion is to come back with the
- *  investment it was deleted with, which stays (`settleDeletions`' `withWhole`). The end of a deposit
+ *  investment, or the recurring payment, it was deleted with, which stays (`settleDeletions`' `withWhole`). The end of a deposit
  *  has the same ids on every device, so one that each recorded by itself reads as deleted when one
  *  of them deletes its own (BUG-130). The merge can't tell, so the person is told when to keep it. */
 export function deletionNote(d: Pick<MergeDeletion, "id" | "deletedOn" | "reason"> & Partial<Pick<MergeDeletion, "at" | "record">>, usedBy: number, comesBackWhole: boolean): string {
   const other = d.deletedOn === "here" ? "the other device" : "this device";
   if (usedBy > 0) return `Kept: ${usedBy === 1 ? "a record that stays uses it" : `${usedBy} records that stay use it`}, and would point at nothing without it.`;
+  if (comesBackWhole && parseRecurringId(d.id)) return "Suggested: keep it. It was deleted together with its recurring payment, which stays.";
   if (comesBackWhole) return "Suggested: keep it. It was deleted together with its investment, which stays, so the investment comes back whole.";
   if (d.reason === "edited-after") {
     // The app's own write (`writtenByApp`) can be of an import, or of its undo, which means to bring it back.
@@ -156,6 +160,38 @@ const onlyItsOwn = (deletedOn: MergeDeletion["deletedOn"]): string => {
 export function batchNote(items: readonly Pick<MergeDeletion, "id" | "deletedOn" | "suggestion">[]): string | undefined {
   const own = items.find((d) => d.suggestion === "delete" && isSettledId(d.id));
   return own && `A deposit's payout or renewal is among them, and ${onlyItsOwn(own.deletedOn)}`;
+}
+
+/** Beside a field that the app writes again by itself after a load (`recomputedFields`): from what. `id`: the entry's. */
+export const writtenAgainNote = (id: string): string => (parseRecurringId(id) ? "(follows its recurring payment)" : "(auto-pay works this out again)");
+
+/** How many of the records that a replace takes out the app adds again by itself: payments that are due by their rule
+ *  as the file has it. `deletedThere`: ids that the other device deleted. `record`: looks in the file for rules. */
+export function addedAgain(removed: readonly Keyed[], deletedThere: ReadonlySet<string>, record: RecordResolver, today: string): number {
+  const dues = new Map<string, ReadonlySet<string>>();
+  const duesOf = (id: string): ReadonlySet<string> => {
+    let days = dues.get(id);
+    if (!days) {
+      const rule = record("recurring", id) as unknown as RecurringRule | undefined;
+      days = new Set(rule && dueDates(rule, today).filter((due) => (rule.settled?.[due] ?? recurringTxnId(id, due)) === recurringTxnId(id, due)));
+      dues.set(id, days);
+    }
+    return days;
+  };
+  return removed.filter((r) => {
+    const of = parseRecurringId(r.id);
+    return of !== undefined && !deletedThere.has(r.id) && duesOf(of.ruleId).has(of.due);
+  }).length;
+}
+
+/** What a replace does with the records that the file is missing. `again`: how many of them come back (`addedAgain`).
+ *  `button`: the button's name. `file`: "backup" or "snapshot". */
+export function missingText(removed: number, again: number, button: string, file: string): string {
+  const back = (one: boolean): string => `this ${file} has what ${one ? "it belongs" : "they belong"} to, so the app adds ${one ? "it" : "them"} again by itself, as it is set there.`;
+  const deletes = `“${button}” deletes ${removed === 1 ? "it" : "them"} here`;
+  if (again > 0 && again === removed) return `${deletes}. ${removed === 1 ? "It is a recurring payment" : "They are recurring payments"}, and ${back(removed === 1)}`;
+  const gone = `${deletes}, and ${removed === 1 ? "it can't" : "they can't"} be recovered from the app afterwards`;
+  return again === 0 ? `${gone}.` : `${gone}, except ${again} recurring ${again === 1 ? "payment" : "payments"}: ${back(again === 1)}`;
 }
 
 export const str = (v: unknown): string => (typeof v === "string" ? v : v == null ? "" : String(v));
@@ -208,10 +244,18 @@ export function describe(collection: string, rec: Keyed, ctx: DisplayContext): s
       const name = str(r.name) || str(r.id);
       return parent ? `${parent} › ${name}` : name;
     }
+    case "recurring": {
+      const { name, every, terms = [] } = rec as Keyed & Partial<RecurringRule>;
+      const last = terms[terms.length - 1];
+      return [str(name), last && every && `${money_(last.amount, rec, ctx)} ${everyText(every)}`, last && whose(last, ctx)].filter(Boolean).join(" · ");
+    }
     default:
       return str(r.name) || str(r.label) || str(r.id);
   }
 }
+
+/** Whose a recurring payment is. */
+const whose = (t: RecurringTerms, ctx: DisplayContext): string => (t.sharedWith?.length ? `split between ${showValue("sharedWith", t.sharedWith, t as unknown as Keyed, ctx)}` : showValue("personId", t.personId, t as unknown as Keyed, ctx));
 
 /** The currency a record's money is in.
  *
@@ -288,6 +332,13 @@ const FIELD_LABEL: Record<string, string> = {
   holdingId: "investment",
   createdAt: "recorded time",
   ref: "reference",
+  every: "interval",
+  start: "first payment",
+  end: "last payment",
+  terms: "payment details",
+  pauses: "pauses",
+  settled: "answers about single payments",
+  resettled: "changed answers about single payments",
   amount: "amount",
   date: "date",
   note: "note",
@@ -485,6 +536,9 @@ export function showValue(
     // "choose between Groceries and Travel", which is the whole point of the screen.
     const target = REF_COLLECTION[field];
     if (target) return ctx.name(target, value) ?? "(no longer exists)";
+    // Fields of a recurring payment.
+    if (field === "every") return everyText(value as RecurringRule["every"]);
+    if (field === "start" || field === "end") return formatDate(value);
     return field === "type" ? typeWord(value) : value;
   }
   if (Array.isArray(value) && field === "sharedWith") {
@@ -513,6 +567,27 @@ export function showValue(
       return Array.isArray(e.bands) ? `${when}: ${e.bands.length} balance bands` : `${when}: ${String(e.ratePct)}%`;
     });
     return parts.length > 0 ? parts.join("; ") : "none";
+  }
+  if (Array.isArray(value) && field === "terms") {
+    const parts = (t: RecurringTerms): string[] => [money_(t.amount, rec, ctx), showValue("accountId", t.accountId, rec, ctx), whose(t, ctx), t.categoryId ? showValue("categoryId", t.categoryId, rec, ctx) : "no category"];
+    return (value as RecurringTerms[])
+      .map((t, i, all) => {
+        const now = parts(t);
+        // The first in full, and of a later one what it changes.
+        const before = i === 0 ? ["", "", "", "no category"] : parts(all[i - 1]!);
+        const says = now.filter((part, k) => part !== before[k]);
+        return `from ${formatDate(t.from)}: ${(says.length > 0 ? says : now).join(", ")}`;
+      })
+      .join("; ");
+  }
+  if (Array.isArray(value) && field === "pauses") {
+    return (value as NonNullable<RecurringRule["pauses"]>).map((p) => (p.to ? `${formatDate(p.from)} to ${formatDate(p.to)}` : `from ${formatDate(p.from)} on`)).join("; ") || "none";
+  }
+  if (field === "settled" && typeof value === "object") {
+    return Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)).map(([due, id]) => `${formatDate(due)} ${id === "" ? "deleted" : id === recurringTxnId(rec.id, due) ? "is a payment of its own" : "is another entry"}`).join("; ") || "none";
+  }
+  if (field === "resettled" && typeof value === "object") {
+    return Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)).map(([due, n]) => `${formatDate(due)} answered ${String(n)} times`).join("; ") || "none";
   }
   if (field === "autoPayout" && typeof value === "object") {
     // On for a deposit has no fields (it pays its value then), so the generic pairs would say "none".

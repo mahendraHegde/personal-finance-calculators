@@ -27,7 +27,7 @@ import {
 } from "../../../lib/sync/merge";
 import { beforeForgotten, combineDeletions, deletionKey, everDeleted, laterForgotten } from "../../../lib/sync/deletions";
 import { maybeTwice, type MaybeTwice } from "../domain/recorded-twice";
-import { recordRefs, recordWhole } from "../domain/references";
+import { recordWhole } from "../domain/references";
 
 /** Has this device never pulled or merged in its folder (a new device, or one just moved there)?
  *  Then its first merge suggests keeping what the other device deleted there: those rows were
@@ -99,7 +99,7 @@ import type { AppSettings, SnapshotDoc, SnapshotProvenance } from "../model/type
 import { todayIso } from "../../../lib/util/format";
 import { mergeResult } from "./merge-result";
 import { makeFxAt } from "../domain/fx-history";
-import { alignFor, deletionsFor, isUndoGone, isWrittenButNotReloaded, madeAgain, recomputedFields, remembered, sameStay, stayIn, SyncTargetChangedError, type PortfolioStore, type SyncStay, type SyncTargetIds, type VersionFingerprint } from "./store";
+import { alignFor, deletionsFor, isUndoGone, isWrittenButNotReloaded, madeAgain, recomputedFields, recurringIn, remembered, sameStay, stayIn, SyncTargetChangedError, type PortfolioStore, type SyncStay, type SyncTargetIds, type VersionFingerprint } from "./store";
 import { indexedDbUndoKeeper, timedUndoKeeper, type MergeUndoKeeper, type MergeUndoMark } from "./merge-undo";
 
 /** How long a call to the undo copy may take before it counts as failed (`timedUndoKeeper`).
@@ -3516,14 +3516,11 @@ export class SyncController {
     // the write describe the same reality.
     const { doc: local, fingerprint, deletions, forgottenBefore } = await this.store.exportWithFingerprint();
     const diff = diffDatasets(local.data, loaded.doc.data);
-    const found = [
-      ...findDeletions(local.data, loaded.doc.data, {
-        here: deletionsFor(deletions, loaded.doc.data),
-        there: deletionsFor(combineDeletions([loaded.doc.deletions]), local.data),
-        joining,
-      }).values(),
-    ];
-    const back = rowsBack(diff, deletionsFor(everDeleted(deletions), loaded.doc.data), found, madeAgain);
+    const [here, there] = [deletionsFor(deletions, loaded.doc.data), deletionsFor(combineDeletions([loaded.doc.deletions]), local.data)];
+    const { byItself } = recurringIn(local.data, loaded.doc.data, [...here, ...there]);
+    const going = findDeletions(local.data, loaded.doc.data, { here, there, joining, byItself });
+    const found = [...going.values()];
+    const back = rowsBack(diff, deletionsFor(everDeleted(deletions), loaded.doc.data), found, (c, r, at) => madeAgain(c, r, at) || (Number.isFinite(at) && byItself(c, r, new Date(at).toISOString(), (to, id) => going.get(deletionKey(to, id))?.suggestion === "delete") === "again"));
     const forgotten = laterForgotten(forgottenBefore, beforeForgotten(deletions));
     return {
       doc: loaded.doc,
@@ -3564,10 +3561,11 @@ export class SyncController {
     // between them would be both absent from the plan and invisible to the commit-time check,
     // so committing the plan would delete it silently.
     const { doc: local, fingerprint: base, deletions, forgottenBefore } = await this.store.exportWithFingerprint();
+    const [here, there] = [deletionsFor(deletions, doc.data), deletionsFor(combineDeletions([doc.deletions]), local.data)];
     const plan = planMerge(local.data, doc.data, {
-      here: deletionsFor(deletions, doc.data),
-      there: deletionsFor(combineDeletions([doc.deletions]), local.data),
-      refs: recordRefs,
+      here,
+      there,
+      ...recurringIn(local.data, doc.data, [...here, ...there]),
       partOf: recordWhole,
       joining: joiningFolder(await this.store.persistedSyncState()),
       hereForgottenBefore: forgottenBefore,
@@ -3676,12 +3674,12 @@ export class SyncController {
     choices: Record<string, ConflictChoice> = {},
     deletionChoices: Record<string, DeletionChoice> = {},
     opts: { asOf?: string } = {},
-  ): Promise<{ publishable: boolean; undoable: boolean; paymentsRecorded: number; correctionsConverted: number }> {
+  ): Promise<{ publishable: boolean; undoable: boolean; paymentsRecorded: number; recurringRecorded: number; correctionsConverted: number }> {
     return this.serialize(async () => {
       // A card payment that fell due is recorded in the merge's own write (BUG-81, see
       // `mergeResult`, which the dialog's figures use too). `asOf` is today; tests pass a day.
       const held = this.store.getState();
-      const { data, paymentsRecorded, correctionsConverted } = mergeResult(preview.plan, choices, deletionChoices, {
+      const { data, paymentsRecorded, recurringRecorded, correctionsConverted } = mergeResult(preview.plan, choices, deletionChoices, {
         asOf: opts.asOf ?? todayIso(),
         fx: held.fx,
         fxAt: makeFxAt(held.fxRates, held.fx.base, held.fx),
@@ -3788,7 +3786,7 @@ export class SyncController {
       // The success message counts the card payments the merge recorded, and says so: they aren't
       // in the counts the merge dialog showed. It also says how many balance corrections it
       // converted (B28): the dialog didn't show those either.
-      return { publishable: preview.ackBlocked === null, undoable, paymentsRecorded, correctionsConverted };
+      return { publishable: preview.ackBlocked === null, undoable, paymentsRecorded, recurringRecorded, correctionsConverted };
     });
   }
 

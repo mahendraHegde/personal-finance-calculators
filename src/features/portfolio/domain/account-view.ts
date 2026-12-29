@@ -206,10 +206,10 @@ export function ledgerAccount(f: Pick<TxnFilter, "accounts">, accountIds: readon
 }
 
 /** Whether rows that are not entries can be listed under the filter: they have no type, category,
- *  owner, holder, paid currency or note to match, so any of those picked hides them. The period
+ *  owner, holder, paid currency, recurring rule or note to match, so any of those picked hides them. The period
  *  applies to them like to entries. */
 export function extraRowsShown(f: TxnFilter): boolean {
-  return !f.types && !f.categories && !f.owners && !f.holders && !f.currencies && !f.text?.trim();
+  return !f.types && !f.categories && !f.owners && !f.holders && !f.currencies && !f.recurring && !f.ids && !f.text?.trim();
 }
 
 /** The years to offer in a year picker, newest first: those of the dated rows it can list, and

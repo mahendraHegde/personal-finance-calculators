@@ -27,6 +27,7 @@ import {
   type ImportBatch,
   type ImportChange,
   type Person,
+  type RecurringRule,
   type Transaction,
 } from "../../model/types";
 import { desiredAutopayTransfers, inPayersFile, isAutopayTransaction } from "../autopay";
@@ -51,6 +52,8 @@ export interface UndoRecords {
   transactions: Transaction[];
   holdings: Holding[];
   holdingEvents: HoldingEvent[];
+  /** What these name is in use. An undo leaves them as they are. */
+  recurring?: RecurringRule[];
 }
 
 export interface UndoResult {
@@ -625,6 +628,7 @@ export function planUndo(
     for (const t of removedTransactions ?? []) pointsFrom(Collections.transactions, t, undefined, b);
   }
   for (const t of txns.left) pointsFrom(Collections.transactions, t);
+  for (const r of stored.recurring ?? []) pointsFrom(Collections.recurring, r);
   // A value the app fetched is about the entries that go, so it doesn't keep a holding, and goes too.
   for (const e of events.left) if (!isAutoMark(e)) pointsFrom(Collections.holdingEvents, e);
   result.holdings = settleCreated(Collections.holdings, "createdHoldingIds", stored.holdings);

@@ -22,7 +22,7 @@
 import type { CsvTable } from "../../../../lib/util/csv";
 import type { CurrencyCode } from "../../../../lib/money/currency";
 import type { Deletion } from "../../../../lib/sync/deletions";
-import type { Account, AccountType, AppSettings, Category, ID, Owner, Person, Transaction } from "../../model/types";
+import type { Account, AccountType, AppSettings, Category, ID, Owner, Person, RecurringRule, Transaction } from "../../model/types";
 import { SHARED } from "../../model/types";
 import {
   aliasKey,
@@ -372,6 +372,8 @@ export interface TxnImportContext {
   people: Person[];
   categories: Category[];
   transactions: Transaction[];
+  /** The recurring payments: a row with the name of one can be further off its day. */
+  recurring?: readonly RecurringRule[];
   /** Value mappings from the review UI (keys are the RAW cell values). */
   accountMap?: ValueMap;
   personMap?: ValueMap;
@@ -452,6 +454,8 @@ export interface TxnImportPlan {
   corrections: Transaction[];
   /** Which record each name in the file went to, by `aliasKey`, when it was one record. */
   filed: NonNullable<AppSettings["importAliases"]>;
+  /** New rows that were said to be another payment than an entry they look like. */
+  apart?: ID[];
   /** What the review's answers change in stored entries, and take out (`reviewedPlan`). */
   changes?: EntryChange[];
   remove?: Transaction[];
@@ -915,7 +919,7 @@ export function planTransactionImport(rows: TxnCanonicalRow[], ctx: TxnImportCon
     else leftOut.push({ row: t, stored });
   }
 
-  const found = sameEntries(isNew, ctx.transactions, accounts, (id, accountId) => here.has(`${id}|${accountId}`));
+  const found = sameEntries(isNew, ctx.transactions, accounts, (id, accountId) => here.has(`${id}|${accountId}`), ctx.recurring);
   const matched = new Set(found.flatMap((m) => [m.row.id, m.stored.id]));
   const rest = isNew.filter((t) => !matched.has(t.id));
   const pairs = transferPairs(rest, ctx.transactions.filter((t) => !matched.has(t.id)), accounts);

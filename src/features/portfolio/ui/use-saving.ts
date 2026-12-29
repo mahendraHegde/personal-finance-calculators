@@ -2,7 +2,7 @@
 // buttons are off, so a second tap can't save twice; when it fails, the reason shows and everything
 // typed is still there to save again.
 
-import { createElement, useRef, useState, type ReactNode } from "react";
+import { createElement, useEffect, useRef, useState, type ReactNode } from "react";
 import { changedMeanwhile } from "../state/changed-meanwhile";
 import { isWrittenButNotReloaded } from "../state/store";
 import { ChangedQuestion } from "./ChangedQuestion";
@@ -30,9 +30,21 @@ export function useSaving(): Saving {
   const running = useRef(false);
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState<ReactNode>(null);
+  // A button that is off loses the focus to the page. Once it is on again it has it back, and when it is gone the
+  // window that stayed open has it: else Escape and Tab would do nothing there.
+  const pressed = useRef<Element | null>(null);
+  useEffect(() => {
+    const was = pressed.current;
+    if (saving || was === null) return;
+    pressed.current = null;
+    if (document.activeElement !== document.body) return;
+    const to = was !== document.body && was.isConnected ? was : [...document.querySelectorAll('[role="dialog"]')].pop();
+    (to as HTMLElement | undefined)?.focus({ preventScroll: true });
+  }, [saving]);
   const save = (write: () => Promise<unknown>, done: () => void, what?: string): void => {
     if (running.current) return;
     running.current = true;
+    pressed.current = document.activeElement;
     setSaving(true);
     setFailed(null);
     const over = (): void => {

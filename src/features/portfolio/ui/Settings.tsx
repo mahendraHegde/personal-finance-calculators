@@ -652,10 +652,11 @@ export function Settings({
               let publishable: boolean;
               let undoable: boolean;
               let paymentsRecorded: number;
+              let recurringRecorded: number;
               let converted: number;
               const counted = countedFor?.(choices, deletionChoices);
               try {
-                ({ publishable, undoable, paymentsRecorded, correctionsConverted: converted } = await sync.commitMerge(
+                ({ publishable, undoable, paymentsRecorded, recurringRecorded, correctionsConverted: converted } = await sync.commitMerge(
                   m,
                   choices,
                   deletionChoices,
@@ -686,10 +687,13 @@ export function Settings({
                 tone: "info",
                 reveal: true,
                 text:
-                  `Merged: ${mergedCount(m.plan, deletionChoices, choices) + paymentsRecorded} items now, including ${s.onlyOther} added from the other device.` +
+                  `Merged: ${mergedCount(m.plan, deletionChoices, choices) + paymentsRecorded + recurringRecorded} items now, including ${s.onlyOther} added from the other device.` +
                   // Not in the counts the merge dialog showed: card auto-pay waited for the merge.
                   (paymentsRecorded > 0
                     ? ` It also recorded ${paymentsRecorded === 1 ? "1 card payment" : `${paymentsRecorded} card payments`} that had fallen due.`
+                    : "") +
+                  (recurringRecorded > 0
+                    ? ` It also added ${recurringRecorded === 1 ? "1 recurring payment" : `${recurringRecorded} recurring payments`} that had fallen due.`
                     : "") +
                   // Nor were these: the combined data is converted, so the old ones in it are too (B28).
                   (converted > 0
@@ -709,7 +713,7 @@ export function Settings({
                       : " It's saved on this device. We couldn't check the shared folder just now, so this device will try to send it by itself once the folder can be reached. If it needs something from you first, the sync status here will say so.") +
                   // The merge dialog promised Undo merge; say so when this one has none.
                   (undoable
-                    ? " Undo merge, in the Google Drive sync section, puts this device back as it was. It's offered until anything here changes, an automatic card payment included."
+                    ? " Undo merge, in the Google Drive sync section, puts this device back as it was. It's offered until anything here changes, an automatic card payment or a recurring one included."
                     : " This merge can't be undone from the app."),
               });
             });

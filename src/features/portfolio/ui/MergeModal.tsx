@@ -28,7 +28,7 @@ import { keptTwice, type KeptTwice, type MaybeTwice } from "../domain/recorded-t
 import { formatDate, formatDateTime, formatMoney, todayIso, withoutResidue } from "../../../lib/util/format";
 import { Eye, EyeOff } from "lucide-react";
 import { alikeIn } from "../domain/other-currency";
-import { balanceNote, netWorthNote, type BalanceChange, type CountedLines, type MergeFigures } from "./merge-figures";
+import { balanceNote, netWorthNote, workedOutNote, type BalanceChange, type CountedLines, type MergeFigures } from "./merge-figures";
 import { shownBalance } from "./helpers";
 import { Badge, Button, Modal } from "./components";
 import { useTooSoon } from "./use-too-soon";
@@ -432,8 +432,7 @@ export function MergeModal({
         <p className="text-xs text-slate-500">
           Of those, {s.onlyHere} exist{s.onlyHere === 1 ? "s" : ""} only on this device (kept as-is) and{" "}
           {s.identical} {s.identical === 1 ? "is" : "are"} already the same on both.
-          {s.recomputed > 0 &&
-            ` ${s.recomputed === 1 ? "That includes 1 automatic card payment whose amount or currency differs" : `That includes ${s.recomputed} automatic card payments whose amount or currency differs`}: auto-pay works both out again from the card's charges once the merge is written, so there's nothing to choose.`}
+          {workedOutNote(plan)}
           {alike > 0 &&
             ` That includes ${alike === 1 ? "1 entry" : `${alike.toLocaleString()} entries`} whose amount or currency differs though nobody changed it: the merge takes one for both, so there's nothing to choose.`}
         </p>
@@ -886,6 +885,7 @@ const DeletionBatch = memo(function DeletionBatch({
   // Worked out without the rows picked inside the card, so tapping one doesn't move it.
   const used = anyway?.used.length ?? 0;
   const withWhole = anyway?.withWhole.length ?? 0;
+  const whole = anyway?.withWhole.some((k) => k.startsWith("transactions:")) ? "recurring payment" : "investment";
   const other = anyway?.other.length ?? 0;
   const stayFirst = useMemo(() => new Set([...(anyway?.used ?? []), ...(anyway?.withWhole ?? []), ...(anyway?.other ?? [])]), [anyway]);
   const ordered = useMemo(
@@ -911,8 +911,8 @@ const DeletionBatch = memo(function DeletionBatch({
             (used === 1 ? "1 is still used by another record that stays. " : `${n(used)} are still used by other records that stay. `)}
           {withWhole > 0 &&
             (withWhole === 1
-              ? "1 comes back with its investment, which stays. "
-              : `${n(withWhole)} come back with ${anyway?.wholes === 1 ? "their investment, which stays" : "their investments, which stay"}. `)}
+              ? `1 comes back with its ${whole}, which stays. `
+              : `${n(withWhole)} come back with ${anyway?.wholes === 1 ? `their ${whole}, which stays` : `their ${whole}s, which stay`}. `)}
           {other > 0 && `${n(other)} stay for the reason given on ${other === 1 ? "its row" : "each row"}. `}
           {stayFirst.size === 1 ? "It is listed first." : "They are listed first."}
         </p>

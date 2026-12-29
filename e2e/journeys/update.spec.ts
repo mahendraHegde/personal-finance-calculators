@@ -9,11 +9,12 @@ import { type Book, safe } from "../support/safety";
 import * as sync from "../support/sync";
 
 /** Everything stored, less the settings the app keeps for itself (versions, times of last looks). */
-const records = ({ people, accounts, categories, transactions, holdings, holdingEvents, importBatches }: Stored): Omit<Stored, "settings"> => ({
+const records = ({ people, accounts, categories, transactions, recurring, holdings, holdingEvents, importBatches }: Stored): Omit<Stored, "settings"> => ({
   people,
   accounts,
   categories,
   transactions,
+  recurring,
   holdings,
   holdingEvents,
   importBatches,

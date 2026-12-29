@@ -191,6 +191,8 @@ export interface MultiOption {
   label: string;
   short?: string;
   children?: { value: string; label: string }[];
+  /** The children's names say enough in the summary, without this one's before them. */
+  bare?: true;
 }
 
 /** A filter that can pick several values: a select-style button whose text summarises the pick
@@ -229,7 +231,7 @@ export function MultiSelect({
     names.set(o.value, o.short ?? o.label);
     allValues.push(o.value);
     for (const c of o.children ?? []) {
-      names.set(c.value, `${o.short ?? o.label} › ${c.label}`);
+      names.set(c.value, o.bare ? c.label : `${o.short ?? o.label} › ${c.label}`);
       allValues.push(c.value);
     }
   }
@@ -490,11 +492,14 @@ export function TextInput({
   type = "text",
   ariaLabel,
   clearWhilePartial,
+  disabled,
 }: {
   value: string;
   onChange: (v: string) => void;
   placeholder?: string;
   type?: string;
+  /** Dates only: shown, and can't be changed. */
+  disabled?: boolean;
   /** For a field with no visible label (the placeholder disappears once it is filled). */
   ariaLabel?: string;
   /** Dates only: while the text isn't a whole real date, emit "" instead of holding the last
@@ -505,7 +510,7 @@ export function TextInput({
   // locale (Chrome ignores the element `lang`), so DD/MM can't be forced there.
   // Use an explicit DD/MM/YYYY text field instead — storage stays ISO yyyy-mm-dd.
   if (type === "date") {
-    return <DateInput value={value} onChange={onChange} placeholder={placeholder} ariaLabel={ariaLabel} clearWhilePartial={clearWhilePartial} />;
+    return <DateInput value={value} onChange={onChange} placeholder={placeholder} ariaLabel={ariaLabel} clearWhilePartial={clearWhilePartial} disabled={disabled} />;
   }
   return (
     <input
@@ -531,12 +536,14 @@ function DateInput({
   placeholder,
   ariaLabel,
   clearWhilePartial,
+  disabled,
 }: {
   value: string;
   onChange: (v: string) => void;
   placeholder?: string;
   ariaLabel?: string;
   clearWhilePartial?: boolean;
+  disabled?: boolean;
 }) {
   const [text, setText] = useState(() => isoToDdmmyyyy(value));
   const [left, setLeft] = useState(false);
@@ -592,10 +599,11 @@ function DateInput({
       aria-invalid={said ? true : undefined}
       aria-description={said ? "Type it like 31/12/2026" : undefined}
       value={text}
+      disabled={disabled}
       onChange={(e: ChangeEvent<HTMLInputElement>) => handle(e.target.value)}
       onBlur={commit}
       onKeyDown={onKeyDown}
-      className={said ? inputClsWrong : inputCls}
+      className={`${said ? inputClsWrong : inputCls}${disabled ? " cursor-not-allowed opacity-60" : ""}`}
     />
   );
 }
@@ -713,15 +721,15 @@ function UnreadableNote({ className }: { className: string }) {
  *  `ownNote`), and beside them why Save is off. That comes when the date is left, and must not make
  *  the row higher: the form would move, and a second tap on the same spot could tick a box. A button
  *  on the other side of it has `order-first`. A screen reader is told of a date here, and of a number
- *  at its field. */
-export function FormButtons({ children }: { children: ReactNode }) {
+ *  at its field. `why`: another reason, which the form says where it belongs, and that can be out of view. */
+export function FormButtons({ children, why }: { children: ReactNode; why?: string }) {
   const { dates, number } = unreadBesideSave(useContext(UnreadableFields));
   return (
     <div className="sticky -bottom-5 -mx-5 -mb-5 flex flex-wrap items-center justify-end gap-2 border-t border-slate-100 bg-white px-5 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
       <div className="relative min-h-11 min-w-[4.75rem] flex-1">
-        {(dates || number) && (
+        {(dates || number || why) && (
           <p className="absolute inset-x-0 top-1/2 line-clamp-4 -translate-y-1/2 text-right text-xs leading-tight text-red-600">
-            {dates ? <span role="alert">{dates}</span> : number}
+            {dates ? <span role="alert">{dates}</span> : number || why}
           </p>
         )}
       </div>

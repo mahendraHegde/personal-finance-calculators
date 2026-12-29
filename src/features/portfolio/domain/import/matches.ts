@@ -5,7 +5,8 @@
 import { isValidIsoDate } from "../holdings";
 import { TWIN_DAYS } from "../balance-checks";
 import { isAssetAccount } from "../networth";
-import type { Account, ID, Transaction } from "../../model/types";
+import { isBankDay, isNamedFor, NAMED_DAYS, ruleByEntry } from "../recurring";
+import type { Account, ID, RecurringRule, Transaction } from "../../model/types";
 
 /** A new row, and the stored entry that looks like the same money. */
 export interface LookAlike {
@@ -41,6 +42,8 @@ export interface Side {
   day: number;
   /** A file's row already stands for this side: only the very same day is the same payment. */
   exact: boolean;
+  /** Of an entry that is a recurring payment (`sameEntries`). */
+  rule?: RecurringRule;
 }
 
 const cents = (n: number): number => Math.round(n * 100);
@@ -62,9 +65,9 @@ export function sidesOf(t: Transaction, currencyOf: ReadonlyMap<ID, string>): Si
   return out;
 }
 
-/** Each of `rows` with the nearest of `others` that has the same key, at most TWIN_DAYS days apart.
+/** Each of `rows` with the nearest of `others` that has the same key, at most `days` apart.
  *  The closest days go first, and each is used once, so a run of equal amounts stays in step. */
-function nearest(rows: readonly Side[], others: readonly Side[], keyOf: (s: Side) => string, wants: (s: Side) => string, fits: (a: Side, b: Side) => boolean): [Side, Side][] {
+function nearest(rows: readonly Side[], others: readonly Side[], keyOf: (s: Side) => string, wants: (s: Side) => string, fits: (a: Side, b: Side) => boolean, days = TWIN_DAYS): [Side, Side][] {
   const at = new Map<string, Side[]>();
   for (const o of others) {
     const k = `${keyOf(o)}|${o.day}`;
@@ -75,7 +78,7 @@ function nearest(rows: readonly Side[], others: readonly Side[], keyOf: (s: Side
   const used = new Set<Side>();
   const found: [Side, Side][] = [];
   let open = rows;
-  for (let gap = 0; gap <= TWIN_DAYS && open.length > 0; gap++) {
+  for (let gap = 0; gap <= days && open.length > 0; gap++) {
     open = open.filter((r) => {
       for (const day of gap === 0 ? [r.day] : [r.day - gap, r.day + gap]) {
         const o = at.get(`${wants(r)}|${day}`)?.find((x) => !used.has(x) && (gap === 0 || !x.exact) && fits(r, x));
@@ -90,23 +93,74 @@ function nearest(rows: readonly Side[], others: readonly Side[], keyOf: (s: Side
   return found;
 }
 
+/** Could the bank have taken the payment `s` on the day of `row`? */
+const onBankDay = (row: Side, s: Side): boolean => s.rule !== undefined && isBankDay(s.rule, row.day - s.day);
+
+/** The nearest row isn't always the right one: with a payment due every week, or two rules of one amount, a row that
+ *  comes days late is nearer to the next payment. The first one then has none, and a row that is left over would come
+ *  in as new. So each of `payments` without a row takes the nearest one that the bank can have meant, also from
+ *  another payment. That one takes another row in the same way. Or, when it is due later, it goes without: if the
+ *  bank is never that early (every week), or in the last days of the file, as the next one can still have it. The
+ *  app's own look at what is there already (`inStep` in domain/recurring.ts) has no file that ends. */
+function inStep(found: readonly [Side, Side][], rows: readonly Side[], payments: readonly Side[]): [Side, Side][] {
+  const by = new Map(found);
+  const have = new Set(by.values());
+  const can = new Set(payments.filter((s) => !s.exact));
+  const on = new Map<string, Side[]>();
+  for (const row of rows) {
+    const key = `${sameAccount(row)}|${row.day}`;
+    on.set(key, [...(on.get(key) ?? []), row]);
+  }
+  const sure = rows.reduce((last, s) => Math.max(last, s.day), 0) - TWIN_DAYS;
+  const without = new Set([...can].filter((s) => !have.has(s)).sort((a, b) => a.day - b.day));
+  const takes = (s: Side, tried: Set<Side>): boolean => {
+    for (let gap = 0; gap <= NAMED_DAYS; gap++) {
+      for (const row of [s.day + gap, s.day - gap].flatMap((day) => on.get(`${sameAccount(s)}|${day}`) ?? [])) {
+        if (tried.has(row) || !onBankDay(row, s)) continue;
+        tried.add(row);
+        const other = by.get(row);
+        // One of another rule keeps a row with that rule's name.
+        if (other && (!can.has(other) || (other.rule !== s.rule && isNamedFor(other.rule!, row.t, other.t)))) continue;
+        if (other && !takes(other, tried)) {
+          if (other.day <= s.day || (onBankDay(row, other) && other.day <= sure)) continue;
+          without.add(other);
+        }
+        by.set(row, s);
+        return true;
+      }
+    }
+    return false;
+  };
+  for (const s of without) takes(s, new Set());
+  return [...by];
+}
+
 export const currencies = (accounts: readonly Account[]): Map<ID, string> => new Map(accounts.map((a) => [a.id, a.currency]));
 const sameAccount = (s: Side): string => `${s.accountId}|${s.cents}`;
 
 /** The new rows that look like an entry already there: the same account, amount and direction, on the
  *  same day for a row of another file, or a few days apart for an entry typed by hand and for a
- *  transfer. `here(stored, account)`: that entry already is another row of this file. */
+ *  transfer. A recurring payment goes first to a row with its name, which can be further off: a rent of
+ *  the 1st that the bank takes on the 7th. One that is left then goes to a row that is as far off without the name.
+ *  `here(stored, account)`: that entry already is another row of this file. */
 export function sameEntries(
   rows: readonly Transaction[],
   stored: readonly Transaction[],
   accounts: readonly Account[],
   here: (stored: ID, accountId: ID) => boolean,
+  rules: readonly RecurringRule[] = [],
 ): LookAlike[] {
   const ccy = currencies(accounts);
   const inFile = new Set(rows.map((t) => t.accountId));
   const others = stored.flatMap((t) => sidesOf(t, ccy)).filter((s) => inFile.has(s.accountId) && !here(s.t.id, s.accountId));
   const sides = rows.flatMap((t) => sidesOf(t, ccy));
-  const found = nearest(sides, others, sameAccount, sameAccount, () => true);
+  const ruleOf = ruleByEntry(rules);
+  for (const s of others) s.rule = ruleOf(s.t);
+  const payments = others.filter((s) => s.rule);
+  const named = nearest(sides, payments, sameAccount, sameAccount, (row, s) => isNamedFor(s.rule!, row.t, s.t), NAMED_DAYS);
+  const used = new Set(named.flat());
+  const near = nearest(sides.filter((s) => !used.has(s)), others.filter((s) => !used.has(s)), sameAccount, sameAccount, () => true);
+  const found = payments.length === 0 ? near : inStep([...named, ...near], sides, payments);
   if (found.length === 0) return [];
   const taken = new Set(found.map(([a]) => a));
   const free = new Map<string, Side[]>();
@@ -117,10 +171,12 @@ export function sameEntries(
     if (list) list.push(s);
     else free.set(key, [s]);
   }
-  const on = (s: Side, day: number): Transaction[] => (free.get(`${sameAccount(s)}|${day}`) ?? []).map((x) => x.t);
+  /** The rows left over that are `days` after `s`. A person can say that it is one of those, so they go as far as the
+   *  question does. */
+  const on = (s: Side, days: number): Transaction[] => (free.get(`${sameAccount(s)}|${s.day + days}`) ?? []).filter((x) => Math.abs(days) <= TWIN_DAYS || onBankDay(x, s)).map((x) => x.t);
   return found.map(([a, b]) => {
-    const also = on(b, b.day);
-    if (!b.exact) for (let gap = 1; gap <= TWIN_DAYS; gap++) also.push(...on(b, b.day - gap), ...on(b, b.day + gap));
+    const also = on(b, 0);
+    if (!b.exact) for (let gap = 1; gap <= NAMED_DAYS; gap++) also.push(...on(b, -gap), ...on(b, gap));
     return { row: a.t, stored: b.t, also };
   });
 }

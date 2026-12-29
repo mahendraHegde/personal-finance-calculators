@@ -22,6 +22,7 @@ import { LentDialog } from "./MoneyLent";
 import { effectLines, openingEffect } from "./opening-effect";
 import { useSettled } from "./use-settled";
 import { OwedQuestions } from "./OwedQuestion";
+import { archivingStops } from "../domain/recurring-rules";
 import { isLentAccount, isRecordOnly, lastRepayments, lentToSave, recordOnlyToSave } from "../domain/lent";
 import { isAssetAccount } from "../domain/networth";
 import {
@@ -492,6 +493,8 @@ function DeleteDialog({
       ? accountGoes(account, state.accounts, todayIso(), accountNameIn(state), tryConvert({ amount: 1, currency: account.currency }, base, fx) !== null)
       : [];
   const autoPayStops = account?.autopay ? " Its auto-pay stops until you unarchive it." : "";
+  // An account with recurring payments still to come can't be archived either: the store says no.
+  const held = kind === "account" && !rec.archived ? archivingStops(state.recurring, rec.id, todayIso()) : undefined;
   const label = kind === "person" ? "family member" : kind;
   const hardDelete = (): Promise<void> => {
     if (kind === "person") return store.deletePerson(rec.id);
@@ -539,11 +542,12 @@ function DeleteDialog({
               Archive it instead — it's hidden from the menus when you add or edit entries, but your
               history and totals stay intact. You can unarchive it anytime.{autoPayStops}
             </p>
+            {held && <p className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800 [overflow-wrap:anywhere]">{held} You find it in Transactions, under Recurring.</p>}
             <div className="flex justify-end gap-2">
               <Button variant="ghost" className="min-h-11" onClick={onClose} disabled={saving}>
                 Cancel
               </Button>
-              <Button className="min-h-11" onClick={() => save(archive, onClose, "Not archived")} disabled={saving || tooSoon}>
+              <Button className="min-h-11" onClick={() => save(archive, onClose, "Not archived")} disabled={saving || tooSoon || held !== undefined}>
                 Archive
               </Button>
             </div>
@@ -905,8 +909,8 @@ export function AccountForm({
             />
             {hasHistory && (
               <p className="mt-1 text-xs text-slate-400">
-                Locked: this account has transactions or holdings in {initial?.currency}, or a holding's money moves
-                through it. Changing it would mis-state their amounts. Create a new account for another currency.
+                Locked: this account has transactions, holdings or recurring payments in {initial?.currency}, or a
+                holding's money moves through it. Changing it would mis-state their amounts. Create a new account for another currency.
               </p>
             )}
           </Field>

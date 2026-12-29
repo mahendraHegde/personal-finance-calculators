@@ -4,7 +4,7 @@
 
 An audit of the Portfolio (investment) app at commit 3b065d6, the version that is deployed. The aim was to find and document problems, not to fix them. No source or test file was changed.
 
-There are 180 entries: 3 Critical, 42 High, 73 Medium and 62 Low. 125 are fixed and 54 are still open. 1 stays as it is, as the owner decided. BUG-80 and BUG-81 were added on 2026-12-18 by a later review of sync, BUG-82 and BUG-83 on 2026-12-19, and BUG-84 on 2026-12-19 while measuring B22 on the large test data. BUG-85 to BUG-107 were added on 2026-12-23 by a second check of the CSV import, which also ran every open import entry again on v1.1.0. All of them still happened there. `docs/BACKLOG.md` groups them into B30 to B38, which fixed them the same day. BUG-108 and BUG-109 were added on 2026-12-24 by the last review of what a deletion leaves behind. BUG-110 to BUG-125 were added on 2026-12-25 and 2026-12-26 by the reviews of the changes planned as v1.2.0, and are open. BUG-126 to BUG-129 were added on 2026-12-26 by the review before that release. BUG-130 to BUG-149 were added on 2026-12-26, after it, by a round of tests that use the app in a browser as a person does. All of them were seen there. BUG-130 to BUG-143 were fixed on 2026-12-26 and 2026-12-27. BUG-150 and BUG-151 were added the same day, each the cause of a journey that failed now and then: one in the browser, when the app is killed in the middle of a write, and one in the app, when "Review now" is tapped twice. BUG-152 was seen the same day, while testing what a lost answer from Drive does. BUG-153 to BUG-156 were found while the first 14 of them were fixed. BUG-157 to BUG-159 were found on 2026-12-27, while the journeys for broker files, bank files and wallets were written, and BUG-160 the same day, while checking what BUG-157 leaves behind. BUG-161 to BUG-174 were found the same day by the reviews of the fixes for BUG-150 to BUG-160. BUG-175 was found on 2026-12-28 by the first run of the journeys on GitHub, and fixed that day. BUG-176 to BUG-180 were found the same day by the reviews before the next release. BUG-176 was fixed that day, the others are open. What to fix first is in "Order of work" below the summary. Several entries are small and share one cause, so the number of separate fixes is lower than the number of entries.
+There are 184 entries: 3 Critical, 42 High, 74 Medium and 65 Low. 125 are fixed and 58 are still open. 1 stays as it is, as the owner decided. BUG-80 and BUG-81 were added on 2026-12-18 by a later review of sync, BUG-82 and BUG-83 on 2026-12-19, and BUG-84 on 2026-12-19 while measuring B22 on the large test data. BUG-85 to BUG-107 were added on 2026-12-23 by a second check of the CSV import, which also ran every open import entry again on v1.1.0. All of them still happened there. `docs/BACKLOG.md` groups them into B30 to B38, which fixed them the same day. BUG-108 and BUG-109 were added on 2026-12-24 by the last review of what a deletion leaves behind. BUG-110 to BUG-125 were added on 2026-12-25 and 2026-12-26 by the reviews of the changes planned as v1.2.0, and are open. BUG-126 to BUG-129 were added on 2026-12-26 by the review before that release. BUG-130 to BUG-149 were added on 2026-12-26, after it, by a round of tests that use the app in a browser as a person does. All of them were seen there. BUG-130 to BUG-143 were fixed on 2026-12-26 and 2026-12-27. BUG-150 and BUG-151 were added the same day, each the cause of a journey that failed now and then: one in the browser, when the app is killed in the middle of a write, and one in the app, when "Review now" is tapped twice. BUG-152 was seen the same day, while testing what a lost answer from Drive does. BUG-153 to BUG-156 were found while the first 14 of them were fixed. BUG-157 to BUG-159 were found on 2026-12-27, while the journeys for broker files, bank files and wallets were written, and BUG-160 the same day, while checking what BUG-157 leaves behind. BUG-161 to BUG-174 were found the same day by the reviews of the fixes for BUG-150 to BUG-160. BUG-175 was found on 2026-12-28 by the first run of the journeys on GitHub, and fixed that day. BUG-176 to BUG-180 were found the same day by the reviews before the next release. BUG-176 was fixed that day, the others are open. BUG-181 to BUG-184 were found on 2026-12-29 by the last reviews of recurring payments, and are open. What to fix first is in "Order of work" below the summary. Several entries are small and share one cause, so the number of separate fixes is lower than the number of entries.
 
 **In scope.** Everything under `src/features/portfolio/` and the libraries it uses (`src/lib/money`, `fx`, `prices`, `sync`, `storage`, `crypto`, `google`, `solana`, `evm`, `util`), and how `src/App.tsx` mounts it. The retirement calculator was out of scope.
 
@@ -209,6 +209,10 @@ There are 180 entries: 3 Critical, 42 High, 73 Medium and 62 Low. 125 are fixed 
 | BUG-178 | The journey for a broker's file fails when the browser has a wider font | Tests | Low | Confirmed in the browser | S | Low | None | Yes, small |
 | BUG-179 | A device that never synced isn't told that the folder it picks is in Drive's bin | Sync, Google Drive | Low | By reading only | S | Low | One request more when such a device connects | Later |
 | BUG-180 | A deposit can be left unarchived beside its closing sale, after a restore on one of three devices | Sync, restore, deposits | Low | Confirmed by probe | S to M | Medium (what a merge suggests) | None | Later |
+| BUG-181 | Two payments of one amount on nearly the same day: the import can ask about the rows the wrong way round | Import | Medium | Confirmed by probe | S | Medium (which entry a row is asked about) | Small, at an import only | Yes |
+| BUG-182 | Two recurring payments of one amount: near the end of a file the import can ask about the wrong one | Import, recurring payments | Low | Confirmed by probe | S | Low | None | Yes, small |
+| BUG-183 | The question about two entries for one recurring payment is long, and doesn't say what the bank took | Recurring payments, wording | Low | Confirmed in the browser | S | Low | None | Yes, small |
+| BUG-184 | "No, keep both" is asked again after each sync, for a payment that a merge kept after a deletion | Recurring payments, sync | Low | Confirmed by probe | S | Medium (what a merge takes of two answers) | None | Yes |
 
 ## Order of work
 
@@ -227,47 +231,51 @@ Everything that is still open, first things first. Ordered by the harm it does i
 11. **BUG-161.** A wallet's question that stays after the coins were found. The wrong answer takes them out of the total until the next good refresh. Small.
 12. **BUG-154.** The app names the entries whose account has another currency, and changes none. The merge could ask once for each account which currency was meant. Rare. Needs OK.
 13. **BUG-36.** Returns show a loss that never happened, for people who move coins between positions.
-14. **BUG-116.** An imported row can be left out, though the review lists it.
-15. **BUG-115.** Rare ways to write an amount are read wrongly in an import.
-16. **BUG-148.** A merge picks the older name in advance, for a category deleted on one device and renamed on the other.
-17. **BUG-174.** With three devices, a merge can ask the same question for ever. Picking the other answer once ends it, and no entry is lost. Needs OK.
-18. **BUG-152.** Sending stops after a broken connection, with a wrong reason. Rare, and nothing is lost.
-19. **BUG-31.** After a restore, sync can only go on in a roundabout way. Needs OK and care.
-20. **BUG-165.** Nothing says that a restore is running, or that it is done. Small.
-21. **BUG-173.** Two presses on a bin in the retirement calculator remove two rows. One timer. Needs OK.
-22. **BUG-39.** One damaged file makes a device give up its key. Rare.
-23. **BUG-124.** Undoing an import can bring a card payment back for too much. Rare, and hard to fix.
-24. **BUG-125.** The same place as BUG-124, rarer.
-25. **BUG-121.** A payment can move between two paying accounts. Needs an unusual history.
-26. **BUG-178.** A release can be held up by a test that depends on a font.
-27. **BUG-159.** Money at Kamino is missing from a new wallet without a word, until the next good refresh. Whether the real service ever answers that way isn't known.
-28. **BUG-122.** One kind of card file can't be imported.
-29. **BUG-120.** A wrong figure on the review, next to an answer that wasn't chosen.
-30. **BUG-170.** Small points on screens: a wrong word, small buttons, where the keyboard goes on.
-31. **BUG-177.** Help that stays on the screen after scrolling with a mouse, until Escape or a click.
-32. **BUG-123.** A small change of estimated interest isn't explained.
-33. **BUG-110.** A damaged backup is accepted. Files that the app wrote are fine.
-34. **BUG-112.** Only after a password reset that was cut short.
-35. **BUG-111.** Only with a full list of 3,000 deletions.
-36. **BUG-179.** A folder in the bin, picked on a new device. Whether Google offers one isn't known.
-37. **BUG-109.** Only for folders from July 2026 or before.
-38. **BUG-180.** Needs three devices, a deleted payout and a restore. The money is right.
-39. **BUG-117.** No harm today. To be fixed before the next new field on an entry.
-40. **BUG-149.** The same for categories; together with BUG-117.
-41. **BUG-114.** Typing is slow in two forms with very large data.
-42. **BUG-151.** A question that comes twice. Its answer is refused, so nothing is lost.
-43. **BUG-118.** One kind of old entry can't be edited.
-44. **BUG-56.** A detour for editing a first deposit.
-45. **BUG-54.** A fee that is typed and not used.
-46. **BUG-53.** Rare cases of the yearly return: a total loss, tiny amounts, and the huge figure in the total return.
-47. **BUG-72.** A review that shows 50 rows of each kind only.
-48. **BUG-75.** Needs an unusual choice in a merge.
-49. **BUG-78.** A mistyped address shows an empty wallet.
-50. **BUG-79.** Small points about wallets.
-51. **BUG-77.** Not seen in real use.
-52. **BUG-55.** Needs two price refreshes at the same moment.
-53. **BUG-76.** Not seen in real use.
-54. **BUG-119.** Tests only; nothing a person can notice.
+14. **BUG-181.** Two payments of one amount on nearly the same day, and a truthful answer in the import counts one twice.
+15. **BUG-116.** An imported row can be left out, though the review lists it.
+16. **BUG-115.** Rare ways to write an amount are read wrongly in an import.
+17. **BUG-148.** A merge picks the older name in advance, for a category deleted on one device and renamed on the other.
+18. **BUG-174.** With three devices, a merge can ask the same question for ever. Picking the other answer once ends it, and no entry is lost. Needs OK.
+19. **BUG-152.** Sending stops after a broken connection, with a wrong reason. Rare, and nothing is lost.
+20. **BUG-31.** After a restore, sync can only go on in a roundabout way. Needs OK and care.
+21. **BUG-165.** Nothing says that a restore is running, or that it is done. Small.
+22. **BUG-173.** Two presses on a bin in the retirement calculator remove two rows. One timer. Needs OK.
+23. **BUG-39.** One damaged file makes a device give up its key. Rare.
+24. **BUG-124.** Undoing an import can bring a card payment back for too much. Rare, and hard to fix.
+25. **BUG-125.** The same place as BUG-124, rarer.
+26. **BUG-121.** A payment can move between two paying accounts. Needs an unusual history.
+27. **BUG-184.** A question about a recurring payment comes back after each sync. Rare, and the money is right.
+28. **BUG-183.** A wrong amount typed by hand stays without a word about it. A change of text.
+29. **BUG-182.** The wrong one of two recurring payments of one amount is named. One condition.
+30. **BUG-178.** A release can be held up by a test that depends on a font.
+31. **BUG-159.** Money at Kamino is missing from a new wallet without a word, until the next good refresh. Whether the real service ever answers that way isn't known.
+32. **BUG-122.** One kind of card file can't be imported.
+33. **BUG-120.** A wrong figure on the review, next to an answer that wasn't chosen.
+34. **BUG-170.** Small points on screens: a wrong word, small buttons, where the keyboard goes on.
+35. **BUG-177.** Help that stays on the screen after scrolling with a mouse, until Escape or a click.
+36. **BUG-123.** A small change of estimated interest isn't explained.
+37. **BUG-110.** A damaged backup is accepted. Files that the app wrote are fine.
+38. **BUG-112.** Only after a password reset that was cut short.
+39. **BUG-111.** Only with a full list of 3,000 deletions.
+40. **BUG-179.** A folder in the bin, picked on a new device. Whether Google offers one isn't known.
+41. **BUG-109.** Only for folders from July 2026 or before.
+42. **BUG-180.** Needs three devices, a deleted payout and a restore. The money is right.
+43. **BUG-117.** No harm today. To be fixed before the next new field on an entry.
+44. **BUG-149.** The same for categories; together with BUG-117.
+45. **BUG-114.** Typing is slow in two forms with very large data.
+46. **BUG-151.** A question that comes twice. Its answer is refused, so nothing is lost.
+47. **BUG-118.** One kind of old entry can't be edited.
+48. **BUG-56.** A detour for editing a first deposit.
+49. **BUG-54.** A fee that is typed and not used.
+50. **BUG-53.** Rare cases of the yearly return: a total loss, tiny amounts, and the huge figure in the total return.
+51. **BUG-72.** A review that shows 50 rows of each kind only.
+52. **BUG-75.** Needs an unusual choice in a merge.
+53. **BUG-78.** A mistyped address shows an empty wallet.
+54. **BUG-79.** Small points about wallets.
+55. **BUG-77.** Not seen in real use.
+56. **BUG-55.** Needs two price refreshes at the same moment.
+57. **BUG-76.** Not seen in real use.
+58. **BUG-119.** Tests only; nothing a person can notice.
 
 ## The bugs in detail
 
@@ -4635,6 +4643,83 @@ Area: Sync, restore, deposits. Severity: Low. Confidence: Confirmed by probe. Ef
 **Suggested fix.** None tried. The merge could take the archived deposit when it keeps its closing sale.
 
 **Effort and risk.** S to M. Medium.
+
+**Stored data.** None.
+
+### BUG-181. Two payments of one amount on nearly the same day: the import can ask about the rows the wrong way round
+
+Area: Import. Severity: Medium. Confidence: Confirmed by probe. Effort: S. Fix risk: Medium (which entry a row is asked about). Worth fixing: Yes.
+
+- **Performance and storage.** Performance: small, at an import only. Not measured yet. Storage: None.
+
+**What happens.** Rent, 25,000, is a recurring payment due on Mar 1. On the same day the person types 25,000 to their parents, from the same account. The bank's file has "NEFT PARENTS 7" on Mar 1 and "NEFT SHARMA 88", the rent, on Mar 2. The review asks whether NEFT PARENTS 7 is the rent, and whether NEFT SHARMA 88 is the one to the parents. "The same" for both is right for the money. A truthful "a different payment" for the first brings that row in a second time, and 25,000 counts twice.
+- When the person had said before, under Transactions, that the two are different payments, the review says nothing more. "Doubles from imports" in Settings lists the pair.
+- In 252 made-up months with such a pair, 61 ended with one too many, 0 when the bank's row has the name of the recurring payment.
+- 1.3.0 does the same with two entries typed by hand: 32 of 252.
+
+**What is right.** Both rows and both entries are in view in the review, with their days and notes.
+
+**Where.** `sameEntries` in `P/domain/import/matches.ts`: of two entries as near, the first in the list takes the row, whatever its words are.
+
+**Suggested fix.** An entry typed by hand goes first to a row that has its words, up to 4 days off, and of two entries as near, the typed one goes before the recurring one. Tried by the review: 61 became 0, and seven test files that it ran stayed green. The same should then hold for two typed entries without a recurring payment.
+
+**Effort and risk.** S. Medium: it changes which question is asked, so files without any recurring payment need to be compared before and after.
+
+**Stored data.** None.
+
+### BUG-182. Two recurring payments of one amount: near the end of a file the import can ask about the wrong one
+
+Area: Import, recurring payments. Severity: Low. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes, small.
+
+- **Performance and storage.** None.
+
+**What happens.** Rent, 8,000, is due on Jan 22, and Parents, 8,000 as well, on Jan 29. January's file has one row of 8,000 on Jan 29, without a name, and ends on Jan 31. Rent isn't in it, as it went up. The review asks whether the row is Rent of Jan 22, though Parents is due on the very day of the row. "The same" is right for the money, but February's review then says that Parents isn't in the file. "A different payment" ends right.
+
+**What is right.** The question shows both dates. A row that has the name of a rule stays with it. In 1,500 made-up half years with two rules of one amount and a file each month, 22 of 17,171 questions were wrong because of this.
+
+**Where.** `inStep` in `P/domain/import/matches.ts`: a payment due in the last 4 days of the file gives its row away, also when the row is of its own day.
+
+**Suggested fix.** Let a payment keep a row of its very day: `onBankDay(row, other) && (other.day <= sure || row.day === other.day)`. Tried by the review: those questions are gone, and the tests still pass. When changing this place: a payment is looked at once only, as `without` is a set. Looked at again, one made-up file never came to an end.
+
+**Effort and risk.** S. Low.
+
+**Stored data.** None.
+
+### BUG-183. The question about two entries for one recurring payment: long, and silent about the bank's amount
+
+Area: Recurring payments, wording. Severity: Low. Confidence: Confirmed in the browser. Effort: S. Fix risk: Low. Worth fixing: Yes, small.
+
+- **Performance and storage.** None.
+
+**What happens.** The bank's file has confirmed Netflix with 649. The person types it as well, with 699 by mistake. The question says truly that the typed entry stays with its 699, but not that the bank took 649. After "Yes, the same" the balance is 50 too low.
+- The text is 60 words long, and "stands for the bank's row" says little to most people.
+- "On another device you said that another entry is this payment" also comes when it was said on this device, in the rare chain that Known limits describes (a corrected payment, "Yes", the undo of the import, the same file again).
+
+**What is right.** Every sentence is true of what is stored, except the one about another device. Without an answer the balance is further off.
+
+**Where.** `strayText` and `alikeText` in `P/ui/recurring-view.ts`.
+
+**Suggested fix.** Where the amounts differ and nobody changed the app's entry, add: "The bank took 649, so correct yours after that." Shorter: "Both count now. The app's one is in your bank's file too. Yes: the app's one is deleted, and yours stays, also when you read that file again. No: both stay, as they are two payments." And: "It was said before that another entry is this payment".
+
+**Effort and risk.** S. Low.
+
+**Stored data.** None.
+
+### BUG-184. "No, keep both" is asked again after each sync, for a payment that a merge kept after a deletion
+
+Area: Recurring payments, sync. Severity: Low. Confidence: Confirmed by probe. Effort: S. Fix risk: Medium (what a merge takes of two answers). Worth fixing: Yes.
+
+- **Performance and storage.** None.
+
+**What happens.** A payment that the app added is deleted on the phone. Before a sync the laptop writes a note on it, or reads the bank's file that has it. The merge suggests to keep it, and it stays. Later a second entry of the same amount is typed within some days, and the app asks whether the two are the same. "No, keep both" is taken, but after the next sync the question is back, on both devices, each time.
+
+**What is right.** The money: both count, as the person said. "Yes, the same" ends the question, but takes out a payment that was real. It needs a deletion and a change of one payment before a sync, and a second real payment of its amount within days.
+
+**Where.** `joinSettled` in `P/domain/recurring.ts`: "deleted" wins over an answer that was given later, though `resettled` says which one was said more often.
+
+**Suggested fix.** The payment's own id wins over "deleted" when it was said more often and the payment is there. Tried by the review: one answer is enough then, and five test files stayed green. Not checked: a merge in which that payment itself goes.
+
+**Effort and risk.** S. Medium.
 
 **Stored data.** None.
 

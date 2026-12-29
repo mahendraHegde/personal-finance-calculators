@@ -135,14 +135,14 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
   );
 }
 
-/** Keeps the managed credit-card auto-pay transfers in sync: reconciles on load, once the first
- *  look at the sync folder is done (catching up any statements that came due while the app was
- *  closed) and after
- *  any transaction/account/config change. Reconcile is idempotent — when nothing
- *  changed it writes nothing, so this settles after one pass and never loops.
+/** Adds the recurring payments that fell due, and keeps the managed credit-card auto-pay transfers in
+ *  sync: reconciles on load, once the first look at the sync folder is done (catching up what came due
+ *  while the app was closed), after any transaction/account/config change, and when the app is looked at
+ *  again on a later day. Reconcile is idempotent: when nothing changed it writes nothing, so this settles
+ *  after one pass and never loops.
  *
  *  Two cheap guards keep it off the hot path as the ledger grows: it does nothing
- *  when the feature is unused (no auto-pay config AND no managed rows to clean up),
+ *  when the feature is unused (no recurring payment, no auto-pay config AND no managed rows to clean up),
  *  and a short debounce collapses a burst of edits into a single reconcile. */
 function AutopayReconciler(): null {
   const { state, store, sync } = usePortfolio();
@@ -165,17 +165,31 @@ function AutopayReconciler(): null {
   const held = useSyncStatus().autopayHeld === true;
   const ready = state.ready && looked && !held;
   const active = useMemo(
-    () => state.accounts.some((a) => a.autopay) || state.transactions.some(isAutopayTransaction),
-    [state.accounts, state.transactions],
+    () => state.recurring.length > 0 || state.accounts.some((a) => a.autopay) || state.transactions.some(isAutopayTransaction),
+    [state.recurring, state.accounts, state.transactions],
   );
+  // The app can stay open for days. A look at the sync folder that starts at the same moment holds this
+  // back (`lookOnReturn`), and this runs once it is over.
+  const [day, setDay] = useState(todayIso);
+  useEffect(() => {
+    const lookedAtAgain = (): void => {
+      if (document.visibilityState === "visible") setDay(todayIso());
+    };
+    document.addEventListener("visibilitychange", lookedAtAgain);
+    window.addEventListener("focus", lookedAtAgain);
+    return () => {
+      document.removeEventListener("visibilitychange", lookedAtAgain);
+      window.removeEventListener("focus", lookedAtAgain);
+    };
+  }, []);
   useEffect(() => {
     if (!ready || !active) return;
     // Checked again when the wait is over: a review can have opened during it.
     const id = setTimeout(() => {
-      if (sync.getStatus().autopayHeld !== true) void store.reconcileAutopay(todayIso()).catch((e: unknown) => reportFailedWrite(e, "A card's auto-pay wasn't recorded"));
+      if (sync.getStatus().autopayHeld !== true) void store.reconcileAutopay(todayIso()).catch((e: unknown) => reportFailedWrite(e, state.recurring.length > 0 ? "What is due wasn't recorded" : "A card's auto-pay wasn't recorded"));
     }, RECONCILE_DEBOUNCE_MS);
     return () => clearTimeout(id);
-  }, [ready, active, state.transactions, state.accounts, state.fx, store, sync]);
+  }, [ready, active, day, state.recurring, state.transactions, state.accounts, state.fx, store, sync]);
   return null;
 }
 

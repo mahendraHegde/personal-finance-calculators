@@ -801,11 +801,11 @@ section("[merge] BUG-81: a Merge that records a due card payment says so, and th
 {
   const settings = readFileSync(new URL("../src/features/portfolio/ui/Settings.tsx", import.meta.url), "utf8");
   ok(
-    /\{ publishable, undoable, paymentsRecorded, correctionsConverted: converted \} = await sync\.commitMerge\(/.test(settings),
+    /\{ publishable, undoable, paymentsRecorded, recurringRecorded, correctionsConverted: converted \} = await sync\.commitMerge\(/.test(settings),
     "the Merge reads how many card payments it recorded",
   );
   ok(
-    /mergedCount\(m\.plan, deletionChoices, choices\) \+ paymentsRecorded\} items now/.test(settings),
+    /mergedCount\(m\.plan, deletionChoices, choices\) \+ paymentsRecorded \+ recurringRecorded\} items now/.test(settings),
     "they are in the total the success message gives",
   );
   ok(/paymentsRecorded > 0\s*\? ` It also recorded \$\{paymentsRecorded === 1 \? "1 card payment"/.test(settings), "and it says so");
@@ -4693,7 +4693,8 @@ section("[merge screen] what the merge does to the money (item F): shown only wh
       /\}, \[open, day, woken\]\);/.test(effect),
     "left open past midnight, or come back to on another day, the figures are worked out for the new day",
   );
-  ok(/import \{ balanceNote, netWorthNote, type BalanceChange, type CountedLines, type MergeFigures \} from "\.\/merge-figures";/.test(modal), "(the words under the figures are the tested ones in merge-figures.ts)");
+  ok(/import \{ balanceNote, netWorthNote, workedOutNote, type BalanceChange, type CountedLines, type MergeFigures \} from "\.\/merge-figures";/.test(modal), "(the words under the figures are the tested ones in merge-figures.ts)");
+  ok(/\{workedOutNote\(plan\)\}/.test(modal), "…and so are those about the payments that the app works out again");
   ok(
     /<span className=\{b\.below \? "text-red-600" : undefined\}>\s*\{formatMoney\(b\.amount, currency\)\}\s*\{b\.word\}/.test(modal),
     "a balance below zero is in red with its owed or overdrawn, as on the Accounts tab",

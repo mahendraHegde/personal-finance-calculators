@@ -1,10 +1,12 @@
 // The one check of a backup or a snapshot, made before anything from it is shown or written
 // (BUG-29). A restore, a pull, a merge and the upgrade of an old folder all read through here.
-// It looks at the shape of the file only, not at what the records say.
+// It looks at the shape of the file only, not at what the records say. Only a recurring rule is read
+// field by field, as the app works with those by itself each time it opens (`isWholeRule`).
 
 import type { Entity } from "../../../lib/storage/types";
 import { countable } from "../../../lib/sync/types";
 import { isRecord } from "../../../lib/util/http";
+import { isWholeRule } from "./rule-shape";
 import { Collections, KNOWN_DOC_VERSION, SCHEMA } from "./schema";
 import type { SnapshotDoc } from "./types";
 
@@ -76,7 +78,7 @@ export function readDocument(raw: unknown, from: "backup" | "snapshot"): Snapsho
     for (const row of rows as unknown[]) {
       const id = isRecord(row) ? row.id : undefined;
       const works = typeof id === "string" || (Number.isFinite(id) && NUMBER_ID_WORKS.has(name));
-      if (!works || ids.has(id)) throw new UnusableFileError(says.records); // 5 and "5" are two ids, as in the browser
+      if (!works || ids.has(id) || (name === Collections.recurring && !isWholeRule(row))) throw new UnusableFileError(says.records); // 5 and "5" are two ids, as in the browser
       ids.add(id);
     }
     data[name] = rows as Entity[];

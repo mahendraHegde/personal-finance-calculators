@@ -298,8 +298,17 @@ async function saveEntry(d: Screen): Promise<void> {
   await expect.poll(async () => (await entries()) !== before, "the entry is stored").toBe(true);
 }
 
-export async function addEntry(d: Screen, e: Entry): Promise<void> {
+/** The entries, also when the recurring ones were looked at last: that list is on the same screen. */
+export async function toEntries(d: Screen): Promise<void> {
   await go(d, "Transactions");
+  const add = button(d.page, "+ Add");
+  await add.or(button(d.page, "+ Add recurring")).first().waitFor();
+  if (!(await add.isVisible())) await d.page.getByRole("tab", { name: "Entries", exact: true }).click();
+  await add.waitFor();
+}
+
+export async function addEntry(d: Screen, e: Entry): Promise<void> {
+  await toEntries(d);
   await press(d, "+ Add");
   await fillEntry(d, e);
   await saveEntry(d);
@@ -309,7 +318,7 @@ export async function addEntry(d: Screen, e: Entry): Promise<void> {
 export const entryRow = (d: Screen, note: string): Locator => d.page.getByRole("main").getByRole("listitem").filter({ hasText: note });
 
 export async function openEntry(d: Screen, note: string): Promise<void> {
-  await go(d, "Transactions");
+  await toEntries(d);
   await entryRow(d, note).click();
   await dialog(d).getByRole("heading", { name: "Edit transaction" }).waitFor();
 }
@@ -451,7 +460,7 @@ export function statement(before: number, ...rows: [date: string, text: string, 
 /** Pick a bank's file in the import. The first file of an account goes on to its columns. After
  *  that the app knows how this bank writes them, and goes straight to the review. */
 export async function startImport(d: Screen, account: string, file: string, content: string): Promise<void> {
-  await go(d, "Transactions");
+  await toEntries(d);
   await press(d, "Import CSV");
   await pick(choice(d, "Which account is the file for?"), account);
   await chooseFile(d, dialog(d).getByRole("button", { name: "The CSV file", exact: true }), file, content);

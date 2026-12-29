@@ -10,10 +10,12 @@ import { tryConvert } from "../../../lib/money/currency";
 import type { CurrencyCode, FxTable } from "../../../lib/money/currency";
 import { compoundValue } from "../../../lib/money/interest";
 import { editTime } from "../../../lib/sync/merge";
-import { daysBetweenIso } from "../../../lib/util/date";
+import { daysBetweenIso, isValidIsoDate } from "../../../lib/util/date";
 import { readNumber } from "../../../lib/util/number";
 import type { AssetClass, DataQuality, FdTerms, Holding, HoldingEvent, ID } from "../model/types";
 import { isAutoMark, isKeptMark, isPricedMark, isWalletMark, WALLET_HOLDING_PREFIX } from "./marks";
+
+export { isValidIsoDate };
 
 /** The id prefix of a deposit's worked-out value (`fdAccrualValuation`), made on every read. */
 export const FD_ACCRUAL_PREFIX = "fd-accrual:";
@@ -382,16 +384,6 @@ export interface SettlementCredit {
   currency: CurrencyCode;
   /** What the sale recorded as arriving in the account, in the account's currency. */
   received: { amount: number; currency: CurrencyCode };
-}
-
-/** A real calendar date in yyyy-mm-dd form: right shape AND survives a round-trip, so
- *  out-of-range parts that Date.UTC would silently roll over ("2027-13-45" → 2028-02-14,
- *  "2027-02-31" → Mar) are rejected rather than accepted as a different day. */
-export function isValidIsoDate(iso: string): boolean {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return false;
-  const [y, m, d] = iso.split("-").map(Number);
-  const dt = new Date(Date.UTC(y, m - 1, d));
-  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
 }
 
 export interface FdMaturity {

@@ -8,7 +8,7 @@
 
 import { NO_ANSWERS, reviewedPlan } from "../../src/features/portfolio/domain/import/review";
 import { planTransactionImport, toCanonicalTxnRows } from "../../src/features/portfolio/domain/import/transactions";
-import type { Transaction } from "../../src/features/portfolio/model/types";
+import type { RecurringRule, Transaction } from "../../src/features/portfolio/model/types";
 import { reviewRestore } from "../../src/features/portfolio/ui/restore-review";
 import { parseCsvTable } from "../../src/lib/util/csv";
 import { done, ok, section } from "../_harness";
@@ -83,8 +83,24 @@ interface Action {
   passwords?: string[];
   /** It only puts something off: in the end the devices have the same as if it was never tapped. */
   undoes?: true;
+  /** The payments of the rent there are in the end, by date. */
+  rent?: string;
 }
 const typed = (f: Family): Promise<void> => f.phone.run(() => f.phone.store.saveTransaction(expense("tea", 77, "Tea")));
+
+/** 200 a month from the bank, since two months ago. */
+const RENT: RecurringRule = {
+  id: "recurring:rent", name: "Flat", type: "expense", currency: "INR", every: "month", start: "2026-10-05",
+  terms: [{ from: "2026-10-05", amount: 200, accountId: "bank", personId: "asha" }],
+};
+/** Both devices have the rule and its payments of October to December, and a month and a half goes by. */
+async function rentOnBoth({ phone, laptop }: Family): Promise<void> {
+  await phone.run(() => phone.store.saveRecurring(RENT));
+  await phone.settles([PASSWORD]);
+  await laptop.settles([PASSWORD]);
+  pass(45 * 86_400_000);
+}
+const today = (): string => new Date().toISOString().slice(0, 10);
 
 const ACTIONS: Action[] = [
   { name: "save an entry", act: typed },
@@ -108,6 +124,35 @@ const ACTIONS: Action[] = [
     act: async ({ phone, file }) => {
       const { doc, adopt } = await phone.sync.previewBackup(file!);
       await (await reviewRestore(phone.store, doc, adopt)).restore();
+    },
+  },
+  { name: "save a recurring payment, with what is due by now", act: ({ phone }) => phone.store.saveRecurring(RENT) },
+  { name: "add the recurring payments that fell due", before: rentOnBoth, act: ({ phone }) => phone.store.reconcileAutopay(today()) },
+  { name: "delete a recurring payment", before: rentOnBoth, act: ({ phone }) => phone.store.deleteTransaction("recurring:rent:2026-11-05") },
+  {
+    // The laptop has a new price from January on, deleted November's and added January's. The phone's own
+    // January is by the old price.
+    name: "merge recurring payments, and send the result",
+    before: async (f) => {
+      await rentOnBoth(f);
+      const { phone, laptop } = f;
+      await laptop.run(async () => {
+        const is = laptop.store.getState().recurring[0]!;
+        await laptop.store.saveRecurring({ ...is, terms: [...is.terms, { ...is.terms[0]!, from: "2027-01-01", amount: 250 }] }, is);
+        await laptop.store.deleteTransaction("recurring:rent:2026-11-05");
+        await laptop.store.reconcileAutopay(today());
+      });
+      await laptop.settles([PASSWORD]);
+      pass(60_000);
+      await phone.run(() => phone.store.reconcileAutopay(today()));
+      await typed(f);
+      pass(31 * 86_400_000); // February's is for the merge itself to add
+      await phone.run(() => phone.sync.reconnect());
+    },
+    rent: "2026-10-05 200, 2026-12-05 200, 2027-01-05 250, 2027-02-05 250",
+    act: async ({ phone }) => {
+      await phone.merge();
+      await phone.sync.syncNow();
     },
   },
   { name: "send", before: typed, act: ({ phone }) => phone.sync.syncNow() },
@@ -207,6 +252,10 @@ for (const action of ACTIONS) {
   const after = await holds(whole.phone);
   const all = await afterwards(whole, passwords);
   ok(outcome === "done" && never.wrong.length + all.wrong.length === 0, `works when nothing goes wrong (${steps.length} steps)`);
+  if (action.rent) {
+    const paid = all.end.flatMap((l) => (l.startsWith("transactions") && l.includes('"Flat"') ? [JSON.parse(l.slice(13)) as Transaction] : []));
+    ok(paid.map((t) => `${t.date} ${t.amount}`).sort().join(", ") === action.rent, `the payments are ${action.rent}`);
+  }
   if (action.undoes) ok(difference(all.end, never.end) === "", "what it took back is offered again, and the devices end up with it");
 
   const problems: string[] = [];

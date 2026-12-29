@@ -81,7 +81,7 @@ const COLUMN_SPECS: Array<ColumnSpec<ColKey>> = [
 ];
 
 const ABOUT =
-  "Reads the rows of a CSV file and adds them as transactions, so you don't type them. You see every row before anything is saved. Rows that are here already are left out, and rows that look like something you typed are asked about.";
+  "Reads the rows of a CSV file and adds them as transactions, so you don't type them. You see every row before anything is saved. Rows that are here already are left out, and rows that look like something you typed are asked about. Recurring payments that the file should have and doesn't are named.";
 const NAMES =
   "The names the file uses, and what each one is here. A name you have used before is matched by itself. What you choose is remembered, so the next file doesn't ask again.";
 
@@ -527,6 +527,7 @@ export function ImportTransactions({ onClose, onShow }: { onClose: () => void; o
       people: state.people,
       categories: state.categories,
       transactions: state.transactions,
+      recurring: state.recurring,
       accountMap: accountChoices,
       personMap: personChoices,
       categoryMap: categoryChoices,
@@ -543,7 +544,7 @@ export function ImportTransactions({ onClose, onShow }: { onClose: () => void; o
   }, [
     step, parsed, defaultAccountId, defaultAccount?.currency, defaultPersonId, newAccountType, accountChoices, personChoices, categoryChoices,
     subcategoryChoices, givenCurrency, unsure,
-    state.accounts, state.people, state.categories, state.transactions, state.holdingEvents, state.settings.displayCurrency, state.settings.deletions,
+    state.accounts, state.people, state.categories, state.transactions, state.recurring, state.holdingEvents, state.settings.displayCurrency, state.settings.deletions,
   ]);
   /** The rows as the plan has them: one that is stored the other way round is read like it. */
   const reviewed = useMemo(() => withKinds(parsed?.rows ?? [], plan?.readAs ?? NO_KINDS, [...(plan?.readAs.keys() ?? [])]), [parsed, plan]);

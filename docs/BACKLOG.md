@@ -71,7 +71,7 @@ What the app costs today, as the baseline for both ratings:
 | B18 | Retirement calculator kept in step with Portfolio | Same person: the plan shows how old its Portfolio numbers are and can refresh them | S | none | Neutral | Negligible | Proposed |
 | B19 | Export as a spreadsheet file | You or an accountant: transactions and holdings in a file any spreadsheet opens | S | none | Neutral | None | Proposed |
 | B20 | Gains, dividends and interest per financial year | You at tax time | L | none | Small cost | Negligible | Proposed |
-| B21 | Repeating and upcoming items | Whoever tracks rent, SIPs, salary and subscriptions | L | medium | Step 1: Small cost. Step 2: Small cost | Step 1: None. Step 2: Small, in every snapshot | Proposed |
+| B21 | Repeating and upcoming items | Whoever tracks rent, SIPs, salary and subscriptions | L | medium | Step 1: Small cost. Step 2: Small cost | Step 1: None. Step 2: Small, in every snapshot | Partly done |
 | B22 | Filters and screen settings kept until the page reloads | Anyone who moves between tabs: a filter, period or shown balance is still set on coming back | S | none | Small cost | None | Done |
 | B23 | Tagged releases, and the version shown in the app | You: only a numbered release reaches the devices, each device shows which one it runs, and a bad release can be rolled back | S | low | Neutral | Negligible (a few bytes on each snapshot file's properties) | Done |
 | B24 | Record a deposit's maturity from the Dashboard | Whoever holds fixed deposits: a matured one is recorded from the reminder, with the date, the amount and the account already filled in | S | low | Neutral | None | Done |
@@ -755,27 +755,34 @@ Files for B: `src/utils/storage.ts`, `src/lib/sync/`, `P/state/sync-controller.t
 
 ## B21. Repeating and upcoming items
 
-**What you get.** A transaction can be marked as repeating: rent, a monthly investment, salary, a subscription. The Dashboard lists what falls due in the next 30 days and offers one tap to add each. The app never adds one by itself.
+**Status.** Partly done (2026-12-28). Step 2 is built for expenses and income of a fixed amount, and the owner chose that the app adds each payment by itself on its due date: weekly, monthly, every three months or yearly, with pause, stop, start again and a new price from a date (`P/domain/recurring.ts`, the store's `saveRecurring` and the methods after it). Stored as in `docs/MIGRATION_HISTORY.md`, "Recurring expenses and income". An entry that looks like a payment (the same amount, or the rule's name) is a question, under Transactions and in an import's review, and the review names a payment that the file should have and doesn't (`P/domain/import/not-in-file.ts`). Tests: `tests/recurring*.test.ts`, `tests/import-recurring.test.ts`, the two random ones in `tests/crash/`, and `e2e/journeys/recurring.spec.ts`. Left, none of it approved:
+- Bills with a changing amount: the app would ask for the amount when one is due.
+- A price in another currency than the account's.
+- Transfers between own accounts, and monthly investments (SIP).
+- Reminders before a payment is due, and a forecast of what is coming.
+- Step 1, likely repeats found in the history.
+
+**What you get.** A transaction can be marked as repeating: rent, a monthly investment, salary, a subscription. The app adds each payment by itself on its due date, as the owner chose for step 2, and the list under Transactions shows what is next.
 
 **Why it is worth doing.**
-- There is no repeating item in the data model (`P/model/types.ts`).
+- Before step 2 there was no repeating item in the data model.
 - The only "coming up" list is for maturing deposits (`P/ui/Dashboard.tsx:254-287`, `src/config.ts:36`).
-- Regular items are typed in afresh each month.
+- Regular items had to be typed in afresh each month.
 
 **What it would take.** Two steps:
 - Step 1 (size S to M, risk none): spot likely repeats from history, same category and similar amount about a month apart, and show a read-only "usual monthly items" list with what is still missing this month. No new stored data.
-- Step 2 (size L, risk medium): saved schedules as a new synced collection, with a due list and one-tap add.
+- Step 2 (size L, risk medium): saved schedules as a new synced collection. Built, with payments that are added by themselves instead of a tap for each.
 
-**Risks and what must not break.** Step 2 adds a collection to the database, to snapshots and to merge. An older open tab would skip a collection it does not know (`P/state/sync-controller.ts:2151-2159`). Step 1 has none of this.
+**Risks and what must not break.** Step 2 added a collection to snapshots and to merge, and keeps it in an object store that was there, so that an older copy in the same browser still opens. Step 1 has none of this.
 
 **Performance and storage.**
 - Step 1. Performance: Small cost. One grouped pass over the last 12 to 18 months of transactions, when its Dashboard section is opened. Storage: None.
-- Step 2. Performance: Small cost. One more collection is read into memory at start (`P/state/store.ts:238-248`), tiny at this size, and the due list is worked out from a few dozen schedules.
-- Step 2. Storage: Small, but in synced data. A schedule is about 0.3 KB. Thirty schedules are about 9 KB on each device and about 12 KB in every snapshot, so about 12 MB across a full folder of 1,000.
+- Step 2. Performance: Small cost. Measured with 200,000 entries and 40 schedules: the pass that adds what is due, also when nothing is, takes about 50 ms more with a year of payments on record and about 200 ms more with five years (110 ms without schedules), and up to 0.3 s more again when files have confirmed several thousand of them. A merge takes 35 to 45% more (0.9 s without). Opening and saving take the same within what differs from run to run. Without a schedule the pass costs nothing more.
+- Step 2. Storage: Small, but in synced data. A schedule is about 0.4 KB, and 0.2 KB more for each new price. Thirty schedules are about 12 KB on each device and about 16 KB in every snapshot, so about 16 MB across a full folder of 1,000.
 
 **Done when.**
 - Step 1: for a data set with known monthly rent and salary, both are listed and a missing one is flagged.
-- Step 2: a schedule made on one device appears on another after sync, and a due item is added only on tap.
+- Step 2: a schedule made on one device appears on another after sync, and a payment that both add is there once. Checked in `e2e/journeys/recurring.spec.ts`.
 
 **Not included.** Notifications when the app is closed. Forecasting future balances.
 

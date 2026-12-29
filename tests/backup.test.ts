@@ -240,8 +240,8 @@ section("[backup] a file that can't be used is refused in one sentence, before a
     ["a word for a version", backupFile({ version: "abc" }), NO_VERSION],
     ["an empty text for a version", backupFile({ version: "" }), NO_VERSION],
     ["true for a version", backupFile({ version: true }), NO_VERSION],
-    ["schema version 5, one above this app's", backupFile({ schemaVersion: 5 }), NEWER],
-    ["schema version 5 and no version", backupFile({ schemaVersion: 5, version: undefined }), NEWER],
+    ["schema version 6, one above this app's", backupFile({ schemaVersion: 6 }), NEWER],
+    ["schema version 6 and no version", backupFile({ schemaVersion: 6, version: undefined }), NEWER],
     ["rows in a collection this app doesn't know", backupFile({}, { budgets: [{ id: "b1" }] }), NEWER],
     ["null for a collection", backupFile({}, { transactions: null }), DAMAGED],
     ["an object for a collection", backupFile({}, { transactions: {} }), DAMAGED],
@@ -461,7 +461,7 @@ section("[backup] the right password on a damaged file says the file is damaged,
   // The device's own key opens the file, and its contents are from a newer app: no password helps,
   // so none is asked for (Settings asks when the failure is any other).
   const dek = (phone.sync as unknown as { codec: { encode: (doc: unknown) => Promise<Uint8Array> } }).codec;
-  const newer = bytesOf({ ...jsonOf(backup), ...jsonOf(await dek.encode({ ...(await phone.store.exportDocument()), schemaVersion: 5 })) });
+  const newer = bytesOf({ ...jsonOf(backup), ...jsonOf(await dek.encode({ ...(await phone.store.exportDocument()), schemaVersion: 6 })) });
   const failure = await phone.sync.previewBackup(newer).catch((e: unknown) => e);
   ok(failure instanceof UnusableFileError, "a newer file its own key opens is told apart from one it can't open");
   eq(humanError(failure), NEWER, "…with the sentence about updating");

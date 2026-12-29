@@ -18,7 +18,7 @@ import type {
   StorageAdapter,
   StorageSchema,
 } from "./types";
-import { compareKeys, extractKey, inRange } from "./keys";
+import { compareKeys, extractKey, inRange, narrowed, ownKeys, refuseForeign, storeOf } from "./keys";
 
 const tiebreak = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
@@ -30,33 +30,46 @@ function refuseWithoutId(record: Entity | null | undefined): void {
 }
 
 class MemoryCollection<T extends Entity> implements Collection<T> {
-  private readonly rows = new Map<string, T>();
+  /** Every record in the store, which another collection may share (`own`). */
+  private readonly rows: Map<string, T>;
+  private readonly own: QueryRange | undefined;
   private readonly indexes: Map<string, IndexSpec>;
 
-  constructor(spec: CollectionSpec) {
+  constructor(spec: CollectionSpec, rows: Map<string, T>, own: QueryRange | undefined) {
+    this.rows = rows;
+    this.own = own;
     this.indexes = new Map((spec.indexes ?? []).map((i) => [i.name, i]));
   }
 
+  private has(id: string): boolean {
+    return !this.own || inRange(id, this.own);
+  }
+
+  private refuse(record: T): void {
+    refuseWithoutId(record);
+    refuseForeign(record.id, this.own);
+  }
+
   async get(id: string): Promise<T | undefined> {
-    return this.rows.get(id);
+    return this.has(id) ? this.rows.get(id) : undefined;
   }
 
   async put(record: T): Promise<void> {
-    refuseWithoutId(record);
+    this.refuse(record);
     this.rows.set(record.id, structuredClone(record));
   }
 
   async putMany(records: T[]): Promise<void> {
-    records.forEach(refuseWithoutId); // all of them first: all or nothing, as in the browser
+    for (const r of records) this.refuse(r); // all of them first: all or nothing, as in the browser
     for (const r of records) this.rows.set(r.id, structuredClone(r));
   }
 
   async delete(id: string): Promise<void> {
-    this.rows.delete(id);
+    if (this.has(id)) this.rows.delete(id);
   }
 
   async clear(): Promise<void> {
-    this.rows.clear();
+    for (const id of [...this.rows.keys()]) if (this.has(id)) this.rows.delete(id);
   }
 
   /** Resolve a record's key for the given range's index (or primary key). */
@@ -67,8 +80,10 @@ class MemoryCollection<T extends Entity> implements Collection<T> {
     return extractKey(record as unknown as Record<string, unknown>, spec.keyPath);
   }
 
-  private matching(range?: QueryRange): Array<{ key: IndexKey; row: T }> {
+  private matching(asked?: QueryRange): Array<{ key: IndexKey; row: T }> {
     const out: Array<{ key: IndexKey; row: T }> = [];
+    const range = narrowed(asked, this.own);
+    if (range === null) return out;
     for (const row of this.rows.values()) {
       const key = this.keyFor(row, range);
       if (key === undefined) continue; // not present in this index
@@ -120,7 +135,7 @@ class MemoryCollection<T extends Entity> implements Collection<T> {
 
   /** Internal: raw dump for exportAll. */
   dump(): T[] {
-    return [...this.rows.values()].map((r) => structuredClone(r));
+    return [...this.rows.values()].filter((r) => this.has(r.id)).map((r) => structuredClone(r));
   }
 }
 
@@ -128,8 +143,11 @@ class MemoryStorage implements StorageAdapter {
   private readonly collections = new Map<string, MemoryCollection<Entity>>();
 
   constructor(schema: StorageSchema) {
+    const stores = new Map<string, Map<string, Entity>>();
     for (const spec of schema.collections) {
-      this.collections.set(spec.name, new MemoryCollection(spec));
+      const rows = stores.get(storeOf(spec)) ?? new Map<string, Entity>();
+      stores.set(storeOf(spec), rows);
+      this.collections.set(spec.name, new MemoryCollection(spec, rows, ownKeys(schema, spec.name)));
     }
   }
 

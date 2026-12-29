@@ -4,6 +4,7 @@
 import { useMemo, useState } from "react";
 import { formatDate, formatMoneyExact } from "../../../lib/util/format";
 import { isAutopayTransaction } from "../domain/autopay";
+import { isRecurringTransaction } from "../domain/recurring";
 import { sharedRows, sureDoubles } from "../domain/balance-checks";
 import { cantGo, doubledEvents, doubledTransactions, type Double } from "../domain/import/doubles";
 import { hash53 } from "../../../lib/util/hash";
@@ -69,7 +70,7 @@ export function ImportDoublesCard() {
       detail: [
         formatDate(t.date),
         t.type === "transfer" ? `transfer from ${account(t.accountId)} to ${account(t.transferToAccountId)}` : `${t.type === "income" ? "into" : "out of"} ${account(t.accountId)}`,
-        isAutopayTransaction(t) ? "recorded by the card's auto-pay" : fromFile(t.id) ? "from a file" : "entered in the app",
+        isAutopayTransaction(t) ? "recorded by the card's auto-pay" : isRecurringTransaction(t) ? "added as a recurring payment" : fromFile(t.id) ? "from a file" : "entered in the app",
         t.excludeFromBalance ? "for reporting only" : "",
       ].filter(Boolean).join(", "),
     });

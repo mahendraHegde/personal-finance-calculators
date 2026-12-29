@@ -4,6 +4,7 @@
 
 import { expect, test } from "../support/test";
 import type { Stored } from "../support/devices";
+import * as rec from "../support/recurring";
 import * as app from "../support/screens";
 import { type Book, records, safe, untilFixed } from "../support/safety";
 
@@ -164,5 +165,29 @@ test("backups taken, refused and restored", async ({ world }) => {
     await safe(last, old);
     // The phone restored this entry and this category before, and that still counts.
     expect(givenNewTimes(await phone.stored(), await old.stored())).toEqual(["Book", "Groceries"]);
+
+    await test.step("a recurring expense goes with its payments, and the one that was deleted stays away", async () => {
+      const without = await app.downloadBackup(phone);
+      await rec.addRule(phone, { name: "Rent", amount: "8000", every: "Every month", first: "10/11/2026", account: "City Bank" });
+      await rec.deletePayment(phone, "Rent", "Nov 10, 2026");
+      const rent: Book = { ...last, balances: { ...last.balances, "City Bank": 50_000 - 8_000 }, recurring: { Rent: { "2026-12-10": 8_000 } } };
+      await safe(rent, phone);
+      const file = await app.downloadBackup(phone);
+      await app.openBackup(phone, without);
+      await app.restore(phone);
+      await safe(last, phone);
+      await app.openBackup(phone, file);
+      await app.restore(phone);
+      await safe(rent, phone);
+      const tablet = await world.device("tablet");
+      await app.openBackup(tablet, file);
+      await app.unlockBackup(tablet, app.PASSWORD);
+      await app.restore(tablet);
+      await safe(rent, tablet);
+      // The release before doesn't know them. It says what to do, and keeps what it has.
+      await app.openBackup(old, file); // it has the password from the one before
+      await expect(old.page.getByText(/made by a newer version of the app.*update the app on this device first/).first()).toBeVisible();
+      await safe(last, old);
+    });
   });
 });

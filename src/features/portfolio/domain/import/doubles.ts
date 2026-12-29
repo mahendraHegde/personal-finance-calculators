@@ -33,6 +33,7 @@ interface Entry<T> {
 
 const rowKeys = (r: { id: ID; importedAs?: ID[] }): string[] =>
   [r.id, ...(r.importedAs ?? [])].filter((id) => /^(imptxn|import):/.test(id)).map((id) => id.replace(/#\d+$/, ""));
+/** A text by its letters and digits alone, to compare it with another. */
 const plain = (s: string | undefined): string => (s ?? "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 /** Two texts for the same row: one is empty, or says what the other says and more. */
 const alike = (a: string, b: string): boolean => a.includes(b) || b.includes(a);
@@ -60,6 +61,13 @@ export function rowsPassedOn<T extends Transaction | HoldingEvent>(goes: T, stay
   const rows = [goes.id, ...(goes.importedAs ?? [])].filter((id) => rowIsIn(id, stays));
   const others = new Set(records.flatMap((r) => (r === goes ? [] : [r.id])));
   return [...new Set(rows)].filter((id) => !others.has(id) && !stays.importedAs?.includes(id));
+}
+
+/** `stays` as it is once `goes` is deleted, as the two are one: it stands for those rows too, so importing such a file
+ *  again brings nothing back. */
+export function standingFor<T extends Transaction | HoldingEvent>(stays: T, goes: T, records: readonly T[]): T {
+  const rows = rowsPassedOn(goes, stays, records);
+  return rows.length > 0 ? { ...stays, importedAs: [...(stays.importedAs ?? []), ...rows] } : stays;
 }
 
 /** The pairs that are sure first, then the nearest of the rest, each entry in one pair at most. */

@@ -1,9 +1,11 @@
 // Portfolio feature root: provider + responsive tab navigation + view switch.
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Boxes, LayoutDashboard, Receipt, Settings as SettingsIcon, TrendingUp } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { SYNC } from "../../../config";
+import { todayIso } from "../../../lib/util/format";
+import { parseRecurringId, planRecurring, type RecurringPlan } from "../domain/recurring";
 import { PortfolioProvider } from "../state/PortfolioProvider";
 import { useLostHere, usePortfolio, useSyncStatus } from "../state/context";
 import {
@@ -19,9 +21,11 @@ import { NavContext, type TabId } from "./navigation";
 import type { BadgeTone } from "./components";
 import { Dashboard } from "./Dashboard";
 import { FailedWriteNotice } from "./FailedWriteNotice";
-import { Expenses } from "./Expenses";
+import { plural } from "./helpers";
 import { Investments } from "./Investments";
 import { Accounts } from "./Accounts";
+import { showEntries } from "./ledger-show";
+import { TransactionsTab } from "./TransactionsTab";
 import { LostDataNotice, LostHereScreen, Settings } from "./Settings";
 import { autoRefresh, autoRefreshMayStart } from "./price-refresh";
 import { createPriceProviders } from "../services/price-service";
@@ -132,6 +136,7 @@ function Notice({
   tone,
   action,
   onAction,
+  second,
   children,
   title,
   emphasis,
@@ -139,6 +144,7 @@ function Notice({
   tone: SyncNoticeSpec["tone"];
   action: string;
   onAction: () => void;
+  second?: { action: string; onAction: () => void };
   children: React.ReactNode;
   /** Raw diagnostic text, on hover only — the visible sentence must stand on its own. */
   title?: string;
@@ -156,16 +162,50 @@ function Notice({
         <span className="text-xs" title={title}>
           {children}
         </span>
-        <button
-          onClick={onAction}
-          className={`min-h-11 shrink-0 rounded-md px-3 py-2 text-xs font-medium ${
-            emphasis ? "bg-amber-600 text-white hover:bg-amber-700" : "bg-white shadow-sm"
-          }`}
-        >
-          {action}
-        </button>
+        <span className="flex shrink-0 gap-2">
+          <button
+            onClick={onAction}
+            className={`min-h-11 rounded-md px-3 py-2 text-xs font-medium ${
+              emphasis ? "bg-amber-600 text-white hover:bg-amber-700" : "bg-white shadow-sm"
+            }`}
+          >
+            {action}
+          </button>
+          {second && (
+            <button onClick={second.onAction} className="min-h-11 rounded-md px-3 py-2 text-xs font-medium underline">
+              {second.action}
+            </button>
+          )}
+        </span>
       </div>
     </div>
+  );
+}
+
+/** What the app did, and has to ask, about recurring payments. The questions are answered in Transactions. */
+function RecurringNotices({ plan, onShow, onDismiss, onLook }: { plan: RecurringPlan; onShow: (added: readonly string[]) => void; onDismiss: () => void; onLook?: () => void }) {
+  const { state } = usePortfolio();
+  // One of them can be deleted by now.
+  const added = useMemo(() => {
+    const ids = new Set(state.recurringAdded);
+    return ids.size === 0 ? [] : state.transactions.filter((t) => ids.has(t.id)).map((t) => t.id);
+  }, [state.recurringAdded, state.transactions]);
+  const asks = plan.asks.length + plan.strays.length + plan.blocked.length;
+  const names = [...new Set(added.map((id) => state.recurring.find((r) => r.id === parseRecurringId(id)?.ruleId)?.name).filter((n) => n !== undefined))];
+  return (
+    <>
+      {added.length > 0 && (
+        <Notice tone="green" action="Show" onAction={() => onShow(added)} second={{ action: "Dismiss", onAction: onDismiss }}>
+          <span className="font-medium">{plural(added.length, "recurring payment")} added</span>
+          {names.length > 0 && <span className="[overflow-wrap:anywhere]">: {names.slice(0, 3).join(", ")}{names.length > 3 ? ` and ${names.length - 3} more` : ""}</span>}
+        </Notice>
+      )}
+      {asks > 0 && onLook && (
+        <Notice tone="amber" action="Look" onAction={onLook}>
+          {plural(asks, "recurring payment")} {asks === 1 ? "needs" : "need"} an answer.
+        </Notice>
+      )}
+    </>
   );
 }
 
@@ -189,8 +229,20 @@ function Shell({ onGating }: { onGating?: (gating: boolean) => void }) {
   const {
     sync,
     store,
-    state: { lost },
+    state: { lost, recurring, accounts, transactions, people, categories, settings, fx },
   } = usePortfolio();
+  // One pass over the entries, and only when one of these changed.
+  const today = todayIso();
+  const { deletions } = settings;
+  const plan = useMemo(
+    () => planRecurring(recurring, accounts, transactions, today, { people, categories, settings: { deletions }, fx }),
+    [recurring, accounts, transactions, today, people, categories, deletions, fx],
+  );
+  // Counted up to have Transactions come up afresh, with what `showEntries` picked.
+  const [ledger, setLedger] = useState(0);
+  const main = useRef<HTMLElement>(null);
+  /** For a notice's button that goes when it is pressed. */
+  const toMain = (): void => main.current?.focus({ preventScroll: true });
   const status = useSyncStatus();
   const lostHere = useLostHere();
   const [inFlight, setInFlight] = useState(0);
@@ -378,7 +430,32 @@ function Shell({ onGating }: { onGating?: (gating: boolean) => void }) {
         />
       )}
 
-      <main className="mx-auto max-w-4xl px-4 py-6">
+      {!lost && !lostHere && (
+        <RecurringNotices
+          plan={plan}
+          onShow={(ids) => {
+            showEntries({ ids });
+            setLedger((n) => n + 1);
+            setTab("expenses");
+            store.dismissRecurringAdded();
+            toMain();
+          }}
+          onDismiss={() => {
+            store.dismissRecurringAdded();
+            toMain();
+          }}
+          onLook={
+            tab === "expenses"
+              ? undefined
+              : () => {
+                  setTab("expenses");
+                  toMain();
+                }
+          }
+        />
+      )}
+
+      <main ref={main} tabIndex={-1} className="mx-auto max-w-4xl px-4 py-6 outline-none">
         {lostHere && tab !== "settings" ? (
           <LostHereScreen
             inDrive={lostHere === "in-drive"}
@@ -388,7 +465,7 @@ function Shell({ onGating }: { onGating?: (gating: boolean) => void }) {
         ) : (
           <>
             {tab === "dashboard" && <Dashboard />}
-            {tab === "expenses" && <Expenses startImport={open === "import"} />}
+            {tab === "expenses" && <TransactionsTab key={ledger} startImport={open === "import"} plan={plan} />}
             {tab === "investments" && <Investments startImport={open === "import"} />}
             {tab === "accounts" && <Accounts />}
           </>

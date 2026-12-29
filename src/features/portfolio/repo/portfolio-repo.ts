@@ -11,6 +11,7 @@ import type {
   Holding,
   HoldingEvent,
   Person,
+  RecurringRule,
   Transaction,
 } from "../model/types";
 
@@ -22,6 +23,7 @@ export interface PortfolioRepo {
   holdings: Collection<Holding>;
   holdingEvents: Collection<HoldingEvent>;
   fxRates: Collection<FxRateSnapshot>;
+  recurring: Collection<RecurringRule>;
 }
 
 export function createPortfolioRepo(storage: StorageAdapter): PortfolioRepo {
@@ -33,5 +35,6 @@ export function createPortfolioRepo(storage: StorageAdapter): PortfolioRepo {
     holdings: storage.collection<Holding>(Collections.holdings),
     holdingEvents: storage.collection<HoldingEvent>(Collections.holdingEvents),
     fxRates: storage.collection<FxRateSnapshot>(Collections.fxRates),
+    recurring: storage.collection<RecurringRule>(Collections.recurring),
   };
 }

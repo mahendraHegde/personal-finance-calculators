@@ -33,8 +33,10 @@ export interface Deletion {
   id: string;
   /** When it was deleted: ISO time, on the clock of the device that deleted it. */
   at: string;
-  /** An import undone deleted it, alone at its time: several with one time say so by themselves. An
-   *  older version drops this when it rewrites the list, and the entry then reads as deleted by hand. */
+  /** An import undone deleted it, alone at its time: several with one time say so by themselves. Also on a
+   *  recurring payment that a restore from before its rule took away with that, or that went as the person said
+   *  that another entry is the same payment. An older version drops this when it rewrites the list, and the
+   *  entry then reads as deleted by hand. */
   undone?: true;
   /** Rows of imported files that the entry stood for besides its own (`importedAs`) when it was
    *  deleted. The next import of the file knows those of one deleted by hand as deleted too, and a merge
@@ -131,14 +133,24 @@ const lastSaid = (list: readonly Deletion[]): ReadonlyMap<string, number> => {
   return last;
 };
 
-/** The records and rows of files that a person deleted one by one, each with the collection it was in, a
- *  sale with the values typed for what it left as one (`deletedAt`). A group with one time is an import
- *  undone, or an account deleted with its entries, and a single one an undo deleted is marked. What became
+/** Tells of each entry of `list` whether a person deleted that one thing. A group with one time is an import
+ *  undone, or an account deleted with its entries, and a single one that an undo deleted is marked. `list` can be
+ *  those of two devices: an older version leaves the mark out of the one that it wrote. `never`: a record that
+ *  no undo deletes, so in a group it was deleted too. */
+export function deletedByHand(list: readonly Deletion[], never: (d: Deletion) => boolean = () => false): (d: Deletion) => boolean {
+  let times: ReturnType<typeof deletedAt> | undefined;
+  const key = (d: Deletion): string => `${deletionKey(d.collection, d.id)}@${d.at}`;
+  const marked = new Set(list.flatMap((d) => (d.undone && !deletesNothing(d) ? [key(d)] : [])));
+  return (d) => !(marked.size > 0 && marked.has(key(d))) && (never(d) || (times ??= deletedAt(list)).get(d.at)?.size === 1);
+}
+
+/** The records and rows of files that a person deleted one by one (`deletedByHand`), each with the collection it
+ *  was in, a sale with the values typed for what it left as one (`deletedAt`). What became
  *  of a row later counts: one that was brought back and undone isn't here. */
 export function byHand(list: readonly Deletion[]): Deletion[] {
-  const [times, last] = [deletedAt(list), lastSaid(list)];
+  const [one, last] = [deletedByHand(list), lastSaid(list)];
   return list
-    .filter((d) => d.collection === ROW_DELETED || (!deletesNothing(d) && !d.undone && times.get(d.at)?.size === 1))
+    .filter((d) => d.collection === ROW_DELETED || (!deletesNothing(d) && one(d)))
     .flatMap(({ collection, id, at, rows }) => [id, ...(rows ?? [])].filter((x) => !(last.get(x)! > Date.parse(at))).map((x) => ({ collection, id: x, at })));
 }
 

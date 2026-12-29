@@ -237,6 +237,56 @@ export interface Transaction {
   author?: string;
 }
 
+/** How often a recurring payment falls due. */
+export type RecurringEvery = "week" | "month" | "quarter" | "year";
+
+/** What a recurring payment is, for the due dates from `from` until the next of these. A new price, or
+ *  another account, adds one, so that the payments before it stay as they were. */
+export interface RecurringTerms {
+  /** ISO date: the first due date that these go for. */
+  from: string;
+  /** Above 0, in the rule's currency. */
+  amount: number;
+  /** The account it is paid from, or that income goes to. */
+  accountId: ID;
+  /** Whose expense or income it is, which can differ from the account's holder. */
+  personId: Owner;
+  /** As on an entry (`Transaction.sharedWith`). */
+  sharedWith?: ID[];
+  categoryId?: ID;
+}
+
+/** An expense or income that repeats with a fixed amount: a subscription, rent, a salary. The app adds an
+ *  ordinary entry for each due date once it has come (`domain/recurring.ts`). */
+export interface RecurringRule {
+  /** `recurring:` and a random part. An entry's id is this, ":" and the due date it is for. */
+  id: ID;
+  name: string;
+  type: "expense" | "income";
+  /** The currency of its accounts. */
+  currency: CurrencyCode;
+  every: RecurringEvery;
+  /** ISO date: the first due date. The others are counted from it. */
+  start: string;
+  /** The oldest first, at least one. The first counts from `start`. */
+  terms: RecurringTerms[];
+  /** Stopped: ISO date of the last day on which one can be due. */
+  end?: string;
+  /** Days on which nothing falls due, both ends included. Without `to` it is still paused. */
+  pauses?: { from: string; to?: string }[];
+  /** Due dates that the app must not add an entry for, by ISO date: the id of the entry that is this payment
+   *  already (typed by hand, from a file or a card's auto-pay, as the person said), or "" when the person
+   *  deleted it. An id that no entry has any more doesn't count, unless auto-pay is still to record it.
+   *  The id of the app's own entry for that day: a person said that no other is this payment. */
+  settled?: Record<string, ID>;
+  /** How often `settled` of a day was said, when that is more than once: of two devices' words the later one counts.
+   *  For a day that `settled` says nothing of, the last word was taken back (the undo of an import, a restore). */
+  resettled?: Record<string, number>;
+  /** ISO timestamp of the last edit, for the suggested side of a merge. */
+  editedAt?: string;
+  author?: string;
+}
+
 export type AssetClass =
   | "equity"
   | "debt"

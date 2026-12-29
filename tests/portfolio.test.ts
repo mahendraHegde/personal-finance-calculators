@@ -1921,7 +1921,7 @@ section("[autopay] withDuePayments: the payments a merge records in its own writ
   const row: Transaction = { id: a, date: "2025-06-05", type: "expense", accountId: "BANK", personId: "p1", amount: 500, currency: "USD", updatedAt: "" };
   const due = (list: Transaction[]): number | undefined => withDuePayments(accounts, list, "2025-07-02", undefined, later).find(isAutopayTransaction)?.amount;
   eq([due(marked(a)), due([...marked(a), row])].join(), "500,500", "a payment that stands for the file's row stays as it is, also when the row is an entry too: followed the 800, nothing would say that the two are one");
-  const shown = (list: Transaction[]): number | undefined => afterAutopay({ accounts, transactions: list } as unknown as PortfolioState, "2025-07-02").transactions.find(isAutopayTransaction)?.amount;
+  const shown = (list: Transaction[]): number | undefined => afterAutopay({ accounts, transactions: list, recurring: [] } as unknown as PortfolioState, "2025-07-02").transactions.find(isAutopayTransaction)?.amount;
   eq([shown(marked(a)), shown([...marked(a), row])].join(), "500,500", "and the merge screen counts it so");
   // Without the charges the statement owes nothing.
   const free = (list: Transaction[]): Transaction[] => list.filter((t) => isAutopayTransaction(t) || t === row);
@@ -2495,6 +2495,7 @@ section("[helpers] split owners are named, and a split member counts as referenc
     accounts: [],
     holdings: [],
     categories: [],
+    recurring: [],
     transactions: [
       { id: "t", date: "2026-01-01", type: "expense", accountId: "A", personId: "shared", sharedWith: ["ravi", "meera"], amount: 1, currency: "USD", updatedAt: "" },
     ],
@@ -2512,7 +2513,7 @@ section("[helpers] split owners are named, and a split member counts as referenc
 section("[helpers] an account a holding's cash is linked to counts as used");
 {
   const state = {
-    people: [], accounts: [], categories: [], transactions: [],
+    people: [], accounts: [], categories: [], transactions: [], recurring: [],
     holdings: [
       { id: "h1", name: "Fund", personId: "p1", accountId: "BROKER", cashAccountId: "BANK", assetClass: "equity", currency: "INR", incomeMode: "accumulating" },
       { id: "h2", name: "FD", personId: "p1", accountId: "BANK", cashAccountId: "BANK", assetClass: "debt", currency: "INR", incomeMode: "accumulating" },
@@ -3260,6 +3261,7 @@ section("[merge figures] what a merge does to net worth and balances, as the das
       accounts,
       categories: [],
       transactions,
+      recurring: [],
       holdings: [],
       holdingEvents: [],
       fxRates: [],

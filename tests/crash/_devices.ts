@@ -261,7 +261,7 @@ export class Phone {
 
 // ---- what a device holds -----------------------------------------------------------------------
 
-export const KINDS = ["people", "categories", "accounts", "transactions", "holdings", "holdingEvents"] as const;
+export const KINDS = ["people", "categories", "accounts", "transactions", "holdings", "holdingEvents", "recurring"] as const;
 const TIMES = new Set(["updatedAt", "editedAt", "createdAt", "author"]);
 
 /** Every record as a line of text, in a fixed order: times left out, and the name of what it points

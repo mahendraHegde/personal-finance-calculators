@@ -26,7 +26,7 @@ export function usePortfolio(): {
   sync: SyncController;
 } {
   const { store, sync } = useCtx();
-  const state = useSyncExternalStore(store.subscribe, store.getState);
+  const state = useSyncExternalStore(store.subscribe, store.getState, store.getState); // the last one is for tests, which draw screens without a browser
   return { state, store, sync };
 }
 

@@ -10,6 +10,11 @@ import type { Account, Category, Transaction, TxnType } from "../model/types";
 import { SHARED } from "../model/types";
 import { effectiveChoice, NO_ACCOUNT, NO_CATEGORY, paidCurrency, picker, sharedMembers, type Choice } from "./choice";
 
+/** In the recurring filter: any rule, also one that comes later. An entry whose rule is gone has it too. */
+export const RECURRING = "__recurring__";
+/** In the recurring filter: an entry of no rule. */
+export const NOT_RECURRING = "__none__";
+
 export interface TxnFilter {
   /** Expense / income / transfer / correction, as `compileTxnFilter`'s `kindOf` says (an old
    *  balance correction is a "correction" there, B28). */
@@ -28,6 +33,10 @@ export interface TxnFilter {
   categories?: Choice;
   /** The currency PAID in: the merchant's when it differs from the account's. */
   currencies?: Choice;
+  /** Recurring rules by id, with RECURRING for any of them and NOT_RECURRING for an entry of none. */
+  recurring?: Choice;
+  /** Only these entries, by id: what a line on the screen is about. */
+  ids?: readonly string[];
   /** Inclusive ISO date bounds. */
   from?: string;
   to?: string;
@@ -73,11 +82,13 @@ export const inPeriod = (f: Pick<TxnFilter, "from" | "to" | "month">, date: stri
  *  into a Set lookup and the account→holder map is built a single time, so a pass over the
  *  whole ledger stays O(transactions) whatever is ticked. `kindOf` is what the type pick is
  *  matched against: the ledger passes `txnKind`, so a correction still in the old form is a
- *  correction there too (B28). */
+ *  correction there too (B28). `ruleOf` says which rule an entry belongs to (RECURRING for one that
+ *  is gone). */
 export function compileTxnFilter(
   f: TxnFilter,
   accounts: readonly Pick<Account, "id" | "personId">[] = [],
   kindOf: (t: Transaction) => TxnType = (t) => t.type,
+  ruleOf: (t: Transaction) => string | undefined = () => undefined,
 ): { matches: (t: Transaction) => boolean; share: ShareOf } {
   const text = f.text?.trim().toLowerCase();
   const type = f.types ? picker(f.types) : null;
@@ -85,12 +96,16 @@ export function compileTxnFilter(
   const category = f.categories ? picker(f.categories) : null;
   const currency = f.currencies ? picker(f.currencies) : null;
   const holder = f.holders ? picker(f.holders) : null;
+  const recurring = f.recurring ? picker(f.recurring) : null;
+  const ids = f.ids ? new Set(f.ids) : null;
   const holderOf = holder ? new Map(accounts.map((a) => [a.id, a.personId])) : null;
   const share = ownerShare(f.owners);
   // An account that's gone has no holder: it is "No account", as on the Investments tab, so an
   // "all except" pick keeps it and an "only" pick doesn't.
   const held = (id: string): boolean => holder!(holderOf!.get(id) ?? NO_ACCOUNT);
   const matches = (t: Transaction): boolean => {
+    if (ids && !ids.has(t.id)) return false;
+    if (recurring && !recurring(ruleOf(t) ?? NOT_RECURRING)) return false;
     if (type && !type(kindOf(t))) return false;
     if (!inPeriod(f, t.date)) return false;
     if (category && !category(t.categoryId ?? NO_CATEGORY)) return false;
@@ -142,12 +157,23 @@ export interface LedgerContext {
   /** Whether the ledger has a balance correction (B28). With no type picked they are then left
    *  out, except in one account's own view, where its running balance needs them. Missing: none. */
   hasCorrections?: boolean;
+  /** Ids of the recurring rules. Their filter only exists when there are some. Missing: none. */
+  recurring?: readonly string[];
 }
 
 const TXN_TYPES: readonly TxnType[] = ["expense", "income", "transfer", "correction"];
 
 /** The type pick with none made, when the ledger has corrections and shows more than one account. */
 export const WITHOUT_CORRECTIONS: Choice = { except: true, values: ["correction"] };
+
+/** The pick of rules as it was made in a window that lists `rules` under "Any recurring", tidied: any is
+ *  any, also a rule that comes later, once each one is ticked, and no longer once one isn't. The other way
+ *  round for a pick of what to leave out. The only rule there is, picked by its name, stays that one. */
+export function recurringPick(c: Choice, rules: readonly string[]): Choice {
+  const picked = c.values.filter((v) => v !== RECURRING);
+  const all = rules.length > 0 && rules.every((r) => picked.includes(r)) && (rules.length > 1 || c.values.includes(RECURRING));
+  return { except: c.except, values: all ? [...picked, RECURRING] : picked };
+}
 
 /** The filter the ledger actually applies, rows AND totals alike.
  *
@@ -173,6 +199,8 @@ export function ledgerFilter(sel: LedgerSelection, ctx: LedgerContext): TxnFilte
     accounts,
     categories: effectiveChoice(raw.categories, [NO_CATEGORY, ...ctx.categories]),
     currencies: ctx.currencies.length > 1 ? effectiveChoice(raw.currencies, ctx.currencies) : undefined,
+    recurring: effectiveRecurring(raw.recurring, ctx.recurring ?? []),
+    ids: raw.ids,
   };
   if (sel.year === LEDGER_CUSTOM) return { ...f, from: sel.rangeFrom || undefined, to: sel.rangeTo || undefined };
   if (sel.year) {
@@ -182,11 +210,17 @@ export function ledgerFilter(sel: LedgerSelection, ctx: LedgerContext): TxnFilte
   return sel.month ? { ...f, month: sel.month } : f;
 }
 
+/** "Any recurring" as each rule there is now, and one that is gone. */
+function effectiveRecurring(c: Choice | undefined, rules: readonly string[]): Choice | undefined {
+  if (!c || rules.length === 0) return undefined;
+  return effectiveChoice(c.values.includes(RECURRING) ? { ...c, values: [...c.values, ...rules] } : c, [RECURRING, NOT_RECURRING, ...rules]);
+}
+
 /** How many of the ledger's SECONDARY filters (the ones behind its Filters button) a filter from
  *  `ledgerFilter` applies. Counted from the effective filter, so a dropped pick can't leave a
  *  phantom count with nothing visible to clear. Types and the period live in the main row. */
 export function secondaryFilterCount(f: TxnFilter): number {
-  return [f.categories, f.owners, f.holders, f.accounts, f.currencies].filter((v) => v !== undefined).length;
+  return [f.categories, f.owners, f.holders, f.accounts, f.currencies, f.recurring].filter((v) => v !== undefined).length;
 }
 
 /** The orders the ledger can be listed in. */

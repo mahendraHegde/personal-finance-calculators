@@ -18,7 +18,7 @@ import type {
   StorageAdapter,
   StorageSchema,
 } from "./types";
-import { compareKeys } from "./keys";
+import { compareKeys, inRange, narrowed, ownKeys, refuseForeign, storeOf } from "./keys";
 
 /** The first error there is. A browser can end a write without giving any (BUG-33): the reason is
  *  still said in words then, never "null". */
@@ -76,17 +76,45 @@ function toKeyRange(q: QueryRange): IDBKeyRange | null {
   return null;
 }
 
+/** Where a collection's records are: the object store, and its own ids there when it shares it. */
+interface Place {
+  store: string;
+  own?: QueryRange;
+}
+
+const placeOf = (schema: StorageSchema, name: string): Place => {
+  const spec = schema.collections.find((c) => c.name === name);
+  return { store: spec ? storeOf(spec) : name, own: ownKeys(schema, name) };
+};
+
+/** The writes on a collection in an object store that it may share: only ever its own records. */
+const ownIn = (store: IDBObjectStore, own: QueryRange | undefined) => ({
+  put: (record: Entity): void => {
+    if (record?.id !== undefined) refuseForeign(record.id, own);
+    store.put(record);
+  },
+  delete: (id: string): void => {
+    if (!own || inRange(id, own)) store.delete(id);
+  },
+  clear: (): void => void (own ? store.delete(toKeyRange(own)!) : store.clear()),
+});
+
 class IdbCollection<T extends Entity> implements Collection<T> {
   private readonly db: IDBDatabase;
-  private readonly name: string;
+  private readonly place: Place;
 
-  constructor(db: IDBDatabase, name: string) {
+  constructor(db: IDBDatabase, place: Place) {
     this.db = db;
-    this.name = name;
+    this.place = place;
   }
 
   private store(mode: IDBTransactionMode): IDBObjectStore {
-    return this.db.transaction(this.name, mode).objectStore(this.name);
+    return this.db.transaction(this.place.store, mode).objectStore(this.place.store);
+  }
+
+  private async write(make: (own: ReturnType<typeof ownIn>) => void): Promise<void> {
+    const store = this.store("readwrite");
+    await writeAll(store.transaction, () => make(ownIn(store, this.place.own)));
   }
 
   private source(store: IDBObjectStore, range?: QueryRange): IDBObjectStore | IDBIndex {
@@ -94,41 +122,37 @@ class IdbCollection<T extends Entity> implements Collection<T> {
   }
 
   async get(id: string): Promise<T | undefined> {
+    if (this.place.own && !inRange(id, this.place.own)) return undefined;
     return promisify<T | undefined>(this.store("readonly").get(id) as IDBRequest<T | undefined>);
   }
 
   async put(record: T): Promise<void> {
-    const store = this.store("readwrite");
-    store.put(record);
-    await txDone(store.transaction);
+    await this.write((own) => own.put(record));
   }
 
   async putMany(records: T[]): Promise<void> {
-    const store = this.store("readwrite");
-    await writeAll(store.transaction, () => {
-      for (const r of records) store.put(r);
-    });
+    await this.write((own) => records.forEach(own.put));
   }
 
   async delete(id: string): Promise<void> {
-    const store = this.store("readwrite");
-    store.delete(id);
-    await txDone(store.transaction);
+    await this.write((own) => own.delete(id));
   }
 
   async clear(): Promise<void> {
-    const store = this.store("readwrite");
-    store.clear();
-    await txDone(store.transaction);
+    await this.write((own) => own.clear());
   }
 
-  async count(range?: QueryRange): Promise<number> {
+  async count(asked?: QueryRange): Promise<number> {
+    const range = narrowed(asked, this.place.own);
+    if (range === null) return 0;
     const src = this.source(this.store("readonly"), range);
     const kr = range ? toKeyRange(range) : null;
     return promisify<number>(src.count(kr ?? undefined));
   }
 
-  async getAll(range?: QueryRange): Promise<T[]> {
+  async getAll(asked?: QueryRange): Promise<T[]> {
+    const range = narrowed(asked, this.place.own);
+    if (range === null) return [];
     const src = this.source(this.store("readonly"), range);
     const kr = range ? toKeyRange(range) : null;
     return promisify<T[]>(src.getAll(kr ?? undefined) as IDBRequest<T[]>);
@@ -137,8 +161,10 @@ class IdbCollection<T extends Entity> implements Collection<T> {
   async page(query: PageQuery): Promise<Page<T>> {
     const dir: IDBCursorDirection = query.direction === "prev" ? "prev" : "next";
     const usingIndex = !!query.index;
+    const range = narrowed(query, this.place.own);
+    if (range === null) return { items: [], done: true };
     const src = this.source(this.store("readonly"), query);
-    const kr = toKeyRange(query);
+    const kr = toKeyRange(range!);
     const after = query.after;
     const items: T[] = [];
     let last: PageCursor | undefined;
@@ -223,25 +249,32 @@ class IdbStorage implements StorageAdapter {
       req.onerror = () => (gone ? resolve(null) : reject(reason(req.error)));
       req.onsuccess = () => {
         const db = req.result;
-        const rows = db.objectStoreNames.contains(name) ? new IdbCollection<Entity>(db, name).getAll() : Promise.resolve(null);
+        const place = placeOf(this.schema, name);
+        const rows = db.objectStoreNames.contains(place.store) ? new IdbCollection<Entity>(db, place).getAll() : Promise.resolve(null);
         rows.finally(() => db.close()).then(resolve, reject);
       };
     });
   }
 
   collection<T extends Entity>(name: string): Collection<T> {
-    return new IdbCollection<T>(this.db, name);
+    return new IdbCollection<T>(this.db, placeOf(this.schema, name));
+  }
+
+  /** A transaction over the stores of these collections, and each of them in it. */
+  private writing(names: Iterable<string>): { tx: IDBTransaction; own: (name: string) => ReturnType<typeof ownIn> } {
+    const places = new Map([...names].map((name) => [name, placeOf(this.schema, name)]));
+    const tx = this.db.transaction([...new Set([...places.values()].map((p) => p.store))], "readwrite");
+    const ways = new Map([...places].map(([name, p]) => [name, ownIn(tx.objectStore(p.store), p.own)]));
+    return { tx, own: (name) => ways.get(name)! };
   }
 
   async batch(ops: BatchOp[]): Promise<void> {
     if (ops.length === 0) return;
-    const stores = [...new Set(ops.map((o) => o.collection))];
-    const tx = this.db.transaction(stores, "readwrite");
+    const { tx, own } = this.writing(ops.map((o) => o.collection));
     await writeAll(tx, () => {
       for (const op of ops) {
-        const store = tx.objectStore(op.collection);
-        if (op.op === "put") store.put(op.value);
-        else store.delete(op.id);
+        if (op.op === "put") own(op.collection).put(op.value);
+        else own(op.collection).delete(op.id);
       }
     });
   }
@@ -261,27 +294,26 @@ class IdbStorage implements StorageAdapter {
   ): Promise<void> {
     const names = this.schema.collections.map((c) => c.name);
     const preserve = new Set(opts.preserve ?? []);
-    const tx = this.db.transaction(names, "readwrite");
+    const { tx, own } = this.writing(names);
     await writeAll(tx, () => {
       // Replace clears EVERY non-preserved collection first (so a collection
       // absent from `data` is emptied, not left stale). One transaction = atomic.
       if (mode === "replace") {
         for (const name of names) {
-          if (!preserve.has(name)) tx.objectStore(name).clear();
+          if (!preserve.has(name)) own(name).clear();
         }
       }
       for (const [name, rows] of Object.entries(data)) {
         if (!names.includes(name) || preserve.has(name)) continue;
-        const store = tx.objectStore(name);
-        for (const r of rows) store.put(r);
+        const to = own(name);
+        for (const r of rows) to.put(r);
       }
       // Extra writes in the SAME transaction (e.g. version bookkeeping), after the
       // clear + data puts, so they're atomic with the replace.
       for (const op of opts.alsoPut ?? []) {
         if (!names.includes(op.collection)) continue;
-        const store = tx.objectStore(op.collection);
-        if (op.op === "put") store.put(op.value);
-        else store.delete(op.id);
+        if (op.op === "put") own(op.collection).put(op.value);
+        else own(op.collection).delete(op.id);
       }
     });
   }
@@ -297,6 +329,7 @@ export function openIndexedDB(dbName: string, schema: StorageSchema): Promise<St
     req.onupgradeneeded = () => {
       const db = req.result;
       for (const spec of schema.collections) {
+        if (spec.within) continue; // in the store of another one
         const store = db.objectStoreNames.contains(spec.name)
           ? req.transaction!.objectStore(spec.name)
           : db.createObjectStore(spec.name, { keyPath: "id" });

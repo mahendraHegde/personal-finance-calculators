@@ -39,6 +39,14 @@ folder you choose, for backup and family sharing.
   A balance correction (the difference Correct balance records from the bank's figure) is its own
   type, left out of the list unless picked or one account is shown on its own. Corrections from
   before v1.1.0 are converted from Settings.
+- **Recurring payments**: a subscription, rent or a salary is set up once, and the app adds an ordinary
+  entry for each due date when it is opened on that day or later, dated the due date. Weekly, monthly,
+  every 3 months or yearly, with a fixed amount in the account's currency. It can be paused, stopped,
+  started again, and given a new price from a date. When an entry from a bank's file or typed by hand looks
+  like one of the payments, the app asks whether they are the same. When a bank's or card's file lacks a
+  payment that it should have, as after a price rise, the review of the import says so before anything is
+  saved. The list under Transactions shows what they come to a month, by person and by account. Nothing
+  happens while the app is closed, and two devices that add the same payment have it once after a sync.
 - **Investments** — holdings with buys/sells/dividends, since-inception **XIRR**, data-quality
   badges, and multi-broker support (the same security held across brokers). Optional **live prices**
   for stocks/ETFs and Indian mutual funds (GOOGLEFINANCE via your own Google Sheet), crypto

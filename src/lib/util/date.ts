@@ -11,6 +11,16 @@ const dayNumber = (iso: string): number => {
   return Math.floor(Date.UTC(y, (m ?? 1) - 1, d ?? 1) / DAY_MS);
 };
 
+/** A real calendar date in yyyy-mm-dd form: right shape AND survives a round-trip, so
+ *  out-of-range parts that Date.UTC would silently roll over ("2027-13-45" → 2028-02-14,
+ *  "2027-02-31" → Mar) are rejected rather than accepted as a different day. */
+export function isValidIsoDate(iso: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(iso)) return false;
+  const [y, m, d] = iso.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
 /** Whole calendar days from ISO date `a` to ISO date `b` (negative when `b` is earlier). */
 export const daysBetweenIso = (a: string, b: string): number => dayNumber(b) - dayNumber(a);
 

@@ -735,7 +735,7 @@ section("[cash] another link, or other terms: by how much each account's balance
 
 section("[135] an account's currency can't be changed while a holding's money moves through it");
 {
-  const usedBy = (holdings: Holding[], account: Account = broker): boolean => currencyInUse({ transactions: [], holdings }, account);
+  const usedBy = (holdings: Holding[], account: Account = broker): boolean => currencyInUse({ transactions: [], recurring: [], holdings }, account);
   const linked = stock({ accountId: undefined });
   ok(usedBy([linked]), "a holding kept elsewhere, or nowhere, that takes its money from it");
   ok(usedBy([{ ...linked, archived: true }]), "an archived one too: its trades still count in the balance");

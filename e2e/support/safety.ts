@@ -14,6 +14,11 @@ export interface Book {
   entries: Record<string, number | number[]>;
   /** What else is known of an entry, by its note. */
   details?: Record<string, { date?: string; account?: string; category?: string }>;
+  /** Every recurring expense and income by its name, with its payments that are there: the amount by the
+   *  date it was due, as in "2026-12-05", or "2026-12-05 paid 2026-12-07" when its entry has another date.
+   *  Each of them is an entry with that name as its note, and isn't written down under `entries` again.
+   *  Any other recurring one on the device is one too many. */
+  recurring?: Record<string, Record<string, number>>;
   /** What each investment is worth, in its own currency. */
   investments?: Record<string, number>;
   /** All investments, with their whole history. Any other one on the device is one too many. */
@@ -132,6 +137,45 @@ async function holdsInvestments(book: Record<string, Position>, d: Device, when:
   }
 }
 
+/** The recurring payment that an entry's id names: its rule, and the date it was due. */
+function dueOf(entry: Row): { rule: string; due: string } | undefined {
+  const [, rule, due] = /^(recurring:.+):(\d{4}-\d\d-\d\d)$/.exec(entry.id) ?? [];
+  return rule ? { rule, due } : undefined;
+}
+
+/** The recurring expenses and income that are stored, each with its payments as in a `Book`. */
+function recurring({ recurring: rules, transactions }: Stored): NonNullable<Book["recurring"]> {
+  const found: NonNullable<Book["recurring"]> = Object.fromEntries(Object.values(rules).map((r) => [String(r.name), {}]));
+  for (const t of Object.values(transactions)) {
+    const of = dueOf(t);
+    if (!of) continue;
+    const name = String(rules[of.rule]?.name ?? "a rule that is gone");
+    (found[name] ??= {})[t.date === of.due ? of.due : `${of.due} paid ${String(t.date)}`] = Number(t.amount);
+  }
+  return found;
+}
+
+/** Recurring payments that are there twice, and entries that stand for more than one. An entry that was
+ *  typed by hand, or came from a file, can be the payment of a date: then the app has none of its own. Where
+ *  the rule names its own entry, the person has said that another one like it is a payment as well. */
+export function doubled({ recurring: rules, transactions }: Stored): string[] {
+  const found: string[] = [];
+  const names = Object.values(rules).map((r) => String(r.name));
+  for (const name of new Set(names)) if (names.indexOf(name) !== names.lastIndexOf(name)) found.push(`"${name}" is there twice`);
+  const standsFor = new Map<string, string>();
+  for (const rule of Object.values(rules)) {
+    for (const [due, id] of Object.entries((rule.settled ?? {}) as Record<string, string>)) {
+      if (!(id in transactions)) continue;
+      const payment = `"${String(rule.name)}" of ${due}`;
+      const own = `${rule.id}:${due}`;
+      if (id !== own && own in transactions) found.push(`${payment} has two entries`);
+      if (standsFor.has(id)) found.push(`"${String(transactions[id].note)}" is both ${standsFor.get(id)} and ${payment}`);
+      standsFor.set(id, payment);
+    }
+  }
+  return found;
+}
+
 /** Records that name another record which isn't there. */
 export function dangling(all: Stored): string[] {
   const found: string[] = [];
@@ -148,15 +192,24 @@ export function dangling(all: Stored): string[] {
   check("categories", all.categories, "parentId", "categories");
   check("holdingEvents", all.holdingEvents, "holdingId", "holdings");
   check("accounts", all.accounts, "fromAccountId", "accounts", (r) => (r.autopay as { fromAccountId?: string } | undefined)?.fromAccountId);
+  check("transactions", all.transactions, "recurring payment", "recurring", (t) => dueOf(t)?.rule);
+  // What a recurring payment is, from each date on that something about it changed.
+  const terms = Object.fromEntries(Object.values(all.recurring).flatMap((r) => (r.terms as object[]).map((t, i) => [`${r.id} ${i}`, { ...t, id: r.id, name: r.name }])));
+  check("recurring", terms, "accountId", "accounts");
+  check("recurring", terms, "personId", "people");
+  check("recurring", terms, "categoryId", "categories");
+  const gone = (r: Row): string | undefined => (r.sharedWith as string[] | undefined)?.find((id) => !(id in all.people));
+  for (const [what, rows] of [["transactions", all.transactions], ["recurring", terms]] as const) check(what, rows, "share of a person", "people", gone);
   return found;
 }
 
 /** The records that all devices share. The rest (settings, rates, import history) is each one's own. */
-export const records = ({ people, accounts, categories, transactions, holdings, holdingEvents }: Stored): Stored => ({
+export const records = ({ people, accounts, categories, transactions, recurring, holdings, holdingEvents }: Stored): Stored => ({
   people,
   accounts,
   categories,
   transactions,
+  recurring,
   holdings,
   holdingEvents,
 });
@@ -164,13 +217,17 @@ export const records = ({ people, accounts, categories, transactions, holdings, 
 /** One look at a device: its entries, balances and investments are those of the book, and nothing
  *  points at something that is gone. */
 export async function holds(book: Book, d: Device, when = "now"): Promise<void> {
-  const lines = Object.entries(book.entries).flatMap(([note, amounts]) => [amounts].flat().map((amount) => `${note}: ${amount}`));
+  const payments = Object.entries(book.recurring ?? {}).map(([name, paid]): [string, number[]] => [name, Object.values(paid)]);
+  const lines = [...Object.entries(book.entries), ...payments].flatMap(([note, amounts]) => [amounts].flat().map((amount) => `${note}: ${amount}`));
   const onPaper = Object.fromEntries(Object.entries(book.balances).map(([name, amount]) => [name, asShown(amount)]));
   // Polled, as the app may still be at work: a card's payment follows its statement by itself.
   const stored = async (): Promise<string[]> =>
     Object.values((await d.stored()).transactions).map((t) => `${String(t.note)}: ${String(t.amount)}`);
   await expect.poll(async () => (await stored()).sort(), `entries on ${d.name} ${when}`).toEqual(lines.sort());
-  const { transactions, accounts, categories } = await d.stored();
+  const all = await d.stored();
+  expect(recurring(all), `recurring payments on ${d.name} ${when}`).toEqual(book.recurring ?? {});
+  expect(doubled(all), `recurring payments counted twice on ${d.name} ${when}`).toEqual([]);
+  const { transactions, accounts, categories } = all;
   for (const [note, known] of Object.entries(book.details ?? {})) {
     const found = Object.values(transactions).filter((t) => t.note === note);
     expect(found.length, `entries "${note}" on ${d.name} ${when}`).toBeGreaterThan(0);

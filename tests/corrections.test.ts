@@ -190,7 +190,7 @@ section("[corrections] a snapshot says when it holds the new type");
   eq(CORRECTIONS_DOC_VERSION, 4, "…which is 4");
   eq(docSchemaVersion({}), 3, "no transactions at all: 3");
   eq(docSchemaVersion({ transactions: [asCorrection(txns[1])] }), 4, "a correction that raises, alone: 4 too");
-  eq(KNOWN_DOC_VERSION, 4, "this build reads up to 4");
+  eq(KNOWN_DOC_VERSION, 5, "this build reads up to 5 (5: a recurring payment, tests/recurring-store.test.ts)");
 }
 
 section("[corrections] which versions read the new type");

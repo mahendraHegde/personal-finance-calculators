@@ -8,12 +8,13 @@ import { formatDate, formatMoneyExact, todayIso } from "../../../lib/util/format
 import { tradeTwins } from "../domain/balance-checks";
 import { cashMovements } from "../domain/cash-link";
 import type { BalanceProof } from "../domain/import/direction";
+import { notInFile } from "../domain/import/not-in-file";
 import { hintsOf, lessPaid, questions, reportingOnly, reviewedPlan, withPlan, type CountAnswer, type Covered, type ReviewState, type TurnedAnswer } from "../domain/import/review";
 import type { ImportedTxnKind, TxnCanonicalRow, TxnImportPlan } from "../domain/import/transactions";
 import type { ID, ImportBatch, Transaction } from "../model/types";
 import { usePortfolio } from "../state/context";
 import { Badge, Button } from "./components";
-import { CoveredQuestion, OlderQuestion, PairsQuestion, PaymentsQuestion, SameQuestion } from "./ImportMatches";
+import { CoveredQuestion, NotInFileNotice, OlderQuestion, PairsQuestion, PaymentsQuestion, SameQuestion } from "./ImportMatches";
 import { Question, SkippedRowsPanel } from "./ImportShared";
 import { categoryPath, ownerLabel, plural } from "./helpers";
 import { effectText, importEffect, lessPaidText, likelyAnswer, type ImportEffect } from "./import-figures";
@@ -164,6 +165,7 @@ export function ImportTransactionsReview({
     return { yes: as("yes"), no: as("no"), ...(plan.corrections.length > 0 ? { correct: as("correct") } : {}), now: reviewedPlan(plan, answers, covered) };
   }, [plan, answers, covered]);
   const kept = each.yes.transactions;
+  const missing = useMemo(() => notInFile(plan, answers, each.now, state, today), [plan, answers, each, state, today]);
 
   // The balances with each answer. They add up every entry, so they wait for a pause.
   const settled = useSettled(each);
@@ -399,6 +401,8 @@ export function ImportTransactionsReview({
       )}
 
       {asked.has("same") && <SameQuestion {...shared} />}
+
+      <NotInFileNotice list={missing} />
 
       {twins.length > 0 && (
         <div className="rounded-lg bg-amber-50 p-3 text-xs text-amber-800">

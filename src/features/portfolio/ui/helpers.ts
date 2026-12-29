@@ -15,6 +15,7 @@ import type {
   HoldingEvent,
   InterestFrequency,
   Owner,
+  RecurringTerms,
   Transaction,
 } from "../model/types";
 import { isAutopayTransaction } from "../domain/autopay";
@@ -29,6 +30,9 @@ import type { InterestCredit } from "../../../lib/money/interest";
 import { isAmountOrder, type TxnSort } from "../domain/transactions";
 import { openingToSave, type OpeningSide } from "../domain/owed";
 import { isValueOrder, type HoldingSort } from "../domain/holding-filter";
+
+/** Fields two beside each other, or one under the other where two have no room: a narrow phone, large text. */
+export const TWO_UP = "grid grid-cols-[repeat(auto-fill,minmax(min(100%,max(8.5rem,40%)),1fr))]";
 
 /** When a yearly return is a dash although the cost and the value are known: the two limits of
  *  `yearlyReturn`, and a loss so steep that `xirr` finds no rate (worth 0, or 90% down in 45 days). */
@@ -272,6 +276,9 @@ export function shownBalance(a: Pick<Account, "type">, balance: number): { amoun
 export const approxSub = (sub: string | undefined, approximate: number): string | undefined =>
   approximate > 0 ? (sub ? `${sub} · approx.` : "approx.") : sub;
 
+/** Owner-select value for "split between some people" (never a person id). */
+export const SPLIT = "__split__";
+
 /** People as owner / holder choices, with SHARED spelled out as "Shared (everyone)" so it reads
  *  differently from a split between some people. */
 export function peopleChoices(
@@ -359,12 +366,13 @@ export function subcategoryOptions(
   ];
 }
 
-/** Is anything recorded in the currency of this account: an entry, a holding kept in it, or one whose
- *  cash moves through it (BUG-135)? A linked holding in another currency moves nothing in it, so an
+/** Is anything recorded in the currency of this account: an entry, a recurring payment, a holding kept in it,
+ *  or one whose cash moves through it (BUG-135)? A linked holding in another currency moves nothing in it, so an
  *  account whose currency was changed by mistake can be changed back. */
-export function currencyInUse(state: Pick<PortfolioState, "transactions" | "holdings">, { id, currency }: Pick<Account, "id" | "currency">): boolean {
+export function currencyInUse(state: Pick<PortfolioState, "transactions" | "holdings" | "recurring">, { id, currency }: Pick<Account, "id" | "currency">): boolean {
   return (
     state.transactions.some((t) => t.accountId === id || t.transferToAccountId === id) ||
+    state.recurring.some((r) => r.terms.some((t) => t.accountId === id)) ||
     state.holdings.some((h) => h.accountId === id || (h.cashAccountId === id && h.currency === currency))
   );
 }
@@ -385,6 +393,11 @@ export function referenceSummary(
       parts.push(`${n.toLocaleString()} ${n === 1 ? one : many}`);
     }
   };
+  /** Recurring payments, by name: with each the person can do something about it. */
+  const addRules = (uses: (t: RecurringTerms) => boolean): void => {
+    const names = state.recurring.filter((r) => r.terms.some(uses)).map((r) => r.name);
+    add(names.length, `recurring payment (${names.join(", ")})`, `recurring payments (${names.join(", ")})`);
+  };
   if (kind === "person") {
     add(state.accounts.filter((a) => a.personId === id).length, "account", "accounts");
     add(state.holdings.filter((h) => h.personId === id).length, "holding", "holdings");
@@ -395,6 +408,7 @@ export function referenceSummary(
       "shared transaction",
       "shared transactions",
     );
+    addRules((t) => t.personId === id || (t.sharedWith?.includes(id) ?? false));
   } else if (kind === "account") {
     add(
       state.transactions.filter((t) => t.accountId === id || t.transferToAccountId === id).length,
@@ -408,9 +422,11 @@ export function referenceSummary(
       "holding whose cash is linked to it",
       "holdings whose cash is linked to it",
     );
+    addRules((t) => t.accountId === id);
   } else {
     add(state.transactions.filter((t) => t.categoryId === id).length, "transaction", "transactions");
     add(state.categories.filter((c) => c.parentId === id).length, "subcategory", "subcategories");
+    addRules((t) => t.categoryId === id);
   }
   return { total, summary: parts.join(", ") };
 }

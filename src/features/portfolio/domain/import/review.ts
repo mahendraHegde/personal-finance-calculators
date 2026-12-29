@@ -164,13 +164,17 @@ export function reviewedPlan(plan: TxnImportPlan, r: ReviewState, covered: Cover
   /** New rows that aren't an entry of their own, and the ones that are another kind of entry. */
   const gone = new Set<ID>();
   const as = new Map<ID, Partial<Transaction>>();
+  const apart: ID[] = [];
   const quiet = r.count === "no" ? true : undefined;
 
   if (r.turned === "turn") for (const { stored, row } of plan.turnedRows) change(stored, { type: row.type });
   if (r.makeCount) for (const stored of reportingOnly(plan)) change(stored, { excludeFromBalance: undefined });
   if (r.same.answer !== null) {
     for (const { n, row, stored } of lookAlikes(plan, r)) {
-      if (r.same.answer === "same" ? r.same.except.has(n) : !r.known.has(n)) continue;
+      if (r.same.answer === "same" ? r.same.except.has(n) : !r.known.has(n)) {
+        apart.push(stored.id);
+        continue;
+      }
       gone.add(row.id);
       standsFor(stored, row);
     }
@@ -247,6 +251,7 @@ export function reviewedPlan(plan: TxnImportPlan, r: ReviewState, covered: Cover
     transactions,
     // Added as other payments: the stored ones aren't these rows.
     duplicateIds: plan.duplicateIds.filter((id) => !otherPayments.has(id) && !r.bring.has(plan.rowOf.get(id) ?? NaN)),
+    apart,
     changes: [...changes.values()],
     remove,
     paid,

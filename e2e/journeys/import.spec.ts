@@ -2,6 +2,7 @@
 // what the file brought and nothing else.
 
 import type { Device } from "../support/devices";
+import * as rec from "../support/recurring";
 import * as app from "../support/screens";
 import { type Book, money, safe, SOON } from "../support/safety";
 import { expect, test } from "../support/test";
@@ -107,6 +108,35 @@ test("a bank's files: read, matched, imported again and undone", async ({ world 
   });
   Object.assign(before.entries, { Taxi: 40, SHOP: 60 });
   before.balances["City Bank"] = 79_300 - 40 - 60;
+  await safe(before, phone);
+
+  const paid: NonNullable<Book["recurring"]> = { Internet: { "2026-12-11": 1_180 }, "Phone plan": {} };
+  before.recurring = paid;
+  await test.step("two recurring payments: the file has the one the app added, and the other one two days before it is due", async () => {
+    await rec.addRule(phone, { name: "Internet", amount: "1180", every: "Every month", first: "11/12/2026", account: "City Bank" });
+    await rec.addRule(phone, { name: "Phone plan", amount: "399", every: "Every month", first: "17/12/2026", account: "City Bank" });
+    await app.startImport(phone, "City Bank", "bills.csv", app.statement(79_200, ["12/12/2026", "FIBRE NET", 1_180, 0], ["15/12/2026", "MOBILE CO", 399, 0]));
+    await app.answer(phone, /^The same: don't add it again/);
+    await app.answer(phone, /^Yes, count them in the balance/);
+    expect(await app.doImport(phone)).toContain("Imported 1 transaction");
+    await app.finish(phone, "Done");
+  });
+  before.entries["MOBILE CO"] = 399;
+  before.balances["City Bank"] = 79_200 - 1_180 - 399; // as the bank says
+  await safe(before, phone);
+  await test.step("on the day the app asks, and doesn't count it twice", async () => {
+    await world.days(2);
+    await app.toEntries(phone);
+    await expect(rec.questions(phone)).toContainText("MOBILE CO");
+    await safe(before, phone);
+    await rec.settle(phone, "Phone plan", "Dec 17, 2026", "Yes, the same");
+  });
+  await safe(before, phone);
+  await test.step("the file is undone: the app adds that payment itself, and keeps the other one", async () => {
+    expect(await app.undoLastImport(phone)).toBe("Import undone. Took out 1 transaction. Set 1 entry back as it was.");
+  });
+  delete before.entries["MOBILE CO"];
+  paid["Phone plan"] = { "2026-12-17": 399 };
   await safe(before, phone);
 });
 
@@ -371,5 +401,52 @@ test("files as banks and cards write them, and files that can't be used", async 
   // The bank's own balance after its last row: 303,028.50 - 1,900 - 30.
   book.balances["City Bank"] = 301_098.5;
   book.entries.BUS = 30;
+  await safe(book, phone);
+});
+
+test("a price rise: the bank has a recurring payment with another amount than the app", async ({ world }) => {
+  const phone = await world.device("phone");
+  await app.addPerson(phone, "Asha");
+  await app.addAccount(phone, { name: "City Bank", currency: "INR", opening: "10000", asOf: "01/11/2026" });
+  await rec.addRule(phone, { name: "Netflix", amount: "649", every: "Every month", first: "05/11/2026", account: "City Bank" });
+  const paid: Record<string, number> = { "2026-11-05": 649, "2026-12-05": 649 };
+  const book: Book = { balances: { "City Bank": 10_000 - 649 - 649 }, entries: {}, recurring: { Netflix: paid } };
+  await safe(book, phone);
+
+  // The bank takes 699 from December on.
+  const file = app.statement(10_000, ["05/11/2026", "NETFLIX.COM", 649, 0], ["06/12/2026", "NETFLIX.COM", 699, 0], ["14/12/2026", "SALARY", 0, 30_000]);
+  const notice = app.dialog(phone).getByText("Not in this file: ");
+  await test.step("before anything is saved, the review names December's, the bank's row and what to do", async () => {
+    await app.startImport(phone, "City Bank", "statement.csv", file);
+    await app.reviewImport(phone);
+    await expect(notice).toHaveText("Not in this file: Netflix, \u20B9649 on Dec 5, 2026");
+    const said = await app.said(phone);
+    expect(said).toContain("The file has NETFLIX.COM, \u20B9699 on Dec 6, 2026.");
+    expect(said).toContain("Change your entry to \u20B9699 under Transactions first, then read the file again. If that is the new price, change it under Recurring too.");
+    // November's has the bank's amount and is asked about. December's row looks like nothing that is here.
+    expect(said).toContain("1 row looks like an entry you already have. Is it the same one?");
+    await app.answer(phone, /^A different payment: import it too/);
+    await expect(notice, "then the file hasn't got November's either").toHaveText("Not in this file: 2 recurring payments");
+    await app.answer(phone, /^The same: don't add it again/);
+    await expect(notice).toHaveText("Not in this file: Netflix, \u20B9649 on Dec 5, 2026");
+    await app.leave(phone);
+  });
+  await safe(book, phone);
+
+  await test.step("December's is changed, and the price from the next one on. The file once more: every payment is there once", async () => {
+    await rec.changePayment(phone, "Netflix", "Dec 5, 2026", { amount: "699" });
+    await rec.changeRule(phone, "Netflix", { amount: "699" });
+    await app.startImport(phone, "City Bank", "statement.csv", file);
+    await app.reviewImport(phone);
+    await app.answer(phone, /^The same: don't add them again/);
+    await expect(notice).toHaveCount(0);
+    await app.answer(phone, /^Yes, count them in the balance/);
+    expect(await app.doImport(phone)).toContain("Imported 1 transaction");
+    await app.finish(phone, "Done");
+  });
+  paid["2026-12-05"] = 699;
+  book.entries.SALARY = 30_000;
+  // As the bank says: 10,000 - 649 - 699 + 30,000.
+  book.balances["City Bank"] = 38_652;
   await safe(book, phone);
 });

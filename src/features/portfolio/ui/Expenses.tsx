@@ -15,6 +15,9 @@ import {
   ledgerView,
   LEDGER_CUSTOM as CUSTOM,
   ledgerFilter,
+  NOT_RECURRING,
+  RECURRING,
+  recurringPick,
   secondaryFilterCount,
   sortTransactions,
   type TxnFilter,
@@ -27,7 +30,7 @@ import { correctionContext, txnKind } from "../domain/corrections";
 import { newestOnOrBefore, snapshotDates, sortedByDate } from "../domain/fx-history";
 import { firstOwnAccount, isRecordOnly } from "../domain/lent";
 import { usePortfolio } from "../state/context";
-import type { Category, HoldingEventType, Transaction, TxnType } from "../model/types";
+import type { Category, HoldingEventType, RecurringRule, Transaction, TxnType } from "../model/types";
 import { SHARED } from "../model/types";
 import {
   Badge,
@@ -61,16 +64,20 @@ import {
   peopleChoices,
   scanBalances,
   shownBalance,
+  SPLIT,
   subcategoryOptions,
   txnOwnerLabel,
 } from "./helpers";
-import { useKeptState } from "./screen-memory";
+import { deletingText, everyText, savedText } from "./recurring-form";
+import { isLeftOut, RECURRING_FILTER_KEY, ruleNames, ruleOf, type RuleFilter } from "./recurring-view";
+import { RECURRING_HELP } from "./recurring-help";
+import { RecurringForm } from "./RecurringForm";
+import { keptValue, useKeptState } from "./screen-memory";
+import { SplitBetween } from "./SplitBetween";
 import { useSaving } from "./use-saving";
 import { useTooSoon } from "./use-too-soon";
 
 const PAGE = 25;
-/** Owner-select value for "split between some people" (never a person id). */
-const SPLIT = "__split__";
 const TYPE_OPTIONS: MultiOption[] = [
   { value: "expense", label: "Expense" },
   { value: "income", label: "Income" },
@@ -95,7 +102,8 @@ const MONTH_OPTIONS: { value: string; label: string }[] = [
   ["09", "September"], ["10", "October"], ["11", "November"], ["12", "December"],
 ].map(([value, label]) => ({ value, label }));
 
-export function Expenses({ startImport = false }: { startImport?: boolean }) {
+/** `onSaid`: what was done, to be said over the list. */
+export function Expenses({ startImport = false, onSaid }: { startImport?: boolean; onSaid: (text: string) => void }) {
   const { state, store } = usePortfolio();
   const [filter, setFilter] = useKeptState<TxnFilter>("expenses.filter", {});
   // Default to the current year; "" = all years; CUSTOM = the From/To range below.
@@ -111,6 +119,8 @@ export function Expenses({ startImport = false }: { startImport?: boolean }) {
   const [editing, setEditing] = useState<Transaction | null>(null);
   const [showForm, setShowForm] = useState(false);
   const [showImport, setShowImport] = useState(startImport);
+  // "Make it recurring": the entry that it starts from.
+  const [repeating, setRepeating] = useState<Transaction | null>(null);
 
   // Currencies PAID in across the ledger (the merchant's when it differs from the account's).
   const currencies = useMemo(
@@ -160,6 +170,16 @@ export function Expenses({ startImport = false }: { startImport?: boolean }) {
     ];
   }, [state.categories]);
   const currencyOptions = useMemo<MultiOption[]>(() => currencies.map((c) => ({ value: c, label: c })), [currencies]);
+  const ruleIds = useMemo(() => state.recurring.map((r) => r.id), [state.recurring]);
+  const names = useMemo(() => ruleNames(state, state.recurring, todayIso()), [state]);
+  const recurringOptions = useMemo<MultiOption[]>(
+    () => [
+      { value: RECURRING, label: "Any recurring", bare: true, children: [...names].map(([value, label]) => ({ value, label })).sort((a, b) => a.label.localeCompare(b.label)) },
+      { value: NOT_RECURRING, label: "Not recurring" },
+    ],
+    [names],
+  );
+  const recurringOf = useMemo(() => ruleOf(state.recurring), [state.recurring]);
 
   // What each entry is in the Type filter and its badge: a balance correction still in the old
   // form is a correction too (B28).
@@ -180,14 +200,15 @@ export function Expenses({ startImport = false }: { startImport?: boolean }) {
           accounts: state.accounts.map((a) => a.id),
           categories: state.categories.map((c) => c.id),
           hasCorrections,
+          recurring: ruleIds,
         },
       ),
-    [filter, year, month, rangeFrom, rangeTo, currencies, state.people, state.accounts, state.categories, hasCorrections],
+    [filter, year, month, rangeFrom, rangeTo, currencies, state.people, state.accounts, state.categories, hasCorrections, ruleIds],
   );
   // Ticking boxes in a filter sheet must stay instant even on a long ledger on a slow phone:
   // the list and totals follow the filter at lower priority and catch up as soon as React is idle.
   const appliedFilter = useDeferredValue(effFilter);
-  const compiled = useMemo(() => compileTxnFilter(appliedFilter, state.accounts, kindOf), [appliedFilter, state.accounts, kindOf]);
+  const compiled = useMemo(() => compileTxnFilter(appliedFilter, state.accounts, kindOf, recurringOf), [appliedFilter, state.accounts, kindOf, recurringOf]);
   // `rows` is the list as shown; `counted` is the same rows newest first, for the totals.
   const { shown: rows, counted } = useMemo(() => ledgerView(byDate, sorted, compiled.matches), [byDate, sorted, compiled]);
   // An owner filter counts each split transaction by the picked members' equal shares.
@@ -265,7 +286,16 @@ export function Expenses({ startImport = false }: { startImport?: boolean }) {
     setLimit(PAGE);
   };
   const clearSecondary = (): void =>
-    updateFilter({ categories: undefined, owners: undefined, holders: undefined, accounts: undefined, currencies: undefined });
+    updateFilter({ categories: undefined, owners: undefined, holders: undefined, accounts: undefined, currencies: undefined, recurring: undefined });
+  // What a link elsewhere asked for, said over the list, with the way back to everything.
+  const onlyRule = effFilter.recurring && !effFilter.recurring.except && effFilter.recurring.values.length === 1 ? names.get(effFilter.recurring.values[0]!) : undefined;
+  const onlyThese = filter.ids ? "Only the recurring payments the app just added." : onlyRule ? `Only the payments of ${onlyRule}.` : undefined;
+  const showAll = (): void => {
+    setFilter({});
+    setYear(todayIso().slice(0, 4));
+    setMonth("");
+    setLimit(PAGE);
+  };
 
   const openNew = (): void => {
     setEditing(null);
@@ -435,7 +465,34 @@ export function Expenses({ startImport = false }: { startImport?: boolean }) {
               />
             </Field>
           )}
+          {state.recurring.length > 0 && (
+            <Field label="Recurring" info={RECURRING_HELP.filter}>
+              <MultiSelect
+                title="Recurring"
+                allLabel="All entries"
+                options={recurringOptions}
+                value={effFilter.recurring}
+                onChange={(c) => updateFilter({ recurring: c && recurringPick(c, ruleIds) })}
+              />
+            </Field>
+          )}
         </FiltersPanel>
+      )}
+
+      {onlyThese && (
+        <div className="flex flex-wrap items-center justify-between gap-x-3 rounded-lg bg-blue-50 px-3 py-1 text-sm text-blue-800" role="status">
+          <span className="min-w-0 py-1 [overflow-wrap:anywhere]">{onlyThese}</span>
+          <button
+            type="button"
+            className="min-h-11 rounded-md text-sm font-medium underline"
+            onClick={(e) => {
+              e.currentTarget.closest<HTMLElement>('[role="tabpanel"]')?.focus({ preventScroll: true }); // the button goes
+              showAll();
+            }}
+          >
+            Show all entries
+          </button>
+        </div>
       )}
 
       {rangeInverted && (
@@ -449,7 +506,7 @@ export function Expenses({ startImport = false }: { startImport?: boolean }) {
           {periodLabel}
           {/* Corrections left out with no type picked (B28) aren't a filter the user set: the Type
               button says so. */}
-          {(filter.types && effFilter.types) || filter.text || secondaryCount > 0 ? " (filtered)" : ""}
+          {(filter.types && effFilter.types) || filter.text || filter.ids || secondaryCount > 0 ? " (filtered)" : ""}
         </span>
         <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm">
           <span className="text-green-600">Income {formatMoney(totals.income, totals.base)}</span>
@@ -604,6 +661,7 @@ export function Expenses({ startImport = false }: { startImport?: boolean }) {
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                       <Badge tone={TYPE_TONE[kind]}>{TYPE_LABEL[kind]}</Badge>
                       {managed && <Badge>auto-pay</Badge>}
+                      {recurringOf(t) && <Badge>recurring</Badge>}
                       {/* A correction is never in reports: its badge says enough. */}
                       {t.excludeFromReports && kind !== "correction" && <Badge>not in reports</Badge>}
                       {t.excludeFromBalance && <Badge>reporting only</Badge>}
@@ -683,6 +741,25 @@ export function Expenses({ startImport = false }: { startImport?: boolean }) {
           onClose={() => setShowForm(false)}
           onSave={(t) => store.saveTransaction(t, editing ?? undefined)}
           onDelete={editing ? () => store.deleteTransaction(editing.id) : undefined}
+          rule={editing ? state.recurring.find((r) => r.id === recurringOf(editing)) : undefined}
+          onRepeat={
+            editing && !recurringOf(editing)
+              ? () => {
+                  setShowForm(false);
+                  setRepeating(editing);
+                }
+              : undefined
+          }
+        />
+      )}
+      {repeating && (
+        <RecurringForm
+          entry={repeating}
+          onClose={() => setRepeating(null)}
+          onSaved={(r, e) => {
+            setRepeating(null);
+            onSaid(savedText(r, e, todayIso(), { hidden: isLeftOut(r, state, keptValue<RuleFilter>(RECURRING_FILTER_KEY, {}), todayIso()), madeOf: true }));
+          }}
         />
       )}
     </div>
@@ -739,6 +816,16 @@ function ExtraRow({ row, holdingName }: { row: AccountExtraRow; holdingName?: st
   );
 }
 
+/** On the form of a payment: what it belongs to, and what a change here does and doesn't do. */
+function PaymentNote({ rule, entry }: { rule: RecurringRule; entry: Transaction }) {
+  return (
+    <p className="rounded-lg bg-slate-50 p-3 text-xs text-slate-600 [overflow-wrap:anywhere]">
+      This is a payment of <b>{rule.name}</b>, {everyText(rule.every)}. What you change here is for this payment only, and it then stays as you saved it. {deletingText(rule, entry, todayIso())} To change the
+      others too, open {rule.name} under Recurring.
+    </p>
+  );
+}
+
 /** A typed rate, or the amount it follows from, that is far from today's. */
 function RateWarning({ kind, from, to, liveRate, source }: { kind: "inverted" | "far"; from: string; to: string; liveRate: number; source: string }) {
   return (
@@ -769,11 +856,17 @@ function TransactionForm({
   onClose,
   onSave,
   onDelete,
+  rule,
+  onRepeat,
 }: {
   initial: Transaction | null;
   onClose: () => void;
   onSave: (t: Transaction) => Promise<void>;
   onDelete?: () => Promise<void>;
+  /** What repeats, when the entry is one of its payments. */
+  rule?: RecurringRule;
+  /** Make something recurring of the entry. Not for one that is already. */
+  onRepeat?: () => void;
 }) {
   const { state } = usePortfolio();
   const { saving, failed, save: write } = useSaving();
@@ -847,6 +940,7 @@ function TransactionForm({
     setReceived(null);
   };
   const [note, setNote] = useState(initial?.note ?? "");
+  const [touched, setTouched] = useState(false);
   const [excludeFromBalance, setExcludeFromBalance] = useState(initial?.excludeFromBalance ?? false);
 
   // Stored category = the most specific chosen (sub if set, else parent).
@@ -1031,7 +1125,8 @@ function TransactionForm({
 
   return (
     <Modal title={initial ? "Edit transaction" : "Add transaction"} onClose={onClose} leave={saving ? "busy" : undefined} ownNote wide>
-      <div className="space-y-3">
+      <div className="space-y-3" onChange={() => setTouched(true)}>
+        {rule && initial && <PaymentNote rule={rule} entry={initial} />}
         <Field label="Type">
           <Select
             value={type}
@@ -1187,34 +1282,7 @@ function TransactionForm({
             <Field label="Person">
               <Select value={personId} onChange={setPersonId} options={ownerOptions} />
             </Field>
-            {isSplit && (
-              <div>
-                <span className="mb-1 block text-xs font-medium text-slate-500">Split equally between</span>
-                <div className="flex flex-wrap gap-2" role="group" aria-label="Split equally between">
-                  {people.map((p) => {
-                    const on = members.includes(p.id);
-                    return (
-                      <button
-                        key={p.id}
-                        type="button"
-                        aria-pressed={on}
-                        onClick={() => setMembers((m) => (on ? m.filter((x) => x !== p.id) : [...m, p.id]))}
-                        className={`min-h-10 rounded-full border px-4 text-sm font-medium transition ${
-                          on ? "border-blue-600 bg-blue-600 text-white" : "border-slate-300 bg-white text-slate-600"
-                        }`}
-                      >
-                        {p.name}
-                      </button>
-                    );
-                  })}
-                </div>
-                <span className={`mt-1 block text-xs ${members.length >= 2 ? "text-slate-400" : "text-amber-700"}`}>
-                  {members.length >= 2
-                    ? `Each pays ${Number.isFinite(amountNum) && amountNum > 0 ? formatMoney(amountNum / members.length, paidIn) : "an equal share"}.`
-                    : "Pick at least two people."}
-                </span>
-              </div>
-            )}
+            {isSplit && <SplitBetween people={people} members={members} onChange={(m) => (setMembers(m), setTouched(true))} amount={amountNum} currency={paidIn} />}
             <div className="grid grid-cols-2 gap-3">
               <Field label="Category">
                 <Select
@@ -1256,6 +1324,18 @@ function TransactionForm({
               </span>
             </span>
           </label>
+        )}
+        {flow && !initial && <p className="text-xs text-slate-500">Does it come back every month? Set it up once under Recurring, and the app adds it from then on.</p>}
+        {onRepeat && initial && flow && !initial.excludeFromReports && !initial.lentCash && (
+          <div className="flex items-center gap-3">
+            <Button variant="ghost" className="min-h-11 shrink-0" onClick={onRepeat} disabled={touched || saving || tooSoon}>
+              Make it recurring
+            </Button>
+            <p className="min-w-0 text-xs text-slate-500">
+              {/* No more than two lines each: nothing moves when it changes. */}
+              {touched ? "Save your changes first, then open the entry again." : "The app then adds the next ones. This entry stays as it is."}
+            </p>
+          </div>
         )}
         <SaveError text={failed} />
         <FormButtons>

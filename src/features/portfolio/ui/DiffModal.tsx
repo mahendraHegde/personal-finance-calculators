@@ -11,16 +11,19 @@ import type { CollectionDiff, DatasetDiff, Keyed, Modified } from "../../../lib/
 import { clockUnclear, clockUnclearIn, newerHere, newerHereIn, type MergeDeletion } from "../../../lib/sync/merge";
 import { recomputedFields } from "../state/store";
 import { DELETION_CAP, deletionKey } from "../../../lib/sync/deletions";
-import { formatDate } from "../../../lib/util/format";
+import { formatDate, todayIso } from "../../../lib/util/format";
 import { forgottenAddition } from "../state/sync-controller";
 import { UI } from "../../../config";
+import { Collections } from "../model/schema";
 import { Badge, Button, Modal } from "./components";
 import {
+  addedAgain,
   changesToShow,
   collectionLabel,
   day,
   humanField,
   latestDeletionDay,
+  missingText,
   money_,
   rowsBackText,
   savedAtText,
@@ -28,10 +31,12 @@ import {
   showValue,
   SYNC_HELP,
   typeWord,
+  writtenAgainNote,
   type DisplayContext,
 } from "./merge-labels";
 import { useTooSoon } from "./use-too-soon";
 
+const NO_DELETIONS: MergeDeletion[] = []; // one for every render, for the memos
 const ROW_CAP = UI.DIFF_ROW_CAP; // max records rendered per section — keeps the DOM bounded
 
 /** Compact display of any field value (objects truncated). */
@@ -101,7 +106,8 @@ function CollectionSection({
   }, [open, mayBeDeleted, rowsBack, name, d.added]);
   // Worked out only once the section is opened: a closed section renders no rows.
   const modified = useMemo(() => {
-    // A field auto-pay writes again (a card payment's amount) gets a note: it isn't a change to keep.
+    // A field the app writes again (a card payment's amount, what a recurring payment has from its rule) gets a
+    // note: it isn't a change to keep.
     const worked = (m: Modified<Keyed>) => recomputedFields(name, m.before, m.after);
     if (!open || !markNewer) return d.modified.map((m) => ({ m, newer: false, unclear: false, worked: open ? worked(m) : undefined }));
     const rows = d.modified.map((m) => ({
@@ -158,7 +164,7 @@ function CollectionSection({
                         {worked?.has(f) && (
                           <>
                             {" "}
-                            <span className="text-slate-400">(auto-pay works this out again)</span>
+                            <span className="text-slate-400">{writtenAgainNote(m.id)}</span>
                           </>
                         )}
                       </li>
@@ -190,7 +196,7 @@ export function DiffModal({
   display,
   isRestore,
   outstandingOthers,
-  deletions = [],
+  deletions = NO_DELETIONS,
   rowsBack,
   forgotten,
   savedAt,
@@ -268,6 +274,11 @@ export function DiffModal({
   const fileNoun = isRestore ? "backup" : "snapshot";
   const moreToReconcile = (outstandingOthers ?? 0) > 0;
   const snapshotMissesRecords = diff.summary.removed > 0;
+  // Payments of something recurring that the file has too are due again afterwards.
+  const again = useMemo(
+    () => (display ? addedAgain(diff.collections[Collections.transactions]?.removed ?? [], new Set(deletions.filter((d) => d.deletedOn === "there").map((d) => d.id)), display.record, todayIso()) : 0),
+    [diff, deletions, display],
+  );
   const wouldOverwriteOurEdits = !!hasLocalChanges && diff.summary.modified > 0;
   // Records whose copy HERE is the newer one by the merge's own rule. A clean device is no proof
   // that replacing is safe: a merge on another device that kept its older copy (picked, or the
@@ -275,7 +286,7 @@ export function DiffModal({
   // on the one device that still had it. Not for a restore: rolling back is what it is for.
   const keptHere = useMemo(() => (isRestore ? 0 : newerHere(diff, recomputedFields)), [diff, isRestore]);
   // The changed records worth a check: not one whose only change is a value the app works out
-  // again (a card payment's amount), which its row says auto-pay writes again anyway.
+  // again (a card payment's amount), which its row says it writes again anyway.
   const toCheck = useMemo(() => {
     let n = 0;
     for (const [name, d] of Object.entries(diff.collections)) {
@@ -378,9 +389,7 @@ export function DiffModal({
                       {diff.summary.removed === 1 ? "" : "s"} that exist{diff.summary.removed === 1 ? "s" : ""} on
                       this device.
                     </b>{" "}
-                    “{replaceLabel}” deletes {diff.summary.removed === 1 ? "it" : "them"} here, and{" "}
-                    {diff.summary.removed === 1 ? "it can't" : "they can't"} be recovered from the app
-                    afterwards.
+                    {missingText(diff.summary.removed, again, replaceLabel, fileNoun)}
                     {deletedThere.length > 0 && (
                       <>
                         {" "}
@@ -388,7 +397,7 @@ export function DiffModal({
                           ? diff.summary.removed === 1
                             ? "It was"
                             : "All of them were"
-                          : `${deletedThere.length} of them ${deletedThere.length === 1 ? "was" : "were"}`}{" "}
+                          : `${deletedThere.length} of ${again > 0 ? `the ${diff.summary.removed}` : "them"} ${deletedThere.length === 1 ? "was" : "were"}`}{" "}
                         deleted on the other device (the latest on {latest(deletedThere)}).
                         {inFile > 0 &&
                           onMerge &&
@@ -462,7 +471,7 @@ export function DiffModal({
             {/* What a restore removes is remembered as deleted and travels with this device's
                 snapshots (BUG-04). A device on an older version of the app doesn't read that, and
                 its merge still brings the records back: say so where the restore is confirmed. */}
-            {isRestore && diff.summary.removed > 0 && (
+            {isRestore && diff.summary.removed > again && (
               <p className="rounded-lg bg-amber-50 p-3 text-xs text-amber-800">
                 Your other devices still have the records this restore removes. This device remembers them as
                 deleted: if another device merges, it suggests deleting them there too, and this device asks before
