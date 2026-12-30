@@ -9,7 +9,7 @@ const CACHE = "pf-shell-v1";
 // The build this worker belongs to (version and build time). The build writes it in
 // (vite.config.ts), so each release's worker is a different file: that is how the browser notices
 // a release and installs it. A page of another version offers a reload (src/lib/app-update.ts).
-const BUILD = "1.3.0+2026-12-28T18:18:31.407Z";
+const BUILD = "1.4.0+2026-12-30T09:21:31.550Z";
 
 // How long an opening waits for the new page and its files when there is an offline copy, in ms.
 const PATIENCE = 5000;
