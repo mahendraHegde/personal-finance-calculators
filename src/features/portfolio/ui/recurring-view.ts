@@ -2,7 +2,9 @@
 
 import { roundCents, tryConvert, type CurrencyCode, type FxTable } from "../../../lib/money/currency";
 import { effectiveChoice, type Choice } from "../domain/choice";
-import { editedFields, isUntouched, nextDue, parseRecurringId, paymentOn, perMonth, recurringState, ruleByEntry, termsOn, type RecurringAsk, type RecurringBlocked, type RecurringState, type RecurringStray } from "../domain/recurring";
+import { correctedOn } from "../domain/corrections";
+import { isAssetAccount } from "../domain/networth";
+import { editedFields, isUntouched, nextDue, parseRecurringId, paymentOn, perMonth, planRecurring, recurringState, ruleByEntry, termsOn, type RecurringAsk, type RecurringBlocked, type RecurringState, type RecurringStray } from "../domain/recurring";
 import { formatDate, formatMoneyExact } from "../../../lib/util/format";
 import { IMPORTED_TXN } from "../domain/import/matches";
 import { compileTxnFilter, RECURRING } from "../domain/transactions";
@@ -10,7 +12,7 @@ import { SHARED, type Account, type ID, type RecurringRule, type RecurringTerms,
 import type { PortfolioState } from "../state/store";
 import { accountLabelById, txnOwnerLabel } from "./helpers";
 import { describeChanges } from "./merge-labels";
-import { autopayOf, dateList } from "./recurring-form";
+import { autopayOf, balancesSet, dateList, offText, type EntryChange, type SetBalance } from "./recurring-form";
 
 /** Which rule an entry belongs to: one that the app added for it, or one that the person said is its
  *  payment (`settled`). RECURRING when its rule is gone. */
@@ -118,6 +120,45 @@ export function ruleNames(state: Pick<PortfolioState, "people" | "accounts">, ru
     for (const r of rules) if ((count.get(names.get(r.id)!) ?? 0) > 1) names.set(r.id, `${names.get(r.id)!} · ${more(r)}`);
   }
   return names;
+}
+
+/** What a change of the entries does to each balance that was corrected later, in a sentence or two. `act`: what the
+ *  person would do. */
+export const correctedNote = (sets: readonly SetBalance[], act: string): string =>
+  sets
+    .filter((b) => b.corrected)
+    .map((b) => {
+      const when = `was corrected on ${formatDate(b.day)}. If it is right as it is, ${act} makes it wrong by ${offText(b)}.`;
+      return b.bills[0] ? ` ${b.account} pays ${b.bills[0].card}'s bills. Its balance ${when}` : ` ${b.account}'s balance ${when}`;
+    })
+    .join("");
+
+/** `correctedNote` for one question after the other over the same books: each is worked out once (`key`), when it is
+ *  shown. `changes` can be worked out then too, and gets `correctedOn`. `unarchived`: see `balancesSet`. */
+export type BalanceNotes = (key: string, changes: readonly EntryChange[] | ((corrected: ReadonlyMap<ID, string>) => readonly EntryChange[]), act: string, unarchived?: ID) => string;
+export function balanceNotes(state: Pick<PortfolioState, "accounts" | "recurring" | "transactions" | "holdingEvents"> & Partial<PortfolioState>, today: string): BalanceNotes {
+  const said = new Map<string, string>();
+  let on: ReadonlyMap<ID, string> | undefined;
+  return (key, changes, act, unarchived) => {
+    on ??= correctedOn(state.transactions, state.accounts, state.holdingEvents);
+    const text = said.get(key) ?? (on.size === 0 ? "" : correctedNote(balancesSet(typeof changes === "function" ? changes(on) : changes, state, state.transactions, today, on, unarchived), act));
+    said.set(key, text);
+    return text;
+  };
+}
+
+/** What unarchiving an account does to such a balance, when payments wait for it. Those that look like an entry become a
+ *  question then and aren't added, so it is planned as it would be: only when the account was corrected, or for a card
+ *  any other one, as that can be the one that pays its bills. */
+export function unarchivingNote(noteOf: BalanceNotes, state: Pick<PortfolioState, "accounts" | "recurring" | "transactions"> & Partial<PortfolioState>, today: string, id: ID): string {
+  const account = state.accounts.find((a) => a.id === id);
+  if (!account) return "";
+  const added = (corrected: ReadonlyMap<ID, string>): EntryChange[] => {
+    if (isAssetAccount(account) && !corrected.has(id)) return [];
+    const accounts = state.accounts.map((a) => (a.id === id ? { ...a, archived: undefined } : a));
+    return planRecurring(state.recurring, accounts, state.transactions, today, state).toAdd.flatMap((now) => (now.accountId === id ? [{ now }] : []));
+  };
+  return noteOf(`unarchive ${id}`, added, `unarchiving ${account.name}`, id);
 }
 
 /** Why the payments of a rule can't be added, and what to do about it. */

@@ -132,6 +132,23 @@ test("a card's statements over two months, on two devices", async ({ world }) =>
   Object.assign(book.entries, { Lamp: 400, Vase: 30 });
   Object.assign(book.balances, { "City Bank": 98_020, "Red Card": -400 });
   await safe(book, phone);
+
+  // The bank took 40 more with each of the last two bills, for a magazine that nobody typed. The one of 10 March is in no bill yet.
+  await test.step("a recurring expense on the card since January, and the balance of the account that pays its bills was corrected: Save asks first", async () => {
+    await phone.reopen(); // after the four weeks above the browser's clock starts no timer any more
+    await app.correctBalance(phone, "Savings", "18700");
+    await rec.startRule(phone, { name: "Magazine", amount: "40", every: "Every month", first: "10/01/2027", account: "Blue Card" });
+    await app.button(app.dialog(phone), "Save").click();
+    await app.dialog(phone).getByRole("heading", { name: "Is the balance right already?" }).waitFor();
+    await expect(app.dialog(phone)).toContainText("Blue Card's auto-pay then takes more from Savings, also in 2 payments by Mar 11, 2027, when Savings's balance was corrected:");
+    await expect(app.dialog(phone)).toContainText("it is wrong by \u20B980 after saving");
+    await app.button(app.dialog(phone), "Start with Mar 10, 2027").click();
+    await expect(phone.page.getByRole("dialog")).toHaveCount(0);
+  });
+  book.entries["Balance correction"] = 80;
+  book.recurring!.Magazine = { "2027-03-10": 40 };
+  Object.assign(book.balances, { Savings: 18_700, "Blue Card": -40 });
+  await safe(book, phone);
 });
 
 test("an old transfer from another currency into a card, on two devices with rates of their own", async ({ world }) => {

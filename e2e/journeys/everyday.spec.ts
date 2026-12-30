@@ -393,7 +393,7 @@ test("forms don't save something else than what was typed", async ({ world }) =>
     // In a tall window the question comes up where Save was. The second press of a double one, or a key, doesn't answer it.
     const window = phone.page.viewportSize()!;
     const { mouse, touchscreen, keyboard } = phone.page;
-    for (const [width, height, by, amount] of [[1920, 1040, mouse.click.bind(mouse), 1_601], [820, 1180, touchscreen.tap.bind(touchscreen), 1_602]] as const) {
+    for (const [width, height, by, amount] of [[1920, 1080, mouse.click.bind(mouse), 1_601], [820, 1080, touchscreen.tap.bind(touchscreen), 1_602]] as const) {
       await phone.page.setViewportSize({ width, height });
       await app.openEntry(phone, "Brown leather shoes");
       await app.changeEntry(other, "Brown leather shoes", { amount: String(amount) });

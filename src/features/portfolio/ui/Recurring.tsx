@@ -10,9 +10,9 @@ import type { RecurringRule, Transaction } from "../model/types";
 import { usePortfolio } from "../state/context";
 import { Badge, Button, Card, EmptyState, Field, FormButtons, Modal, MultiSelect, SaveError, TextInput } from "./components";
 import { accountFilterChoices, accountLabelById, categoryPath, displayFx, peopleChoices, plural, TWO_UP, txnOwnerLabel } from "./helpers";
-import { everyText, resumedText, savedText, stoppedText, whatStoppingDoes, type RuleEffect } from "./recurring-form";
+import { everyText, resumedText, resumeNote, savedText, stoppedText, whatStoppingDoes, type RuleEffect } from "./recurring-form";
 import { RECURRING_HELP } from "./recurring-help";
-import { blockedText, isLeftOut, listRules, RECURRING_FILTER_KEY, ruleOf, type MonthTotal, type RuleFilter, type RuleRow } from "./recurring-view";
+import { balanceNotes, blockedText, isLeftOut, listRules, RECURRING_FILTER_KEY, ruleOf, type MonthTotal, type RuleFilter, type RuleRow, unarchivingNote } from "./recurring-view";
 import { RecurringForm } from "./RecurringForm";
 import { useKeptState } from "./screen-memory";
 import { useSaving } from "./use-saving";
@@ -243,6 +243,8 @@ function RuleDialog({
     const { active, paused, stopped } = listRules([rule], state.accounts, [], {}, today, rule.currency, { base: rule.currency, rates: {} });
     return [...active, ...paused, ...stopped][0]!;
   }, [rule, state.accounts, today]);
+  const noteOf = useMemo(() => balanceNotes(state, today), [state, today]);
+  const again = useMemo(() => (row.state === "active" ? "" : `${RECURRING_HELP.again} ${resumeNote(rule, state, state.transactions, today)}`.trim()), [row.state, rule, state, today]);
   const { terms, next, later } = row;
   const recorded = hasPayments(rule, payments);
   // Also with only an entry of the person's own as its payment, or one that was deleted: see the form.
@@ -280,6 +282,7 @@ function RuleDialog({
           .map((b) => (
             <p key={`${b.accountId} ${b.why}`} className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-800 [overflow-wrap:anywhere]">
               {blockedText(b, state)}
+              {b.why === "archived" && unarchivingNote(noteOf, state, today, b.accountId)}
             </p>
           ))}
         <dl className="grid grid-cols-[fit-content(40%)_1fr] gap-x-4 gap-y-1 text-slate-700">
@@ -303,11 +306,11 @@ function RuleDialog({
             />
           )}
           {row.state === "paused" && (
-            <Action label="Resume" text={RECURRING_HELP.again} disabled={off} onClick={() => goOn(false, "Not resumed")} />
+            <Action label="Resume" text={again} disabled={off} onClick={() => goOn(false, "Not resumed")} />
           )}
           {row.state !== "stopped" && <Action label="Stop" text={RECURRING_HELP.stop} onClick={() => setOver("stop")} disabled={off} />}
           {row.state === "stopped" && (
-            <Action label="Start again" text={RECURRING_HELP.again} disabled={off} onClick={() => goOn(true, "Not started again")} />
+            <Action label="Start again" text={again} disabled={off} onClick={() => goOn(true, "Not started again")} />
           )}
           {!recorded && <Action label="Delete" variant="danger" text={payments.length > 0 ? "The app itself added no payment, so it can go. The entries you typed stay." : "It has no payments, so it can go completely."} onClick={() => setOver("delete")} disabled={off} />}
         </div>

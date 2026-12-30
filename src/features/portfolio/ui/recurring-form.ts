@@ -6,13 +6,14 @@ import { addDaysIso, addMonthsIso, daysBetweenIso, isValidIsoDate } from "../../
 import { formatDate, formatMoneyExact } from "../../../lib/util/format";
 import { readNumber } from "../../../lib/util/number";
 import { dueDates, FOLLOWS_RULE, goingOn, isUntouched, movesLike, nextDue, parseRecurringId, paymentOn, planRecurring, recurringState, recurringTxnId, termsOn, wasDue, type RecurringPlan } from "../domain/recurring";
-import { isAutopayTransaction, parseAutopayId } from "../domain/autopay";
+import { isAutopayTransaction, parseAutopayId, paymentsChanged } from "../domain/autopay";
 import { archivedAhead, earliestStart } from "../domain/recurring-rules";
 import { sharedMembers } from "../domain/choice";
-import { isAssetAccount } from "../domain/networth";
+import { correctedOn, mayBeCorrection } from "../domain/corrections";
+import { accountTxnDelta, isAssetAccount } from "../domain/networth";
 import { SHARED, type Account, type ID, type RecurringEvery, type RecurringRule, type RecurringTerms, type Transaction } from "../model/types";
 import type { PortfolioState } from "../state/store";
-import { plural, SPLIT } from "./helpers";
+import { accountNameIn, plural, SPLIT } from "./helpers";
 
 /** What can change from one payment on: the price, the account, the category, and whose it is. */
 export type TermField = "amount" | "accountId" | "categoryId" | "personId";
@@ -166,12 +167,12 @@ export function autopayOf(t: Pick<Transaction, "id">, accounts: readonly Account
   return of && { card: card?.name, on: card?.autopay !== undefined && !card.archived };
 }
 
-/** The entries that a form of the rule `id` has to look at: those of the last year, and all of its own. Once,
- *  when it opens: what is typed is then held against these few. */
+/** The entries that a form of the rule `id` has to look at: those of the last year, all of its own, and every balance
+ *  correction and payment by auto-pay. Once, when it opens: what is typed is then held against these few. */
 export function entriesFor(transactions: readonly Transaction[], rule: RecurringRule | undefined, today: string): Transaction[] {
   const since = addDaysIso(earliestStart(today), -31);
   const named = new Set(Object.values(rule?.settled ?? {}));
-  return transactions.filter((t) => (t.date >= since && (t.type === "expense" || t.type === "income" || isAutopayTransaction(t))) || (rule !== undefined && (named.has(t.id) || parseRecurringId(t.id)?.ruleId === rule.id)));
+  return transactions.filter((t) => (t.date >= since && (t.type === "expense" || t.type === "income")) || mayBeCorrection(t) || isAutopayTransaction(t) || (rule !== undefined && (named.has(t.id) || parseRecurringId(t.id)?.ruleId === rule.id)));
 }
 
 /** The due dates that a change can start with: the next one, then the recorded ones, the newest first, and
@@ -206,11 +207,12 @@ export interface RuleEffect {
   there: { due: string; amount: number; entry: Transaction; asked: boolean; card?: string }[];
   /** Is it a new rule for a bill that a card's auto-pay records in any case? Then it is one too many altogether. */
   auto: boolean;
-  /** Of those that saving adds now, the ones from before the day of their account's opening balance (`day`), by
-   *  account: that balance has them already, most likely, and they would take it down once more. */
-  before: { account: string; day: string; dues: string[] }[];
-  /** For a new rule, the first date that is after all in `there` and not before that day. Not one that would move
-   *  the later ones, and none for `auto`. */
+  /** The accounts whose balance was set for a later day than something that saving moves there (`balancesSet`). */
+  before: SetBalance[];
+  /** For a new rule, the first date that is after all in `there` and `before`. Not one that would move the later
+   *  ones, and none for `auto`. For a change of recorded payments, the first one after those in `before` that the
+   *  change can start with. None when it also adds payments: they are added whatever it starts with, and those before
+   *  that one with the amount and account they had. */
   startWith?: string;
   /** What starting with that date does to the payments that saving adds: those that it leaves out, though nothing says
    *  that they are there already, and those that it adds all the same. */
@@ -223,12 +225,45 @@ export interface RuleEffect {
   over: string[];
 }
 
+/** A balance that was set for the day `day`, and what a change of the entries does to it. */
+export interface SetBalance {
+  /** The account's name, with its owner when another one has the same name. */
+  account: string;
+  day: string;
+  /** By a balance correction, and not as the opening balance. It has the payments of `day` itself too. */
+  corrected: boolean;
+  /** The payments that move it, by their due dates: those on the account itself, and those behind `bills`. */
+  dues: string[];
+  /** Of those on the account itself, the ones that are added, and the ones that are recorded and change. */
+  adds: string[];
+  changes: string[];
+  /** The account pays for these cards by auto-pay, which takes other amounts from it then: on which days, and whether
+   *  each time more (true) or less (false). */
+  bills: { card: string; days: string[]; more?: boolean }[];
+  /** On a card: auto-pay brings another amount to it, too. */
+  paid: boolean;
+  /** Nothing moves it that is due after this day. */
+  until: string;
+  /** By how much it moves in all, in the account's currency. `about`: without the interest on that. */
+  off: number;
+  about: boolean;
+  currency: string;
+}
+
+/** An entry that is changed (`was` and `now`), added or deleted. */
+export interface EntryChange {
+  was?: Transaction;
+  now?: Transaction;
+}
+
+const dayOf = ({ was, now }: EntryChange): string => (now ?? was)!.date;
+
 /** How far from its day a payment typed by hand may be, in days: not as far as the one before it. The app itself
  *  asks only about those nearer than that (`planRecurring`), as most of these are something else. */
 const NEAR: Record<RecurringEvery, number> = { week: 3, month: 15, quarter: 15, year: 15 };
 
 /** What the effect of a rule goes by, besides the entries. */
-export type Known = Pick<PortfolioState, "accounts" | "recurring"> & Partial<Pick<PortfolioState, "people" | "categories" | "settings" | "fx">>;
+export type Known = Pick<PortfolioState, "accounts" | "recurring"> & Partial<Pick<PortfolioState, "people" | "categories" | "settings" | "fx" | "holdingEvents" | "transactions">>;
 
 /** The payments among `payments` that may be in the entries already, though the app doesn't ask about them, each with
  *  the nearest entry of the same amount. One entry is one payment only: the nearest, and of a rule that starts
@@ -256,14 +291,96 @@ function alikeOf(payments: readonly Transaction[], entries: readonly Transaction
   });
 }
 
-/** The payments among `payments` that are from before their account's opening balance (`RuleEffect.before`). */
-function beforeOpening(payments: readonly Transaction[], accounts: readonly Account[]): RuleEffect["before"] {
-  return accounts.flatMap((a) => {
-    const day = a.openingBalanceDate;
-    if ((a.openingBalance ?? 0) === 0 || !day || !isValidIsoDate(day)) return [];
-    const dues = payments.filter((p) => p.accountId === a.id && p.date < day).map((p) => p.date);
-    return dues.length === 0 ? [] : [{ account: a.name, day, dues }];
+/** What `changes` does to the payments that auto-pay makes for the cards they are on (`paymentsChanged`). Only for a card
+ *  where that can move a balance that was set, its own or that of an account that pays its bills: the others cost no
+ *  look over all `transactions`. `setSince`: was the balance of an account set on that day or later? */
+function billsOf(changes: readonly EntryChange[], { accounts, transactions, fx }: Pick<Known, "accounts" | "fx"> & { transactions: readonly Transaction[] }, entries: readonly Transaction[], today: string, setSince: (a: Account, day: string) => boolean, unarchived?: ID): { card: Account; bills: ReturnType<typeof paymentsChanged> }[] {
+  const on = new Set([unarchived, ...changes.flatMap(({ was, now }) => [was?.accountId, now?.accountId])]);
+  const cards = accounts.filter((a) => on.has(a.id) && (a.autopay !== undefined || !isAssetAccount(a)));
+  if (cards.length === 0) return [];
+  // Of one whose auto-pay is off by now too: the payments it made follow the bills still.
+  const payers = new Map(cards.map((a) => [a.id, new Set(a.autopay && [a.autopay.fromAccountId])]));
+  /** The first day on which something can move. A bill comes after what is in it, unless a person gave it an earlier day. */
+  let from = unarchived ? "" : changes.map(dayOf).sort()[0]!;
+  for (const t of entries) {
+    if (!isAutopayTransaction(t) || !payers.has(t.transferToAccountId ?? "")) continue;
+    payers.get(t.transferToAccountId!)!.add(t.accountId);
+    if (t.date < from && (parseAutopayId(t.id)?.close ?? "") >= from) from = t.date;
+  }
+  return cards.flatMap((card) => {
+    const pay = accounts.filter((a) => payers.get(card.id)!.has(a.id));
+    if (pay.length === 0 || ![card, ...pay].some((a) => setSince(a, from))) return [];
+    const book = transactions.filter((t) => t.accountId === card.id || t.transferToAccountId === card.id);
+    const gone = new Set(changes.map(({ was }) => was?.id));
+    const then = [...book.filter((t) => !gone.has(t.id)), ...changes.flatMap(({ now }) => now ?? [])];
+    return [{ card, bills: paymentsChanged({ card, entries: book }, { card: card.id === unarchived ? { ...card, archived: undefined } : card, entries: then }, pay, today, fx) }];
   });
+}
+
+/** The balances that were set for a later day than something that `changes` moves: by the opening balance (one of 0 says
+ *  nothing) or the last correction, whichever is later. An opening balance has none of the entries from before it, so
+ *  only a payment that is new on the account counts there. A correction was made for the entries as they were, so what
+ *  counts is by how much they change: nothing for another category or person. A payment on a card with auto-pay moves
+ *  the account that pays its bills as well, by what the bills change (`paymentsChanged`).
+ *  `corrected`: see `correctedOn`. `unarchived`: an account that is brought back with it. */
+export function balancesSet(changes: readonly EntryChange[], known: Known, entries: readonly Transaction[], today: string, corrected?: ReadonlyMap<ID, string>, unarchived?: ID): SetBalance[] {
+  if (changes.length === 0 && !unarchived) return [];
+  const { accounts, holdingEvents = [], fx } = known;
+  const corrections = corrected ?? correctedOn(entries, accounts, holdingEvents);
+  const setOn = (a: Account): { day: string; corrected: boolean } => {
+    const opened = (a.openingBalance ?? 0) !== 0 && a.openingBalanceDate && isValidIsoDate(a.openingBalanceDate) ? a.openingBalanceDate : "";
+    const last = corrections.get(a.id) ?? "";
+    return last !== "" && last >= opened ? { day: last, corrected: true } : { day: opened, corrected: false };
+  };
+  const cards = billsOf(changes, { ...known, transactions: known.transactions ?? entries }, entries, today, (a, from) => setOn(a).day !== "" && setOn(a).day >= from, unarchived);
+  const movedBy = ({ was, now }: EntryChange, a: Account): number => roundCents((now ? accountTxnDelta(now, a, fx) : 0) - (was ? accountTxnDelta(was, a, fx) : 0));
+  const name = known.people ? accountNameIn(known as PortfolioState) : (a: Account): string => a.name;
+  return accounts.flatMap((a) => {
+    const { day, corrected: byCorrection } = setOn(a);
+    if (day === "") return [];
+    const has = (date: string): boolean => (byCorrection ? date <= day : date < day);
+    const isNew = ({ was }: EntryChange, on: Account): boolean => !was || accountTxnDelta(was, on, fx) === 0;
+    const own = changes.flatMap((c) => {
+      const [due, by] = [dayOf(c), movedBy(c, a)];
+      return by !== 0 && has(due) && (byCorrection || isNew(c, a)) ? [{ due, by, change: c.was !== undefined }] : [];
+    });
+    const billed = cards.map(({ card, bills }) => ({
+      card,
+      bills: bills.flatMap((b) => {
+        const [date, by] = [dayOf(b), movedBy(b, a)];
+        const counts = byCorrection || (card !== a && changes.some((c) => dayOf(c) <= b.close && movedBy(c, card) !== 0 && isNew(c, card)));
+        return by !== 0 && has(date) && counts ? [{ date, by, close: b.close }] : [];
+      }),
+    }));
+    const off = Math.abs(roundCents([...own, ...billed.flatMap((b) => b.bills)].reduce((sum, m) => sum + m.by, 0)));
+    if (off === 0) return [];
+    const pays = billed.filter((b) => b.card !== a && b.bills.length > 0);
+    const closes = pays.map((b) => ({ card: b.card, close: b.bills.map((m) => m.close).sort().pop()! }));
+    const behind = closes.flatMap(({ card, close }) => changes.filter((c) => dayOf(c) <= close && movedBy(c, card) !== 0).map(dayOf));
+    return [
+      {
+        account: name(a),
+        day,
+        corrected: byCorrection,
+        dues: [...new Set([...own.map((m) => m.due), ...behind])].sort(),
+        adds: own.filter((m) => !m.change).map((m) => m.due).sort(),
+        changes: own.filter((m) => m.change).map((m) => m.due).sort(),
+        bills: pays.map(({ card, bills }) => ({ card: name(card), days: bills.map((m) => m.date).sort(), more: bills.every((m) => m.by < 0) ? true : bills.every((m) => m.by > 0) ? false : undefined })),
+        paid: billed.some((b) => b.card === a && b.bills.length > 0),
+        until: [...(own.length > 0 ? [byCorrection ? day : addDaysIso(day, -1)] : []), ...closes.map((c) => c.close)].sort().pop()!,
+        off,
+        about: a.interest !== undefined,
+        currency: a.currency,
+      },
+    ];
+  });
+}
+
+/** What saving does to the entries by itself. */
+function entryChanges({ toAdd, toAlign }: RecurringPlan, entries: readonly Transaction[]): EntryChange[] {
+  const ids = new Set(toAlign.map((t) => t.id));
+  const were = new Map((ids.size > 0 ? entries.filter((t) => ids.has(t.id)) : []).map((t) => [t.id, t]));
+  return [...toAdd.map((now) => ({ now })), ...toAlign.map((now) => ({ was: were.get(now.id), now }))];
 }
 
 /** What saving `rule` does by `today`. `entries`: see `entriesFor`. `was`: the rule as it is stored, when it has payments. */
@@ -283,16 +400,17 @@ export function effectOf(rule: RecurringRule, known: Known, entries: readonly Tr
   // Of a new one also the next one that is due, as the app will do it on that day, and on as long as they are there:
   // one that is paid ahead would else come up only once the person has picked a later start.
   for (let due = was ? undefined : nextDue(rule, today); due !== undefined; due = there[there.length - 1]?.due === due ? nextDue(rule, due) : undefined) there = thereIn(planOn(due));
-  const before = beforeOpening(plan.toAdd, known.accounts);
+  const before = balancesSet(entryChanges(plan, entries), known, entries, today);
   /** The day after which it can start. */
-  const last = [...there.map((t) => t.due), ...before.map((b) => addDaysIso(b.day, -1))].sort().pop();
+  const last = [...there.map((t) => t.due), ...before.map((b) => b.until)].sort().pop();
   const next = was || last === undefined ? undefined : nextDue(rule, last);
   // From a day of a shorter month on, the later ones would be on that day too.
   const far = next === undefined ? "" : addMonthsIso(next, 24);
   const moves = next !== undefined && dueDates({ ...rule, start: next }, far).join() !== dueDates(rule, far).filter((d) => d >= next).join();
 
   const auto = !was && there.some((t) => t.card !== undefined);
-  const startWith = moves || auto ? undefined : next;
+  const changes = plan.toAdd.length === 0 ? before.flatMap((b) => b.dues) : []; // what it adds has the old terms before that day
+  const startWith = was ? startChoices(was, entries, today).sort().find((due) => changes.length > 0 && changes.every((d) => d < due)) : moves || auto ? undefined : next;
   const found = new Set([...there.map((t) => t.due), ...before.flatMap((b) => b.dues)]);
   const now = plan.toAdd.map((t) => t.date);
 
@@ -315,8 +433,8 @@ export function effectOf(rule: RecurringRule, known: Known, entries: readonly Tr
     auto,
     before,
     startWith,
-    skips: startWith === undefined ? [] : now.filter((d) => d < startWith && !found.has(d)),
-    rest: startWith === undefined ? [] : now.filter((d) => d >= startWith),
+    skips: was || startWith === undefined ? [] : now.filter((d) => d < startWith && !found.has(d)),
+    rest: was || startWith === undefined ? [] : now.filter((d) => d >= startWith),
     change: plan.toAlign.map((t) => parseRecurringId(t.id)!.due).sort(),
     stay: own.filter(differs).sort(),
     over: plan.strays.filter((s) => s.why === "stopped").map((s) => s.due).sort(),
@@ -340,6 +458,46 @@ interface ThereNote {
   then: string;
 }
 
+/** What becomes of a correction that made up for what saving adds or changes. Several can have done so, each for a part. */
+const OUT_AGAIN = "If you save it anyway, then delete each correction that was only for this: under Entries, with All types and All years.";
+
+/** By how much an account's balance is off. */
+export const offText = ({ off, about, currency }: Pick<SetBalance, "off" | "about" | "currency">): string => `${about ? "about " : ""}${formatMoneyExact(off, currency)}`;
+
+/** What saving does to one balance that was set. */
+function setNote(b: SetBalance): ThereNote {
+  const { account, day, corrected, adds, changes, bills } = b;
+  const takes = (more: boolean | undefined): string => `takes ${more === undefined ? "other amounts" : more ? "more" : "less"}`;
+  const parts = [
+    ...(adds.length > 0 ? [`Added: ${dateList(adds)}`] : []),
+    ...(changes.length > 0 ? [`Changed: ${dateList(changes)}`] : []),
+    ...bills.map(({ card, days, more }) => `${card}'s auto-pay ${takes(more)}: ${dateList(days)}`),
+  ];
+  const wrong = `If the balance is right as it is, it is wrong by ${offText(b)} after saving`;
+  const opening = `opening balance of ${formatDate(day)}`;
+  const when = `${formatDate(day)}, when ${account}'s balance was corrected:`;
+  const one = adds.length + changes.length === 1;
+  const there = `${one ? "It is" : "They are"} probably in that balance already`;
+  const rest = b.paid ? ", as auto-pay pays the rest" : "";
+  if (parts.length > 1) {
+    return { title: corrected ? `${account}'s balance was corrected on ${formatDate(day)}, and this moves it up to that day:` : `This is from before ${account}'s ${opening}:`, items: parts, then: `${wrong}${rest}.` };
+  }
+  const [bill] = bills;
+  if (bill) {
+    const payments = plural(bill.days.length, "payment");
+    return { title: `${bill.card}'s auto-pay then ${takes(bill.more)} from ${account}, also in ${payments} ${corrected ? `by ${when}` : `from before its ${opening}:`}`, items: [dateList(bill.days)], then: `${wrong}.` };
+  }
+  const payments = plural(adds.length + changes.length, "payment");
+  const [is, were, it] = one ? ["is", "was", "it"] : ["are", "were", "them"];
+  const items = [dateList([...adds, ...changes])];
+  if (!corrected) return { title: changes.length > 0 ? `This moves ${payments} to ${account} from before its ${opening}:` : `${payments} ${is} from before ${account}'s ${opening}:`, items, then: `${there}, and would count twice.` };
+  return {
+    title: changes.length > 0 ? `This changes ${payments} that ${were} due by ${when}` : `${payments} ${were} due by ${when}`,
+    items,
+    then: changes.length > 0 ? `${wrong}${rest}.` : `${there}, so adding ${it} makes it wrong by ${offText(b)}${rest}.`,
+  };
+}
+
 /** `RuleEffect.there` and `before` in words: first those that nothing asks about later. `most`: more than these are
  *  only counted. */
 export function thereNotes({ there, before }: Pick<RuleEffect, "there" | "before">, most = Infinity): ThereNote[] {
@@ -356,14 +514,8 @@ export function thereNotes({ there, before }: Pick<RuleEffect, "there" | "before
       : "Each one that is the same payment would count twice.";
     return [{ title: `${one ? "This payment" : `These ${list.length} payments`} may be ${more ? "there too" : "in your entries already"}:`, items, then }];
   };
-  const opening = before.map(({ account, day, dues }) => {
-    const one = dues.length === 1;
-    return {
-      title: `${plural(dues.length, "payment")} ${one ? "is" : "are"} from before ${account}'s opening balance of ${formatDate(day)}:`,
-      items: [dateList(dues)],
-      then: `${one ? "It is" : "They are"} probably in that balance already, and would count twice.`,
-    };
-  });
+  const lastCorrected = before.filter((b) => b.corrected).pop();
+  const set = before.map((b) => ({ ...setNote(b), ...(b === lastCorrected ? { then: `${setNote(b).then} ${OUT_AGAIN}` } : {}) }));
   const auto = [...new Set(there.flatMap((t) => t.card ?? []))].map((card) => {
     const list = there.filter((t) => t.card === card);
     const items = list.slice(0, most).map(({ due, entry: e }) => `For ${formatDate(due)}: ${formatMoneyExact(e.amount, e.currency)} on ${formatDate(e.date)}`);
@@ -376,10 +528,10 @@ export function thereNotes({ there, before }: Pick<RuleEffect, "there" | "before
   });
   const rest = there.filter((t) => t.card === undefined);
   const unasked = rest.filter((t) => !t.asked);
-  return [...auto, ...note(unasked, false), ...opening, ...note(rest.filter((t) => t.asked), auto.length + unasked.length > 0)];
+  return [...auto, ...note(unasked, false), ...set, ...note(rest.filter((t) => t.asked), auto.length + unasked.length > 0)];
 }
 
-/** How many payments would saving add that may count already, with nothing that asks about them later? */
+/** How many payments would saving add or change that may count already, with nothing that asks about them later? */
 const countedTwice = ({ there, before }: Pick<RuleEffect, "there" | "before">): number => new Set([...there.filter((t) => !t.asked).map((t) => t.due), ...before.flatMap((b) => b.dues)]).size;
 
 /** With any of those, and for a bill that auto-pay records, Save asks first. */
@@ -387,18 +539,20 @@ export const isAskedFirst = (e: RuleEffect): boolean => e.auto || countedTwice(e
 
 /** The title of that question. */
 export function askTitle({ there, before }: Pick<RuleEffect, "there" | "before">): string {
+  if (there.length === 0 && before.every((b) => b.adds.length === 0 && (b.corrected || b.changes.length === 0))) return "Is the balance right already?";
   const one = new Set([...there.map((t) => t.due), ...before.flatMap((b) => b.dues)]).size === 1;
   return `${one ? "Is it" : "Are they"} ${there.length > 0 ? "there" : "in the balance"} already?`;
 }
 
 /** What starting with `startWith` does, or what is left to do where there is no such day. */
-export function startNote(e: Pick<RuleEffect, "startWith" | "skips" | "rest" | "there" | "before" | "auto">): string {
+export function startNote(e: Pick<RuleEffect, "startWith" | "skips" | "rest" | "there" | "before" | "auto" | "change">): string {
   const { startWith, skips, rest } = e;
   if (e.auto) return "If you save it anyway, both go on, and each bill can count twice.";
   if (startWith === undefined) {
-    const n = countedTwice(e);
+    const n = countedTwice({ there: e.there, before: e.before.map((b) => ({ ...b, dues: b.adds })) });
     return n === 0 ? "" : `If ${n === 1 ? "it" : "one of them"} counts twice after saving, delete the one that is too many. It doesn't come back.`;
   }
+  if (e.change.length > 0) return `If you start with the payment of ${formatDate(startWith)}, the ones before it stay as they are.`;
   const one = skips.length === 1;
   const left = skips.length === 0 ? "" : `, so ${one ? "the payment" : "the payments"} of ${dateList(skips)} ${one ? "isn't" : "aren't"} either. Add ${one ? "it" : "them"} by hand if ${one ? "it is" : "they are"} missing`;
   const added = rest.length === 0 ? "" : ` The ${rest.length === 1 ? "payment" : "payments"} of ${dateList(rest)} ${rest.length === 1 ? "is" : "are"} added at once.`;
@@ -589,6 +743,15 @@ export function resumedText(rule: RecurringRule, known: Known, entries: readonly
     next === undefined ? "" : `The next ${added.length > 0 || asks ? "one" : "payment"} is on ${formatDate(next)}.`,
   ];
   return lines.filter(Boolean).join(" ");
+}
+
+/** What to know before `rule` goes on on a day when one is due: a balance that was corrected that day may have it. */
+export function resumeNote(rule: RecurringRule, known: Known, entries: readonly Transaction[], today: string): string {
+  const now = goingOn(rule, today);
+  if (!dueDates(now, today).includes(today)) return "";
+  const plan = planRecurring([...known.recurring.filter((r) => r.id !== rule.id), now], known.accounts, entries, today, { ...known, only: rule.id });
+  const set = balancesSet(entryChanges(plan, entries), known, entries, today).find((b) => b.corrected && b.dues.includes(today));
+  return set ? `The payment of today is added then. ${set.account}'s balance was corrected on ${formatDate(set.day)}: if it has that payment already, wait until ${formatDate(addDaysIso(set.day, 1))}.` : "";
 }
 
 /** `hidden`: the owner or the account picked over the list of recurring ones leaves it out. `madeOf`: it was made from

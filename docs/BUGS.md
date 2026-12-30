@@ -4,7 +4,7 @@
 
 An audit of the Portfolio (investment) app at commit 3b065d6, the version that is deployed. The aim was to find and document problems, not to fix them. No source or test file was changed.
 
-There are 184 entries: 3 Critical, 42 High, 74 Medium and 65 Low. 125 are fixed and 58 are still open. 1 stays as it is, as the owner decided. BUG-80 and BUG-81 were added on 2026-12-18 by a later review of sync, BUG-82 and BUG-83 on 2026-12-19, and BUG-84 on 2026-12-19 while measuring B22 on the large test data. BUG-85 to BUG-107 were added on 2026-12-23 by a second check of the CSV import, which also ran every open import entry again on v1.1.0. All of them still happened there. `docs/BACKLOG.md` groups them into B30 to B38, which fixed them the same day. BUG-108 and BUG-109 were added on 2026-12-24 by the last review of what a deletion leaves behind. BUG-110 to BUG-125 were added on 2026-12-25 and 2026-12-26 by the reviews of the changes planned as v1.2.0, and are open. BUG-126 to BUG-129 were added on 2026-12-26 by the review before that release. BUG-130 to BUG-149 were added on 2026-12-26, after it, by a round of tests that use the app in a browser as a person does. All of them were seen there. BUG-130 to BUG-143 were fixed on 2026-12-26 and 2026-12-27. BUG-150 and BUG-151 were added the same day, each the cause of a journey that failed now and then: one in the browser, when the app is killed in the middle of a write, and one in the app, when "Review now" is tapped twice. BUG-152 was seen the same day, while testing what a lost answer from Drive does. BUG-153 to BUG-156 were found while the first 14 of them were fixed. BUG-157 to BUG-159 were found on 2026-12-27, while the journeys for broker files, bank files and wallets were written, and BUG-160 the same day, while checking what BUG-157 leaves behind. BUG-161 to BUG-174 were found the same day by the reviews of the fixes for BUG-150 to BUG-160. BUG-175 was found on 2026-12-28 by the first run of the journeys on GitHub, and fixed that day. BUG-176 to BUG-180 were found the same day by the reviews before the next release. BUG-176 was fixed that day, the others are open. BUG-181 to BUG-184 were found on 2026-12-29 by the last reviews of recurring payments, and are open. What to fix first is in "Order of work" below the summary. Several entries are small and share one cause, so the number of separate fixes is lower than the number of entries.
+There are 197 entries: 3 Critical, 44 High, 78 Medium and 72 Low. 128 are fixed and 68 are still open. 1 stays as it is, as the owner decided. BUG-80 and BUG-81 were added on 2026-12-18 by a later review of sync, BUG-82 and BUG-83 on 2026-12-19, and BUG-84 on 2026-12-19 while measuring B22 on the large test data. BUG-85 to BUG-107 were added on 2026-12-23 by a second check of the CSV import, which also ran every open import entry again on v1.1.0. All of them still happened there. `docs/BACKLOG.md` groups them into B30 to B38, which fixed them the same day. BUG-108 and BUG-109 were added on 2026-12-24 by the last review of what a deletion leaves behind. BUG-110 to BUG-125 were added on 2026-12-25 and 2026-12-26 by the reviews of the changes planned as v1.2.0, and are open. BUG-126 to BUG-129 were added on 2026-12-26 by the review before that release. BUG-130 to BUG-149 were added on 2026-12-26, after it, by a round of tests that use the app in a browser as a person does. All of them were seen there. BUG-130 to BUG-143 were fixed on 2026-12-26 and 2026-12-27. BUG-150 and BUG-151 were added the same day, each the cause of a journey that failed now and then: one in the browser, when the app is killed in the middle of a write, and one in the app, when "Review now" is tapped twice. BUG-152 was seen the same day, while testing what a lost answer from Drive does. BUG-153 to BUG-156 were found while the first 14 of them were fixed. BUG-157 to BUG-159 were found on 2026-12-27, while the journeys for broker files, bank files and wallets were written, and BUG-160 the same day, while checking what BUG-157 leaves behind. BUG-161 to BUG-174 were found the same day by the reviews of the fixes for BUG-150 to BUG-160. BUG-175 was found on 2026-12-28 by the first run of the journeys on GitHub, and fixed that day. BUG-176 to BUG-180 were found the same day by the reviews before the next release. BUG-176 was fixed that day, the others are open. BUG-181 to BUG-184 were found on 2026-12-29 by the last reviews of recurring payments, and are open. BUG-185 to BUG-197 were found the same day by two more reviews, GitHub's test run and the fixes for both, before recurring payments were released. BUG-185, BUG-186 and BUG-192 were fixed that day, the others are open. What to fix first is in "Order of work" below the summary. Several entries are small and share one cause, so the number of separate fixes is lower than the number of entries.
 
 **In scope.** Everything under `src/features/portfolio/` and the libraries it uses (`src/lib/money`, `fx`, `prices`, `sync`, `storage`, `crypto`, `google`, `solana`, `evm`, `util`), and how `src/App.tsx` mounts it. The retirement calculator was out of scope.
 
@@ -213,6 +213,19 @@ There are 184 entries: 3 Critical, 42 High, 74 Medium and 65 Low. 125 are fixed 
 | BUG-182 | Two recurring payments of one amount: near the end of a file the import can ask about the wrong one | Import, recurring payments | Low | Confirmed by probe | S | Low | None | Yes, small |
 | BUG-183 | The question about two entries for one recurring payment is long, and doesn't say what the bank took | Recurring payments, wording | Low | Confirmed in the browser | S | Low | None | Yes, small |
 | BUG-184 | "No, keep both" is asked again after each sync, for a payment that a merge kept after a deletion | Recurring payments, sync | Low | Confirmed by probe | S | Medium (what a merge takes of two answers) | None | Yes |
+| BUG-185 | Undo merge deletes every recurring payment's rule when a tab with version 1.3.0 did the merge | Recurring payments, sync | High | Confirmed by probe and in the browser | S | Low | None | Fixed |
+| BUG-186 | Recurring payments from before a balance correction count twice, and nothing asks | Recurring payments, balances | High | Confirmed by probe and in the browser | S to M | Low | Up to 5 ms for each change in the form with 200 corrections among 200,000 entries, more for a card with auto-pay | Fixed |
+| BUG-187 | After "No" or "a different payment", a later entry for the same recurring payment is never asked about | Recurring payments, import | Medium | Confirmed by probe | M | Medium (what a "No" means for entries that come later) | Not measured. Small, when due payments are looked for | Yes, with BUG-181 |
+| BUG-188 | The import can bring a row in twice after a truthful "It is this one" too, not only after "A different payment" | Import, recurring payments | Medium | Confirmed by probe | S | Medium (which entry a row is asked about) | Small, at an import only | Yes, with BUG-181 |
+| BUG-189 | An entry "for reporting only" is never compared with a recurring payment, and nothing says so | Recurring payments, wording | Low | Confirmed by probe | S | Low | None | Yes, small |
+| BUG-190 | A rule that can't be added at the moment still counts in "a month" | Recurring payments, wording | Low | Confirmed by probe | S | Low | None | Yes, small |
+| BUG-191 | A hand-edited file with a weekly rule from 1970 passes the check and plans 2,974 entries at once | Recurring payments, backup, sync | Low | Confirmed by probe | S | Low | None | Later |
+| BUG-192 | A recurring rule that this version can't read is deleted without a word by a merge, a load or a restore | Recurring payments, sync, restore | Medium | Confirmed by probe | S | Low | One read of the rules at each merge, load and restore: 2.5 ms | Fixed |
+| BUG-193 | A rule with an id that the storage can't hold passes the check, and the restore then fails with a general message | Recurring payments, restore | Low | Confirmed by probe | S | Low | None | Later |
+| BUG-194 | Merging categories in a tab that is behind can leave the old category in a rule that another tab just added | Recurring payments, Manage, two tabs | Low | Confirmed by probe | S | Low | One read of the rules and entries when categories are merged | Yes, small |
+| BUG-195 | Some unit tests fail on a computer set to English (India) or to India's time | Tests | Low | Confirmed by running them | S | Low | None | Yes, small |
+| BUG-196 | A reload in the second after a new release was fetched can hang until the page is reloaded once more | Update, service worker | Medium | Confirmed in the browser | M | High (how every update reaches people) | None expected | Yes, after 1.4.0 |
+| BUG-197 | An entry can be saved on an account that another tab has just removed | Entries, two tabs | Low | Confirmed by probe | S | Low | One read of the account for each entry that is saved | Yes, small |
 
 ## Order of work
 
@@ -232,50 +245,60 @@ Everything that is still open, first things first. Ordered by the harm it does i
 12. **BUG-154.** The app names the entries whose account has another currency, and changes none. The merge could ask once for each account which currency was meant. Rare. Needs OK.
 13. **BUG-36.** Returns show a loss that never happened, for people who move coins between positions.
 14. **BUG-181.** Two payments of one amount on nearly the same day, and a truthful answer in the import counts one twice.
-15. **BUG-116.** An imported row can be left out, though the review lists it.
-16. **BUG-115.** Rare ways to write an amount are read wrongly in an import.
-17. **BUG-148.** A merge picks the older name in advance, for a category deleted on one device and renamed on the other.
-18. **BUG-174.** With three devices, a merge can ask the same question for ever. Picking the other answer once ends it, and no entry is lost. Needs OK.
-19. **BUG-152.** Sending stops after a broken connection, with a wrong reason. Rare, and nothing is lost.
-20. **BUG-31.** After a restore, sync can only go on in a roundabout way. Needs OK and care.
-21. **BUG-165.** Nothing says that a restore is running, or that it is done. Small.
-22. **BUG-173.** Two presses on a bin in the retirement calculator remove two rows. One timer. Needs OK.
-23. **BUG-39.** One damaged file makes a device give up its key. Rare.
-24. **BUG-124.** Undoing an import can bring a card payment back for too much. Rare, and hard to fix.
-25. **BUG-125.** The same place as BUG-124, rarer.
-26. **BUG-121.** A payment can move between two paying accounts. Needs an unusual history.
-27. **BUG-184.** A question about a recurring payment comes back after each sync. Rare, and the money is right.
-28. **BUG-183.** A wrong amount typed by hand stays without a word about it. A change of text.
-29. **BUG-182.** The wrong one of two recurring payments of one amount is named. One condition.
-30. **BUG-178.** A release can be held up by a test that depends on a font.
-31. **BUG-159.** Money at Kamino is missing from a new wallet without a word, until the next good refresh. Whether the real service ever answers that way isn't known.
-32. **BUG-122.** One kind of card file can't be imported.
-33. **BUG-120.** A wrong figure on the review, next to an answer that wasn't chosen.
-34. **BUG-170.** Small points on screens: a wrong word, small buttons, where the keyboard goes on.
-35. **BUG-177.** Help that stays on the screen after scrolling with a mouse, until Escape or a click.
-36. **BUG-123.** A small change of estimated interest isn't explained.
-37. **BUG-110.** A damaged backup is accepted. Files that the app wrote are fine.
-38. **BUG-112.** Only after a password reset that was cut short.
-39. **BUG-111.** Only with a full list of 3,000 deletions.
-40. **BUG-179.** A folder in the bin, picked on a new device. Whether Google offers one isn't known.
-41. **BUG-109.** Only for folders from July 2026 or before.
-42. **BUG-180.** Needs three devices, a deleted payout and a restore. The money is right.
-43. **BUG-117.** No harm today. To be fixed before the next new field on an entry.
-44. **BUG-149.** The same for categories; together with BUG-117.
-45. **BUG-114.** Typing is slow in two forms with very large data.
-46. **BUG-151.** A question that comes twice. Its answer is refused, so nothing is lost.
-47. **BUG-118.** One kind of old entry can't be edited.
-48. **BUG-56.** A detour for editing a first deposit.
-49. **BUG-54.** A fee that is typed and not used.
-50. **BUG-53.** Rare cases of the yearly return: a total loss, tiny amounts, and the huge figure in the total return.
-51. **BUG-72.** A review that shows 50 rows of each kind only.
-52. **BUG-75.** Needs an unusual choice in a merge.
-53. **BUG-78.** A mistyped address shows an empty wallet.
-54. **BUG-79.** Small points about wallets.
-55. **BUG-77.** Not seen in real use.
-56. **BUG-55.** Needs two price refreshes at the same moment.
-57. **BUG-76.** Not seen in real use.
-58. **BUG-119.** Tests only; nothing a person can notice.
+15. **BUG-188.** The same place as BUG-181, after the other answer.
+16. **BUG-187.** Two entries for one recurring payment count, when the second one is typed after a truthful "different payment". Together with BUG-181.
+17. **BUG-116.** An imported row can be left out, though the review lists it.
+18. **BUG-115.** Rare ways to write an amount are read wrongly in an import.
+19. **BUG-148.** A merge picks the older name in advance, for a category deleted on one device and renamed on the other.
+20. **BUG-174.** With three devices, a merge can ask the same question for ever. Picking the other answer once ends it, and no entry is lost. Needs OK.
+21. **BUG-152.** Sending stops after a broken connection, with a wrong reason. Rare, and nothing is lost.
+22. **BUG-196.** A reload can hang for a moment when a release comes out. Another reload helps, and no data is touched. A change to how updates arrive.
+23. **BUG-31.** After a restore, sync can only go on in a roundabout way. Needs OK and care.
+24. **BUG-165.** Nothing says that a restore is running, or that it is done. Small.
+25. **BUG-173.** Two presses on a bin in the retirement calculator remove two rows. One timer. Needs OK.
+26. **BUG-39.** One damaged file makes a device give up its key. Rare.
+27. **BUG-124.** Undoing an import can bring a card payment back for too much. Rare, and hard to fix.
+28. **BUG-125.** The same place as BUG-124, rarer.
+29. **BUG-121.** A payment can move between two paying accounts. Needs an unusual history.
+30. **BUG-184.** A question about a recurring payment comes back after each sync. Rare, and the money is right.
+31. **BUG-194.** Needs two tabs and two changes within a moment.
+32. **BUG-197.** Needs two tabs and a restore while a form is open.
+33. **BUG-183.** A wrong amount typed by hand stays without a word about it. A change of text.
+34. **BUG-189.** A sentence in the help is missing.
+35. **BUG-190.** A total has something in it that isn't added at the moment. A change of text.
+36. **BUG-182.** The wrong one of two recurring payments of one amount is named. One condition.
+37. **BUG-178.** A release can be held up by a test that depends on a font.
+38. **BUG-195.** Tests only, but the whole run fails on such a computer.
+39. **BUG-159.** Money at Kamino is missing from a new wallet without a word, until the next good refresh. Whether the real service ever answers that way isn't known.
+40. **BUG-122.** One kind of card file can't be imported.
+41. **BUG-120.** A wrong figure on the review, next to an answer that wasn't chosen.
+42. **BUG-170.** Small points on screens: a wrong word, small buttons, where the keyboard goes on.
+43. **BUG-177.** Help that stays on the screen after scrolling with a mouse, until Escape or a click.
+44. **BUG-123.** A small change of estimated interest isn't explained.
+45. **BUG-110.** A damaged backup is accepted. Files that the app wrote are fine.
+46. **BUG-191.** Only a file that somebody edited by hand.
+47. **BUG-193.** Only a file that somebody edited by hand, and nothing is changed.
+48. **BUG-112.** Only after a password reset that was cut short.
+49. **BUG-111.** Only with a full list of 3,000 deletions.
+50. **BUG-179.** A folder in the bin, picked on a new device. Whether Google offers one isn't known.
+51. **BUG-109.** Only for folders from July 2026 or before.
+52. **BUG-180.** Needs three devices, a deleted payout and a restore. The money is right.
+53. **BUG-117.** No harm today. To be fixed before the next new field on an entry.
+54. **BUG-149.** The same for categories; together with BUG-117.
+55. **BUG-114.** Typing is slow in two forms with very large data.
+56. **BUG-151.** A question that comes twice. Its answer is refused, so nothing is lost.
+57. **BUG-118.** One kind of old entry can't be edited.
+58. **BUG-56.** A detour for editing a first deposit.
+59. **BUG-54.** A fee that is typed and not used.
+60. **BUG-53.** Rare cases of the yearly return: a total loss, tiny amounts, and the huge figure in the total return.
+61. **BUG-72.** A review that shows 50 rows of each kind only.
+62. **BUG-75.** Needs an unusual choice in a merge.
+63. **BUG-78.** A mistyped address shows an empty wallet.
+64. **BUG-79.** Small points about wallets.
+65. **BUG-77.** Not seen in real use.
+66. **BUG-55.** Needs two price refreshes at the same moment.
+67. **BUG-76.** Not seen in real use.
+68. **BUG-119.** Tests only; nothing a person can notice.
 
 ## The bugs in detail
 
@@ -4720,6 +4743,279 @@ Area: Recurring payments, sync. Severity: Low. Confidence: Confirmed by probe. E
 **Suggested fix.** The payment's own id wins over "deleted" when it was said more often and the payment is there. Tried by the review: one answer is enough then, and five test files stayed green. Not checked: a merge in which that payment itself goes.
 
 **Effort and risk.** S. Medium.
+
+**Stored data.** None.
+
+### BUG-185. Undo merge deletes every recurring payment's rule when a tab with version 1.3.0 did the merge
+
+Area: Recurring payments, sync. Severity: High. Confidence: Confirmed by probe, with the real code of both versions, and in the browser. Effort: S. Fix risk: Low. Worth fixing: Yes.
+
+- **Performance and storage.** None. The copy that a merge keeps for its undo is 15 bytes longer when there is no rule. It is on this device only. Measured with 200,000 entries: 35,154,020 bytes instead of 35,154,005, and no difference in time.
+
+**What happens.** The new version is open in one tab, and 1.3.0 still in another one of the same browser. The older tab merges, and the merge is undone in the new one. All recurring expenses and income are gone. The entries that they had added stay, and nothing new is added when it is due. No deletion is noted and nothing is said.
+
+**Steps.** City Bank with 10,000. A tab with 1.3.0 stays open. In a tab with the new version, Netflix, 649 every month from 5 December. Another device sends an expense of 60. In the older tab: Pull latest, Merge. In the new one: Settings, Undo merge.
+
+**Expected vs actual.** Expected: the expense of 60 is gone again, and Netflix is there with its payment. Actual: the list under Recurring is empty, and the payment of 649 is an entry that belongs to nothing.
+
+**How likely.** Rare: it takes the first days after the update, two tabs, a merge in the older one and an undo in the new one. The loss is for good, as the undo ends its own offer. Other devices have the rules only when this one had sent them.
+
+**Where.** `undoMerge` in `P/state/store.ts`. It writes the kept copy in place of all that is synced, and empties a collection that the copy doesn't have. The copy of 1.3.0 has no rules, as that version doesn't know them. The new version's own copy had no list either when there was no rule, so the two looked the same.
+
+**Stored data.** Nothing to convert. A list in the copy for Undo merge that was left out when it was empty is written now.
+
+**Status. Fixed** (2026-12-29). The new version's copy always has the list of rules, also an empty one, and then the undo puts the rules back as they were, also to none. Without the list the rules stay as they are. That is safe: a rule that is saved while the review is open in the older tab stops its merge, and one saved after it ends the offer to undo. The other way round, 1.3.0 undoing a merge of the new version, can't be changed any more. No entry is lost by it, but a rule that the merge changed or deleted stays that way, so this device's own version of the rule doesn't come back (`docs/MIGRATION_HISTORY.md`). Tests: "Undo merge after a tab with version 1.3.0 did the merge: the rules stay" (`tests/recurring-sync.test.ts`), with a rule saved at each moment of that merge, and "a phone with everything in it gets the new release" (`e2e/journeys/update.spec.ts`), with both versions open in one browser. Once 1.4.0 is out, that journey opens 1.4.0 as the older one, so only the first test covers this.
+
+### BUG-186. Recurring payments from before a balance correction count twice, and nothing asks
+
+Area: Recurring payments, balances. Severity: High. Confidence: Confirmed by probe and in the browser. Effort: S to M. Fix risk: Low. Worth fixing: Yes, before the release of recurring payments.
+
+- **Performance and storage.** Nothing stored. Measured on a computer, not a phone, with 200,000 entries and 40 rules, where the form took 5 to 10 ms for each change before. It takes 2 to 5 ms more with 200 corrections, and up to 10 ms more with 4,000. Only for a payment on a card with auto-pay, where the balance of the card or of the account that pays it was set since, it works out the bills twice: about 25 ms more for each change with 2,000 entries on the card, about 100 ms with 16,700. A question about a payment costs 4 to 7 ms once, when it is shown and the data has changed, and as much more as the form when it is about such a card. The text about payments that wait for an archived account works out once more what is due, when it is shown and the data has changed: 0.2 to 0.4 seconds with those 40 rules, of five years each, and only when that account, or for a card any account, was corrected. "Correct the balance" works out once more what is due, when it opens, when its date changes and after a change of the data. That takes about 0.3 seconds with those rules, as the look for what is due after each change in the app does.
+
+**Steps.** Five cases, the first four on a bank account.
+
+1. A new one. Opening balance 200,000 as of 1 October 2026. Three rents of 25,000 were paid and never typed. On 10 March 2027 "Correct the balance" to 125,000, as the bank has it. Then add a recurring rent of 25,000 a month from 1 January 2027.
+2. A new price. Opening balance 10,000, and Netflix for 649 from 5 December. The bank took 699 each time. On 10 February 2027 correct the balance to 7,903. Then change the price to 699, starting with the payment of 5 December.
+3. A question. The app asks whether an entry is the payment of 5 December. The balance is corrected first, to 8,702 (10,000 less two payments of 649), and then the answer is "No, add it".
+4. Too early. Opening balance 10,000, and Netflix for 649 from 5 December, on a device with a folder in Drive that Google has signed out. It is opened on 10 February for the first time since. The app adds the three payments after half a minute. Correct the balance to 8,053, as the bank has it, before that.
+5. A card with auto-pay. Its statement closes on the 20th, and a bank account with an opening balance of 10,000 pays it on the 5th. A purchase of 100 on 10 December, January and February each: the bank account has 9,700. The bank took 649 more each time, for Netflix. On 10 March 2027 correct its balance to 7,753. Then add a recurring Netflix for 649 a month on the card, from 5 December.
+
+**Expected vs actual.** Expected in cases 1, 2, 3 and 5: a question before it is saved, and what it does to the balance. Actual: nothing is asked, and the balance is 50,000 where the bank has 125,000, 7,753 instead of 7,903, 8,053 instead of 8,702, and 5,806 instead of 7,753. Expected in case 4: 8,053. Actual: a correction of -1,947, and 6,106 once the payments are in.
+
+**Cause.** The form asked about payments from before the day of the opening balance only, and only about those that are added, not about recorded ones that change. A correction sets what the account had at the end of its day, so whatever was due by then is in the balance already. An import has asked about that since BUG-89. In case 5 the payments are on the card, and auto-pay then works out its past payments again, which lowers the account that made them. In case 4 "Correct the balance" worked with a balance that lacked the payments, and said nothing of them. The same happened in an app that was open overnight: until it was looked at again nothing told it that a payment was due.
+
+**Status. Fixed** (2026-12-29). The later of the two days counts, the opening balance's or that of the account's last correction (`correctedOn` in `P/domain/corrections.ts`, which finds those in the old form too, `balancesSet` in `P/ui/recurring-form.ts`).
+
+- The form names the payments that were due by the day of the correction, says by how much the balance is wrong after saving, and asks before it saves. For a change of recorded payments it goes by the difference it makes to each account: 150 in case 2, both accounts when payments move from one to the other, and nothing for another category or person. Each account gets one figure, the sum of all that moves it. It is "about" that much for an account with interest, as the interest on it changes too. Payments that move to an account from before its opening balance are asked about too.
+- For a payment on a card with auto-pay the form compares the bills before and after (`paymentsChanged` in `P/domain/autopay.ts`, which asks `desiredAutopayTransfers`), and names the account that pays them, by how much it is off, and which of its payments change: 1,947 in case 5. A balance of the card that was corrected is off only by what no bill has yet. A bill that the bank's file has keeps its amount, and a statement from before auto-pay started has no payment, so nothing is asked about those.
+- "Start with" offers the first payment after that day and after the last statement that a changed bill settles, for a change of recorded ones as well. A change that also adds payments, as a later last day does, has no such date, as the added ones from before it would get the amount and the account from before the change. "Save it anyway" does what was typed. The text then says, once, to delete each correction that was only for this, and where to find them.
+- The questions about payments under Transactions say by how much an answer would make a corrected balance wrong, and so does the text about payments that wait for an archived account. That one leaves out those that look like an entry, as they are asked about then and not added. Both also name the account that pays a card's bills. Resume and Start again say it when the payment of today would be added and the balance was corrected today.
+- "Correct the balance" says how many recurring payments of the account were due by its date and aren't in yet, and why, and can't be recorded before they are (`dueToCome` in `P/domain/balance-correction.ts`). They come by themselves within about a minute, also without a connection. The window asks for them too, by the same rules, for an app that was open overnight. When they can't be stored it says why, and that opening it again tries once more. Those that wait for an answer or for an archived account hold nothing up.
+- Not asked: without a correction, for one from before the first payment, on an account that nothing moves or for reporting only, about a new price for payments from before the opening balance of the account they are on, or moving them away from it, and about payments that a person changed or a file has, as they stay as they are. An opening balance of 0 still says nothing about payments from before it, as in the rest of the app, and the help says so now.
+
+Left: the form doesn't take the correction out by itself, as an import can. What nothing asks about is under "Known limits" of recurring payments in `docs/MIGRATION_HISTORY.md`.
+
+Tests: in `tests/recurring-screen.test.ts` "[recurring] a balance that was corrected since has the payments already", "[recurring] a card that auto-pay settles, and a balance that was corrected since" and "[recurring] a balance corrected before the app has added what fell due", the last step of "a card's statements over two months, on two devices" in `e2e/journeys/cards.spec.ts`, and in `e2e/journeys/recurring.spec.ts` four steps at the end of "payments that are there already, and what a recurring one holds on to", the last one of "three devices that add, stop, change and delete the same ones", and "open for a week more" in the first journey.
+
+**Stored data.** None.
+
+### BUG-187. After "No" or "a different payment", a later entry for the same recurring payment is never asked about
+
+Area: Recurring payments, import. Severity: Medium. Confidence: Confirmed by probe. Effort: M. Fix risk: Medium (what a "No" means for entries that come later). Worth fixing: Yes, with BUG-181.
+
+- **Performance and storage.** Performance: small, when the app looks for due payments. Not measured yet. Storage: none if an answer counts for the entries that were there when it was given. Needs OK if that has to be stored.
+
+**What happens.** Netflix, 1,237, is due on Feb 28, 2027. A file has "SHOP 7" of 1,237 on Feb 27, and the person says that it is a different payment. Later they type "Netflix", 1,237, for Mar 3 by hand. Nothing asks, and both count: 1,237 too much. The same after "No" under Transactions.
+
+**What is right.** Both entries are in the list, each with its day and note.
+
+**Where.** `planRecurring` in `P/domain/recurring.ts`: once an answer says that the payment stands for itself, no other entry is compared with it.
+
+**Suggested fix.** An answer should count for the entries that the person could see then, and not for one that comes later, above all one with the exact name.
+
+**Effort and risk.** M. Medium: the question must not come back for the entry that was answered (BUG-184 is such a case).
+
+**Stored data.** None, or a new optional field, see above.
+
+### BUG-188. The import can bring a row in twice after a truthful "It is this one" too, not only after "A different payment"
+
+Area: Import, recurring payments. Severity: Medium. Confidence: Confirmed by probe. Effort: S. Fix risk: Medium (which entry a row is asked about). Worth fixing: Yes, with BUG-181.
+
+- **Performance and storage.** Performance: small, at an import only. Not measured yet. Storage: None.
+
+**What happens.** The other half of BUG-181. "SHOP 9", 1,237, is typed on Jan 25, 2027, and is also in the bank's file. Netflix, 1,237, is due that day, and the person says that it is the row of Jan 30, which is true. SHOP 9 of the file then comes in a second time without a question, and 1,237 counts twice.
+
+**What is right.** Both entries are in the list, and "Doubles from imports" in Settings lists the two.
+
+**Where.** `sameEntries` in `P/domain/import/matches.ts`, as in BUG-181.
+
+**Suggested fix.** That of BUG-181. Not tried on this case yet.
+
+**Effort and risk.** As BUG-181.
+
+**Stored data.** None.
+
+### BUG-189. An entry "for reporting only" is never compared with a recurring payment, and nothing says so
+
+Area: Recurring payments, wording. Severity: Low. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes, small.
+
+- **Performance and storage.** None.
+
+**What happens.** A subscription is typed by hand as "for reporting only", so that it moves no money. The recurring payment for the same month is added beside it without a question. The balance is right, but spending has it twice.
+
+**What is right.** It is on purpose: such an entry moves no money, so it can't stand for a payment that does.
+
+**Where.** `movesLike` in `P/domain/recurring.ts`, and `P/ui/recurring-help.ts`, which doesn't mention it.
+
+**Suggested fix.** A sentence in the help: entries "for reporting only" aren't compared.
+
+**Effort and risk.** S. Low.
+
+**Stored data.** None.
+
+### BUG-190. A rule that can't be added at the moment still counts in "a month"
+
+Area: Recurring payments, wording. Severity: Low. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes, small.
+
+- **Performance and storage.** None.
+
+**What happens.** A rule whose account is gone, is archived or has another currency adds nothing until the person puts it right, and its line says so. The total "a month" above the list still has its amount in it, and the help doesn't say so.
+
+**What is right.** The line of the rule names what is wrong.
+
+**Where.** `listRules` in `P/ui/recurring-view.ts`, `P/ui/recurring-help.ts`.
+
+**Suggested fix.** Say it next to the total, or in its help. Leaving the amount out would make the total drop without a word.
+
+**Effort and risk.** S. Low.
+
+**Stored data.** None.
+
+### BUG-191. A hand-edited file with a weekly rule from 1970 passes the check and plans 2,974 entries at once
+
+Area: Recurring payments, backup, sync. Severity: Low. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Later.
+
+- **Performance and storage.** None.
+
+**What happens.** `EARLIEST` in the check of a rule is meant to stop a mistyped year from adding a mass of entries. 1970 is allowed, so a weekly rule from Jan 1, 1970 has 2,974 payments due on Dec 29, 2026. The form allows no first day more than a year back. Only a file that somebody changed by hand has such a rule.
+
+**What is right.** A first day before 1970 is refused.
+
+**Where.** `EARLIEST` in `P/model/rule-shape.ts`.
+
+**Suggested fix.** A later year, or a limit on how many payments one rule can have due when a file is read. A rule that the form accepts must never be refused in a file.
+
+**Effort and risk.** S. Low.
+
+**Stored data.** None.
+
+### BUG-192. A recurring rule that this version can't read is deleted without a word by a merge, a load or a restore
+
+Area: Recurring payments, sync, restore. Severity: Medium. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes.
+
+- **Performance and storage.** Performance: one read of the rules at each merge, load and restore, 2.5 ms for 40 rules in the browser. With 200,000 entries the whole write takes as long as before. Storage: the rule that stays, as it was.
+
+**What happens.** A damaged rule in the browser's storage isn't shown. An edit left it where it was. The next merge, a snapshot that is loaded by itself and a restore took it out. Nothing was said and no deletion was noted. An undo of the merge didn't bring it back. Nothing writes such a rule today. A later version could: with a new "every two weeks", a tab that is still open with this version would have deleted those rules with its next merge.
+
+**What was right.** The other devices weren't told to delete anything. A file or snapshot with a damaged rule is refused as a whole.
+
+**Where.** `stripLocal` in `P/state/store.ts` leaves out what `isWholeRule` refuses, and `importAll` with "replace" empties the collection.
+
+**Stored data.** Nothing to convert, no new field. The copy for Undo merge has all rules of this device now, also those that can't be read.
+
+**Status. Fixed** (2026-12-29), in 1.4.0 already, as a tab without the fix would still delete them. `unreadRules` in `P/state/store.ts` puts the rules that can't be read back in the same transaction. A rule goes when a deletion of it is noted that is newer than its last change. When the incoming data has the same rule, the later change wins, and in a restore the backup's own always does. While such a rule stays, this version doesn't show it and adds nothing for it. Also after "Replace with backup" nothing on the screen says that it is there.
+
+**Limits, only once a later version writes such a rule.** Whoever adds a new kind of rule has to look at these.
+- This version leaves the rule out of what it sends and out of backups, and still counts everything as sent. The later version sends it with its next change.
+- While this device keeps a newer rule that it can't read and the others have the older one, the devices combine at every exchange, without a question. Nothing is added twice.
+- A deletion from a clock that is ahead isn't believed until that time has come. Then the rule goes with the next load or merge. A rule that can be read stays.
+- The rule stays in the browser when another folder is connected and loaded, and the later version then sends it there. A fix for later: put nothing back in the first load after a change of folder.
+
+Tests: the part on rules that can't be read in `tests/recurring-sync.test.ts`. There is no journey, as no version writes such a rule yet.
+
+### BUG-193. A rule with an id that the storage can't hold passes the check, and the restore then fails with a general message
+
+Area: Recurring payments, restore. Severity: Low. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Later.
+
+- **Performance and storage.** None.
+
+**What happens.** A backup changed by hand has a rule with the id `recurring:` followed by the character U+FFFF and more text. The check of the file accepts it. The storage refuses it while it writes, so the restore ends with a general message, which says to free up space. That is the wrong hint.
+
+**What is right.** Nothing is changed: the whole restore is taken back.
+
+**Where.** `isWholeRule` in `P/model/rule-shape.ts`, and `refuseForeign` in the storage.
+
+**Suggested fix.** The check refuses an id outside the range that the storage uses.
+
+**Effort and risk.** S. Low.
+
+**Stored data.** None.
+
+### BUG-194. Merging categories in a tab that is behind can leave the old category in a rule that another tab just added
+
+Area: Recurring payments, Manage, two tabs. Severity: Low. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes, small.
+
+- **Performance and storage.** Performance: one read of the rules and entries when two categories are merged. Storage: None.
+
+**What happens.** One tab saves a rule with the category Films. A second tab that hasn't heard of it yet merges Films into Fun. The rule keeps the id of a category that is gone, so its payments have no category until the person picks one. An ordinary entry that the first tab just added keeps it in the same way, in 1.3.0 too.
+
+**What is right.** No money figure is wrong.
+
+**Where.** `mergeCategories` in `P/state/store.ts` works from the rules and entries in this tab's memory. `wouldUndo` reads only the records that the write touches, so it doesn't see a new one.
+
+**Suggested fix.** Read the stored rules and entries in the same write.
+
+**Effort and risk.** S. Low.
+
+**Stored data.** None.
+
+### BUG-195. Some unit tests fail on a computer set to English (India) or to India's time
+
+Area: Tests. Severity: Low. Confidence: Confirmed by running them. Effort: S. Fix risk: Low. Worth fixing: Yes, small.
+
+- **Performance and storage.** None.
+
+**What happens.** `recurring-same`, `recurring-autopay`, `recurring-file`, `recurring-screen` and `import-recurring` compare whole sentences with a date in them, and fail where dates are written another way, as with en-IN. In `tests/crash/random.test.ts` 13 of 300 histories fail with TZ=Asia/Kolkata, 30, 55, 177 and 255 among them: the test takes the day in UTC and the app the local one.
+
+**What is right.** The app: it shows dates as the computer is set, and uses the local day. GitHub's run isn't affected.
+
+**Where.** Those tests, and `today` in `tests/crash/random.test.ts`.
+
+**Suggested fix.** Write the expected dates with the app's own function, and take the local day in the random test.
+
+**Effort and risk.** S. Low.
+
+**Stored data.** None.
+
+### BUG-196. A reload in the second after a new release was fetched can hang until the page is reloaded once more
+
+Area: Update, service worker. Severity: Medium. Confidence: Confirmed in the browser. Effort: M. Fix risk: High (how every update reaches people). Worth fixing: Yes, after 1.4.0.
+
+- **Performance and storage.** Performance: not measured, none expected. Storage: None.
+
+**What happens.** The new release's service worker calls `skipWaiting` as soon as it has its files. Chromium then replaces the old worker about a second later, also when that one is answering a request for the page. That request can get lost: the tab goes on loading and never ends. 1.3.0 and older do the same.
+
+Measured with reloads timed for the worst moment, on a small page with the app's own `sw.js`:
+
+| | Updates | Hangs |
+|---|---|---|
+| Chromium 153, driven by Playwright | 89 | 13 |
+| Chromium 158, driven by Playwright | 23 | 2 |
+| A worker of four lines with `skipWaiting`, Chromium 153, driven by Playwright | 19 | 7 |
+| The app's worker without `skipWaiting`, Chromium 153, with and without Playwright | 153 | 0 |
+| The app's worker, Chromium 153 with nothing attached | 191 | 1 |
+
+A full Chrome 158 was left out: it stopped at plain reloads too, without a new release.
+
+So it isn't the code in the worker, and Playwright only makes it more frequent. In a hang the old worker asked the website, which answered within milliseconds, but the answer never reached the worker. It was stopped a second later, so its own limit of five seconds never came. This is what stopped "one device still has the release before this one" on GitHub. The same journey stopped at the same place in 1 of 22 runs with Chromium 153 on another computer, and "a phone with everything in it gets the new release" in 2 of 20, before its last step was changed.
+
+It has a second face. In 2 of 32 runs that opened a tab right after the release and then asked the worker which build it is, the old worker didn't answer any more. The new one had been fetched and stayed waiting for the 10 seconds that the test looked, so no tab heard of the release. Waiting for the new worker is therefore no sure way round it. In both journeys the release arrives while no page is loading now, and each passed 20 times in a row with Chromium 153.
+
+**What is right.** No data is touched. In the 6 hangs of the app's worker that were looked at, the old page went on working and a second reload opened the app.
+
+**Where.** `install` in `public/sw.js`.
+
+**Suggested fix.** Let the new worker wait, and take over when the person taps Reload or has closed the app everywhere. It changes how a release arrives and how a page hears of one (`src/lib/app-update.ts`), so it needs its own journeys. Tried and not enough: an old worker that leaves requests to the browser while a new one is waiting (3 hangs in 65).
+
+**Effort and risk.** M. High: a mistake in the worker keeps people on an old release.
+
+**Stored data.** None.
+
+### BUG-197. An entry can be saved on an account that another tab has just removed
+
+Area: Entries, two tabs. Severity: Low. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes, small.
+
+- **Performance and storage.** Performance: one read of the account for each entry that is saved, not measured yet. Storage: None.
+
+**What happens.** "Correct the balance" or the form of a new entry is open. Another tab restores a backup that doesn't have the account. The save goes through, and the entry is on an account that doesn't exist. 1.3.0 does the same.
+
+**What is right.** No other account's balance changes.
+
+**Where.** `saveTransaction` in `P/state/store.ts` doesn't look whether the account is there.
+
+**Suggested fix.** Refuse the save when the account isn't stored any more, and say so.
+
+**Effort and risk.** S. Low.
 
 **Stored data.** None.
 

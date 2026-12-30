@@ -181,12 +181,20 @@ test("seven of them over half a year, on a phone that is opened now and then", a
     paid.Gym["2027-04-15"] = 250;
     book.balances["City Bank"] = 253_433 - 250;
     await holds(book, phone, "on the next day, without a reload");
+  });
+  await test.step("open for a week more, and not looked at again: Correct the balance has the payment of today", async () => {
+    await world.minutes(1); // the payment of 15 April was written, and the look that follows a write must not run a week later
+    await world.minutes(7 * 24 * 60); // to 22 April
+    await app.openAccount(phone, "City Bank");
+    await app.button(app.dialog(phone), "Correct the balance").click();
+    await expect(app.dialog(phone)).toContainText("The app has \u20B92,52,933 at the end of that day.");
+    await app.button(app.dialog(phone), "Cancel").click();
     await phone.offline(false);
   });
 
   await test.step("a month later", async () => {
-    await world.days(31); // to 16 May
-    await rec.added(phone, 8);
+    await world.days(24); // to 16 May
+    await rec.added(phone, 7);
   });
   for (const day of ["2027-04-22", "2027-04-29", "2027-05-06", "2027-05-13"]) paid.Gym[day] = 250;
   paid.Rent["2027-04-30"] = 9_000;
@@ -382,6 +390,77 @@ test("payments that are there already, and what a recurring one holds on to", as
   book.entries["To the garage"] = 300;
   book.balances["City Bank"] -= 3 * 300;
   await safe(book, phone);
+
+  // 42,852 by now. The bank has 42,482: a newspaper of 70 is typed, and two water bills of 150 aren't.
+  const inTheBalance = async (title: string, wrongBy: string): Promise<void> => {
+    await app.button(app.dialog(phone), "Save").click();
+    await app.dialog(phone).getByRole("heading", { name: title }).waitFor();
+    await expect(app.dialog(phone)).toContainText(/due by Feb 16, 2027, when City Bank's balance was corrected/);
+    await expect(app.dialog(phone)).toContainText(`wrong by \u20B9${wrongBy}`);
+    await expect(app.dialog(phone)).toContainText("then delete each correction that was only for this: under Entries, with All types and All years.");
+    for (const name of ["Start with Mar 10, 2027", "Save it anyway", "Cancel"]) await expect(app.button(app.dialog(phone), name)).toBeInViewport();
+  };
+  const toEdit = async (name: string): Promise<void> => {
+    await rec.openRule(phone, name);
+    await app.button(app.dialog(phone), "Edit").click();
+    await app.dialog(phone).getByRole("heading", { name: "Edit recurring" }).waitFor();
+  };
+  await test.step("two bills that nobody typed, and the balance was corrected instead: Save asks first, and a later start leaves it right", async () => {
+    await app.addEntry(phone, { amount: "70", date: "14/02/2027", account: "City Bank", note: "Paper shop" });
+    await app.correctBalance(phone, "City Bank", "42482");
+    await rec.startRule(phone, { name: "Water", amount: "150", every: "Every month", first: "10/01/2027", account: "City Bank" });
+    await inTheBalance("Are they in the balance already?", "300");
+    await app.button(app.dialog(phone), "Start with Mar 10, 2027").click();
+    await expect(phone.page.getByRole("dialog")).toHaveCount(0);
+    await expect(rec.ruleRow(phone, "Water")).toContainText("Mar 10, 2027");
+  });
+  paid.Water = {};
+  book.entries["Paper shop"] = 70;
+  book.entries["Balance correction"] = 300;
+  book.balances["City Bank"] = 42_482;
+  await safe(book, phone);
+
+  await test.step("saved with both bills all the same, it is 300 less than the bank has, until the correction goes", async () => {
+    await toEdit("Water");
+    await rec.fillRule(phone, { first: "10/01/2027" });
+    await inTheBalance("Are they in the balance already?", "300");
+    await app.button(app.dialog(phone), "Save it anyway").click();
+    await expect(phone.page.getByRole("dialog")).toHaveCount(0);
+    paid.Water = { "2027-01-10": 150, "2027-02-10": 150 };
+    book.balances["City Bank"] = 42_182;
+    await safe(book, phone);
+    await app.toEntries(phone); // which leaves corrections out until all types are shown, as the question says
+    await app.button(phone.page.getByRole("main"), "All but corrections").click();
+    await app.button(app.dialog(phone), "All").click();
+    await app.finish(phone, "Done");
+    await app.deleteEntry(phone, "Balance correction");
+  });
+  delete book.entries["Balance correction"];
+  book.balances["City Bank"] = 42_482;
+  await safe(book, phone);
+
+  await test.step("the bank took 160 each time, and the balance was corrected by those 20: the new price can start with the next bill", async () => {
+    await app.correctBalance(phone, "City Bank", "42462");
+    await toEdit("Water");
+    await rec.fillRule(phone, { amount: "160" });
+    await app.pick(app.choice(phone, "Starting with the payment of"), "Jan 10, 2027");
+    await inTheBalance("Is the balance right already?", "20");
+    await app.button(app.dialog(phone), "Start with Mar 10, 2027").click();
+    await expect(phone.page.getByRole("dialog")).toHaveCount(0);
+    await expect(rec.ruleRow(phone, "Water")).toContainText("\u20B9160");
+  });
+  book.entries["Balance correction"] = 20;
+  book.balances["City Bank"] = 42_462;
+  await safe(book, phone);
+
+  await test.step("a question about a payment from before the correction says what an answer does to the balance", async () => {
+    await rec.addRule(phone, { name: "Newspaper", amount: "70", every: "Every month", first: "15/02/2027", account: "City Bank" });
+    await app.toEntries(phone);
+    await expect(rec.questions(phone)).toContainText('City Bank\'s balance was corrected on Feb 16, 2027. If it is right as it is, "No, add it" makes it wrong by \u20B970.');
+    await rec.settle(phone, "Newspaper", "Feb 15, 2027", "Yes, the same");
+  });
+  paid.Newspaper = {};
+  await safe(book, phone);
 });
 
 test("three devices that add, stop, change and delete the same ones", async ({ world }) => {
@@ -564,6 +643,25 @@ test("three devices that add, stop, change and delete the same ones", async ({ w
     await sync.load(world, tablet);
   });
   await safe(all, phone, laptop, tablet);
+
+  await test.step("four days later Google has signed the phone out: the milk isn't added yet, and Correct the balance waits for it", async () => {
+    await Promise.all([laptop, tablet].map((d) => d.offline(true)));
+    await world.days(4); // to 10 March
+    await phone.frozen(async () => {
+      await app.openAccount(phone, "City Bank");
+      await app.button(app.dialog(phone), "Correct the balance").click();
+      await app.field(phone, /^The bank shows/).fill("20400");
+      await expect(app.dialog(phone)).toContainText("The app has \u20B920,492 at the end of that day, and is about to add 1 recurring payment that was due by then.");
+      await expect(app.button(app.dialog(phone), "Record the correction")).toBeDisabled();
+    });
+    await phone.pass(30_000); // then it no longer waits for the folder
+    await expect(app.dialog(phone)).toContainText("The app has \u20B920,442 at the end of that day. A correction of -\u20B942 (money out) brings it to \u20B920,400.");
+    await app.finish(phone, "Record the correction");
+  });
+  all.recurring!.Milk = { ...all.recurring!.Milk, "2027-03-09": 50 };
+  all.entries["Balance correction"] = 42;
+  all.balances["City Bank"] = 20_400;
+  await safe(all, phone);
 });
 
 test.describe("on 29 February", () => {

@@ -2,7 +2,7 @@
 // for the difference (domain/balance-correction). Records that count money twice are shown first,
 // since fixing those is better than papering over them.
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { newId } from "../../../lib/util/id";
 import { readNumber } from "../../../lib/util/number";
 import { formatMoneyExact, todayIso, withoutResidue } from "../../../lib/util/format";
@@ -10,17 +10,18 @@ import { isAutopayTransaction } from "../domain/autopay";
 import { balanceChecks } from "../domain/balance-checks";
 import { cashMovements } from "../domain/cash-link";
 import { correctionContext, correctionsConverted, txnKind } from "../domain/corrections";
-import { balanceOn, correctionAmount, correctionEntry, CORRECTION_NOTE, laterOn } from "../domain/balance-correction";
+import { balanceOn, correctionAmount, correctionEntry, CORRECTION_NOTE, dueToCome, laterOn } from "../domain/balance-correction";
 import { isValidIsoDate } from "../domain/holdings";
 import type { Account } from "../model/types";
-import { usePortfolio } from "../state/context";
+import { usePortfolio, useSyncStatus } from "../state/context";
+import { FIRST_LOOK_WAIT_MS } from "../state/sync-controller";
 import { Button, Field, FormButtons, Modal, NumberInput, SaveError, TextInput } from "./components";
-import { displayFx, eventsByHoldingOn, makeFxAt } from "./helpers";
+import { displayFx, eventsByHoldingOn, makeFxAt, plural } from "./helpers";
 import { heldByAccount } from "../domain/account-view";
-import { useSaving } from "./use-saving";
+import { failedText, useSaving } from "./use-saving";
 
 export function CorrectBalanceModal({ account, onClose }: { account: Account; onClose: () => void }) {
-  const { state, store } = usePortfolio();
+  const { state, store, sync } = usePortfolio();
   const today = todayIso();
   const [date, setDate] = useState(today);
   const [actualText, setActualText] = useState("");
@@ -45,10 +46,32 @@ export function CorrectBalanceModal({ account, onClose }: { account: Account; on
     return makeFxAt(state.fxRates, base, fx);
   }, [state]);
   const appBalance = useMemo(() => (dateError ? null : balanceOn(account, state, fxAt, date)), [account, state, fxAt, date, dateError]);
+  // Recurring payments that the app is about to add: the balance isn't right before they are in, so the correction
+  // waits for them. They come by themselves (`AutopayReconciler`), but for an app that was left open overnight and has
+  // had nothing to do since: nothing tells it that the day has changed. So they are asked for here as well, by the same
+  // rules: after the first look at the folder, and not while a review is open or about to be.
+  const due = useMemo(() => (dateError ? [] : dueToCome(account, state, date, today)), [account, state, date, today, dateError]);
+  const waits = due.length > 0;
+  const held = useSyncStatus().autopayHeld === true;
+  const [notAdded, setNotAdded] = useState<string | null>(null);
+  useEffect(() => {
+    if (!waits || held) return;
+    let open = true;
+    const add = async (): Promise<void> => {
+      await sync.afterFirstLook(FIRST_LOOK_WAIT_MS);
+      if (open && sync.getStatus().autopayHeld !== true) await store.reconcileAutopay(todayIso());
+    };
+    add().catch((e: unknown) => {
+      if (open) setNotAdded(failedText(e, "The recurring payments weren't added. Close this window and open it again to try once more. The reason"));
+    });
+    return () => {
+      open = false;
+    };
+  }, [waits, held, store, sync]);
   const typed = readNumber(actualText) ?? NaN;
   const actual = overdrawn ? -Math.abs(typed) : typed;
   const later = useMemo(() => (dateError ? null : laterOn(account, state, fxAt, date, today)), [account, state, fxAt, date, today, dateError]);
-  const difference = appBalance === null || !Number.isFinite(actual) ? null : correctionAmount(appBalance, actual);
+  const difference = waits || appBalance === null || !Number.isFinite(actual) ? null : correctionAmount(appBalance, actual);
   const checks = useMemo(
     // Every account goes in, so a transfer to another account can be checked against a trade;
     // only this account's checks are shown.
@@ -134,7 +157,10 @@ export function CorrectBalanceModal({ account, onClose }: { account: Account; on
         {appBalance !== null && (
           <p className="text-sm text-slate-700">
             The app has {formatMoneyExact(withoutResidue(Math.round(appBalance * 100) / 100), ccy)} at the end of that day
-            {account.interest ? ", including its interest estimate" : ""}.
+            {account.interest ? ", including its interest estimate" : ""}
+            {waits
+              ? `, and is about to add ${plural(due.length, "recurring payment")} that ${due.length === 1 ? "was" : "were"} due by then.${notAdded ? "" : ` It looks for changes from your other devices first, which takes about a minute at most. You can record the correction when ${due.length === 1 ? "it is" : "they are"} in.`}`
+              : "."}
             {difference !== null &&
               (difference === 0
                 ? " That matches: nothing to correct."
@@ -158,8 +184,8 @@ export function CorrectBalanceModal({ account, onClose }: { account: Account; on
         <Field label="Note">
           <TextInput value={note} onChange={setNote} />
         </Field>
-        <SaveError text={err} />
-        <FormButtons>
+        <SaveError text={err ?? (waits ? notAdded : null)} />
+        <FormButtons why={waits ? "Payments are added first" : undefined}>
           <Button variant="ghost" className="min-h-11" onClick={onClose} disabled={busy}>
             Cancel
           </Button>

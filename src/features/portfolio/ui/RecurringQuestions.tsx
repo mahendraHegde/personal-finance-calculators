@@ -2,7 +2,7 @@
 // is the payment that fell due (`RecurringAsk`), and what becomes of one that shouldn't be there
 // (`RecurringStray`). Nothing is added or deleted before the answer.
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { InfoTip } from "../../../components/retirement/ui";
 import { formatDate, formatMoneyExact, todayIso } from "../../../lib/util/format";
 import type { RecurringPlan } from "../domain/recurring";
@@ -11,7 +11,7 @@ import { usePortfolio } from "../state/context";
 import { Button, SaveError } from "./components";
 import { accountLabelById } from "./helpers";
 import { RECURRING_HELP } from "./recurring-help";
-import { alikeText, askText, blockedText, bothTexts, sameText, strayText } from "./recurring-view";
+import { alikeText, askText, balanceNotes, blockedText, bothTexts, sameText, strayText, unarchivingNote } from "./recurring-view";
 import { useSaving } from "./use-saving";
 import { useTooSoon } from "./use-too-soon";
 
@@ -27,6 +27,8 @@ interface Item {
   /** The entries it is about, when there is more than one. */
   entries?: string[];
   text: string;
+  /** What an answer does to a balance that was corrected later. Only asked for when it is shown. */
+  note: () => string;
   /** To sort by. */
   day: string;
   answers: { label: string; act: () => Promise<void>; said: string }[];
@@ -41,6 +43,7 @@ export function RecurringQuestions({ plan, onSaid }: { plan: RecurringPlan; onSa
 
   const accountOf = (t: Transaction): string => accountLabelById(state, t.accountId, { vsOwner: t.personId });
   const today = todayIso();
+  const noteOf = useMemo(() => balanceNotes(state, today), [state, today]);
   const items: Item[] = [
     ...plan.asks.map((ask): Item => {
       const { rule, due, payment, alike } = ask;
@@ -52,6 +55,7 @@ export function RecurringQuestions({ plan, onSaid }: { plan: RecurringPlan; onSa
         amount: formatMoneyExact(payment.amount, payment.currency),
         title: "Is this the same payment?",
         text: askText(ask, accountOf(alike), today, state.accounts),
+        note: () => noteOf(`add ${payment.id}`, [{ now: payment }], '"No, add it"'),
         day: due,
         answers: [
           { label: "Yes, the same", act: () => store.answerRecurring(rule.id, due, { same: alike.id }), said: sameText(ask, today, state.accounts) },
@@ -72,6 +76,7 @@ export function RecurringQuestions({ plan, onSaid }: { plan: RecurringPlan; onSa
           title: "Is this the same payment?",
           entries: bothTexts(stray, accountOf, state.accounts),
           text: strayText(stray, today, state.accounts),
+          note: () => noteOf(`same ${entry.id}`, [{ was: entry }], '"Yes, the same"'),
           day: due,
           answers: [
             { label: "Yes, the same", act: answer("delete"), said: alikeText(stray, today, state.accounts) },
@@ -86,6 +91,7 @@ export function RecurringQuestions({ plan, onSaid }: { plan: RecurringPlan; onSa
         amount: formatMoneyExact(entry.amount, entry.currency),
         title: "Delete this payment?",
         text: `${strayText(stray, today, state.accounts)} It counts until you delete it.`,
+        note: () => noteOf(`delete ${entry.id}`, [{ was: entry }], '"Delete it"'),
         day: due,
         answers: [
           { label: "Delete it", act: answer("delete"), said: `${rule.name}: the payment of ${on} is deleted.` },
@@ -108,6 +114,7 @@ export function RecurringQuestions({ plan, onSaid }: { plan: RecurringPlan; onSa
       {plan.blocked.map((b) => (
         <p key={`${b.rule.id} ${b.accountId} ${b.why}`} className="py-1.5 [overflow-wrap:anywhere]">
           {blockedText(b, state)}
+          {plan.blocked.filter((x) => x.accountId === b.accountId && x.why === "archived").pop() === b && unarchivingNote(noteOf, state, today, b.accountId)}
         </p>
       ))}
       {items.length > 0 && (
@@ -126,7 +133,7 @@ export function RecurringQuestions({ plan, onSaid }: { plan: RecurringPlan; onSa
                   {text}
                 </p>
               ))}
-              <p className="text-xs">{i.text}</p>
+              <p className="text-xs">{i.text + i.note()}</p>
               <div className="flex flex-wrap gap-2">
                 {i.answers.map((a) => (
                   <Button

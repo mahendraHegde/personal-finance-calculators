@@ -410,7 +410,11 @@ test("one device still has the release before this one", async ({ world }) => {
   await safe({ ...book, balances: { "City Bank": balance - 649 }, recurring: { Netflix: netflix } }, laptop);
 
   await test.step("the old one is updated, and combines", async () => {
+    // It comes while nothing is loading. A page that is loaded in that moment can hang (BUG-196).
     phone.publish("current");
+    await world.minutes(11);
+    await phone.comesBack();
+    await expect(phone.page.getByText(/^Version .* of the app is ready/)).toBeVisible();
     await sync.startMerge(phone);
     await sync.finishMerge(phone);
     await sync.sent(world, phone);

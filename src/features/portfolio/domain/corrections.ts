@@ -64,6 +64,21 @@ export function txnKind(t: Transaction, ctx: CorrectionContext): TxnType {
   return t.type !== "correction" && isOldCorrection(t, ctx) ? "correction" : t.type;
 }
 
+/** Can `t` be a correction? For a first pass over many entries: `txnKind` says whether it is. */
+export const mayBeCorrection = (t: Pick<Transaction, "type" | "excludeFromReports">): boolean => t.type === "correction" || t.excludeFromReports === true;
+
+/** The day of each account's last correction. It set what the account had at the end of that day, so a payment
+ *  that was due by then is in the balance already, whether it is among the entries or not. */
+export function correctedOn(transactions: readonly Transaction[], accounts: readonly Account[], events: readonly HoldingEvent[]): Map<ID, string> {
+  const out = new Map<ID, string>();
+  let ctx: CorrectionContext | undefined;
+  for (const t of transactions) {
+    if (!mayBeCorrection(t) || t.excludeFromBalance || t.date <= (out.get(t.accountId) ?? "")) continue;
+    if (txnKind(t, (ctx ??= correctionContext(accounts, events))) === "correction") out.set(t.accountId, t.date);
+  }
+  return out;
+}
+
 /** `t`, an old correction, in the new form: the same entry with its own type. */
 export function asCorrection(t: Transaction): Transaction {
   const { lowersBalance: _drop, ...rest } = t;

@@ -47,10 +47,10 @@ const EVERY_OPTIONS = (["week", "month", "quarter", "year"] as RecurringEvery[])
 /** In the form, more payments that may be there already than these are only counted. The question names all. */
 const NAMED = 3;
 
-/** The payments that may be in the entries already, or in the opening balance. */
+/** The payments that may be in the entries already, or in a balance that was set for a later day. */
 function There({ e, most }: { e: RuleEffect; most?: number }) {
-  return thereNotes(e, most).map(({ title, items, then }) => (
-    <div key={title} className="space-y-1">
+  return thereNotes(e, most).map(({ title, items, then }, i) => (
+    <div key={i} className="space-y-1">
       <p className="font-medium">{title}</p>
       <ul className="list-disc space-y-0.5 pl-5">
         {items.map((text) => (
@@ -70,7 +70,7 @@ function ThereQuestion({ e, onStart, onAnyway, onClose }: { e: RuleEffect; onSta
     <Modal title={askTitle(e)} onClose={onClose} autoFocus={false} waits={tooSoon}>
       <div className="space-y-3 text-sm text-slate-700 [overflow-wrap:anywhere]">
         <There e={e} />
-        <p>{startNote(e)}</p>
+        {startNote(e) && <p>{startNote(e)}</p>}
         {/* Only the buttons, or with large text they would cover what is asked. Where even those take more than half
             of the dialog, as it is less than 22.5rem high, the second `bottom` is far below: they scroll as well. */}
         <div className="sticky bottom-[min(-1.25rem,(90vh-22.5rem)*99)] -mx-5 -mb-5 flex flex-col gap-2 border-t border-slate-100 bg-white px-5 pt-3 pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:flex-row-reverse">
@@ -165,7 +165,7 @@ export function RecurringForm({
     const effect = effectOf(rule, state, entries, today, stored);
     return { ...effect, lines: whatSavingDoes(rule, effect, state.accounts, today, stored) };
   }, [shown, id, state, was, recorded, today, entries]);
-  // Payments that saving would add a second time, and nothing asks about them later.
+  // Payments that would count twice once it is saved, and a balance that is right already: nothing asks about them later.
   const [question, setQuestion] = useState<{ draft: RuleDraft; e: RuleEffect } | null>(null);
   const save = (of: RuleDraft, asked = false): void => {
     const rule = ruleFrom(of, { id, accounts: state.accounts, was, recorded, today });
@@ -175,7 +175,13 @@ export function RecurringForm({
     setQuestion(null);
     write(() => store.saveRecurring(rule, was), () => onSaved(rule, e));
   };
+  /** The first payment, or for a change of recorded ones the payment from which on it counts. */
   const startWith = (start: string): RuleDraft => {
+    if (recorded) {
+      const from = pickFrom(draft, start, was, state);
+      setDraft(from);
+      return from;
+    }
     setOwnStart(true);
     change({ start });
     return { ...draft, start };

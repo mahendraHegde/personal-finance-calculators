@@ -18,6 +18,7 @@ import type { SyncStay } from "./store";
 /** What a merge is about to replace: the synced data and the parts of the sync record a merge
  *  rewrites, read in one lock (`PortfolioStore.mergeUndoPoint`). */
 export interface MergeUndoPoint {
+  /** By collection. Without the key `recurring` it was kept by a tab with version 1.3.0 or older. */
   data: Record<string, Entity[]>;
   /** `AppSettings.lastSyncedVersion` and `seenSnapshots`: which snapshots the data held. */
   lastSyncedVersion: number;

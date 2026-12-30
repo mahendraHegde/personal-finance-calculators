@@ -4,6 +4,7 @@
 
 import { expect, test } from "../support/test";
 import type { Device, Stored } from "../support/devices";
+import * as rec from "../support/recurring";
 import * as app from "../support/screens";
 import { type Book, safe } from "../support/safety";
 import * as sync from "../support/sync";
@@ -40,6 +41,8 @@ test("a phone with everything in it gets the new release", async ({ world }) => 
     investments: { "Year deposit": 107_000, Flat: 65_000 },
   };
   await safe(book, phone);
+  const laptop = await world.device("laptop", "previous");
+  await sync.join(world, laptop);
   const before = records(await phone.stored());
 
   await test.step("the release comes out while a form is half filled in: it waits for the person", async () => {
@@ -73,7 +76,43 @@ test("a phone with everything in it gets the new release", async ({ world }) => 
     await phone.offline(true);
     await phone.reopen();
     await safe(book, phone);
+    await phone.offline(false);
   });
+
+  // For BUG-185 the first tab has to be 1.3.0, whose copy for the undo knows no rules. From 1.4.0 on that is only in
+  // tests/recurring-sync.test.ts, and this step is about two releases in one browser.
+  await test.step("the laptop has it in a second tab only: the first one combines, and Undo merge in the second keeps the recurring expense", async () => {
+    await sync.load(world, laptop);
+    // It comes while nothing is loading. A page that is loaded in that moment can hang (BUG-196).
+    laptop.publish("current");
+    await world.minutes(11);
+    await laptop.comesBack();
+    await expect(laptop.page.getByText(/^Version .* of the app is ready/)).toBeVisible();
+    const second = await laptop.anotherTab();
+    await laptop.offline(true);
+    await rec.addRule(second, { name: "Netflix", amount: "649", every: "Every month", first: "05/12/2026", account: "City Bank" });
+    await app.addEntry(phone, { amount: "60", account: "City Bank", note: "Coffee" });
+    await sync.send(world, phone);
+    await laptop.offline(false);
+    const code = (d: app.Screen): Promise<string | null> => d.page.locator("script[src]").first().getAttribute("src");
+    expect(await code(laptop), "the first tab still has the release before").not.toBe(await code(second));
+    await app.go(laptop, "Settings");
+    await app.press(laptop, "Pull latest");
+    await sync.combineBoth(laptop);
+    await sync.finishMerge(laptop);
+    await laptop.page.close();
+    await laptop.reload();
+    await sync.undoMerge(laptop);
+  });
+  const recurring = { Netflix: { "2026-12-05": 649 } };
+  await safe({ ...book, balances: { ...book.balances, "City Bank": 249_260 - 649 }, recurring }, laptop);
+  await sync.startMerge(laptop);
+  await sync.finishMerge(laptop);
+  await sync.sent(world, laptop);
+  await sync.load(world, phone);
+  book.entries.Coffee = 60;
+  book.balances["City Bank"] = 249_260 - 649 - 60;
+  await safe({ ...book, recurring }, phone, laptop);
 });
 
 /** The version the app shows, in Settings. */

@@ -6,9 +6,10 @@
 
 import { roundCents, type FxTable } from "../../../lib/money/currency";
 import { formatMoneyExact } from "../../../lib/util/format";
-import type { Account, Holding, HoldingEvent, ID, Transaction } from "../model/types";
+import type { Account, Holding, HoldingEvent, ID, RecurringRule, Transaction } from "../model/types";
 import { cashMovements, type CashMovement } from "./cash-link";
 import { accountBalances } from "./networth";
+import { planRecurring } from "./recurring";
 
 /** The note a correction entry gets unless the user writes another. */
 export const CORRECTION_NOTE = "Balance correction";
@@ -25,6 +26,18 @@ export function balanceOn(
   const txns = state.transactions.filter((t) => t.date <= date);
   const moved = cashMovements(state.holdings, state.holdingEvents, state.accounts, date).filter((m) => m.date <= date);
   return accountBalances([...state.accounts], txns, fxAt, date, moved).get(account.id) ?? 0;
+}
+
+/** The recurring payments that were due on `account` by `date` and that the app is about to add by itself. A correction
+ *  recorded before they are in would take them off, and they would be added after that. Not those that wait for an
+ *  answer or for an archived account, which may never be added. */
+export function dueToCome(
+  account: Pick<Account, "id">,
+  state: { accounts: readonly Account[]; transactions: readonly Transaction[]; recurring: readonly RecurringRule[] } & Parameters<typeof planRecurring>[4],
+  date: string,
+  today: string,
+): Transaction[] {
+  return planRecurring(state.recurring, state.accounts, state.transactions, today, state).toAdd.filter((t) => t.accountId === account.id && t.date <= date);
 }
 
 /** What `payer` holds at the end of `date` before a buy of `holdingId`, for the buy form's

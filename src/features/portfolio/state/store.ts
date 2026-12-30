@@ -2784,6 +2784,26 @@ export class PortfolioStore {
     return out;
   }
 
+  /** The stored rules that can't be read (`isWholeRule`), as writes that put them back once `data` has replaced what
+   *  is stored: a later version of the app, in another tab, may have saved them (BUG-192). Not one that was deleted
+   *  after its last change, nor one that `data` has as well, unless the one here was changed later. In a restore
+   *  (`picked`) the one in `data` always wins. A deletion from a clock that is ahead isn't believed before that
+   *  time has come. */
+  private async unreadRules(data: Record<string, Entity[]>, deletions: readonly Deletion[], picked: boolean): Promise<BatchOp[]> {
+    const rules = ((await this.repo.recurring.getAll()) as Entity[]).filter((r) => !isWholeRule(r));
+    if (rules.length === 0) return [];
+    const deleted = new Map(deletions.filter((d) => d.collection === Collections.recurring).map((d) => [d.id, Date.parse(d.at)]));
+    const there = new Map((data[Collections.recurring] ?? []).map((r) => [r.id, r]));
+    const soon = Date.now() + DAY_MS;
+    return rules
+      .filter((r) => {
+        const [changed, gone, other] = [updatedAt(r) ?? -Infinity, deleted.get(r.id), there.get(r.id)];
+        if (other) return !picked && changed > (updatedAt(other) ?? -Infinity);
+        return gone === undefined || gone > soon || changed > gone;
+      })
+      .map((value) => ({ collection: Collections.recurring, op: "put", value }));
+  }
+
   async exportDocument(): Promise<SnapshotDoc> {
     // Read the data AND stamp the version inside the serialization mutex, so a
     // concurrent commit can't bump the version between exportAll() (which spans
@@ -3112,6 +3132,7 @@ export class PortfolioStore {
         },
         { dataWrite: true, stored: storedRow },
       );
+      const unread = await this.unreadRules(incoming, deletions, opts.recordRemoved === true);
       // ONE transaction: replace synced collections (clearing any the snapshot
       // omits) while PRESERVING device-local ones, AND write the version
       // bookkeeping (settings) — so a crash can't leave new data with stale
@@ -3120,7 +3141,7 @@ export class PortfolioStore {
       try {
         await this.adapter.importAll(incoming, "replace", {
           preserve: [Collections.settings, Collections.fxRates, Collections.importBatches],
-          alsoPut: [{ collection: Collections.settings, op: "put", value: settings }],
+          alsoPut: [{ collection: Collections.settings, op: "put", value: settings }, ...unread],
         });
       } catch (cause) {
         // The browser's own words ("Failed to execute 'put' on 'IDBObjectStore'...") help nobody.
@@ -3231,12 +3252,13 @@ export class PortfolioStore {
    *  replaces. */
   async mergeUndoPoint(): Promise<{ point: MergeUndoPoint; fingerprint: VersionFingerprint; version: number }> {
     return this.exclusive(async () => {
-      const data = this.stripLocal(await this.adapter.exportAll());
+      const all = await this.adapter.exportAll();
       const row = await this.settingsRow();
       const s = row ?? this.state.settings;
       return {
         point: {
-          data,
+          // All the rules, also those that can't be read, and the key also without one: see `undoMerge`.
+          data: { ...this.stripLocal(all), [Collections.recurring]: all[Collections.recurring] ?? [] },
           lastSyncedVersion: s.lastSyncedVersion,
           seenSnapshots: [...(s.seenSnapshots ?? [])],
           deletions: [...(s.deletions ?? [])],
@@ -3260,6 +3282,10 @@ export class PortfolioStore {
    *  the restored data (which `applyDocument` would do, reviving records on it). With the sync
    *  record back, the snapshot the merge took in is unread again, so the next look asks about it
    *  as before, and this device publishes nothing until it is loaded or merged.
+   *
+   *  A tab that is still open with version 1.3.0 or older doesn't know recurring rules: its merge leaves them alone,
+   *  and its `point` has no key for them. They stay as they are then. A rule saved since that merge has moved
+   *  the data counter, so there is none that the merge didn't find here (BUG-185).
    *
    *  Refused, writing nothing (`isUndoGone`), unless the stored data counter is still
    *  `dataSeqAfter`, the one the merge left (nothing written since, in this tab or another), and
@@ -3292,8 +3318,9 @@ export class PortfolioStore {
       );
       // One transaction, as a merge writes: the synced collections replaced, the device-local ones
       // kept, and the sync record with them.
-      await this.adapter.importAll(this.stripLocal(point.data), "replace", {
-        preserve: [Collections.settings, Collections.fxRates, Collections.importBatches],
+      const rules = point.data[Collections.recurring]; // this device's own, so also those that can't be read
+      await this.adapter.importAll({ ...this.stripLocal(point.data), ...(rules ? { [Collections.recurring]: rules } : {}) }, "replace", {
+        preserve: [Collections.settings, Collections.fxRates, Collections.importBatches, ...(rules ? [] : [Collections.recurring])],
         alsoPut: [{ collection: Collections.settings, op: "put", value: settings }],
       });
       try {

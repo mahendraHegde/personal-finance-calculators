@@ -11,7 +11,7 @@ import { DB_NAME, SCHEMA } from "../model/schema";
 import { createPortfolioStore } from "./store";
 import { errorWords, reportFailedWrite } from "./failed-writes";
 import { databaseIsNew, followData } from "./had-data";
-import { SyncController } from "./sync-controller";
+import { FIRST_LOOK_WAIT_MS, SyncController } from "./sync-controller";
 import { isAutopayTransaction } from "../domain/autopay";
 import { correctionContext, correctionsConverted, oldCorrections } from "../domain/corrections";
 import { fetchUsdRates } from "../../../lib/fx/fx-service";
@@ -25,10 +25,6 @@ const FX_MAX_AGE_MS = FX.REFRESH_INTERVAL_MS;
 
 /** Collapse a burst of edits into a single auto-pay reconcile (see AutopayReconciler). */
 const RECONCILE_DEBOUNCE_MS = 300;
-
-/** The longest auto-pay's first catch-up waits for the first look at the sync folder (see
- *  `SyncController.afterFirstLook`). The look gives up on the folder after 8 seconds by itself. */
-const FIRST_LOOK_WAIT_MS = 30_000;
 
 function fxIsStale(updatedAt: string | undefined): boolean {
   if (!updatedAt) return true; // never fetched

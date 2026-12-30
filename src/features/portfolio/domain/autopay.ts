@@ -405,6 +405,31 @@ export function desiredAutopayTransfers(
   return out;
 }
 
+/** The payments that auto-pay changes for a card when its entries become `now`, by what it wants before and after (one
+ *  of the two is missing when it is new, or gone), each with the last day of its statement. Of those that aren't
+ *  recorded yet only the ones due by `asOf`, as only those are made (`planAutopayReconcile`). `was` and `now`: the card
+ *  and everything booked on it, its payments too. */
+export function paymentsChanged(was: CardBook, now: CardBook, payers: readonly Account[], asOf: string, fx?: FxTable): { close: string; was?: Transaction; now?: Transaction }[] {
+  const made = new Set(was.entries.map((t) => t.id));
+  const [before, after] = [was, now].map(
+    ({ card, entries }) =>
+      new Map(
+        desiredAutopayTransfers([card, ...payers.filter((a) => a.id !== card.id)], entries, asOf, fx)
+          .filter((t) => isWorkedOutPayment(t) && t.transferToAccountId === card.id && (t.date <= asOf || made.has(t.id)))
+          .map((t) => [t.id, t]),
+      ),
+  ) as [Map<ID, Transaction>, Map<ID, Transaction>];
+  return [...new Set([...before.keys(), ...after.keys()])].flatMap((id) => {
+    const [a, b] = [before.get(id), after.get(id)];
+    return a?.amount === b?.amount ? [] : [{ close: parseAutopayId(id)!.close, was: a, now: b }];
+  });
+}
+/** A card with everything booked on it. */
+export interface CardBook {
+  card: Account;
+  entries: Transaction[];
+}
+
 /** Does the amount that this transfer brings to the card have to be worked out, from the rates of the device? */
 const noneSaved = (t: Transaction, card: Account): boolean =>
   t.type === "transfer" && t.transferToAccountId === card.id && t.currency !== card.currency && !t.excludeFromBalance && !Number.isFinite(t.transferToAmount);

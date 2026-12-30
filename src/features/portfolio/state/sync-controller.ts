@@ -303,6 +303,10 @@ export interface SyncDeps {
 /** How long the look's hold on auto-pay waits for the review it asked for (see `holdAutopay`). */
 const REVIEW_HOLD_MS = 60_000;
 
+/** The longest that what the app adds by itself waits for the first look at the sync folder (see
+ *  `SyncController.afterFirstLook`). The look gives up on the folder after 8 seconds by itself. */
+export const FIRST_LOOK_WAIT_MS = 30_000;
+
 /** How long the shell waits for a look at the folder (on start, or on coming back) before it lets
  *  the person carry on without its answer. */
 export const STARTUP_LOOK_MS = 8000;

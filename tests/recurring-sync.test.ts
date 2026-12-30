@@ -10,13 +10,13 @@ import { readDocument, UNUSABLE, UnusableFileError } from "../src/features/portf
 import { SCHEMA } from "../src/features/portfolio/model/schema";
 import type { TxnImportPlan } from "../src/features/portfolio/domain/import/transactions";
 import type { RecurringRule, SnapshotDoc, Transaction } from "../src/features/portfolio/model/types";
-import { alignFor, createPortfolioStore, deletionsFor } from "../src/features/portfolio/state/store";
+import { alignFor, createPortfolioStore, deletionsFor, isUndoGone } from "../src/features/portfolio/state/store";
 import { figuresForMerge, figuresOf, workedOutNote } from "../src/features/portfolio/ui/merge-figures";
 import { mergeResult } from "../src/features/portfolio/state/merge-result";
 import { reviewRestore } from "../src/features/portfolio/ui/restore-review";
 import { createMemoryStorage } from "../src/lib/storage/memory-adapter";
 import { todayIso } from "../src/lib/util/format";
-import type { Device } from "./_fake-google";
+import { openAgain, type Device, type KeyStore } from "./_fake-google";
 import { done, eq, ok, section } from "./_harness";
 
 const { TODAY, back } = Household;
@@ -828,6 +828,205 @@ section("[recurring sync] a snapshot without rules, as version 1.1.0 writes one"
   const out = await h.review(tablet);
   eq(`${out.pulled} ${out.questions}`, "merged ", "the review offers the merge, which has nothing to ask");
   eq(`${tablet.store.getState().recurring.length} ${h.txn(tablet, "old")?.amount}`, "1 50", "the rule stays, and the new entry is there");
+}
+
+section("[recurring sync] Undo merge after a tab with version 1.3.0 did the merge: the rules stay");
+{
+  // A rule is saved in the tab with this version at each moment of the older tab's merge.
+  for (const [when, says] of [
+    ["before it", "undone"],
+    ["while its list is open", "not merged, gone"],
+    ["between its copy and its write", "not merged, gone"],
+    ["between its write and the offer", "gone"],
+    ["after it", "gone"],
+  ] as const) {
+    const h = await Household.start();
+    const { phone, tablet } = h;
+    await h.syncs(tablet);
+    await tablet.store.saveTransaction(h.expense("t1", TODAY, 100, "Lunch"));
+    await h.syncs(tablet);
+    const older = await openAgain(h.google, phone);
+    const saves = (moment: string): Promise<void> => (moment === when ? phone.store.saveRecurring(sampleRule()) : Promise.resolve());
+    await saves("before it");
+    const preview = await h.preview(older);
+    await saves("while its list is open");
+    const browser = (globalThis as unknown as { indexedDB: KeyStore }).indexedDB;
+    const { write, rows } = browser;
+    const id = phone.store.getState().settings.deviceId;
+    browser.write = (act, after) => {
+      const offered = rows.has(`mark:${id}`);
+      const before = new Map(rows);
+      act();
+      const copy = rows.get(`copy:${id}`) as { json: string } | undefined;
+      let moment = "";
+      if (copy && copy !== before.get(`copy:${id}`)) {
+        const point = JSON.parse(copy.json) as { data: Record<string, unknown> };
+        delete point.data.recurring; // 1.3.0 doesn't know the key
+        copy.json = JSON.stringify(point);
+        moment = "between its copy and its write";
+      } else if (!offered && rows.has(`mark:${id}`)) moment = "between its write and the offer";
+      void saves(moment).then(() => after());
+    };
+    const merged = await older.sync.commitMerge(preview, {}).then(() => "", () => "not merged, ");
+    browser.write = write;
+    await saves("after it");
+    await phone.store.reloadIfChangedElsewhere();
+    const undone = await phone.sync.undoMerge().then(() => "undone", (e: unknown) => (isUndoGone(e) ? "gone" : String(e)));
+    eq(merged + undone, says, `a rule saved ${when}`);
+    await phone.store.reconcileAutopay(TODAY);
+    // 10,000 less 3 x 649, and less the tablet's 100 where the merge stays.
+    const lunch = !merged && undone === "gone";
+    eq(`${phone.store.getState().recurring.map((r) => r.name)}|${h.amounts(phone)}|${h.txn(phone, "t1")?.amount}|${h.bank(phone)}`, `Netflix|649 649 649|${lunch ? 100 : undefined}|${lunch ? 7953 : 8053}`, "…the rule and its payments are there, each once");
+    // The tablet gets the rule, and nothing is asked.
+    if (!lunch) eq((await h.syncs(phone)).questions, "", "…the merge again asks nothing");
+    else await h.syncs(phone);
+    await h.syncs(tablet);
+    eq(`${h.differences()}|${h.amounts(tablet)}|${h.bank(phone)} ${h.bank(tablet)}`, "|649 649 649|7953 7953", "…and both devices have the same");
+  }
+}
+{
+  // This version's own merge: the rules go back to what they were, whatever the merge did to them.
+  const does: Record<string, (h: Household) => Promise<unknown>> = {
+    "a new price": ({ tablet, rule }) => tablet.store.saveRecurring({ ...rule(tablet), terms: [{ ...rule(tablet).terms[0]!, amount: 700 }] }, rule(tablet)),
+    "a deleted payment": ({ tablet }) => tablet.store.deleteTransaction(`${NF}:${back(1)}`),
+    "a deleted rule": async ({ tablet }) => {
+      for (const months of [0, 1, 2]) await tablet.store.deleteTransaction(`${NF}:${back(months)}`);
+      await tablet.store.deleteRecurring(NF);
+    },
+  };
+  for (const [what, act] of Object.entries(does)) {
+    const h = await Household.start();
+    const { phone, tablet } = h;
+    await phone.store.saveRecurring(sampleRule());
+    await h.syncs(phone);
+    await h.syncs(tablet);
+    await tick();
+    await act(h);
+    await h.syncs(tablet);
+    await phone.store.saveTransaction(h.expense("own", TODAY, 50, "Tea"));
+    const all = (): string => JSON.stringify([phone.store.getState().recurring, [...phone.store.getState().transactions].sort((a, b) => (a.id < b.id ? -1 : 1)), phone.store.getState().settings.deletions]);
+    const before = all();
+    eq((await h.review(phone)).pulled, "merged", `(the merge brings ${what})`);
+    ok(all() !== before, "(which changes something here)");
+    await phone.sync.undoMerge();
+    eq(all(), before, `${what}: undone, rule, payments and the list of deletions are as before`);
+  }
+}
+
+section("[recurring sync] a rule that this version can't read stays in the browser's storage");
+{
+  // As a later version of the app, in another tab of this browser, may save it.
+  const LATER = "recurring:later";
+  const at = (minutes: number): string => new Date(Date.now() + minutes * 60_000).toISOString();
+  type Row = { id: string } & Record<string, unknown>;
+  const later = (more: object = {}): Row => ({ ...sampleRule(), id: LATER, name: "Cleaner", every: "two weeks", editedAt: at(-60), ...more });
+  const puts = (d: Device, ...rows: Row[]): Promise<void> => d.database.collection<Row>("recurring").putMany(rows);
+  const stored = async (d: Device, id = LATER): Promise<string | undefined> => {
+    const row = await d.database.collection<Row>("recurring").get(id);
+    return row && JSON.stringify(row);
+  };
+  const deletes = (doc: SnapshotDoc, when: string, id = LATER): SnapshotDoc => ({ ...doc, deletions: [...(doc.deletions ?? []), { collection: "recurring", id, at: when }] });
+  /** The tablet has something new, and its snapshot is as `change` makes it. */
+  const sends = async (h: Household, id: string, change: (doc: SnapshotDoc) => SnapshotDoc = (doc) => doc): Promise<void> => {
+    await h.syncs(h.tablet);
+    await h.tablet.store.saveTransaction(h.expense(id, TODAY, 10, id));
+    await h.syncs(h.tablet);
+    await h.rewrites(h.tablet, change);
+  };
+  const has = (h: Household, id: string): boolean => h.txn(h.phone, id) !== undefined;
+  const files = (h: Household): number => h.google.files("F1", "portfolio").length;
+
+  {
+    const h = await Household.start();
+    const { phone } = h;
+    const rule = later();
+    const odd: Row[] = [{ id: "recurring:odd" }, { id: "recurring:null", editedAt: null, terms: null }, { id: "recurring:time", editedAt: 7, every: {} }, { ...sampleRule(), id: "recurring:when", start: "soon", editedAt: "yesterday" }];
+    await puts(phone, rule, ...odd);
+    const all = async (): Promise<string> => JSON.stringify(await phone.database.collection<Row>("recurring").getAll());
+    const before = await all();
+
+    await sends(h, "loaded");
+    eq((await phone.sync.startupCheck()).kind, "applied", "(the phone loads the tablet's expense by itself)");
+    ok(has(h, "loaded"), "(it is there)");
+    eq(await all(), before, "a load leaves it, and damaged ones, as they are");
+    eq(phone.store.getState().recurring.length, 0, "…and none is shown");
+    ok(!phone.store.getState().dirty, "…nothing is waiting to be sent for it");
+    const count = files(h);
+    const again = await openAgain(h.google, phone);
+    eq(`${(await again.sync.startupCheck()).kind} ${again.store.getState().dirty}`, "up-to-date false", "…also after opening the app again");
+    await again.sync.syncNow();
+    eq(files(h), count, "…and a sync sends nothing");
+
+    await phone.store.saveTransaction(h.expense("own", TODAY, 5, "Tea"));
+    await sends(h, "merged");
+    eq((await h.review(phone)).pulled, "merged", "(both changed something: a merge)");
+    ok(has(h, "merged"), "(the tablet's expense is there)");
+    eq(await all(), before, "a merge leaves them as they are");
+    await phone.sync.undoMerge();
+    ok(!has(h, "merged"), "(undone)");
+    eq(await all(), before, "Undo merge does too");
+    eq((await h.syncs(phone)).questions, "", "merged once more, nothing is asked");
+    ok(!phone.store.getState().dirty, "…all is sent");
+    eq((await h.syncs(h.tablet)).questions, "", "…and the tablet, which knows nothing of them, is asked nothing");
+    eq(`${(await phone.sync.startupCheck()).kind} ${(await h.tablet.sync.startupCheck()).kind}`, "up-to-date up-to-date", "…nor does either have something to load then");
+
+    const backup = await h.tablet.store.exportDocument();
+    await phone.store.saveTransaction(h.expense("after", TODAY, 7, "Bus"));
+    await (await reviewRestore(phone.store, backup)).restore();
+    ok(!has(h, "after"), "(a backup is restored)");
+    eq(await all(), before, "a restore leaves them as they are");
+    ok(!(phone.store.getState().settings.deletions ?? []).some((d) => d.collection === "recurring"), "…and notes none as deleted");
+  }
+  {
+    // Deleted on the tablet, with a later version there.
+    const h = await Household.start();
+    const { phone } = h;
+    const AHEAD = "recurring:ahead";
+    await puts(phone, later({ id: AHEAD }));
+    await sends(h, "ahead", (doc) => deletes(doc, at(3 * 24 * 60), AHEAD));
+    await phone.sync.startupCheck();
+    ok(has(h, "ahead") && (await stored(phone, AHEAD)), "a deletion from a clock that is days ahead isn't believed, as in a merge");
+    await puts(phone, later({ editedAt: at(-10) }));
+    await sends(h, "older", (doc) => deletes(doc, at(-30)));
+    await phone.sync.startupCheck();
+    ok(has(h, "older") && (await stored(phone)), "changed after it was deleted there: it stays");
+    await phone.store.saveTransaction(h.expense("own", TODAY, 5, "Tea"));
+    await sends(h, "newer", (doc) => deletes(doc, at(-5)));
+    const before = await stored(phone);
+    await h.review(phone);
+    ok(has(h, "newer"), "(merged)");
+    eq(await stored(phone), undefined, "deleted there after its last change: it goes with the merge");
+    await phone.sync.undoMerge();
+    eq(await stored(phone), before, "…and Undo merge brings it back");
+    await h.syncs(phone);
+    eq(await stored(phone), undefined, "…until the next merge");
+    await puts(phone, later());
+    await sends(h, "loaded", (doc) => deletes(doc, at(-5)));
+    eq(`${(await phone.sync.startupCheck()).kind} ${await stored(phone)}`, "applied undefined", "it goes with a load as well");
+  }
+  {
+    // The tablet's snapshot has the same rule as this version can read it.
+    const h = await Household.start();
+    const { phone, tablet } = h;
+    const month = { every: "month" };
+    const shown = (): string => phone.store.getState().recurring.map((r) => r.every).join();
+    await puts(phone, later({ editedAt: at(-10) }));
+    const before = await stored(phone);
+    const sendsRule = (id: string, editedAt: string): Promise<void> => sends(h, id, (doc) => ({ ...doc, schemaVersion: 5, data: { ...doc.data, recurring: [later({ ...month, editedAt })] } }) as unknown as SnapshotDoc);
+    await sendsRule("older", at(-20));
+    eq((await phone.sync.startupCheck()).kind, "applied", "(loaded)");
+    eq(await stored(phone), before, "with an older change than the one here: the one here stays");
+    ok(!phone.store.getState().dirty, "…and nothing is waiting to be sent");
+    await sendsRule("newer", at(-5));
+    await phone.sync.startupCheck();
+    eq(`${has(h, "newer")} ${shown()}`, "true month", "with a newer one it takes its place, and is shown");
+    await puts(phone, later({ editedAt: at(-1) }));
+    const backup = { ...(await tablet.store.exportDocument()), schemaVersion: 5 } as SnapshotDoc;
+    (backup.data as Record<string, unknown>).recurring = [later({ ...month, editedAt: at(-20) })];
+    await phone.store.reloadIfChangedElsewhere();
+    await (await reviewRestore(phone.store, backup)).restore();
+    eq(shown(), "month", "a restored backup brings its own back, however old: the person picked it");
+  }
 }
 
 section("[recurring sync] backups");
