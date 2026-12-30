@@ -136,7 +136,7 @@ The output will be in the `dist` directory.
 
 ### Deployment
 
-Only a release is deployed. A push to `main` deploys nothing. A tag `vX.Y.Z` on a commit of `main`, whose `package.json` says the same version, runs the GitHub Actions workflow (`.github/workflows/deploy.yml`). It checks the tag, type-checks, lints, runs all tests (the journeys in a browser and the long crash tests too), builds, and publishes the `dist` directory to the `gh-pages` branch. If any step fails, nothing is published.
+Only a release is deployed. A push to `main` deploys nothing. A tag `vX.Y.Z` on a commit of `main`, whose `package.json` says the same version, runs the GitHub Actions workflow (`.github/workflows/deploy.yml`). It checks the tag, type-checks, lints, runs all tests (the journeys in a browser and the long crash tests too), builds, and publishes the `dist` directory to the `gh-pages` branch. If any step fails, nothing is published. When the tests passed on `main` in the last 24 hours, at the first try, for that commit or for the one before a commit that only sets the version, the release leaves out the journeys and the linter (`.github/already-tested.mjs`).
 
 To release version 1.2.0:
 

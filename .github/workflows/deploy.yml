@@ -21,6 +21,11 @@ jobs:
   # The tag first: a wrong one stops here, before the tests take their minutes.
   tag:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read # to look up the run on main
+    outputs:
+      passed: ${{ steps.main.outputs.passed }}
 
     steps:
       - name: Checkout code
@@ -59,16 +64,56 @@ jobs:
           fi
           echo "Deploying $TAG ($(git rev-parse --short HEAD))"
 
+      - name: Have the tests passed on main already?
+        id: main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/already-tested.mjs
+
+  # All of the tests, when they haven't.
   test:
     needs: tag
+    if: needs.tag.outputs.passed != 'true'
     uses: ./.github/workflows/test.yml
     permissions:
       contents: read
     with:
       long: true
 
+  # When they have: the unit tests, as one of them looks at the version number, which only the release
+  # commit sets, and the long ones, which main doesn't run.
+  rest:
+    name: npm run ${{ matrix.tests }}
+    needs: tag
+    if: needs.tag.outputs.passed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        tests: ["test", "test:long"]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Tests
+        run: npm run ${{ matrix.tests }}
+
+  # One of the two is always skipped. The other one has to have passed.
   build-and-deploy:
-    needs: test
+    needs: [tag, test, rest]
+    if: >-
+      ${{ !cancelled() && needs.tag.result == 'success' && (
+      (needs.tag.outputs.passed == 'true' && needs.rest.result == 'success') ||
+      (needs.tag.outputs.passed != 'true' && needs.test.result == 'success')) }}
     runs-on: ubuntu-latest
 
     steps:

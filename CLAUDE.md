@@ -195,8 +195,9 @@ figure or a missing feature.
     when storage, sync or merging changed
   - `npm run lint` and `npm run build`
 
-  `.github/workflows/test.yml` runs the same on every push to `main`, and a release runs it again
-  before it publishes. After a push, look at the run: a red one is the next thing to deal with.
+  `.github/workflows/test.yml` runs the same on every push to `main`, without `test:long`. A
+  release publishes only when all of it has passed, on `main` or in its own run. After a push, look
+  at the run: a red one is the next thing to deal with.
 - Ask the owner before building any fix or change that affects how fast the app is, how much memory,
   storage or network it uses, or what it stores. Say what it costs, with the figure measured or
   worked out, and wait for the answer. The same goes when that shows only while building it.
@@ -221,6 +222,13 @@ figure or a missing feature.
   runs the gate (type-check, lint, unit tests, journeys and the long crash and random tests),
   builds and publishes. A failing step publishes nothing. Before tagging, go through the list of
   checks by hand in `e2e/README.md` with the owner.
+- When the tests passed on `main`, the release leaves out the journeys and the linter, and runs the
+  unit tests, the long ones and the build, which type-checks. It counts when the push started the
+  run in the last 24 hours and it passed at the first try, for the tagged commit, or for the one
+  before it when the tagged one only sets the version and its own run hasn't failed. When only the
+  tagged commit's own run can count and it is still going, the release waits for it. Otherwise, and
+  with "Re-run all jobs", it runs the whole gate (`.github/already-tested.mjs`). Don't use "Re-run
+  failed jobs" after a failed test: it publishes on a second try.
 - After each push to `main`, ask the owner whether to release it now, and suggest the version: a
   patch bump (1.0.0 to 1.0.1) for fixes only, a minor bump (1.0.0 to 1.1.0) when there is a new
   feature or any change to stored or synced data. A major bump only when the owner asks.
