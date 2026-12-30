@@ -9,7 +9,7 @@ const CACHE = "pf-shell-v1";
 // The build this worker belongs to (version and build time). The build writes it in
 // (vite.config.ts), so each release's worker is a different file: that is how the browser notices
 // a release and installs it. A page of another version offers a reload (src/lib/app-update.ts).
-const BUILD = "1.4.0+2026-12-30T09:21:31.550Z";
+const BUILD = "1.4.1+2026-12-30T17:38:13.609Z";
 
 // How long an opening waits for the new page and its files when there is an offline copy, in ms.
 const PATIENCE = 5000;
@@ -80,7 +80,8 @@ self.addEventListener("install", (event) => {
 self.addEventListener("activate", (event) => {
   event.waitUntil(
     (async () => {
-      const keys = await caches.keys();
+      // Only our own: the caches of other apps on the same website are in this list too.
+      const keys = (await caches.keys()).filter((k) => k.startsWith("pf-"));
       await Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)));
       await self.clients.claim();
       // Tell every open page which release now serves it. A page of another release offers a
