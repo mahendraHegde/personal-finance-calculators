@@ -200,6 +200,18 @@ export class Device {
     this.build = build;
   }
 
+  /** The build whose worker serves its page now. */
+  servedBy(): Promise<string> {
+    return this.page.evaluate(
+      () =>
+        new Promise<string>((tell) => {
+          navigator.serviceWorker.addEventListener("message", (e) => tell(String((e.data as { build?: unknown }).build)), { once: true });
+          navigator.serviceWorker.startMessages();
+          navigator.serviceWorker.controller?.postMessage({ type: "which-build" });
+        }),
+    );
+  }
+
   /** The app's own website: "down" answers every request with an error page, "half" has the page
    *  and none of its scripts, as it can be for a moment while a release goes out, and with "cut"
    *  the scripts break off halfway. "stuck" never answers for a script, and never says so.

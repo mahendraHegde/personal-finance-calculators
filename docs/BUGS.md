@@ -4,7 +4,7 @@
 
 An audit of the Portfolio (investment) app at commit 3b065d6, the version that is deployed. The aim was to find and document problems, not to fix them. No source or test file was changed.
 
-There are 197 entries: 3 Critical, 44 High, 78 Medium and 72 Low. 128 are fixed and 68 are still open. 1 stays as it is, as the owner decided. BUG-80 and BUG-81 were added on 2026-12-18 by a later review of sync, BUG-82 and BUG-83 on 2026-12-19, and BUG-84 on 2026-12-19 while measuring B22 on the large test data. BUG-85 to BUG-107 were added on 2026-12-23 by a second check of the CSV import, which also ran every open import entry again on v1.1.0. All of them still happened there. `docs/BACKLOG.md` groups them into B30 to B38, which fixed them the same day. BUG-108 and BUG-109 were added on 2026-12-24 by the last review of what a deletion leaves behind. BUG-110 to BUG-125 were added on 2026-12-25 and 2026-12-26 by the reviews of the changes planned as v1.2.0, and are open. BUG-126 to BUG-129 were added on 2026-12-26 by the review before that release. BUG-130 to BUG-149 were added on 2026-12-26, after it, by a round of tests that use the app in a browser as a person does. All of them were seen there. BUG-130 to BUG-143 were fixed on 2026-12-26 and 2026-12-27. BUG-150 and BUG-151 were added the same day, each the cause of a journey that failed now and then: one in the browser, when the app is killed in the middle of a write, and one in the app, when "Review now" is tapped twice. BUG-152 was seen the same day, while testing what a lost answer from Drive does. BUG-153 to BUG-156 were found while the first 14 of them were fixed. BUG-157 to BUG-159 were found on 2026-12-27, while the journeys for broker files, bank files and wallets were written, and BUG-160 the same day, while checking what BUG-157 leaves behind. BUG-161 to BUG-174 were found the same day by the reviews of the fixes for BUG-150 to BUG-160. BUG-175 was found on 2026-12-28 by the first run of the journeys on GitHub, and fixed that day. BUG-176 to BUG-180 were found the same day by the reviews before the next release. BUG-176 was fixed that day, the others are open. BUG-181 to BUG-184 were found on 2026-12-29 by the last reviews of recurring payments, and are open. BUG-185 to BUG-197 were found the same day by two more reviews, GitHub's test run and the fixes for both, before recurring payments were released. BUG-185, BUG-186 and BUG-192 were fixed that day, the others are open. What to fix first is in "Order of work" below the summary. Several entries are small and share one cause, so the number of separate fixes is lower than the number of entries.
+There are 201 entries: 3 Critical, 44 High, 79 Medium and 75 Low. 130 are fixed and 70 are still open. 1 stays as it is, as the owner decided. BUG-80 and BUG-81 were added on 2026-12-18 by a later review of sync, BUG-82 and BUG-83 on 2026-12-19, and BUG-84 on 2026-12-19 while measuring B22 on the large test data. BUG-85 to BUG-107 were added on 2026-12-23 by a second check of the CSV import, which also ran every open import entry again on v1.1.0. All of them still happened there. `docs/BACKLOG.md` groups them into B30 to B38, which fixed them the same day. BUG-108 and BUG-109 were added on 2026-12-24 by the last review of what a deletion leaves behind. BUG-110 to BUG-125 were added on 2026-12-25 and 2026-12-26 by the reviews of the changes planned as v1.2.0, and are open. BUG-126 to BUG-129 were added on 2026-12-26 by the review before that release. BUG-130 to BUG-149 were added on 2026-12-26, after it, by a round of tests that use the app in a browser as a person does. All of them were seen there. BUG-130 to BUG-143 were fixed on 2026-12-26 and 2026-12-27. BUG-150 and BUG-151 were added the same day, each the cause of a journey that failed now and then: one in the browser, when the app is killed in the middle of a write, and one in the app, when "Review now" is tapped twice. BUG-152 was seen the same day, while testing what a lost answer from Drive does. BUG-153 to BUG-156 were found while the first 14 of them were fixed. BUG-157 to BUG-159 were found on 2026-12-27, while the journeys for broker files, bank files and wallets were written, and BUG-160 the same day, while checking what BUG-157 leaves behind. BUG-161 to BUG-174 were found the same day by the reviews of the fixes for BUG-150 to BUG-160. BUG-175 was found on 2026-12-28 by the first run of the journeys on GitHub, and fixed that day. BUG-176 to BUG-180 were found the same day by the reviews before the next release. BUG-176 was fixed that day, the others are open. BUG-181 to BUG-184 were found on 2026-12-29 by the last reviews of recurring payments, and are open. BUG-185 to BUG-197 were found the same day by two more reviews, GitHub's test run and the fixes for both, before recurring payments were released. BUG-185, BUG-186 and BUG-192 were fixed that day, the others are open. BUG-198 was found on 2026-12-28, while a new feature was planned, and fixed that day. BUG-199 was found on 2026-12-29 and fixed that day. BUG-200 and BUG-201 were found at that time too, and are open. What to fix first is in "Order of work" below the summary. Several entries are small and share one cause, so the number of separate fixes is lower than the number of entries.
 
 **In scope.** Everything under `src/features/portfolio/` and the libraries it uses (`src/lib/money`, `fx`, `prices`, `sync`, `storage`, `crypto`, `google`, `solana`, `evm`, `util`), and how `src/App.tsx` mounts it. The retirement calculator was out of scope.
 
@@ -226,6 +226,10 @@ There are 197 entries: 3 Critical, 44 High, 78 Medium and 72 Low. 128 are fixed 
 | BUG-195 | Some unit tests fail on a computer set to English (India) or to India's time | Tests | Low | Confirmed by running them | S | Low | None | Yes, small |
 | BUG-196 | A reload in the second after a new release was fetched can hang until the page is reloaded once more | Update, service worker | Medium | Confirmed in the browser | M | High (how every update reaches people) | None expected | Yes, after 1.4.0 |
 | BUG-197 | An entry can be saved on an account that another tab has just removed | Entries, two tabs | Low | Confirmed by probe | S | Low | One read of the account for each entry that is saved | Yes, small |
+| BUG-198 | The docs speak of a strict Content Security Policy, and the app has none | Security, build | Medium | Confirmed in the built page | S | Medium (a list that is too short breaks sign-in or sync) | None | Fixed |
+| BUG-199 | A new release deletes what other apps on the same website have kept | Offline, release | Low | Confirmed in the browser | S | Low | None | Fixed |
+| BUG-200 | A name that is one very long word makes the Manage screen wider than the phone | Manage, layout | Low | Confirmed in the browser | S | Low | None | Yes, small |
+| BUG-201 | The search under Transactions can miss a note with an accent | Transactions, search | Low | Confirmed by probe | S | Low | Small cost while searching | Yes, small |
 
 ## Order of work
 
@@ -299,6 +303,8 @@ Everything that is still open, first things first. Ordered by the harm it does i
 66. **BUG-55.** Needs two price refreshes at the same moment.
 67. **BUG-76.** Not seen in real use.
 68. **BUG-119.** Tests only; nothing a person can notice.
+69. **BUG-200.** The Manage screen with a name that is one very long word. Rare, and one line of code.
+70. **BUG-201.** The search and accents that are stored in two ways. Rare, and two lines of code.
 
 ## The bugs in detail
 
@@ -2312,11 +2318,11 @@ Area: Wallets, address entry. Severity: Low. Confidence: Confirmed by probe. Eff
 **What happens.**
 - A mistyped EVM address is accepted even when its mixed-case checksum is wrong. The app then reads a stranger's (usually empty) address and shows nothing.
 - A 32-byte secret written in base58 looks exactly like a Solana address. If pasted, it would be stored, synced and sent to the public services. This shape of key export is rare. The usual 64-byte key, a byte-list key, EVM private keys, seed phrases, short addresses and ENS names are all refused correctly.
-- The README says "Refresh prices reads that wallet". Reads also run after editing a wallet holding's records, after Stop tracking, Track again or Delete, and when a token is added in Settings. They go to the same services with the same data.
+- Reads of a wallet also run after editing a wallet holding's records, and after Stop tracking, Track again or Delete. They go to the same services with the same data. (A token added in Settings is only looked up by its own address; no wallet is read.) The README only spoke of Refresh prices, and names these too now.
 
-**Evidence.** `src/lib/solana/address.ts:48-55`, `src/lib/evm/abi.ts:20-22`, `src/features/portfolio/ui/Accounts.tsx:770-789`, `src/features/portfolio/ui/Settings.tsx:1255-1260`, `README.md:23-29`. Probe `probe_wallet_misc.ts` printed `ACCEPTED as evm: EVM address with one wrong character (checksum not checked)` and `ACCEPTED as solana: 32-byte secret seed in base58 (same shape as an address)`.
+**Evidence.** `src/lib/solana/address.ts:48-55`, `src/lib/evm/abi.ts:20-22`, `src/features/portfolio/ui/Accounts.tsx:770-789`, `src/features/portfolio/ui/Settings.tsx:1255-1260`. Probe `probe_wallet_misc.ts` printed `ACCEPTED as evm: EVM address with one wrong character (checksum not checked)` and `ACCEPTED as solana: 32-byte secret seed in base58 (same shape as an address)`.
 
-**Suggested fix.** Check the EIP-55 checksum when the address is in mixed case. Add one sentence to the README about the extra reads.
+**Suggested fix.** Check the EIP-55 checksum when the address is in mixed case.
 
 **Stored data.** No repair. **Worth fixing.** Later.
 
@@ -4991,6 +4997,8 @@ So it isn't the code in the worker, and Playwright only makes it more frequent. 
 
 It has a second face. In 2 of 32 runs that opened a tab right after the release and then asked the worker which build it is, the old worker didn't answer any more. The new one had been fetched and stayed waiting for the 10 seconds that the test looked, so no tab heard of the release. Waiting for the new worker is therefore no sure way round it. In both journeys the release arrives while no page is loading now, and each passed 20 times in a row with Chromium 153.
 
+That face also comes without a page that loads, when the release arrives while the app is talking to Drive (seen on 2026-12-30, Chromium 158 driven by Playwright, 1.4.0 as the old release): the new worker stayed waiting in 4 of 50 runs, and in none of more than 70 in which the app was quiet. An open tab then doesn't say that there is a new release.
+
 **What is right.** No data is touched. In the 6 hangs of the app's worker that were looked at, the old page went on working and a second reload opened the app.
 
 **Where.** `install` in `public/sw.js`.
@@ -5014,6 +5022,84 @@ Area: Entries, two tabs. Severity: Low. Confidence: Confirmed by probe. Effort: 
 **Where.** `saveTransaction` in `P/state/store.ts` doesn't look whether the account is there.
 
 **Suggested fix.** Refuse the save when the account isn't stored any more, and say so.
+
+**Effort and risk.** S. Low.
+
+**Stored data.** None.
+
+### BUG-198. The docs speak of a strict Content Security Policy, and the app has none
+
+Area: Security, build. Severity: Medium. Confidence: Confirmed in the built page. Effort: S. Fix risk: Medium (a list that is too short breaks sign-in or sync). Worth fixing: Yes.
+
+- **Performance and storage.** None. The page is 1.4 kB longer.
+
+**What happens.** `docs/PLAN.md`, `docs/MIGRATION_HISTORY.md` and `CLAUDE.md` name a strict Content Security Policy as the first defence of the data on the device. `index.html` had none, no code made one, and GitHub Pages sends no such header. So nothing held back a mistake in the code or in a library: a script that got into the page could have sent everything to any website.
+
+**How likely.** No such mistake is known. React escapes what it shows, the app never writes HTML from text, and it has few libraries. What was missing is the second lock, which the docs said was there.
+
+**Where.** `index.html`, `vite.config.ts`.
+
+**Suggested fix.** A `<meta http-equiv="Content-Security-Policy">`, as a page on GitHub Pages can't send a header. It starts from "nothing" and names each host with its reason.
+
+**Effort and risk.** S. Medium: the journeys use a pretend Google, so a host that only the real one needs would be missed there.
+
+**Stored data.** None.
+
+**Status. Fixed** (2026-12-28). The build puts the policy into the page before anything that loads (`src/lib/site-policy.ts`, `vite.config.ts`). The browser now refuses scripts written in the page, text run as code, and every request to a host that isn't listed. Listed are this site, the price, rate and wallet services, and Google. Google's four domains are allowed whole: Google names no full list for its folder picker, and a missing host would lock people out of sync. A host that the code asks and the list doesn't have, or the other way round, fails `tests/site-policy.test.ts`; the journey "a phone with everything in it gets the new release" looks for the policy in the page that was built; a refused request fails any journey, as the browser writes an error for it (tried: without the host of the exchange rates, "a fund and a coin: bought, sold and priced" fails). Checked with the real public scripts of Google in Chromium, without an account: sign-in's script and its window, the picker's script and its frame, with nothing refused. What it doesn't cover: another site can still show the app in a frame (a `<meta>` can't forbid that), where the page itself, a link or a new window goes, and requests of the service worker, which only asks this site. Anybody can also receive data on Google's domains, in a form of their own for example. Not tried: what lies behind a real sign-in, and Safari. Both are on the list in `e2e/README.md` to check by hand. The development server has no policy, as it needs scripts in the page.
+
+### BUG-199. A new release deletes what other apps on the same website have kept
+
+Area: Offline, release. Severity: Low. Confidence: Confirmed in the browser. Effort: S. Fix risk: Low. Worth fixing: Yes.
+
+- **Performance and storage.** None.
+
+**What happens.** The app's worker keeps its copy for use offline in one of the browser's caches. The browser has one list of caches for the whole website (name.github.io), not one for each app on it. When the worker of a new release took over, it deleted every cache but its own, so also those of any other app there. All releases up to v1.4.0 do so.
+
+**How likely.** Only for somebody who uses another app on the same name.github.io that keeps something in such a cache. As a rule that is its copy for use offline, which it gets again at its next opening with a connection. Until then it may not open without one. The data of this app isn't touched, and neither is what the other app keeps in a database or in `localStorage`.
+
+**Where.** `public/sw.js`, the answer to "activate" (lines 83 and 84 in v1.3.0).
+
+**Suggested fix.** Delete only old caches of our own. Their names start with `pf-`.
+
+**Effort and risk.** S. Low: every release so far has used one name, `pf-shell-v1`, so nothing of ours is left behind.
+
+**Stored data.** None.
+
+**Status. Fixed** (2026-12-29). The worker deletes only caches whose name starts with `pf-`, and of those it leaves the app's copy. `tests/release.test.ts` checks which ones go. The journey "a phone with everything in it gets the new release" puts another app's cache on the phone and finds it whole after the new release took over; with the old line put back it fails.
+
+Left: releases up to v1.4.0 still do it once more when they take over in a rollback.
+
+### BUG-200. A name that is one very long word makes the Manage screen wider than the phone
+
+Area: Manage, layout. Severity: Low. Confidence: Confirmed in the browser. Effort: S. Fix risk: Low. Worth fixing: Yes, small.
+
+- **Performance and storage.** None.
+
+**What happens.** A person, account or category whose name has a word of 38 letters or more, without a space in it, isn't broken over two lines on the Manage screen. On a phone of 390 px the page becomes 409 px wide for a person or an account, and 457 px for a category. On a phone of 320 px a word of 30 letters is already too long. In the pretend phone of the journeys a tap on the bottom bar then missed it. A real phone wasn't tried.
+
+**How likely.** Rare: names with spaces are broken as they should be, also long ones, and a word of 32 letters still fits. The other screens weren't seen with such a name, as the tap missed.
+
+**Where.** `P/ui/Accounts.tsx`, the first `<span>` of each row in the three lists.
+
+**Suggested fix.** `min-w-0 [overflow-wrap:anywhere]` on it, as other lists have. Look at the other screens with such a name too.
+
+**Effort and risk.** S. Low.
+
+**Stored data.** None.
+
+### BUG-201. The search under Transactions can miss a note with an accent
+
+Area: Transactions, search. Severity: Low. Confidence: Confirmed by probe. Effort: S. Fix risk: Low. Worth fixing: Yes, small.
+
+- **Performance and storage.** The search takes a little longer, only while it has words in it. With 200,000 entries it was about 35 ms instead of 15 ms.
+
+**What happens.** An "é" can be stored in two ways that look the same: as one sign, or as an "e" with an accent after it. The search compares the signs. So "café" typed one way doesn't find a note "Café" that is stored the other way, and the totals above the list leave that entry out.
+
+**How likely.** Rare. A keyboard gives the first form. The second can come with an imported file or a text that was copied.
+
+**Where.** `compileTxnFilter` in `P/domain/transactions.ts`.
+
+**Suggested fix.** Bring both texts to one form with `normalize("NFC")` before they are compared. The note stays as it was stored.
 
 **Effort and risk.** S. Low.
 

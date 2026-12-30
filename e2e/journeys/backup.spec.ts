@@ -184,10 +184,9 @@ test("backups taken, refused and restored", async ({ world }) => {
       await app.unlockBackup(tablet, app.PASSWORD);
       await app.restore(tablet);
       await safe(rent, tablet);
-      // The release before doesn't know them. It says what to do, and keeps what it has.
       await app.openBackup(old, file); // it has the password from the one before
-      await expect(old.page.getByText(/made by a newer version of the app.*update the app on this device first/).first()).toBeVisible();
-      await safe(last, old);
+      await app.restore(old);
+      await safe(rent, old);
     });
   });
 });

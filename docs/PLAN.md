@@ -30,7 +30,7 @@ future calculator we add.
 | **Encryption** | **Envelope encryption.** A random per-folder **DEK** (AES-GCM-256) encrypts snapshots/backups (`pfdb-v2`, IV + ciphertext only). The passphrase-derived **KEK** wraps the DEK in a shared, versioned **keyring** file in the folder (`pf-keyring-v1`: `{version, dekId, kdf, wrappedDEK}`). Changing/resetting the password **re-wraps the same DEK** → old snapshots/backups stay decryptable and the shared folder never breaks. See *Vault: envelope encryption* below and `docs/MIGRATION_HISTORY.md`. |
 | **Mobile** | Responsive (Tailwind mobile-first) + installable PWA + `navigator.storage.persist()`; **file backup is the durability backbone** |
 | **Hosting** | Plain `github.io` for now (origin isolation + Public Suffix List already prevent cross-site reads); custom domain later, no code change |
-| **Security** | Primary control = no XSS (strict CSP, React escaping, no `dangerouslySetInnerHTML`, minimal deps). Key storage is secondary defense-in-depth |
+| **Security** | Primary control = no XSS (React escaping, no `dangerouslySetInnerHTML`, minimal deps). Behind it a Content Security Policy that the build writes into the page (`src/lib/site-policy.ts`, in every release after v1.4.0, BUG-198): only own and Google's scripts, none written in the page, and requests only to the hosts listed there with their reasons. It is a `<meta>`, as GitHub Pages sends no headers of ours, so it can't forbid that another site shows the app in a frame, it doesn't cover where the page itself, a link or a new window goes, or the service worker's own requests, and anybody can receive data on Google's hosts. Key storage is secondary defense-in-depth |
 
 ## Legacy data / data-quality (locked)
 

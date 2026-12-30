@@ -44,6 +44,8 @@ test("a phone with everything in it gets the new release", async ({ world }) => 
   const laptop = await world.device("laptop", "previous");
   await sync.join(world, laptop);
   const before = records(await phone.stored());
+  // The browser has one list of caches for all apps on this website (BUG-199).
+  await phone.page.evaluate(async () => (await caches.open("other-app")).put("/other-app/", new Response("its page")));
 
   await test.step("the release comes out while a form is half filled in: it waits for the person", async () => {
     await app.go(phone, "Transactions");
@@ -59,6 +61,9 @@ test("a phone with everything in it gets the new release", async ({ world }) => 
     await app.press(phone, "Reload");
     await app.go(phone, "Settings");
     await expect(phone.page.getByText(/^Version .* of the app is ready/)).toBeHidden();
+    const neighbour = await phone.page.evaluate(async () => (await (await caches.open("other-app")).match("/other-app/"))?.text());
+    expect(neighbour, "what another app on this website has kept").toBe("its page");
+    await expect(phone.page.locator('meta[http-equiv="Content-Security-Policy"]'), "the build's policy (BUG-198)").toHaveCount(1);
   });
   book.entries.Tea = 40;
   book.balances["City Bank"] = 249_260;
@@ -123,16 +128,7 @@ async function version(phone: Device): Promise<string> {
 
 /** Wait until the worker of the build a device was given last serves its page. */
 const workerIsNew = (phone: Device, was: string): Promise<void> =>
-  expect.poll(() => servedBy(phone)).not.toBe(was);
-const servedBy = (phone: Device): Promise<string> =>
-  phone.page.evaluate(
-    () =>
-      new Promise<string>((tell) => {
-        navigator.serviceWorker.addEventListener("message", (e) => tell(String((e.data as { build?: unknown }).build)), { once: true });
-        navigator.serviceWorker.startMessages();
-        navigator.serviceWorker.controller?.postMessage({ type: "which-build" });
-      }),
-  );
+  expect.poll(() => phone.servedBy()).not.toBe(was);
 
 for (const trouble of ["down", "half", "cut", "stuck", "untyped", "source"] as const) {
   test(`the website is ${trouble} while a release goes out`, async ({ world }) => {
@@ -142,7 +138,7 @@ for (const trouble of ["down", "half", "cut", "stuck", "untyped", "source"] as c
     await app.addAccount(phone, { name: "City Bank", currency: "INR", opening: "500" });
     const book: Book = { balances: { "City Bank": 500 }, entries: {} };
     await safe(book, phone);
-    const [before, worker] = [await version(phone), await servedBy(phone)];
+    const [before, worker] = [await version(phone), await phone.servedBy()];
     const opens = (): Promise<void> => expect(app.button(phone.page, "Dashboard")).toBeVisible();
 
     phone.publish("next");
@@ -186,7 +182,7 @@ test("a phone whose worker of the release before kept a page without its scripts
   await app.addAccount(phone, { name: "City Bank", currency: "INR", opening: "500" });
   const book: Book = { balances: { "City Bank": 500 }, entries: {} };
   await safe(book, phone);
-  const worker = await servedBy(phone);
+  const worker = await phone.servedBy();
   phone.publish("current");
   phone.siteIs("half");
   await phone.page.reload();

@@ -1029,16 +1029,22 @@ section("[recurring sync] a rule that this version can't read stays in the brows
   }
 }
 
-section("[recurring sync] backups");
+section("[recurring sync] backups, and the format that they and the snapshots say");
 {
   const h = await Household.start();
   const { phone } = h;
   const before = await phone.store.exportDocument();
   ok(!("recurring" in before.data), "without a rule the backup has no such list");
   eq(before.schemaVersion, 3, "…and the format it had");
+  const forTheFolder = async (): Promise<string> => {
+    const { schemaVersion, data } = await phone.store.exportForPublish();
+    return `${schemaVersion} ${(data as Record<string, unknown[]>).recurring?.length}`;
+  };
+  eq(await forTheFolder(), "3 undefined", "…and so has the snapshot for the folder, so a device with version 1.3.0 can go on loading it");
   await phone.store.saveRecurring(sampleRule());
   const backup = await phone.store.exportDocument();
   eq(`${backup.schemaVersion} ${(backup.data as Record<string, unknown[]>).recurring?.length}`, "5 1", "with one it has it, and says 5");
+  eq(await forTheFolder(), "5 1", "…as does the snapshot: version 1.3.0 knows formats up to 4, so this number makes it refuse both");
   await phone.store.deleteTransaction(`${NF}:${back(2)}`);
   await phone.store.reconcileAutopay(NEXT);
   await tick();

@@ -80,7 +80,8 @@ self.addEventListener("install", (event) => {
 self.addEventListener("activate", (event) => {
   event.waitUntil(
     (async () => {
-      const keys = await caches.keys();
+      // Only our own: the caches of other apps on the same website are in this list too.
+      const keys = (await caches.keys()).filter((k) => k.startsWith("pf-"));
       await Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)));
       await self.clients.claim();
       // Tell every open page which release now serves it. A page of another release offers a

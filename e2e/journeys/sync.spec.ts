@@ -395,30 +395,65 @@ test("one device still has the release before this one", async ({ world }) => {
   Object.assign(book.entries, { Lunch: 600, Taxi: 80 });
   await safe(book, phone, laptop);
 
-  const netflix = { "2026-12-05": 649 };
-  await test.step("the laptop adds a recurring expense, which the old one can't read: it says so, keeps what it has and takes a new entry", async () => {
+  await test.step("the laptop adds a recurring expense, and the old one takes it over with its payment", async () => {
     await rec.addRule(laptop, { name: "Netflix", amount: "649", every: "Every month", first: "05/12/2026", account: "City Bank" });
     await sync.send(world, laptop);
-    await phone.reload();
-    await expect(phone.page.getByText(/made by a newer version of the app.*update the app on this device first/).first()).toBeVisible();
-    await app.addEntry(phone, { amount: "40", date: "15/12/2026", account: "City Bank", note: "Bus" });
-    await world.minutes(1);
+    await sync.load(world, phone);
   });
-  const balance = book.balances["City Bank"];
-  await safe({ balances: { "City Bank": balance - 40 }, entries: { ...book.entries, Bus: 40 } }, phone);
-  await sync.load(world, laptop);
-  await safe({ ...book, balances: { "City Bank": balance - 649 }, recurring: { Netflix: netflix } }, laptop);
+  book.balances["City Bank"] -= 649;
+  book.recurring = { Netflix: { "2026-12-05": 649 } };
+  await safe(book, phone, laptop);
 
-  await test.step("the old one is updated, and combines", async () => {
-    // It comes while nothing is loading. A page that is loaded in that moment can hang (BUG-196).
-    phone.publish("current");
-    await world.minutes(11);
-    await phone.comesBack();
-    await expect(phone.page.getByText(/^Version .* of the app is ready/)).toBeVisible();
+  await test.step("without a connection each changes something of its own, and three weeks later both add the payment of January", async () => {
+    await Promise.all([phone.offline(true), laptop.offline(true)]);
+    await app.addEntry(phone, { amount: "40", date: "15/12/2026", account: "City Bank", note: "Bus" });
+    await app.changeEntry(laptop, "Lunch", { amount: "650" });
+    await world.days(21); // to 5 January
+    await world.minutes(1); // it waits half a minute for Drive before it adds a payment
+  });
+  const balance = book.balances["City Bank"] - 649;
+  const recurring = { Netflix: { "2026-12-05": 649, "2027-01-05": 649 } };
+  await safe({ balances: { "City Bank": balance - 40 }, entries: { ...book.entries, Bus: 40 }, recurring }, phone);
+  await safe({ balances: { "City Bank": balance - 50 }, entries: { ...book.entries, Lunch: 650 }, recurring }, laptop);
+
+  await test.step("the old one combines", async () => {
+    await laptop.offline(false);
+    await sync.signInAgain(laptop);
+    await sync.send(world, laptop);
+    await phone.offline(false);
+    await sync.signInAgain(phone);
     await sync.startMerge(phone);
     await sync.finishMerge(phone);
     await sync.sent(world, phone);
     await sync.load(world, laptop);
   });
-  await safe({ balances: { "City Bank": balance - 649 - 40 }, entries: { ...book.entries, Bus: 40 }, recurring: { Netflix: netflix } }, phone, laptop);
+  const both: Book = { balances: { "City Bank": 50_000 - 650 - 210 - 80 + 30_000 - 2 * 649 - 40 }, entries: { ...book.entries, Lunch: 650, Bus: 40 }, recurring };
+  await safe(both, phone, laptop);
+
+  await test.step("the old one is updated with an entry that it hasn't sent, and combines", async () => {
+    const worker = await phone.servedBy();
+    await phone.offline(true);
+    await app.addEntry(phone, { amount: "30", date: "05/01/2027", account: "City Bank", note: "Tea" });
+    await app.addEntry(laptop, { amount: "90", date: "05/01/2027", account: "City Bank", note: "Book" });
+    await sync.send(world, laptop);
+    await phone.offline(false);
+    // It tries to send, finds the laptop's file, and keeps its entry until the person has reviewed that.
+    await world.minutes(11);
+    await expect(phone.page.getByText(/^Your other devices have newer changes\. .* before this device sends its own/)).toBeVisible();
+    // Only then the release, while nothing is loading and nothing is on its way to Drive: an old worker that is
+    // busy with a request in that moment can hold the new one up (BUG-196).
+    phone.publish("current");
+    await world.minutes(11);
+    await phone.comesBack();
+    await expect(phone.page.getByText(/^Version .* of the app is ready/)).toBeVisible();
+    await phone.reload();
+    expect(await phone.servedBy(), "the new release").not.toBe(worker);
+    await sync.startMerge(phone);
+    await sync.finishMerge(phone);
+    await sync.sent(world, phone);
+    await sync.load(world, laptop);
+  });
+  both.balances["City Bank"] -= 30 + 90;
+  Object.assign(both.entries, { Tea: 30, Book: 90 });
+  await safe(both, phone, laptop);
 });

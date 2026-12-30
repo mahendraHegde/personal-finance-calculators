@@ -29,8 +29,8 @@ dialog must work well on both.
 
 ## Every feature explains itself
 
-People who use the app don't know all of its features, or what each one is for. There is no manual,
-so the app has to tell them, at the place where they need it.
+People who use the app don't know all of its features, or what each one is for. There is no manual
+but the short README, so the app has to tell them, at the place where they need it.
 
 - A new or changed feature ships with its explanation in the same change: what it does, when it is
   useful, and what it changes (balances, net worth, reports, other devices). Use an ⓘ (`InfoTip`)
@@ -42,6 +42,23 @@ so the app has to tell them, at the place where they need it.
   example "For reporting only" and "Leave out of net worth").
 - Before calling a change done, read the screen as someone who has never seen the feature: it should
   be clear what it is for and when to use it.
+
+## The README is for the people who use the app
+
+`README.md` is the first thing that somebody new reads, and most of them aren't developers.
+
+- MUST: a change that makes a sentence in it untrue, or adds something that somebody new would want to
+  know (a feature, a service that is asked, a step to set something up), updates it in the same change.
+  A push shows it on GitHub before the app has the change, so release soon after such a push.
+- Say what it does for the reader, in a line or two and in plain words. How it works inside goes in
+  `docs/`, and the details of a feature go in its ⓘ in the app.
+- Write it as you would tell a friend. No sales talk ("powerful", "seamless", "modern"), no filler,
+  no emoji, not three words where one will do, and no sentence that says the last one again.
+- Check each claim against the app before you write it, names of buttons and screens included. No
+  number without knowing where it comes from.
+- What people have to know so that they don't lose data comes before any feature list gets longer.
+- Notes for developers stay short, at the end, with links to where the rest is. Don't write another
+  guide for them: this file, `docs/` and `e2e/README.md` are it.
 
 ## Performance, memory and storage: weigh cost against benefit
 
@@ -141,16 +158,21 @@ How a journey works:
 
 ## Privacy and security
 
-- This repository is public. Nothing committed (code, tests, fixtures, docs, commit messages,
-  handoff notes, screenshots) may contain personal or organisation details: no real names, email
-  addresses, phone numbers, home addresses, employers or client names, bank or account numbers,
-  real balances, real wallet addresses, or local machine paths that show a user name. Use made-up
-  names and figures in tests and examples, and read every new file and diff for this before it is
-  committed.
+- MUST: never commit personal data. This repository is public, and so is its history: what was
+  committed once stays readable, also when a later commit takes it out. Nothing committed (code,
+  tests, fixtures, docs, commit messages, handoff notes, screenshots) may contain personal or
+  organisation details: no real names (this repository's own address aside), email addresses,
+  phone numbers, home addresses, employers or client names, bank or account numbers, real
+  balances, real wallet addresses, or local machine paths that show a user name. Use made-up names
+  and figures in tests and examples. An answer copied from a real service gets made-up addresses
+  and amounts before it becomes a test's data. Read every new file and diff for this before it is
+  committed. If something did get in, tell the owner at once.
 - Only public market data leaves the device: tickers, currency codes, dates and public wallet
   addresses. Never amounts, names, notes or account details.
 - No secrets in the client or the repo (the Google OAuth client ID is the only credential). No
-  `dangerouslySetInnerHTML`, keep the CSP strict, add dependencies sparingly.
+  `dangerouslySetInnerHTML`, add dependencies sparingly. Keep the Content Security Policy strict
+  (`src/lib/site-policy.ts`, written into the page by the build): a new host goes in with its reason,
+  never a wildcard for convenience. It can't forbid that another site shows the app in a frame.
 
 ## Data safety comes first
 

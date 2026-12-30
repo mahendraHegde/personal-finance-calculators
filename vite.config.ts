@@ -4,6 +4,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { defineConfig, type Plugin } from "vite";
 import pkg from "./package.json";
 import { stampServiceWorker } from "./src/lib/release";
+import { withSitePolicy } from "./src/lib/site-policy";
 
 // Which release this build is: the version in package.json and the moment it was built. The app
 // shows them (src/version.ts) and the service worker carries the same pair, so a page left open
@@ -25,10 +26,16 @@ function serviceWorkerBuild(): Plugin {
   };
 }
 
+/** Write whom the page may talk to into index.html. Not on the development server, which needs scripts
+ *  in the page and a socket. */
+function sitePolicy(): Plugin {
+  return { name: "site-policy", apply: "build", transformIndexHtml: withSitePolicy };
+}
+
 // https://vite.dev/config/
 export default defineConfig(({ command }) => ({
   base: "/personal-finance-calculators/",
-  plugins: [react(), tailwindcss(), serviceWorkerBuild()],
+  plugins: [react(), tailwindcss(), serviceWorkerBuild(), sitePolicy()],
   define:
     command === "build"
       ? { __APP_VERSION__: JSON.stringify(pkg.version), __APP_BUILT_AT__: JSON.stringify(builtAt) }

@@ -1,6 +1,7 @@
 // Tests for Solana wallet holdings: address maths (checked against real on-chain accounts), the
-// API parsers (fixtures shaped like real responses captured 2026-12-05), the wallet read driven by
-// a stub network, the refresh plan, and the store's atomic apply. No network here.
+// API parsers, the wallet read driven by a stub network, the refresh plan, and the store's atomic
+// apply. No network here. The fixtures have the shape of real responses (seen on 2026-12-05), with
+// the public tokens, vaults and prices of that day. The wallets, positions and amounts are made up.
 
 import { associatedTokenAddress, base58Decode, base58Encode, isSolanaAddress, TOKEN_2022_PROGRAM } from "../src/lib/solana/address";
 import { DEFAULT_SOLANA_TOKENS, SOL_MINT, trackedSolanaTokens } from "../src/features/portfolio/domain/solana";
@@ -46,6 +47,10 @@ const JL_USDC = "9BEcn9aPEmhSPbPQeFGjidRiEKki46fVQDyPpSQXPA2D";
 // Made-up wallets (valid addresses that belong to nobody we know of).
 const W1 = base58Encode(new Uint8Array(32).fill(7));
 const W2 = base58Encode(new Uint8Array(32).fill(9));
+// Made-up positions: a loan and two Kamino obligations.
+const LOAN = base58Encode(new Uint8Array(32).fill(11));
+const LENDING = base58Encode(new Uint8Array(32).fill(12));
+const MULTIPLY = base58Encode(new Uint8Array(32).fill(13));
 
 section("[solana] addresses: base58, public-address check, token account derivation");
 {
@@ -82,32 +87,34 @@ section("[solana] addresses: base58, public-address check, token account derivat
 section("[solana] parsers: Jupiter Earn, Jupiter Borrow, Kamino");
 {
   const earn = parseJupiterEarn([
-    { token: { address: JL_USDC, symbol: "jlUSDC", decimals: 6, asset: { address: USDC, symbol: "USDC", decimals: 6, price: "0.999605054445" } }, ownerAddress: W1, shares: "6042577712", underlyingAssets: "6478829057" },
+    { token: { address: JL_USDC, symbol: "jlUSDC", decimals: 6, asset: { address: USDC, symbol: "USDC", decimals: 6, price: "0.999605054445" } }, ownerAddress: W1, shares: "2310987654", underlyingAssets: "2480123457" },
     { token: { address: "Cmn4v2wipYV41dkakDvCgFJpxhtaaKt11NyWV8pjSE8A", symbol: "jlUSDT", decimals: 6, asset: { symbol: "USDT", decimals: 6, price: "1" } }, ownerAddress: W1, shares: "0", underlyingAssets: "0" },
     { token: { address: "x" }, ownerAddress: W1, shares: "5", underlyingAssets: "5" },
   ]);
   eq(earn.found.length, 1, "only deposits with shares; an empty one (0 shares) is skipped");
   eq(earn.unreadable, 1, "a malformed row is counted as unreadable, never silently dropped");
-  // 6,478.829057 USDC × $0.999605054445 = $6,476.270272 (computed with Decimal).
-  near(earn.found[0]!.position.valueUsd!, 6476.270272262333, 1e-12, "Earn value = underlying assets × the asset's price");
+  // 2,480.123457 USDC × $0.999605054445 = $2,479.143943264807: the price is $0.000394945555 under a
+  // dollar, and 2,480.123457 times that is $0.979513735193.
+  near(earn.found[0]!.position.valueUsd!, 2479.143943264807, 1e-12, "Earn value = underlying assets × the asset's price");
   eq(linkKey(earn.found[0]!.position.link), `jupiter-earn:${JL_USDC}`, "keyed by the receipt token");
   eq(earn.found[0]!.position.receipts?.join(), `token:${JL_USDC}`, "and marks the receipt token so it isn't counted again as a balance");
-  const numeric = parseJupiterEarn([{ token: { address: JL_USDC, asset: { symbol: "USDC", decimals: 6, price: "1" } }, ownerAddress: W1, shares: 6042577712, underlyingAssets: 6478829057 }]);
-  ok(numeric.unreadable === 0 && numeric.found[0]?.position.valueUsd === 6478.829057, "amounts sent as whole numbers instead of strings still read (a format change doesn't zero anything)");
+  const numeric = parseJupiterEarn([{ token: { address: JL_USDC, asset: { symbol: "USDC", decimals: 6, price: "1" } }, ownerAddress: W1, shares: 2310987654, underlyingAssets: 2480123457 }]);
+  ok(numeric.unreadable === 0 && numeric.found[0]?.position.valueUsd === 2480.123457, "amounts sent as whole numbers instead of strings still read (a format change doesn't zero anything)");
   const noAsset = parseJupiterEarn([{ token: { address: JL_USDC }, ownerAddress: W1, shares: "5", underlyingAssets: "5" }, { token: { address: JL_USDC, asset: { decimals: 6 } }, ownerAddress: W1, shares: "5" }]);
   ok(noAsset.found.length === 0 && noAsset.unreadable === 2, "a deposit without its asset, or without its amount, is unreadable");
 
   const borrow = parseJupiterBorrow([
     {
-      id: 11039, address: "GvFgQu2KSSbocaDNgr1wbuLqBSPGjTH86ZkSusYnZ6W7", ownerAddress: W1, supply: "268037739525", borrow: "9276452569",
+      id: 900000001, address: LOAN, ownerAddress: W1, supply: "12345678901", borrow: "321987654",
       vault: { supplyToken: { symbol: "WSOL", uiSymbol: "SOL", decimals: 9, price: "57.022466036011" }, borrowToken: { symbol: "USDC", uiSymbol: "USDC", decimals: 6, price: "0.999519976384" } },
     },
     { id: 1, address: "closed1111111111111111111111111111111111111", ownerAddress: W1, supply: "0", borrow: "0", vault: { supplyToken: { decimals: 9, price: "1" }, borrowToken: { decimals: 6, price: "1" } } },
   ]);
   ok(borrow.found.length === 1 && borrow.unreadable === 0, "a closed position (nothing supplied or borrowed) is skipped, not unreadable");
-  // 268.037739525 SOL × 57.022466036011 − 9,276.452569 USDC × 0.999519976384 = 6,012.173246.
-  near(borrow.found[0]!.position.valueUsd!, 6012.173245739300, 1e-12, "Borrow value = collateral minus debt, each in its own decimals and price");
-  eq(borrow.found[0]!.position.name, "Jupiter Borrow SOL/USDC #11039", "named by its pair and position number");
+  // 12.345678901 SOL × $57.022466036011 = $703.981055823770, and 321.987654 USDC × $0.999519976384 =
+  // $321.833092322020. The first minus the second is $382.147963501750.
+  near(borrow.found[0]!.position.valueUsd!, 382.14796350175, 1e-12, "Borrow value = collateral minus debt, each in its own decimals and price");
+  eq(borrow.found[0]!.position.name, "Jupiter Borrow SOL/USDC #900000001", "named by its pair and position number");
   eq(parseJupiterBorrow([{ id: 3, address: "B3", ownerAddress: W1, supply: "1", vault: { supplyToken: { decimals: 9 }, borrowToken: { decimals: 6 } } }, { address: "B4" }]).unreadable, 2, "a loan without its debt amount, or without its vault, is unreadable");
 
   const kamino = parseKamino({
@@ -119,18 +126,19 @@ section("[solana] parsers: Jupiter Earn, Jupiter Borrow, Kamino");
       earn: { indexed: false, errors: [] },
     },
     lending: [
-      { obligation: "BJM8Q1VxEzWFyicynFAMguds4755736mZqnp27Ye1RbZ", netValue: "167269.90192897667422", totalDepositValue: "253981.5589128123095", totalBorrowValue: "86711.656983835635277", deposits: [{ symbol: "SOL" }, { symbol: "JitoSOL" }], borrows: [{ symbol: "USDC" }] },
+      { obligation: LENDING, netValue: "3086.69134691246913469", totalDepositValue: "4321.12345678901234567", totalBorrowValue: "1234.43210987654321098", deposits: [{ symbol: "SOL" }, { symbol: "JitoSOL" }], borrows: [{ symbol: "USDC" }] },
       { netValue: "5" },
       { obligation: "OBnull", netValue: null, value: "10000", totalDepositValue: "10000", totalBorrowValue: "9000" },
     ],
-    staking: [{ mint: "KMNo3nJsBXfcpJTVhZcXLW7RmTwTt4GVFE7suUBo9sS", symbol: "KMNO", farm: "2sFZDpBn4sA42uNbAD6QzQ98rPSmqnPyksYe6SJKVvay", value: "1820.3973757677893666" }],
-    liquidity: [{ strategy: "CEz5keL9hBCUbtVbmcwenthRMwmZLupxJ6YtYAgzp4ex", shareMint: "H8wNfbUU5E4gmkMdgvwH9AeDJhvxzrea3FdJes5sFNY", netValue: "184.92653458323631684" }],
+    staking: [{ mint: "KMNo3nJsBXfcpJTVhZcXLW7RmTwTt4GVFE7suUBo9sS", symbol: "KMNO", farm: "2sFZDpBn4sA42uNbAD6QzQ98rPSmqnPyksYe6SJKVvay", value: "210.98765432109876543" }],
+    liquidity: [{ strategy: "CEz5keL9hBCUbtVbmcwenthRMwmZLupxJ6YtYAgzp4ex", shareMint: "H8wNfbUU5E4gmkMdgvwH9AeDJhvxzrea3FdJes5sFNY", netValue: "65.43210987654321098" }],
     // Kamino answered these with errors or before indexing: a missing price can read as "0".
-    multiply: [{ obligation: "Asp7vdKh5Acf2QxDh1ivpoaR7WCiFXZaokcVZdcK1t3m", netValue: "0" }],
+    multiply: [{ obligation: MULTIPLY, netValue: "0" }],
     earn: [{ vault: "Vau1t111111111111111111111111111111111111111", netValue: "50" }],
   });
   eq(kamino.positions.length, 3, "every readable position in the sections Kamino fully answered");
-  near(kamino.positions.find((p) => p.link.kind === "kamino" && p.link.section === "lending")!.valueUsd!, 167269.90192897667, 1e-12, "lending at its net value (deposits minus borrows)");
+  // 4,321.12345678901234567 deposited − 1,234.43210987654321098 borrowed = 3,086.69134691246913469.
+  near(kamino.positions.find((p) => p.link.kind === "kamino" && p.link.section === "lending")!.valueUsd!, 3086.691346912469, 1e-12, "lending at its net value (deposits minus borrows)");
   eq(kamino.positions[0]!.name, "Kamino Lending SOL+JitoSOL/USDC", "named by what's deposited and borrowed");
   eq(kamino.positions.find((p) => p.name.includes("Staking"))!.name, "Kamino Staking KMNO", "staking named by its token");
   eq(kamino.unreadable, 2, "a position without an address, and one whose net value is missing, are unreadable, not invented");

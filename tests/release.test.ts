@@ -55,12 +55,12 @@ section("[release] the new worker tells every open page which build serves it, o
       matchAll: async (o: { type?: string }) => (o.type === "window" ? pages : []),
     },
   };
-  const caches = { keys: async () => ["pf-shell-v1", "old"], delete: async (k: string) => void steps.push(`deleted ${k}`) };
+  const caches = { keys: async () => ["pf-shell-v1", "pf-old", "other-app"], delete: async (k: string) => void steps.push(`deleted ${k}`) };
   new Function("self", "caches", "fetch", stampServiceWorker(worker, BUILD_1))(self, caches, async () => new Response(""));
   let work: Promise<unknown> = Promise.resolve();
   listeners.get("activate")!({ waitUntil: (p) => (work = p) });
   await work;
-  eq(steps.join(", "), "deleted old, claimed, told page 1, told page 2", "it takes over the pages first, then tells each of them");
+  eq(steps.join(", "), "deleted pf-old, claimed, told page 1, told page 2", "it takes over the pages first, then tells each of them, and leaves what another app on the same website keeps alone");
   eq(JSON.stringify(pages[0].sent), JSON.stringify([{ type: "app-build", build: BUILD_1 }]), "the message names the build");
   const ask = listeners.get("message") as unknown as (event: { data: unknown; source: unknown }) => void;
   const asker = { sent: [] as unknown[], postMessage(m: unknown) { this.sent.push(m); } };

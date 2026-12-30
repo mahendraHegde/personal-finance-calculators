@@ -93,6 +93,10 @@ computer. So before a release, on real devices and with the real Drive:
 10. In Settings, refresh the exchange rates, and compare one of them with another source.
 11. On an iPhone, with changes on two devices: in "Combine both devices", a tap on one of the two choices
     in the first second does nothing.
+12. The browser now refuses every website that isn't on the app's list (`src/lib/site-policy.ts`), and the
+    journeys only know a pretend Google. So on a computer, an iPhone and an Android phone: disconnect Drive, sign
+    in again, pick the folder, and sync. When one of them does nothing, the browser's console names what
+    it refused.
 
 The journeys only know the form of the answers that the app was written for, not whether the real
 services still use it.

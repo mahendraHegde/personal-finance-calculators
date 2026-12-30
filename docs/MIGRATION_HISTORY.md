@@ -184,9 +184,11 @@ We accept this because **the local portfolio data is already stored as plaintext
 IndexedDB** — the passphrase only ever protected the *Drive snapshots and exported backups*,
 not the local DB. So an attacker with script execution in the origin can already read all the
 data directly; exfiltrating the DEK exposes no *additional* data (the shared folder's
-snapshots contain the same data). The primary control remains **preventing XSS** (strict CSP,
-React escaping, no `dangerouslySetInnerHTML`, minimal dependencies); key storage is
-secondary defense-in-depth. Given the intended use (a family's own shared folder, no
+snapshots contain the same data). The primary control remains **preventing XSS** (React
+escaping, no `dangerouslySetInnerHTML`, minimal dependencies, and after v1.4.0 a Content
+Security Policy that limits which scripts run and which hosts can be asked, see
+`src/lib/site-policy.ts`; there was none before, BUG-198); key storage is secondary
+defense-in-depth. Given the intended use (a family's own shared folder, no
 "revoke a member" adversary) the trade-off is sound. Revisit it if the local DB ever becomes
 encrypted-at-rest.
 
