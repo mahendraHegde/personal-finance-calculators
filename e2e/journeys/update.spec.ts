@@ -107,10 +107,13 @@ test("a phone with everything in it gets the new release", async ({ world }) => 
     await sync.finishMerge(laptop);
     await laptop.page.close();
     await laptop.reload();
+    // With a connection the app asks about the phone's file when it is loaded again, over what `safe` looks at.
+    await laptop.offline(true);
     await sync.undoMerge(laptop);
   });
   const recurring = { Netflix: { "2026-12-05": 649 } };
   await safe({ ...book, balances: { ...book.balances, "City Bank": 249_260 - 649 }, recurring }, laptop);
+  await laptop.offline(false);
   await sync.startMerge(laptop);
   await sync.finishMerge(laptop);
   await sync.sent(world, laptop);
