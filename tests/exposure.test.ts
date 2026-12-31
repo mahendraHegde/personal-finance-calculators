@@ -62,6 +62,29 @@ section("[exposure] everyone, cash and holdings");
   near(rows.reduce((t, r) => t + r.value, 0), nw.assets, 1e-6, "in all, the net-worth assets split by account");
 }
 
+section("[exposure] an emptied account has no row, though its cents don't add up to 0 exactly (BUG-202)");
+{
+  // 250.30 less 100.10 and 150.20 leaves 0.00000000000003. The joint bank account: 0.10 and 0.20 against -0.30.
+  const left = 250.3 - 100.1 - 150.2;
+  ok(left > 0 && 0.1 + 0.2 - 0.3 > 0, "(both leave a little above 0)");
+  const emptied = exposureParts({
+    ...input,
+    balancesByPerson: new Map([
+      ["BRK", new Map([["p1", left]])],
+      ["BANK", new Map([["p1", 0.1 + 0.2], ["p2", -0.3]])],
+      ["USD", new Map([["p3", left]])],
+    ]),
+  });
+  const rows = exposureRows(emptied, "all", "all");
+  eq(show(rows), `BRK:15000 ${UNASSIGNED}:8500`, "only what has something in it");
+  eq(`${rows[0].cash} ${rows[0].cashNative}`, "0 0", "the broker has its holdings and no cash");
+  eq(emptied.unlinked.size, 0, "so nobody is asked to link the shares to it");
+  eq(exposureRows(emptied, "all", "cash").length, 0, "no cash anywhere");
+  eq(exposureOwners(emptied).join(","), "p1,p2", "and p3, who has nothing, isn't one to choose");
+  const cent = exposureParts({ ...input, balancesByPerson: new Map([["BRK", new Map([["p1", 0.01]])]]) });
+  eq(exposureRows(cent, "all", "cash").map((r) => `${r.id} ${r.cash}`).join(), "BRK 0.01", "one paisa is still money");
+}
+
 section("[exposure] filters");
 {
   eq(show(exposureRows(parts, "all", "holdings")), `BRK:15000 ${UNASSIGNED}:8500`, "holdings only: what Investments shows per account");
@@ -71,6 +94,8 @@ section("[exposure] filters");
   // p2: dollars 85,000; unassigned ETF 8,500; broker fund 4,000; bank share -20,000 counts as 0.
   eq(show(exposureRows(parts, "p2", "all")), `USD:85000 ${UNASSIGNED}:8500 BRK:4000`, "a negative share is not exposure");
   eq(exposureOwners(parts).join(","), "p1,p2", "the owners to choose from");
+  const overdrawn = exposureParts({ ...input, balancesByPerson: new Map([["BRK", new Map([["p1", -100]])]]) });
+  eq(show(exposureRows(overdrawn, "p1", "all")), "BRK:11000", "and a debt takes nothing off the holdings beside it");
 }
 
 section("[exposure] cash that may still hold money spent on holdings");

@@ -62,8 +62,8 @@ Tap an ⓘ anywhere in the app to read what something is for.
 
 ### Dashboard
 
-Net worth, how it is spread, and income against spending by month and by category. It shows no amounts until you
-tap a card. Transactions and Investments show them right away.
+Net worth, how it is spread by type, by currency and by account, and income against spending by month and by
+category. It shows no amounts until you tap a card. Transactions and Investments show them right away.
 
 ### Retirement calculator
 

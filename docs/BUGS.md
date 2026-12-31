@@ -4,7 +4,7 @@
 
 An audit of the Portfolio (investment) app at commit 3b065d6, the version that is deployed. The aim was to find and document problems, not to fix them. No source or test file was changed.
 
-There are 201 entries: 3 Critical, 44 High, 79 Medium and 75 Low. 130 are fixed and 70 are still open. 1 stays as it is, as the owner decided. BUG-80 and BUG-81 were added on 2026-12-18 by a later review of sync, BUG-82 and BUG-83 on 2026-12-19, and BUG-84 on 2026-12-19 while measuring B22 on the large test data. BUG-85 to BUG-107 were added on 2026-12-23 by a second check of the CSV import, which also ran every open import entry again on v1.1.0. All of them still happened there. `docs/BACKLOG.md` groups them into B30 to B38, which fixed them the same day. BUG-108 and BUG-109 were added on 2026-12-24 by the last review of what a deletion leaves behind. BUG-110 to BUG-125 were added on 2026-12-25 and 2026-12-26 by the reviews of the changes planned as v1.2.0, and are open. BUG-126 to BUG-129 were added on 2026-12-26 by the review before that release. BUG-130 to BUG-149 were added on 2026-12-26, after it, by a round of tests that use the app in a browser as a person does. All of them were seen there. BUG-130 to BUG-143 were fixed on 2026-12-26 and 2026-12-27. BUG-150 and BUG-151 were added the same day, each the cause of a journey that failed now and then: one in the browser, when the app is killed in the middle of a write, and one in the app, when "Review now" is tapped twice. BUG-152 was seen the same day, while testing what a lost answer from Drive does. BUG-153 to BUG-156 were found while the first 14 of them were fixed. BUG-157 to BUG-159 were found on 2026-12-27, while the journeys for broker files, bank files and wallets were written, and BUG-160 the same day, while checking what BUG-157 leaves behind. BUG-161 to BUG-174 were found the same day by the reviews of the fixes for BUG-150 to BUG-160. BUG-175 was found on 2026-12-28 by the first run of the journeys on GitHub, and fixed that day. BUG-176 to BUG-180 were found the same day by the reviews before the next release. BUG-176 was fixed that day, the others are open. BUG-181 to BUG-184 were found on 2026-12-29 by the last reviews of recurring payments, and are open. BUG-185 to BUG-197 were found the same day by two more reviews, GitHub's test run and the fixes for both, before recurring payments were released. BUG-185, BUG-186 and BUG-192 were fixed that day, the others are open. BUG-198 was found on 2026-12-28, while a new feature was planned, and fixed that day. BUG-199 was found on 2026-12-29 and fixed that day. BUG-200 and BUG-201 were found at that time too, and are open. What to fix first is in "Order of work" below the summary. Several entries are small and share one cause, so the number of separate fixes is lower than the number of entries.
+There are 202 entries: 3 Critical, 44 High, 79 Medium and 76 Low. 131 are fixed and 70 are still open. 1 stays as it is, as the owner decided. BUG-80 and BUG-81 were added on 2026-12-18 by a later review of sync, BUG-82 and BUG-83 on 2026-12-19, and BUG-84 on 2026-12-19 while measuring B22 on the large test data. BUG-85 to BUG-107 were added on 2026-12-23 by a second check of the CSV import, which also ran every open import entry again on v1.1.0. All of them still happened there. `docs/BACKLOG.md` groups them into B30 to B38, which fixed them the same day. BUG-108 and BUG-109 were added on 2026-12-24 by the last review of what a deletion leaves behind. BUG-110 to BUG-125 were added on 2026-12-25 and 2026-12-26 by the reviews of the changes planned as v1.2.0, and are open. BUG-126 to BUG-129 were added on 2026-12-26 by the review before that release. BUG-130 to BUG-149 were added on 2026-12-26, after it, by a round of tests that use the app in a browser as a person does. All of them were seen there. BUG-130 to BUG-143 were fixed on 2026-12-26 and 2026-12-27. BUG-150 and BUG-151 were added the same day, each the cause of a journey that failed now and then: one in the browser, when the app is killed in the middle of a write, and one in the app, when "Review now" is tapped twice. BUG-152 was seen the same day, while testing what a lost answer from Drive does. BUG-153 to BUG-156 were found while the first 14 of them were fixed. BUG-157 to BUG-159 were found on 2026-12-27, while the journeys for broker files, bank files and wallets were written, and BUG-160 the same day, while checking what BUG-157 leaves behind. BUG-161 to BUG-174 were found the same day by the reviews of the fixes for BUG-150 to BUG-160. BUG-175 was found on 2026-12-28 by the first run of the journeys on GitHub, and fixed that day. BUG-176 to BUG-180 were found the same day by the reviews before the next release. BUG-176 was fixed that day, the others are open. BUG-181 to BUG-184 were found on 2026-12-29 by the last reviews of recurring payments, and are open. BUG-185 to BUG-197 were found the same day by two more reviews, GitHub's test run and the fixes for both, before recurring payments were released. BUG-185, BUG-186 and BUG-192 were fixed that day, the others are open. BUG-198 was found on 2026-12-28, while a new feature was planned, and fixed that day. BUG-199 was found on 2026-12-29 and fixed that day. BUG-200 and BUG-201 were found at that time too, and are open. BUG-202 was found on 2026-12-30 by the review of B40, and fixed the day after. What to fix first is in "Order of work" below the summary. Several entries are small and share one cause, so the number of separate fixes is lower than the number of entries.
 
 **In scope.** Everything under `src/features/portfolio/` and the libraries it uses (`src/lib/money`, `fx`, `prices`, `sync`, `storage`, `crypto`, `google`, `solana`, `evm`, `util`), and how `src/App.tsx` mounts it. The retirement calculator was out of scope.
 
@@ -230,6 +230,7 @@ There are 201 entries: 3 Critical, 44 High, 79 Medium and 75 Low. 130 are fixed 
 | BUG-199 | A new release deletes what other apps on the same website have kept | Offline, release | Low | Confirmed in the browser | S | Low | None | Fixed |
 | BUG-200 | A name that is one very long word makes the Manage screen wider than the phone | Manage, layout | Low | Confirmed in the browser | S | Low | None | Yes, small |
 | BUG-201 | The search under Transactions can miss a note with an accent | Transactions, search | Low | Confirmed by probe | S | Low | Small cost while searching | Yes, small |
+| BUG-202 | An account that was emptied can show as "€0" on the Dashboard, with a warning about its cash | Dashboard, Allocation and By account / broker | Low | Confirmed in the browser | S | Low | None | Fixed |
 
 ## Order of work
 
@@ -4995,7 +4996,7 @@ A full Chrome 158 was left out: it stopped at plain reloads too, without a new r
 
 So it isn't the code in the worker, and Playwright only makes it more frequent. In a hang the old worker asked the website, which answered within milliseconds, but the answer never reached the worker. It was stopped a second later, so its own limit of five seconds never came. This is what stopped "one device still has the release before this one" on GitHub. The same journey stopped at the same place in 1 of 22 runs with Chromium 153 on another computer, and "a phone with everything in it gets the new release" in 2 of 20, before its last step was changed.
 
-It has a second face. In 2 of 32 runs that opened a tab right after the release and then asked the worker which build it is, the old worker didn't answer any more. The new one had been fetched and stayed waiting for the 10 seconds that the test looked, so no tab heard of the release. Waiting for the new worker is therefore no sure way round it. In both journeys the release arrives while no page is loading now, and each passed 20 times in a row with Chromium 153.
+It has a second face. In 2 of 32 runs that opened a tab right after the release and then asked the worker which build it is, the old worker didn't answer any more. The new one had been fetched and stayed waiting for the 10 seconds that the test looked, so no tab heard of the release. The same happened in 6 of 34 runs in which Playwright's own switch had taken the browser offline and back just before the release, and in none of 35 in which it hadn't, or in which only the website didn't answer. Three of the six were watched for longer: the new worker was still waiting after 50 seconds. Waiting for the new worker is therefore no sure way round it. In both journeys the release arrives while no page is loading now, and each passed 20 times in a row with Chromium 153.
 
 That face also comes without a page that loads, when the release arrives while the app is talking to Drive (seen on 2026-12-30, Chromium 158 driven by Playwright, 1.4.0 as the old release): the new worker stayed waiting in 4 of 50 runs, and in none of more than 70 in which the app was quiet. An open tab then doesn't say that there is a new release.
 
@@ -5104,6 +5105,30 @@ Area: Transactions, search. Severity: Low. Confidence: Confirmed by probe. Effor
 **Effort and risk.** S. Low.
 
 **Stored data.** None.
+
+### BUG-202. An account that was emptied can show as "€0" on the Dashboard, with a warning about its cash
+
+Area: Dashboard, Allocation and By account / broker. Severity: Low. Confidence: Confirmed in the browser. Effort: S. Fix risk: Low. Worth fixing: Yes, small.
+
+- **Performance and storage.** None.
+
+**What happens.** An account opens with 250.30 euro, and 100.10 and 150.20 are spent. "By account / broker" has a row "Euro Bank, cash €0 ($0), 0%, $0". Other emptied accounts have none. Adding up cents leaves 0.00000000000003, or as little below zero, and only what is above zero gets a row.
+
+It can also bring up the note under the list: "Broker has cash beside bought holdings whose money moves through no account. If that cash still includes money you spent buying them, it is counted twice". That is for an emptied account with a holding filed under it that was bought and isn't linked to an account. There is no such cash, and who follows the advice takes the price of the holding out of an account that is empty.
+
+The Allocation card did the same by type: "Owed to you, 0%, $0" once somebody had paid back what they owed.
+
+**What is right.** Every total. The Allocation card by currency leaves such a row out (B40).
+
+**Where.** `exposureRows` in `P/domain/exposure.ts`, where the row's cash is added up, and `allocation` in `P/ui/Dashboard.tsx`.
+
+**Suggested fix.** `Math.max(0, withoutResidue(...))` around that cash. The row, its text and the note all go by it. Tried in a review: the text and the note are gone.
+
+**Effort and risk.** S. Low.
+
+**Stored data.** None.
+
+**Status. Fixed** (2026-12-31), approved by the owner. Cash below half a cent counts as none in either card now: no row, no text and no note. A type whose investments are all worth 0 has no row by type now either, as in the other two lists. The same leftover could put a person who has nothing in the filter "Whose money", which is fixed with it. Tests: "an emptied account has no row" in `tests/exposure.test.ts` and a check in the journey "a deposit that pays out, and a flat that is let".
 
 ## Already in the backlog, not repeated as bugs
 

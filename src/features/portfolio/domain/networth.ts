@@ -285,12 +285,16 @@ export interface NetWorthResult {
    *  owes you rather than cash on hand, so kept out of `byAssetClass` and shown as its own slice.
    *  One kept as a record only (`isRecordOnly`) is in none of these figures. */
   owedToYou: number;
+  /** The assets of `byAssetClass` and `owedToYou` once more, by the currency they are held in: how
+   *  much of it there is, and its value in the base currency. */
+  byCurrency: ReadonlyMap<CurrencyCode, { amount: number; value: number }>;
 }
 
 export function netWorth(input: NetWorthInput): NetWorthResult {
   const { fx } = input;
   const byPerson: Record<string, number> = {};
   const byAssetClass: Partial<Record<AssetClass, number>> = {};
+  const byCurrency = new Map<CurrencyCode, { amount: number; value: number }>();
   let owedToYou = 0;
   let assets = 0;
   let liabilities = 0;
@@ -301,6 +305,10 @@ export function netWorth(input: NetWorthInput): NetWorthResult {
   const classify = (v: number): void => {
     if (v >= 0) assets += v;
     else liabilities += -v;
+  };
+  const hold = (currency: CurrencyCode, amount: number, value: number): void => {
+    const c = byCurrency.get(currency);
+    byCurrency.set(currency, { amount: (c?.amount ?? 0) + amount, value: (c?.value ?? 0) + value });
   };
 
   // A currency missing from the FX table is skipped (not fatal) — a single bad
@@ -321,10 +329,11 @@ export function netWorth(input: NetWorthInput): NetWorthResult {
     // only — a negative balance is a liability, already counted in `liabilities`,
     // not an asset slice). This is what makes idle cash / deposits show up in the
     // allocation alongside holdings, instead of the donut being investments-only.
-    if (v > 0) {
-      const cls = ACCOUNT_ASSET_CLASS[a.type];
-      if (isLentAccount(a)) owedToYou += v;
-      else if (cls) byAssetClass[cls] = (byAssetClass[cls] ?? 0) + v;
+    const cls = ACCOUNT_ASSET_CLASS[a.type];
+    if (v > 0 && cls) {
+      hold(a.currency, native, v);
+      if (isLentAccount(a)) owedToYou += v; // always a cash account, so it has a class
+      else byAssetClass[cls] = (byAssetClass[cls] ?? 0) + v;
     }
     const persons = input.balancesByPerson?.get(a.id);
     if (!persons) {
@@ -350,6 +359,7 @@ export function netWorth(input: NetWorthInput): NetWorthResult {
     classify(v);
     addPerson(h.personId, v);
     byAssetClass[h.assetClass] = (byAssetClass[h.assetClass] ?? 0) + v;
+    hold(h.currency, native, v);
   }
 
   return {
@@ -360,6 +370,7 @@ export function netWorth(input: NetWorthInput): NetWorthResult {
     byPerson,
     byAssetClass,
     owedToYou,
+    byCurrency,
   };
 }
 

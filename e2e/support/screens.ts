@@ -191,6 +191,8 @@ export interface NewAccount {
   /** Money in it at the start, or for a card what is owed. */
   opening?: string;
   asOf?: string;
+  /** For cash: who owes it. */
+  lentTo?: string;
   /** For a card: the account that pays its statements by itself, the day a statement closes, and
    *  the day of the next month it is paid. */
   autoPay?: { from: string; closes: string; paid: string };
@@ -204,6 +206,7 @@ export async function addAccount(d: Screen, a: NewAccount): Promise<void> {
   await choice(d, "Currency").selectOption({ label: a.currency });
   if (a.opening) await field(d, /^(Opening balance|Amount you owe)/).fill(a.opening);
   if (a.asOf) await field(d, "As of (optional)").fill(a.asOf);
+  if (a.lentTo) await field(d, "Lent to").fill(a.lentTo);
   if (a.autoPay) {
     await dialog(d).getByRole("checkbox", { name: "Auto-pay the statement from another account" }).check();
     await pick(choice(d, "Pay from"), a.autoPay.from);

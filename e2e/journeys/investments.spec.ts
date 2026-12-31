@@ -288,6 +288,38 @@ test("a deposit that pays out, and a flat that is let", async ({ world }) => {
     await expect(phone.page.getByRole("main")).toContainText("Net worth (USD)$2.1K");
   });
 
+  await test.step("in which currencies it all is, once there are two of them", async () => {
+    const main = phone.page.getByRole("main");
+    const by = app.button(main, "By currency");
+    await app.press(phone, /^Allocation/);
+    await expect(main.getByRole("list", { name: "Allocation by type" }).getByRole("listitem")).toHaveText(["Cash64%$1.4K", "Real estate36%$762.5"]);
+    await expect(by, "with rupees only").toBeHidden();
+    await app.addAccount(phone, { name: "Dollar Bank", currency: "USD", opening: "500" });
+    await app.addAccount(phone, { name: "Dollar Card", type: "credit card", currency: "USD", opening: "200" });
+    // Ravi owed 250.30 euro, and paid a train and a hotel for it. In floating point 0.00000000000003 are left, which
+    // are no row in any of the three lists (BUG-202).
+    await app.addAccount(phone, { name: "Euro Loan", type: "cash", currency: "EUR", opening: "250.30", lentTo: "Ravi" });
+    await app.addEntry(phone, { amount: "100.10", account: "Euro Loan", note: "Train" });
+    await app.addEntry(phone, { amount: "150.20", account: "Euro Loan", note: "Hotel" });
+    await app.go(phone, "Dashboard");
+    await by.click();
+    // 169,500 rupees are 2,118.75 dollars, of 2,618.75. What is owed on the card is no money in dollars.
+    const rows = main.getByRole("list", { name: "Allocation by currency" }).getByRole("listitem");
+    const shown = ["INR\u20B91.7L81%$2.1K", "USD19%$500"];
+    await expect(rows).toHaveText(shown);
+    await app.go(phone, "Manage");
+    await app.go(phone, "Dashboard");
+    await expect(rows, "after a look at another screen").toHaveText(shown);
+    await app.button(main, "By type").click();
+    await expect(main.getByRole("list", { name: "Allocation by type" }).getByRole("listitem")).toHaveText(["Cash71%$1.9K", "Real estate29%$762.5"]);
+    await app.press(phone, /^By account \/ broker/);
+    await expect(main.getByText(/^Dollar Bank/)).toBeVisible();
+    await expect(main.getByText(/^Euro Loan/), "nor there").toBeHidden();
+  });
+  Object.assign(book.balances, { "Dollar Bank": 500, "Dollar Card": -200, "Euro Loan": 0 });
+  Object.assign(book.entries, { Train: 100.1, Hotel: 150.2 });
+  await safe(book, phone);
+
   // Two more, bought today for 60,000 each and valued by hand. A year goes by (BUG-176).
   const says = (label: string, rate: string): RegExp => new RegExp(`${label}\\s*${rate.replace(".", "\\.")}`);
   const showsReturn = async (name: string, rate: string): Promise<void> => {

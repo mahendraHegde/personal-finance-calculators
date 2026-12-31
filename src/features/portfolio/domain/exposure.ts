@@ -4,6 +4,7 @@
 // split another way: nothing here is counted that net worth doesn't count.
 
 import { tryConvert, type FxTable } from "../../../lib/money/currency";
+import { withoutResidue } from "../../../lib/util/format";
 import type { Account, Holding, HoldingEvent, ID, Owner } from "../model/types";
 import { cashEffect, cashLinkError, linkedAccountOn } from "./cash-link";
 import { isRecordOnly } from "./lent";
@@ -106,7 +107,7 @@ export function exposureParts(input: {
       unlinkedCandidates.add(key);
     }
   }
-  const unlinked = new Set([...unlinkedCandidates].filter((id) => sum(cash.get(id)) > 0));
+  const unlinked = new Set([...unlinkedCandidates].filter((id) => cashIn(cash.get(id)) > 0));
   return { cash, holdings, unlinked, native, interest };
 }
 
@@ -119,6 +120,10 @@ function sum(m: ReadonlyMap<Owner, number> | undefined, only?: Owner): number {
   return t;
 }
 
+/** The cash that is there: not what adding up cents leaves of an emptied account (BUG-202), and
+ *  nothing for a balance below zero. */
+const cashIn = (m: ReadonlyMap<Owner, number> | undefined, only?: Owner): number => Math.max(0, withoutResidue(sum(m, only)));
+
 /** The rows for one owner (or everyone) and one kind, largest first, positive only. An
  *  account's cash counts only when positive (a negative balance is a liability, not negative
  *  exposure), clamped after the owner filter: for everyone, the account's total; for one
@@ -128,7 +133,7 @@ export function exposureRows(parts: ExposureParts, owner: Owner | "all", kind: E
   const ids = [...new Set([...parts.cash.keys(), ...parts.holdings.keys()])].sort();
   const rows: Omit<ExposureRow, "pct">[] = [];
   for (const id of ids) {
-    const cash = Math.max(0, sum(parts.cash.get(id), only));
+    const cash = cashIn(parts.cash.get(id), only);
     const holdings = sum(parts.holdings.get(id), only);
     const value = kind === "cash" ? cash : kind === "holdings" ? holdings : cash + holdings;
     const n = parts.native.get(id);
@@ -142,7 +147,7 @@ export function exposureRows(parts: ExposureParts, owner: Owner | "all", kind: E
         holdings,
         value,
         currency: n?.currency,
-        cashNative: Math.max(0, sum(n?.cash, only)),
+        cashNative: cashIn(n?.cash, only),
         interest: Math.min(cash, ownInterest),
       });
     }
@@ -157,6 +162,6 @@ export function exposureRows(parts: ExposureParts, owner: Owner | "all", kind: E
 /** Everyone who has something in the section, for the owner filter. */
 export function exposureOwners(parts: ExposureParts): Owner[] {
   const out = new Set<Owner>();
-  for (const m of [...parts.cash.values(), ...parts.holdings.values()]) for (const [who, v] of m) if (v !== 0) out.add(who);
+  for (const m of [...parts.cash.values(), ...parts.holdings.values()]) for (const [who, v] of m) if (withoutResidue(v) !== 0) out.add(who);
   return [...out].sort();
 }

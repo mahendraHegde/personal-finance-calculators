@@ -55,7 +55,8 @@ export function formatSmallMoney(amount: number, currency: CurrencyCode): string
 
 /** `amount`, or a plain 0 when `formatMoney` would print it as 0.00. Adding up cents in floating
  *  point leaves a residue (a card paid in full can end at -0.0000000000002), which would print as
- *  "-₹0.00" and read as a debt. For what a figure is called or coloured, never for adding up. */
+ *  "-₹0.00" and read as a debt. For what a figure is called or coloured, and whether it is listed; not
+ *  for one whose sum has to be exact. */
 export const withoutResidue = (amount: number): number => (Math.abs(amount) < 0.005 ? 0 : amount);
 
 /** How many decimal places this number actually needs (0 for integers, capped at 6). */

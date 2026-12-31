@@ -90,6 +90,7 @@ What the app costs today, as the baseline for both ratings:
 | B37 | Transfers, card payments and corrections in an import | Whoever imports both the bank and the card file: a card payment is one transfer, not spending and income | M to L | medium | Small cost | None: one entry in place of two | Done |
 | B38 | Finding import and understanding it | New users: they learn that import exists, where to get the file, and what each choice means | S | none | Neutral | None | Done |
 | B39 | Wallet holdings to check | Whoever tracks a wallet: money that is no longer read, wasn't found, or counts twice is asked about | M | medium | Neutral | Small, but in synced data | Done |
+| B40 | Allocation by currency | Whoever has money in more than one currency: how much of it is in each | S | none | Neutral | None | Done |
 
 ## B01. Undo for deletes, and a confirmation before deleting a holding
 
@@ -1204,6 +1205,24 @@ BUG-02 was the only Critical one left, and B32 closed it. Two packages come befo
 - Storage: Small, but in synced data. 25 bytes more per value read from a wallet, for the mark of the wallet (ten holdings refreshed every week: 13 kB a year). About 90 bytes per holding that is stopped, 230 bytes per answer "keep" or "gone", and about 45 bytes more when it was kept beside another holding. On the device, not synced: 65 bytes per holding that wasn't found. Nothing for anyone without a wallet.
 
 **Not included.** Recognising a deposit's own token in one account and the deposit in another as the same money.
+
+---
+
+## B40. Allocation by currency
+
+**Status.** Done (2026-12-30), approved by the owner.
+
+**What you get.** The Dashboard's Allocation card has a switch, "By type" and "By currency", as soon as your accounts and investments are in more than one currency. By currency, each row says how much there is of it, in that currency and in the display one, and its share. Both lists show shares now, and add up to the same total. What you choose stays until the app is opened again.
+
+**How it works.** `netWorth` adds up `byCurrency` in the same pass and from the same figures as the split by type, so neither can count money that the other doesn't. An investment counts under the currency it is recorded in, whatever it owns; the ⓘ beside the switch says so.
+
+**Performance and storage.**
+- Performance: Neutral. With 60 accounts and 400 holdings the net worth calculation takes 0.04 ms where it took 0.03 ms, once per change of the data while such a card is open. No request.
+- Storage: None. The choice is kept in memory only.
+
+**Tests.** "the same assets split by currency" in `tests/portfolio.test.ts` (debts, money lent, a record only, a settled holding, one without a value, money above zero on a card, a currency without a rate) and a step in the journey "a deposit that pays out, and a flat that is let".
+
+**Not included.** What an investment owns inside it. Money above zero on a credit card or a loan is in net worth but, as before, in neither split. One person's share: "By account / broker" has that choice.
 
 ---
 

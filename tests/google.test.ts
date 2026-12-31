@@ -4505,6 +4505,33 @@ section("[google/unusable] a snapshot this app can't use is not loaded, nothing 
   }
 }
 
+section("[google/unusable] a phone that refused a newer version's snapshot reads that same one once it is updated");
+{
+  const google = pretendGoogle();
+  const b = google.account("b@example.com");
+  google.folder("F1", "Family", b);
+  const phone = await connected(google, b, "F1", ["p1"]);
+  const tablet = await connected(google, b, "F1");
+  await add(tablet, "t1");
+  await tablet.sync.syncNow();
+  let readable: unknown;
+  await rewrite(google, "F1", tablet, (doc) => ({ ...doc, schemaVersion: (readable = doc.schemaVersion) && 6 }));
+  const old = await openAgain(google, phone);
+  eq((await old.sync.startupCheck()).kind, "review", "(the phone refuses it)");
+  const folder = snapshots(google, "F1");
+  await add(old, "p2");
+  await old.sync.syncNow();
+  eq(snapshots(google, "F1"), folder, "(it sends nothing over it)");
+  // To an updated app the file is one it knows.
+  await rewrite(google, "F1", tablet, (doc) => ({ ...doc, schemaVersion: readable }));
+  const updated = await openAgain(google, old);
+  eq((await updated.sync.startupCheck()).kind, "review", "it asks, as the phone has a record of its own");
+  await reviewAndMerge(updated);
+  eq(rows(updated), "p1,p2,t1", "what it added while it couldn't read the folder is combined with the rest");
+  await tablet.sync.startupCheck();
+  eq(rows(tablet), "p1,p2,t1", "and the tablet gets it too");
+}
+
 section("[google/unusable] a snapshot that doesn't open isn't said to be from a newer version");
 {
   const google = pretendGoogle();

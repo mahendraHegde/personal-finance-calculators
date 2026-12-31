@@ -1447,6 +1447,36 @@ section("[networth] brokerage cash and its holdings are separate slices (no doub
   near(nw.assets, 10000, 1e-9, "3000 cash + 7000 equity, no double-count");
 }
 
+section("[networth] the same assets split by currency");
+{
+  // Shown in dollars: 1 USD = 80 INR = 0.8 EUR. No rate for CLP.
+  const fx: FxTable = { base: "USD", rates: { USD: 1, INR: 80, EUR: 0.8 } };
+  const account = (id: string, type: Account["type"], currency: string, openingBalance: number, more: Partial<Account> = {}): Account => ({ id, name: id, type, currency, personId: "shared", openingBalance, ...more });
+  const accounts: Account[] = [
+    account("bank", "bank", "INR", 80000), // 1,000
+    account("overdrawn", "bank", "INR", -8000), // a debt of 100
+    account("card", "creditcard", "EUR", -400), // a debt of 500
+    account("paid too much", "creditcard", "EUR", 80), // 100, an asset with no type
+    account("broker", "brokerage", "USD", 300),
+    account("lent", "cash", "EUR", 160, { lentTo: "Ravi" }), // 200, owed to you
+    account("record", "cash", "EUR", 1600, { lentTo: "Mina", lentRecordOnly: true }),
+    account("pesos", "bank", "CLP", 950000),
+  ];
+  const holding = (id: string, currency: string, more: Partial<Holding> = {}): Holding => ({ id, name: id, personId: "shared", assetClass: "equity", currency, incomeMode: "accumulating", ...more });
+  const nw = netWorth({
+    accounts,
+    balances: accountBalances(accounts, []),
+    balancesByPerson: accountBalancesByPerson(accounts, []),
+    holdings: [holding("fund", "INR"), holding("etf", "USD"), holding("sold", "USD", { archived: true }), holding("no value", "GBP")],
+    holdingValues: new Map<string, number | null>([["fund", 40000], ["etf", 700], ["sold", 9999], ["no value", null]]),
+    fx,
+  });
+  const shown = [...nw.byCurrency].sort().map(([c, m]) => `${c} ${m.amount} is ${m.value}`);
+  // Rupees 80,000 + 40,000 are 1,500 dollars; dollars 300 + 700; euros 160 are 200 dollars.
+  eq(shown.join("; "), "EUR 160 is 200; INR 120000 is 1500; USD 1000 is 1000", "cash, holdings and money owed to you, each in its currency and in dollars");
+  near(nw.assets - 100, 2700, 1e-9, "all of the assets but the card's: no debt, no money kept as a record only, none without a rate");
+}
+
 section("[totalReturn] a savings account's interest IS its money-weighted return");
 {
   const fxAt = (): FxTable => ({ base: "USD", rates: { USD: 1 } });

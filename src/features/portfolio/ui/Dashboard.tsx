@@ -120,10 +120,22 @@ function computeHeavy(
   // Money lent (`Account.lentTo`) is its own slice: an asset, but not cash on hand.
   const allocation = [
     ...Object.entries(nw.byAssetClass).map(([cls, value]) => [ALLOCATION_LABELS[cls as AssetClass] ?? cls, value] as const),
-    ...(nw.owedToYou > 0 ? [["Owed to you", nw.owedToYou] as const] : []),
+    ["Owed to you", nw.owedToYou] as const,
   ]
-    .map(([label, value], i) => ({ label, value: value ?? 0, color: PALETTE[i % PALETTE.length] }))
+    // Not what adding up cents leaves of an emptied account (BUG-202).
+    .filter(([, value]) => withoutResidue(value) !== 0)
+    .map(([label, value], i) => ({ label, value, color: PALETTE[i % PALETTE.length] }))
     .sort((a, b) => b.value - a.value);
+  // The same money by currency, each with how much of that currency it is.
+  const currencies = [...nw.byCurrency]
+    .filter(([, c]) => withoutResidue(c.value) !== 0)
+    .sort(([, a], [, b]) => b.value - a.value)
+    .map(([label, c], i) => ({
+      label,
+      value: c.value,
+      native: label === base ? undefined : formatCompactMoney(c.amount, label),
+      color: PALETTE[i % PALETTE.length],
+    }));
 
   const people = Object.entries(nw.byPerson)
     .map(([owner, value]) => ({ owner, label: ownerLabel(state, owner), value }))
@@ -171,7 +183,7 @@ function computeHeavy(
     scan.movements,
   );
 
-  return { base, nw, flow, holdings, allocation, people, exposure, checks, twice, ret, totalRet };
+  return { base, nw, flow, holdings, allocation, currencies, people, exposure, checks, twice, ret, totalRet };
 }
 
 export function Dashboard() {
@@ -321,6 +333,10 @@ export function Dashboard() {
     state.transactions.forEach((t) => ccy.add(t.currency));
     return [...ccy].filter((c) => tryConvert({ amount: 1, currency: c }, b, fx) === null);
   }, [state, anyMoneyShown]);
+  const severalCurrencies = useMemo(
+    () => new Set([...state.accounts, ...state.holdings].map((x) => x.currency)).size > 1,
+    [state.accounts, state.holdings],
+  );
 
   if (state.accounts.length === 0 && state.holdings.length === 0) {
     return (
@@ -570,7 +586,7 @@ export function Dashboard() {
 
       <RevealCard
         title="Allocation"
-        subtitle="The assets net worth counts, by class: holdings, cash, deposits, and money owed to you"
+        subtitle={`The assets net worth counts, by type${severalCurrencies ? " or by currency" : ""}: holdings, cash, deposits, and money owed to you`}
         open={isOpen("allocation")}
         onToggle={() => toggle("allocation")}
       >
@@ -578,20 +594,7 @@ export function Dashboard() {
           (heavy.allocation.length === 0 ? (
             <EmptyState>No holdings yet.</EmptyState>
           ) : (
-            <div className="flex flex-col items-center gap-4 sm:flex-row">
-              <Donut segments={heavy.allocation} format={(v) => formatCompactMoney(v, base)} />
-              <div className="flex-1 space-y-1 text-sm">
-                {heavy.allocation.map((s) => (
-                  <div key={s.label} className="flex items-center gap-2">
-                    <span className="inline-block h-3 w-3 rounded-sm" style={{ background: s.color }} />
-                    <span className="text-slate-600">{s.label}</span>
-                    <span className="ml-auto font-medium text-slate-800">
-                      {formatCompactMoney(s.value, base)}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </div>
+            <AllocationSplit byType={heavy.allocation} byCurrency={severalCurrencies ? heavy.currencies : null} base={base} />
           ))}
       </RevealCard>
 
@@ -852,6 +855,70 @@ function OtherCurrency({ accountId, entries }: { accountId: string; entries: rea
       {entries.length > 5 ? `; and ${(entries.length - 5).toLocaleString()} more` : ""}.{" "}
       {toPutRight(state, entries)}
     </p>
+  );
+}
+
+const BY_CURRENCY_HELP =
+  "How much you hold in each currency, at the latest exchange rates. An account or an investment counts under the currency it " +
+  "is recorded in, whatever it owns: an Indian fund that buys US shares counts as INR, though its value also moves with the " +
+  "dollar. Money in a currency without an exchange rate is left out, and what you owe is in neither split. This changes only " +
+  "what the card shows.";
+
+interface AllocationRow {
+  label: string;
+  value: number;
+  color: string;
+  /** How much it is in its own currency, when that isn't the display one. */
+  native?: string;
+}
+
+/** The Allocation card: the assets by type, or by currency when there is more than one. */
+function AllocationSplit({ byType, byCurrency, base }: { byType: AllocationRow[]; byCurrency: AllocationRow[] | null; base: string }) {
+  const [chosen, setChosen] = useKeptState<"type" | "currency">("dashboard.allocationBy", "type");
+  const by = byCurrency ? chosen : "type";
+  const rows = by === "currency" && byCurrency ? byCurrency : byType;
+  const total = rows.reduce((t, r) => t + Math.max(0, r.value), 0);
+  const share = (value: number): string => {
+    const pct = total > 0 ? (Math.max(0, withoutResidue(value)) / total) * 100 : 0;
+    return pct > 0 && pct < 0.5 ? "<1%" : `${pct.toFixed(0)}%`;
+  };
+  return (
+    <div className="space-y-4">
+      {byCurrency && (
+        <div className="flex items-center gap-3">
+          <div role="group" aria-label="Split by" className="grid flex-1 grid-cols-2 gap-1 rounded-lg bg-slate-100 p-1 sm:flex-none sm:basis-80">
+            {(["type", "currency"] as const).map((o) => (
+              <button
+                key={o}
+                type="button"
+                aria-pressed={by === o}
+                onClick={() => setChosen(o)}
+                className={`min-h-11 rounded-md px-1 text-sm font-medium transition ${by === o ? "bg-white text-blue-600 shadow-sm" : "text-slate-600 hover:text-slate-800"}`}
+              >
+                By {o}
+              </button>
+            ))}
+          </div>
+          <InfoTip large label="By currency" text={BY_CURRENCY_HELP} />
+        </div>
+      )}
+      <div className="flex flex-col items-center gap-4 sm:flex-row">
+        <Donut segments={rows} format={(v) => formatCompactMoney(v, base)} />
+        <ul aria-label={`Allocation by ${by}`} className="w-full flex-1 space-y-2 text-sm">
+          {rows.map((r) => (
+            <li key={r.label} className="flex items-start gap-2">
+              <span className="mt-1 inline-block h-3 w-3 shrink-0 rounded-sm" style={{ background: r.color }} />
+              <div className="min-w-0 flex-1">
+                <div className="text-slate-600">{r.label}</div>
+                {r.native && <div className="text-xs text-slate-400">{r.native}</div>}
+              </div>
+              <span className="tabular-nums text-slate-400">{share(r.value)}</span>
+              <span className="w-20 text-right font-medium tabular-nums text-slate-800">{formatCompactMoney(r.value, base)}</span>
+            </li>
+          ))}
+        </ul>
+      </div>
+    </div>
   );
 }
 
