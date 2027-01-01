@@ -1339,7 +1339,7 @@ by 300 and one lowering it by 250:
   only devices that have written to the folder. A device writes there only when something changed
   on it, so an updated device stays listed until it has changed something and synced; the card
   says so. A device that doesn't sync, or a backup restored into an older copy, isn't covered.
-  CLAUDE.md lists v1.1.0 under "Never roll back past".
+  AGENTS.md lists v1.1.0 under "Never roll back past".
 - Restoring a backup from before converting brings the old form back (a restore replaces the
   data): the Settings card offers to convert again.
 - Deleting every correction makes the data unconverted again: Correct balance then writes the old
@@ -1896,7 +1896,7 @@ Rent, salary and subscriptions were typed in again each time (B21, step 2). A ru
 - A snapshot or backup with a rule says `schemaVersion` 5. Without one it has no key `recurring`, and is what 1.3.0 writes: the same keys and the same `schemaVersion`.
 - An entry that the app adds for a rule has the id `<id of the rule>:<due date>`, so two devices that add one payment have one entry. It is written as the app's own (`author`: "app", the time), and so is each change to it that follows from the rule. A person's edit wins over it.
 - `RecurringRule.settled`: by due date, what is known of a payment: the id of the entry that is this payment already, "" for one that was deleted, or the id of the payment itself when a person said that a similar entry is another one. The app doesn't ask about it again then, on any device.
-- `RecurringRule.resettled`: by due date, how often `settled` was said, from the second time on. It can be there for a day that `settled` says nothing of: then the last word was taken back, by the undo of an import that had taken the payment out, or by a restored backup from before the answer. Nobody has answered then, so the app asks again when a similar entry is there.
+- `RecurringRule.resettled`: by due date, how often `settled` was said, from the second time on. A second "No, keep both", about an entry that came later, counts too, though `settled` stays as it is. So two of them on one device count for more than one "Yes, the same" on another. It can be there for a day that `settled` says nothing of: then the last word was taken back, by the undo of an import that had taken the payment out, or by a restored backup from before the answer. Nobody has answered then, so the app asks again when a similar entry is there.
 - A merge joins both devices' `settled` without a question. "" counts for more than an entry, then what was said later (`resettled`), then the other entry when it is there, as the payment itself was taken out for it.
 - `Deletion.undone` is also on a payment that a restore took away. Nobody deleted that one by itself, so it is added again when a rule has it due again, as after a merge that brings the rule back. A payment that the restored rule has due anyway isn't noted at all. It is also on a payment that went because another entry is that payment: the person kept the payment and deleted nothing, so it is due again once the other entry goes with the undo of its import or with a restore. When a person had changed it, the restore writes it as the rule has it, so another device with the changed one asks, and starts on the restored one. An entry of the person's own that a rule names as its payment gets it too when a restore takes it away, so that payment is due again.
 - A payment that comes back with a restore, and that no person had changed or deleted by itself, stays the app's: a new price or a stop still reaches it.
@@ -1935,8 +1935,8 @@ Run with the code of 1.1.0, 1.2.0 and 1.3.0, on data that this version wrote.
 - An entry typed by hand in words that don't have the rule's name is asked about up to 4 days from the due date (3 for a rule of every week). Further off, or with another amount, also after a new price, the payment is added beside it without a question.
 - After a payment was deleted on one device and changed on another, and a merge kept it, "No, keep both" for it is asked again after each sync (BUG-184). Both count, as was said.
 - A weekly payment that was typed a day or two early, and that the bank then books 6 days late, can count twice when the days of its neighbours are off as well.
-- Of two entries that look like one payment only one is asked about. After "No, keep both", or "a different payment" in an import, no other one is, also not one that is typed later with the exact name (BUG-187). Both count.
-- The same in the import's review: a row is compared with one entry only. When a recurring payment and an entry typed by hand have one amount, within some days of each other, the review can ask about their rows the wrong way round. "The same" for both is right for the money. "A different payment" brings that row in beside them, and one counts twice (BUG-181). So can a truthful "It is this one", when the other entry's own row is then left without an entry to be compared with (BUG-188). When the person had said before that the two are different payments, the review names nothing.
+- Of two entries that look like one payment only one is asked about. After "No, keep both", or "a different payment" in an import, the other one isn't, and both count. One that a person types after that answer is asked about since BUG-187 was fixed, until the rule is changed or another question about it is answered under Transactions. And while Transactions still asks about one entry, "a different payment" about a row in an import isn't stored: when the app is closed before that is answered, it can ask about the row once more.
+- In the import's review a row that isn't the entry it was compared with is compared with one more, since BUG-181 and BUG-188 were fixed, and not with a third. With three or more entries and rows of one amount within some days, a truthful answer can still leave one that counts twice.
 - An entry typed by hand with another amount than the bank took, and said to be the payment that a file had confirmed, stays with its own amount, as the question says. Nothing says that the bank took the other amount (BUG-183).
 - Two devices that settle one double in opposite ways before they sync: with "Yes, the same" on one and the other entry deleted on the other, both go, and the merge lists both. With "the same" in the review of a file on one and "different" on the other, both count.
 - An answer given on one device while another one restores a backup from before it is asked for once more. When the backup is from before the other entry as well, "Yes, the same" took the payment out and the restore took the other entry out. Both go then, and the merge lists both.
@@ -1951,3 +1951,33 @@ Run with the code of 1.1.0, 1.2.0 and 1.3.0, on data that this version wrote.
 - A file that somebody changed by hand can have a rule with a first day as early as 1970. A weekly one adds 2,974 entries (BUG-191). A rule with an id that the storage can't hold stops a restore with a general message, and nothing is changed (BUG-193).
 - Two categories that are merged in a tab that hasn't heard yet of a rule which another tab just added: the rule can keep the category that is gone. An entry that was just added can too, in earlier releases as well (BUG-194).
 - After an import is undone, a row of which was called another payment than the app's, the rule still says so. The next import asks again, Transactions doesn't.
+
+## 2026-12: What a merge keeps is marked as written by the app (no new field)
+
+### Why
+
+A merge gave a record that it kept against a deletion the time of the merge, as if a person had edited it then. An older name could win over a newer one with that (BUG-148). And it left the time alone when it kept the copy that was written earlier, so three devices could go round without end (BUG-174).
+
+### What changed in stored data
+
+- `author` can be `app <time> <last edit>`, the form in use since 1.2.0, on two more kinds of record: one that a merge or a loaded snapshot kept against a deletion (but for the typed ones below), with a time after that deletion, and one that a merge or a restore kept though the other copy was written later, with the time a millisecond after that copy's, or of the restore when that is later. `updatedAt` or `editedAt` is that time. About 65 bytes on a record that had no `author`, and 78 on one that had no edit time either. Without the last edit when there was none.
+- `<last edit>` on such a record also says when it had been written before it was kept, as its later time must not count for more than what the app made of the same edit, like the undo of an import. After the three digits of the milliseconds comes a `0`. Nothing more on a person's own save, and the time is a millisecond early: `10:00:00.000Z` becomes `09:59:59.9990Z`. Five more digits on one that the app had made, with the exact time. They say how long after the edit that was, in milliseconds: how many digits were cut off at the end, and the four that are left. `10:00:00.000033600Z` is 3,600,000 of them, an hour. More than nine digits in all would make Chrome read another time. What writes the record again writes the exact time with three digits. That is one byte of the 65, or 6 more on a record that had an `app` note already.
+- A third time can follow, only on a value of a holding that a restore had given a note (`restored ...`): the time that the value had in the backup, or `-` when it had none. The figures go by it. About 20 bytes more than that note.
+- An entry of a person's own that is kept only for a row of a file is still written as `app <time> <the same time>`, as since 1.2.0. That text is how 1.2.0 to 1.5.0 know it, and delete it once the row is an entry itself. It keeps that time when a merge keeps it over a copy that was written later, and a copy that a person picks over it keeps its own. An imported row that is kept for its file has the last edit in it, as the others.
+- An entry or a trade that a person typed, and a payment of a recurring rule, gets only a new `updatedAt` or `editedAt` when a merge or a loaded snapshot keeps it, and its `author` stays, so it counts as edited then. As before. A typed value of an investment is written as the first point says.
+- `author` goes when a person saves an account, a person, a category, a recurring payment, an investment or one of its entries. It named an earlier time, so it had no meaning any more.
+- No schema version change, and nothing is converted.
+
+### Migration path
+
+None.
+
+### What an older copy of the app does with the new data
+
+- 1.2.0 to 1.5.0 read `app <time> <last edit>` in a merge, whatever the number of digits. The millisecond makes them take what the app made of the same edit for the newer one, as this version does. What they make of a kept record themselves has the earlier time. This version takes two copies whose edits are exactly a millisecond apart for two of one edit. With a third time they take it for an edit made at the time that is in `editedAt`.
+- For the figures of an investment, 1.2.0 to 1.5.0 take a typed value as typed at the time in `editedAt`. So they can show a value where this version shows a dash: when a purchase or sale was entered before the merge wrote the value again. That is on the device with the old version only, until it is updated.
+- Two copies that say the same, of which a merge kept one: 1.2.0 to 1.5.0 take the one without the note, as its edit is a millisecond later. So the later time is gone again there, and with it what it was for, until that device is updated. A name, an account, an investment, a recurring rule, a typed value or a row of a file that somebody chose to keep can then be suggested for deletion once more.
+- A kept copy that the app had made has the exact time of the edit. When the app made something else of the same edit after that, 1.2.0 to 1.5.0 go by the later time and take the kept one. This version takes the other one.
+- Two copies of a transfer whose arrived amounts differ, as each device worked them out, and of which a merge here kept one: 1.5.0 can take the amount of the kept one, or ask. This version takes the one that was worked out last, and asks nothing.
+- 1.1.0 doesn't read `author`, and goes by the later time: what a merge here kept wins there over an edit made meanwhile, as before. It asks.
+- An older version writes what it keeps as before. Where it does the merge, both bugs can still show, and so can an undone import that comes back.

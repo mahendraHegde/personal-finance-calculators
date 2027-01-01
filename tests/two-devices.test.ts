@@ -22,6 +22,7 @@ import { accountBalances } from "../src/features/portfolio/domain/networth";
 import { SOL_MINT } from "../src/features/portfolio/domain/solana";
 import { unreadHoldings, type UnreadAnswer } from "../src/features/portfolio/domain/wallet-watch";
 import { linkKey, planWalletRefresh } from "../src/features/portfolio/domain/wallets";
+import { answeredPlan, NO_ANSWERS, type ReviewState } from "../src/features/portfolio/domain/import/review";
 import { planTransactionImport, toCanonicalTxnRows } from "../src/features/portfolio/domain/import/transactions";
 import type { Account, Holding, HoldingEvent, OnchainLink, Transaction } from "../src/features/portfolio/model/types";
 import { SCHEMA } from "../src/features/portfolio/model/schema";
@@ -70,7 +71,7 @@ interface Synced {
  *  Merge is offered when replacing would lose something here or other snapshots are still
  *  unread, and then taken with the pre-selected choices; otherwise the only way on is to load
  *  the snapshot ("Bring this device up to date"). */
-async function review(d: Device): Promise<Synced> {
+async function review(d: Device, deletions: Record<string, DeletionChoice>): Promise<Synced> {
   const remote = await d.sync.checkRemote();
   if (!remote) throw new Error("nothing to review");
   const s = remote.diff.summary;
@@ -86,15 +87,16 @@ async function review(d: Device): Promise<Synced> {
   const preview = await d.sync.previewMerge(remote.doc, remote.fileId);
   // The pre-selected choices, for conflicts and for records one device deleted alike.
   const choices: Record<string, ConflictChoice> = {};
-  await d.sync.commitMerge(preview, choices, {});
+  await d.sync.commitMerge(preview, choices, deletions);
   return { pulled: "merged", conflicts: preview.plan.conflicts };
 }
 
-/** The device syncs: looks at the folder, reviews what needs it, then publishes its own work. */
-async function syncs(d: Device): Promise<Synced> {
+/** The device syncs: looks at the folder, reviews what needs it, then publishes its own work. `deletions`: what is
+ *  picked by hand for a record that one device deleted. */
+async function syncs(d: Device, deletions: Record<string, DeletionChoice> = {}): Promise<Synced> {
   const look = await d.sync.startupCheck();
   let out: Synced = { pulled: look.kind === "applied" ? "applied" : "up-to-date", conflicts: [] };
-  if (look.kind === "review") out = await review(d);
+  if (look.kind === "review") out = await review(d, deletions);
   else if (look.kind !== "up-to-date" && look.kind !== "applied") throw new Error(`the look at the folder said ${look.kind}`);
   if (d.store.getState().dirty) await d.sync.syncNow();
   const status = d.sync.getStatus();
@@ -2491,75 +2493,173 @@ section("[two devices] both record the end of the same deposit before they sync:
   }
 }
 
-section("[three devices] BUG-174, open: a corrected row, its deletion and the same file again: the merge asks again and again, until the other answer is picked once");
+section("[three devices] a corrected row, its deletion and the same file again: after a few turns all three have the same, and nothing is asked (BUG-174)");
 {
   const file = parseCsvTable("Date,Note,Amount\n2026-12-15,Shoes,-69\n");
-  const bring = async (d: Device): Promise<void> => {
+  const bring = async (d: Device, answers: Partial<ReviewState> = {}): Promise<string> => {
     const { rows } = toCanonicalTxnRows(file, { date: "Date", note: "Note", amount: "Amount" }, { dayFirst: true, mode: "sign", expenseIsNegative: true });
     const { accounts, people, categories, transactions } = d.store.getState();
-    await d.store.applyTransactionImport(
-      planTransactionImport(rows, { defaultAccountId: "BANK", defaultPersonId: "p1", defaultCurrency: "INR", newAccountType: "bank", accounts, people, categories, transactions }),
-      { label: "bank.csv" },
-    );
+    const plan = planTransactionImport(rows, { defaultAccountId: "BANK", defaultPersonId: "p1", defaultCurrency: "INR", newAccountType: "bank", accounts, people, categories, transactions });
+    const { batch } = await d.store.applyTransactionImport(answeredPlan(plan, { ...NO_ANSWERS, count: "yes", ...answers })!, { label: "bank.csv" });
     await tick();
+    return batch!.id;
   };
   const shoes = (d: Device): Transaction | undefined => d.store.getState().transactions[0];
   const shown = (ds: Device[]): string => ds.map((d) => shoes(d)?.amount ?? "gone").join(", ");
-  /** One device looks at the folder and merges, with the suggested answers or once with the other ones. */
-  const merges = async (d: Device, other = false): Promise<boolean> => {
-    if ((await d.sync.startupCheck()).kind !== "review") {
-      if (d.store.getState().dirty) await d.sync.syncNow();
-      return false;
+  /** One device looks at the folder and merges, with the suggested answers, or `deletion` for all that were deleted. Was anything asked? */
+  const merges = async (d: Device, deletion?: "keep"): Promise<boolean> => {
+    const { kind } = await d.sync.startupCheck();
+    let asked = 0;
+    if (kind === "review") {
+      const remote = (await d.sync.checkRemote())!;
+      const preview = await d.sync.previewMerge(remote.doc, remote.fileId);
+      asked = preview.plan.conflicts.length + preview.plan.deletions.length;
+      await d.sync.commitMerge(preview, {}, Object.fromEntries(preview.plan.deletions.map((x) => [conflictKey(x), deletion ?? x.suggestion])));
     }
-    const remote = (await d.sync.checkRemote())!;
-    const preview = await d.sync.previewMerge(remote.doc, remote.fileId);
-    const { conflicts, deletions } = preview.plan;
-    const choices = Object.fromEntries(conflicts.map((c) => [conflictKey(c), c.suggestion === "mine" ? "theirs" : "mine"] as const));
-    const kept = Object.fromEntries(deletions.map((c) => [conflictKey(c), c.suggestion === "keep" ? "delete" : "keep"] as const));
-    await d.sync.commitMerge(preview, other ? choices : {}, other ? kept : {});
     if (d.store.getState().dirty) await d.sync.syncNow();
-    return conflicts.length + deletions.length > 0;
+    return asked > 0;
   };
   const place = (d: Device, id: string): Promise<unknown> => d.store.saveAccount({ id, name: id, type: "bank", currency: "INR", personId: "p1" });
-
-  for (const [folder, picks, want] of [["L1", undefined, ""], ["L2", 0, "69, 69, 69"], ["L3", 1, "122, 122, 122"], ["L4", 2, "gone, gone, gone"]] as const) {
-    google.folder(folder, `Rows ${folder}`, asha);
-    const phone = await connected(google, asha, folder);
-    await phone.store.savePerson({ id: "p1", name: "Asha" });
-    await place(phone, "BANK");
-    await bring(phone);
-    await phone.store.saveTransaction({ ...shoes(phone)!, amount: 122 });
-    await syncs(phone);
-    const laptop = await connected(google, asha, folder);
-    const tablet = await connected(google, asha, folder);
-    // All three have the correction. The laptop is offline from here on, and the tablet deletes the row.
-    await tick();
-    await place(laptop, "LAPTOP");
-    await tablet.store.deleteTransaction(shoes(tablet)!.id);
-    await syncs(tablet);
-    await syncs(phone);
-    await bring(phone); // the phone took the deletion, and gets the row back from the same file
-    await syncs(phone);
-    eq(shown([phone, laptop, tablet]), "69, 122, gone", `${folder}: three devices, three states of one row`);
-    await place(tablet, "TABLET");
-    await place(phone, "PHONE");
-
-    const all = [laptop, tablet, phone];
+  /** They open the app in turn, 24 times in all. */
+  const settles = async (all: readonly [Device, Device, Device], want: string, message: string): Promise<void> => {
     let last = 0; // the last turn with a question
     for (let turn = 1; turn <= 24; turn++) {
       await tick();
-      if (await merges(all[(turn - 1) % 3]!, picks !== undefined && turn === picks + 4)) last = turn;
+      if (await merges(all[(turn - 1) % 3]!)) last = turn;
     }
-    if (picks === undefined) {
-      // Pinned. Turn this round when BUG-174 is fixed: it should be settled after a few turns, with 122 on
-      // all three. L2 to L4 then have nothing left to pick, and can go.
-      ok(last > 20, `with every suggested answer it still asks after 20 turns: the last question came at ${last} of 24`);
-    } else {
-      ok(last < 12, `with the other answer once, on the ${["laptop", "tablet", "phone"][picks]}, it stops asking: the last question came at turn ${last}`);
-      eq(shown(all), want, "…and all three have the same");
-      eq([...differences(laptop, phone), ...differences(tablet, phone)].join(","), "", "…in every record");
+    ok(last <= 4, `${message}: the last question came at turn ${last} of 24`);
+    eq(shown([...all]), want, "…all three have the same");
+    eq([...differences(all[0], all[2]), ...differences(all[1], all[2])].join(","), "", "…in every record");
+    eq(all.map((d) => d.store.getState().dirty).join(), "false,false,false", "…and nothing is left to send");
+  };
+
+  google.folder("L1", "Rows L1", asha);
+  const phone = await connected(google, asha, "L1");
+  await phone.store.savePerson({ id: "p1", name: "Asha" });
+  await place(phone, "BANK");
+  await bring(phone);
+  await phone.store.saveTransaction({ ...shoes(phone)!, amount: 122 });
+  await syncs(phone);
+  const laptop = await connected(google, asha, "L1");
+  const tablet = await connected(google, asha, "L1");
+  // All three have the correction. The laptop is offline from here on, and the tablet deletes the row.
+  await tick();
+  await place(laptop, "LAPTOP");
+  await tablet.store.deleteTransaction(shoes(tablet)!.id);
+  await syncs(tablet);
+  await syncs(phone);
+  await bring(phone); // the phone took the deletion, and gets the row back from the same file
+  await syncs(phone);
+  eq(shown([phone, laptop, tablet]), "69, 122, gone", "three devices, three states of one row");
+  await place(tablet, "TABLET");
+  await place(phone, "PHONE");
+  await settles([laptop, tablet, phone], "122, 122, 122", "with every suggested answer it is settled, with what the person made of the row");
+
+  // The row comes from the file on two devices, and is deleted after both have it: that is the last word, also when
+  // the two meet only after it.
+  google.folder("L2", "Rows L2", asha);
+  const first = await connected(google, asha, "L2");
+  await first.store.savePerson({ id: "p1", name: "Asha" });
+  await place(first, "BANK");
+  await syncs(first);
+  const second = await connected(google, asha, "L2");
+  await bring(first);
+  await first.store.saveTransaction({ ...shoes(first)!, amount: 122 });
+  await syncs(first);
+  const third = await connected(google, asha, "L2");
+  await tick();
+  await bring(second);
+  await third.store.deleteTransaction(shoes(third)!.id);
+  await tick();
+  eq(shown([first, second, third]), "122, 69, gone", "the same three states, with the deletion as the last of them");
+  await settles([second, third, first], "gone, gone, gone", "with every suggested answer it stays deleted");
+
+  // A typed entry that the laptop's merge kept for the row of its file, and that was deleted once more. Then a person
+  // keeps the tablet's copy by hand. That is the last word, whoever comes next, and whether the copy says something else.
+  // Also when the laptop had undone the import before it deleted the entry: the deletion names no row of the file then.
+  for (const [n, order] of [[0, 1, 2], [0, 2, 1], [1, 0, 2]].entries()) {
+    for (const [amount, undone] of [[75, false], [69, false], [75, true], [69, true]] as const) {
+      const folder = `L${3 + n}-${amount}-${undone}`;
+      google.folder(folder, `Rows ${folder}`, asha);
+      const a = await connected(google, asha, folder);
+      await a.store.savePerson({ id: "p1", name: "Asha" });
+      await place(a, "BANK");
+      await a.store.saveTransaction({ id: "typed", type: "expense", accountId: "BANK", personId: "p1", currency: "INR", date: "2026-12-15", amount: 69, note: "Shoes", updatedAt: "" });
+      await syncs(a);
+      const all = [a, await connected(google, asha, folder), await connected(google, asha, folder)] as const;
+      const [, b, c] = all;
+      await tick();
+      if (amount === 75) await c.store.saveTransaction({ ...shoes(c)!, amount });
+      else await place(c, "TABLET");
+      await tick();
+      await a.store.deleteTransaction("typed");
+      await syncs(a);
+      await tick();
+      const batch = await bring(b, { same: { answer: "same", except: new Set() } });
+      await merges(b);
+      await merges(a);
+      eq(shown([a, b, c]), `69, 69, ${amount}`, "(kept for the row, and loaded by the phone)");
+      await tick();
+      if (undone) await b.store.undoImportBatch(batch);
+      await b.store.deleteTransaction("typed");
+      await syncs(b);
+      await tick();
+      await merges(c, "keep");
+      await tick();
+      await settles(order.map((i) => all[i]!) as unknown as [Device, Device, Device], [1, 2, 3].map(() => amount).join(", "), `kept by hand on the tablet, ${amount === 75 ? "where it was corrected" : "as it was"}, and ${["the phone", "the laptop"][order[0]!]} comes next${undone ? ", after the import was undone" : ""}`);
     }
   }
+}
+
+section("[two devices] an import that made an entry a transfer is undone: a merge doesn't bring the transfer back (BUG-174)");
+for (const how of ["the laptop reads the file later", "the transfer was deleted and kept"] as const) {
+  const folder = how === "the laptop reads the file later" ? "U1" : "U2";
+  google.folder(folder, `Undone ${folder}`, asha);
+  const phone = await connected(google, asha, folder);
+  await phone.store.savePerson({ id: "p1", name: "Asha" });
+  for (const id of ["BANK", "SAVE"]) await phone.store.saveAccount({ id, name: id, type: "bank", currency: "INR", personId: "p1" });
+  await syncs(phone);
+  const laptop = await connected(google, asha, folder);
+  const brings = async (d: Device, account: string, row: string, answers: Partial<ReviewState> = {}): Promise<string> => {
+    await tick();
+    const { rows } = toCanonicalTxnRows(parseCsvTable(`Date,Note,Amount\n2026-12-01,${row}\n`), { date: "Date", note: "Note", amount: "Amount" }, { dayFirst: true, mode: "sign", expenseIsNegative: true });
+    const { accounts, people, categories, transactions } = d.store.getState();
+    const plan = planTransactionImport(rows, { defaultAccountId: account, defaultPersonId: "p1", defaultCurrency: "INR", newAccountType: "bank", accounts, people, categories, transactions });
+    return (await d.store.applyTransactionImport(answeredPlan(plan, { ...NO_ANSWERS, count: "yes", ...answers })!, { label: `${account}.csv` })).batch!.id;
+  };
+  const shown = (d: Device): string => d.store.getState().transactions.map((t) => `${t.type} ${t.amount} ${accountBalances(d.store.getState().accounts, d.store.getState().transactions, INR).get("SAVE")}`).join();
+  await brings(phone, "BANK", "To savings,-1000");
+  await syncs(phone);
+  // The other account's file has the same money, and the two rows are one transfer. That is sent, and then undone.
+  const savings = await brings(phone, "SAVE", "From bank,1000", { pairs: { answer: "transfer", except: new Set() } });
+  await syncs(phone);
+  eq(shown(phone), "transfer 1000 1000", `${how}: (one transfer)`);
+  await tick();
+  const undoes = async (): Promise<void> => {
+    await phone.store.undoImportBatch(savings);
+    eq(shown(phone), "expense 1000 0", "(undone on the phone)");
+  };
+  if (how === "the laptop reads the file later") {
+    // It has heard of neither.
+    await undoes();
+    await brings(laptop, "BANK", "To savings,-1000");
+    await syncs(laptop);
+    eq(shown(laptop), "transfer 1000 1000", "the laptop gets the transfer, which counts for more than its row of the file");
+  } else {
+    // The laptop has the transfer, and sends something else. The phone deletes the transfer, and keeps it in the merge.
+    await syncs(laptop);
+    await laptop.store.savePerson({ id: "p2", name: "Ravi" });
+    await syncs(laptop);
+    const { id } = phone.store.getState().transactions[0]!;
+    await phone.store.deleteTransaction(id);
+    await syncs(phone, { [`transactions:${id}`]: "keep" });
+    eq(shown(phone), "transfer 1000 1000", "(kept)");
+    await tick();
+    await undoes();
+    await syncs(phone);
+  }
+  for (const d of [phone, laptop, phone, laptop]) await syncs(d);
+  eq([phone, laptop].map(shown).join(" | "), "expense 1000 0 | expense 1000 0", "the undo holds on both");
 }
 
 done();

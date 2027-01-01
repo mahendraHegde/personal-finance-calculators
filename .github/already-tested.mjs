@@ -39,7 +39,7 @@ async function runOf(sha, tries = 3) {
   }
 }
 
-/** A test that passes only on a second try has failed (CLAUDE.md), so only the first try counts. */
+/** A test that passes only on a second try has failed (AGENTS.md), so only the first try counts. */
 const isGood = (run) => run?.status === "completed" && run.conclusion === "success" && run.run_attempt === 1 && Date.now() - Date.parse(run.created_at) < FRESH;
 
 /** The commit before `sha`, when `sha` changes nothing but the version number. */

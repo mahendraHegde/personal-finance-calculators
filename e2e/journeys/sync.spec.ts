@@ -3,7 +3,7 @@
 
 import * as rec from "../support/recurring";
 import * as app from "../support/screens";
-import { type Book, holds, safe, shownBalances, SOON, untilFixed } from "../support/safety";
+import { type Book, holds, safe, shownBalances, SOON } from "../support/safety";
 import * as sync from "../support/sync";
 import { expect, test } from "../support/test";
 
@@ -195,7 +195,7 @@ test("a tablet that was away for months, and one payout recorded on two devices"
   };
   await safe(book, phone, laptop, tablet);
 
-  let category = "";
+  const categories = async (d: typeof phone): Promise<string[]> => Object.values((await d.stored()).categories).map((c) => String(c.name));
   await test.step("a category is deleted on the phone, and used and then renamed on the laptop", async () => {
     await phone.offline(true);
     await app.deleteCategory(phone, "Groceries");
@@ -216,15 +216,45 @@ test("a tablet that was away for months, and one payout recorded on two devices"
     await sync.sent(world, laptop);
     await sync.load(world, phone);
     await sync.load(world, tablet);
-    const names = Object.values((await tablet.stored()).categories).map((c) => String(c.name));
-    expect(names.join()).toMatch(/^(Food|Groceries)$/);
-    category = names[0];
-    // Passes once BUG-148 is fixed: today the merge picks the old name, as if it were the newer one.
-    await untilFixed("BUG-148", () => expect(names).toEqual(["Food"]));
+    // Keeping it says nothing about its name, so the laptop's change counts (BUG-148).
+    for (const d of [phone, laptop, tablet]) expect(await categories(d)).toEqual(["Food"]);
   });
   book.balances["City Bank"] -= 15;
   book.entries.Bread = 15;
-  book.details = { Bread: { date: "2027-02-14", account: "City Bank", category } };
+  book.details = { Bread: { date: "2027-02-14", account: "City Bank", category: "Food" } };
+  await safe(book, phone, laptop, tablet);
+
+  await test.step("a row of a bank's file: corrected on the phone, then deleted on the tablet, then imported on the laptop", async () => {
+    const readFile = async (d: typeof phone): Promise<void> => {
+      await app.startImport(d, "City Bank", "february.csv", app.statement(5_000, ["14/02/2027", "SHOES", 69, 0]));
+      await app.reviewImport(d);
+      await app.answer(d, /^Yes, count them in the balance/);
+      await app.doImport(d);
+      await app.finish(d, "Done");
+    };
+    await laptop.offline(true);
+    await readFile(phone);
+    await app.changeEntry(phone, "SHOES", { amount: "122" });
+    await sync.sent(world, phone);
+    await sync.load(world, tablet);
+    await phone.offline(true);
+    await app.addEntry(phone, { type: "Income", amount: "122", date: "14/02/2027", account: "City Bank", note: "Refund" });
+    await app.deleteEntry(tablet, "SHOES");
+    await sync.send(world, tablet);
+    await readFile(laptop);
+    await world.minutes(5);
+    // The laptop's is newer than the deletion, and the phone's correction counts for more than the file.
+    for (const d of [laptop, phone]) {
+      await d.offline(false);
+      await sync.startMerge(d);
+      await sync.finishMerge(d);
+      await sync.sent(world, d);
+    }
+    await sync.asSuggested(world, tablet);
+    await sync.asSuggested(world, laptop);
+  });
+  Object.assign(book.entries, { SHOES: 122, Refund: 122 });
+  // Each opens the app once more, and none of them is asked again (BUG-174).
   await safe(book, phone, laptop, tablet);
 
   await test.step("a purchase entered after the fund's value was typed, and a coin with a live price", async () => {
@@ -303,7 +333,7 @@ test("a tablet that was away for months, and one payout recorded on two devices"
   // 1,000 was typed for 10.
   const restored: Book = {
     balances: { "City Bank": 755 },
-    entries: { "Fuel for the trip": 100, Chai: 30, Taxi: 80, Parking: 20, Bread: 15 },
+    entries: { "Fuel for the trip": 100, Chai: 30, Taxi: 80, Parking: 20, Bread: 15, SHOES: 122, Refund: 122 },
     details: book.details,
     holdings: {
       Bitcoin: { value: 2 * 40 * 80, paid: 5_000, units: 2, history: ["2026-12-01 buy 2 x 2500"], values: ["2027-02-15 6400"] },
@@ -380,6 +410,31 @@ test("one device still has the release before this one", async ({ world }) => {
   const book: Book = { balances: { "City Bank": 50_000 - 500 - 210 + 30_000 }, entries: { Lunch: 500, METRO: 210, SALARY: 30_000 } };
   await safe(book, phone, laptop);
 
+  await test.step("the laptop keeps a category that it deleted, as the old one used it, and the old one has renamed it since", async () => {
+    await app.addCategory(phone, "Groceries");
+    await sync.send(world, phone);
+    await sync.load(world, laptop);
+    await laptop.offline(true);
+    await app.deleteCategory(laptop, "Groceries");
+    await world.minutes(5);
+    await app.addEntry(phone, { amount: "15", date: "14/12/2026", account: "City Bank", category: "Groceries", note: "Bread" });
+    await sync.send(world, phone);
+    await phone.offline(true);
+    await app.renameCategory(phone, "Groceries", "Food");
+    await world.minutes(5);
+    for (const d of [laptop, phone]) {
+      await d.offline(false);
+      await sync.startMerge(d);
+      await sync.finishMerge(d);
+      await sync.sent(world, d);
+    }
+    await sync.load(world, laptop);
+  });
+  book.balances["City Bank"] -= 15;
+  book.entries.Bread = 15;
+  book.details = { Bread: { date: "2026-12-14", account: "City Bank", category: "Food" } };
+  await safe(book, phone, laptop);
+
   await test.step("both change something, and the old one combines", async () => {
     await phone.offline(true);
     await app.addEntry(phone, { amount: "80", date: "15/12/2026", account: "City Bank", note: "Taxi" });
@@ -427,7 +482,7 @@ test("one device still has the release before this one", async ({ world }) => {
     await sync.sent(world, phone);
     await sync.load(world, laptop);
   });
-  const both: Book = { balances: { "City Bank": 50_000 - 650 - 210 - 80 + 30_000 - 2 * 649 - 40 }, entries: { ...book.entries, Lunch: 650, Bus: 40 }, recurring };
+  const both: Book = { balances: { "City Bank": 50_000 - 650 - 210 - 80 - 15 + 30_000 - 2 * 649 - 40 }, entries: { ...book.entries, Lunch: 650, Bus: 40 }, details: book.details, recurring };
   await safe(both, phone, laptop);
 
   await test.step("the old one is updated with an entry that it hasn't sent, and combines", async () => {

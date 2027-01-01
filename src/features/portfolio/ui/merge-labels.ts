@@ -4,7 +4,7 @@
 // transactions" — and so the component files export only components (fast refresh).
 
 import type { Keyed, Modified } from "../../../lib/sync/diff";
-import { editTime, updatedAt, type MergeDeletion } from "../../../lib/sync/merge";
+import { editTime, newerTimes, updatedAt, wasKept, type MergeDeletion } from "../../../lib/sync/merge";
 import { formatDate, formatDateTime, formatMoneyExact, parseStoredDate } from "../../../lib/util/format";
 import { correctionSign } from "../domain/corrections";
 import { isSettledId } from "../domain/fd-settle";
@@ -100,7 +100,17 @@ export function aheadOfClock(rec: Keyed, now: number = Date.now()): boolean {
 
 /** What the two times of a conflict that say which copy is the newer are of: an edit, or, when that is the
  *  same on both, only of the last write, as by an undo (`suggestFor`). */
-export const newerBy = (c: { mine: Keyed; theirs: Keyed }): "edited" | "saved" => (editTime(c.mine) === editTime(c.theirs) ? "saved" : "edited");
+export const newerBy = (c: { mine: Keyed; theirs: Keyed }): "edited" | "saved" => newerTimes(c.mine, c.theirs)[2];
+
+/** Why the merge suggests the newer copy. The other one can show a later time, which the app set when a merge, a
+ *  load or a restore kept it: the time of that, or one just after the copy or the deletion it was kept over. */
+export function newerText(c: { mine: Keyed; theirs: Keyed; suggestion: "mine" | "theirs" }): string {
+  const mine = c.suggestion === "mine";
+  const by = newerBy(c);
+  const [picked, other] = mine ? [c.mine, c.theirs] : [c.theirs, c.mine];
+  const later = by === "saved" && updatedAt(other)! > updatedAt(picked)!;
+  return `Suggested: the ${mine ? "copy on this device" : "other device's copy"} was ${by} more recently.${later ? ` The later time on ${mine ? "the other" : "this"} device's copy was set by the app, not by an edit.` : ""}`;
+}
 
 /** When one copy of a record was last edited, for one side of a merge conflict: the edit time the
  *  merge's own suggestion goes by (`updatedAt`: never a creation time), so the person can see why a
@@ -113,7 +123,7 @@ export function editedLabel(rec: Keyed, opts: { precise?: boolean; now?: number 
   const at = `${formatDateTime(t, opts.precise)}${note}`;
   const edited = editTime(rec);
   if (edited === undefined) return `Saved by the app ${at}, no edit time recorded`;
-  return edited === t ? `Edited ${at}` : `Edited ${formatDateTime(edited)}, changed by the app ${at}`;
+  return edited === t ? `Edited ${at}` : `Edited ${formatDateTime(edited)}, ${wasKept(rec) ? "kept by the app with the time" : "changed by the app"} ${at}`;
 }
 
 /** Both sides' labels for one conflict. Two different edit times that read the same to the minute
@@ -139,10 +149,11 @@ export function deletionNote(d: Pick<MergeDeletion, "id" | "deletedOn" | "reason
   if (comesBackWhole && parseRecurringId(d.id)) return "Suggested: keep it. It was deleted together with its recurring payment, which stays.";
   if (comesBackWhole) return "Suggested: keep it. It was deleted together with its investment, which stays, so the investment comes back whole.";
   if (d.reason === "edited-after") {
-    // The app's own write (`writtenByApp`) can be of an import, or of its undo, which means to bring it back.
+    // The app's own write (`writtenByApp`) can be of an import, of its undo, which means to bring it back, or of a
+    // merge that kept it, as a person chose or by itself.
     const byPerson = !d.record || !d.at || (editTime(d.record) ?? -Infinity) > Date.parse(d.at);
     if (byPerson) return `Suggested: keep it. It was changed on ${other} after it was deleted.`;
-    return `Suggested: keep it. The app saved it on ${other} after it was deleted, and nobody changed it by hand since. If nobody needs it any more, delete it.`;
+    return `Suggested: keep it. The app saved it on ${other} after it was deleted, for example as it was imported again or kept in a merge, and nobody edited it since. If nobody needs it any more, delete it.`;
   }
   if (d.reason === "clock") return "Suggested: keep it. The deletion is dated ahead of this device's clock, so which came last can't be told.";
   if (d.reason === "in-file") return `Suggested: keep it. A file imported on ${other} has it too, and that import wasn't known where it was deleted.`;

@@ -4,6 +4,7 @@
 
 import { isValidIsoDate } from "../holdings";
 import { TWIN_DAYS } from "../balance-checks";
+import { named } from "../names";
 import { isAssetAccount } from "../networth";
 import { isBankDay, isNamedFor, NAMED_DAYS, ruleByEntry } from "../recurring";
 import type { Account, ID, RecurringRule, Transaction } from "../../model/types";
@@ -15,6 +16,13 @@ export interface LookAlike {
   /** Other new rows that could be `stored` just as well, and look like nothing else: the person can say that
    *  it is one of these (`ReviewState.instead`, BUG-128). The nearest day first. */
   also: Transaction[];
+}
+
+/** The new rows that a question about `LookAlike`s shows, and the stored entries that one of them could be by account,
+ *  amount and day. For a second look, once a person has said which of them aren't the same (`stillAlike`). */
+export interface Comparable {
+  rows: Side[];
+  entries: Side[];
 }
 
 /** A new row, and an entry for the same amount the other way in another account. */
@@ -138,10 +146,22 @@ function inStep(found: readonly [Side, Side][], rows: readonly Side[], payments:
 export const currencies = (accounts: readonly Account[]): Map<ID, string> => new Map(accounts.map((a) => [a.id, a.currency]));
 const sameAccount = (s: Side): string => `${s.accountId}|${s.cents}`;
 
+/** Tells of a file's row and an entry whether one has the words of the other: "Parents" is in "NEFT PARENTS 7". */
+function sharedWords(): (row: Side, s: Side) => boolean {
+  const tests = new Map<Side, ReturnType<typeof named>>();
+  const isIn = (name: Side, text: Side): boolean => {
+    const test = tests.get(name) ?? named(name.t.note ?? "");
+    tests.set(name, test);
+    return test(text.t.note);
+  };
+  return (row, s) => isIn(s, row) || isIn(row, s);
+}
+
 /** The new rows that look like an entry already there: the same account, amount and direction, on the
  *  same day for a row of another file, or a few days apart for an entry typed by hand and for a
  *  transfer. A recurring payment goes first to a row with its name, which can be further off: a rent of
- *  the 1st that the bank takes on the 7th. One that is left then goes to a row that is as far off without the name.
+ *  the 1st that the bank takes on the 7th. Then an entry goes to a row with its words, and the rest by the days alone.
+ *  A recurring payment that is left then goes to a row that is as far off without the name.
  *  `here(stored, account)`: that entry already is another row of this file. */
 export function sameEntries(
   rows: readonly Transaction[],
@@ -149,19 +169,21 @@ export function sameEntries(
   accounts: readonly Account[],
   here: (stored: ID, accountId: ID) => boolean,
   rules: readonly RecurringRule[] = [],
-): LookAlike[] {
+): { same: LookAlike[] } & Comparable {
   const ccy = currencies(accounts);
-  const inFile = new Set(rows.map((t) => t.accountId));
-  const others = stored.flatMap((t) => sidesOf(t, ccy)).filter((s) => inFile.has(s.accountId) && !here(s.t.id, s.accountId));
   const sides = rows.flatMap((t) => sidesOf(t, ccy));
+  const inFile = new Set(sides.map(sameAccount));
+  const others = stored.flatMap((t) => sidesOf(t, ccy)).filter((s) => inFile.has(sameAccount(s)) && !here(s.t.id, s.accountId));
   const ruleOf = ruleByEntry(rules);
   for (const s of others) s.rule = ruleOf(s.t);
   const payments = others.filter((s) => s.rule);
-  const named = nearest(sides, payments, sameAccount, sameAccount, (row, s) => isNamedFor(s.rule!, row.t, s.t), NAMED_DAYS);
-  const used = new Set(named.flat());
-  const near = nearest(sides.filter((s) => !used.has(s)), others.filter((s) => !used.has(s)), sameAccount, sameAccount, () => true);
-  const found = payments.length === 0 ? near : inStep([...named, ...near], sides, payments);
-  if (found.length === 0) return [];
+  const pairs = nearest(sides, payments, sameAccount, sameAccount, (row, s) => isNamedFor(s.rule!, row.t, s.t), NAMED_DAYS);
+  for (const fits of [sharedWords(), () => true]) {
+    const used = new Set(pairs.flat());
+    pairs.push(...nearest(sides.filter((s) => !used.has(s)), others.filter((s) => !used.has(s)), sameAccount, sameAccount, fits));
+  }
+  const found = payments.length === 0 ? pairs : inStep(pairs, sides, payments);
+  if (found.length === 0) return { same: [], rows: [], entries: [] };
   const taken = new Set(found.map(([a]) => a));
   const free = new Map<string, Side[]>();
   for (const s of sides) {
@@ -174,11 +196,26 @@ export function sameEntries(
   /** The rows left over that are `days` after `s`. A person can say that it is one of those, so they go as far as the
    *  question does. */
   const on = (s: Side, days: number): Transaction[] => (free.get(`${sameAccount(s)}|${s.day + days}`) ?? []).filter((x) => Math.abs(days) <= TWIN_DAYS || onBankDay(x, s)).map((x) => x.t);
-  return found.map(([a, b]) => {
+  const same = found.map(([a, b]) => {
     const also = on(b, 0);
     if (!b.exact) for (let gap = 1; gap <= NAMED_DAYS; gap++) also.push(...on(b, -gap), ...on(b, gap));
     return { row: a.t, stored: b.t, also };
   });
+  const near = new Set(found.flatMap(([a]) => Array.from({ length: 2 * NAMED_DAYS + 1 }, (_, i) => `${sameAccount(a)}|${a.day + i - NAMED_DAYS}`)));
+  const shown = new Set(same.flatMap((m) => [m.row, ...m.also]));
+  return { same, rows: sides.filter((s) => shown.has(s.t)), entries: others.filter((s) => near.has(`${sameAccount(s)}|${s.day}`)) };
+}
+
+/** A second look, once a person has said of some rows that they aren't the entry they were shown with: each of `rows`
+ *  with one of `entries` that it can be as well, by its words first and then by the days. Not one of the two that were
+ *  `shown` together. */
+export function stillAlike({ rows, entries }: Comparable, shown: (row: ID, stored: ID) => boolean): { row: Transaction; stored: Transaction }[] {
+  const fits = (row: Side, s: Side): boolean => !shown(row.t.id, s.t.id) && (Math.abs(row.day - s.day) <= TWIN_DAYS || onBankDay(row, s));
+  const shares = sharedWords();
+  const worded = nearest(rows, entries, sameAccount, sameAccount, (row, s) => fits(row, s) && shares(row, s), NAMED_DAYS);
+  const used = new Set(worded.flat());
+  const near = nearest(rows.filter((s) => !used.has(s)), entries.filter((s) => !used.has(s)), sameAccount, sameAccount, fits, NAMED_DAYS);
+  return [...worded, ...near].map(([a, b]) => ({ row: a.t, stored: b.t }));
 }
 
 /** Finds what `entries` have for a payment into a card (a transfer): the nearest entry that moves the bank

@@ -84,6 +84,7 @@ import {
   KEYRING_FORMAT,
   newestKeyring,
   parseKeyring,
+  validateKeyring,
   type Keyring,
 } from "../../../lib/crypto/keyring";
 import { clearVaultKey, loadVaultKey, nameVaultKey, saveVaultKey } from "../../../lib/crypto/keystore";
@@ -391,6 +392,22 @@ function onlyOn(stay: SyncStay | undefined, patch: Partial<AppSettings>): (store
   };
 }
 
+/** Refuse to put `file` on the device's record (`now`) when another tab has changed that since `at`, where
+ *  the step that made the file began: the folder, or the password file. Tabs share the record, so a password
+ *  set or changed in another one while this step was at work stays (BUG-203). */
+function stillAt(now: OnRecord, at: OnRecord, file: Keyring): void {
+  if (!sameStay(now.stay, at.stay)) throw new SyncTargetChangedError();
+  if (!sameFile(now.file, at.file) && !sameFile(now.file, file)) throw new Error(PASSWORD_MOVED);
+}
+
+/** `file` as the device's password file, checked inside the settings write's own lock (`stillAt`). */
+function newFile(at: OnRecord, file: Keyring): (stored: AppSettings) => Partial<AppSettings> {
+  return (stored) => {
+    stillAt({ stay: stayIn(stored), file: stored.vaultKeyring }, at, file);
+    return { vaultKeyring: file, vaultKdf: undefined, vaultCheck: undefined };
+  };
+}
+
 /** A sync found that this device's key is not the folder's, and the device has let go of it: the
  *  folder's password is needed now. Not a sync that failed and is worth trying again. */
 export class KeyNotThisFoldersError extends Error {}
@@ -422,10 +439,15 @@ const NOT_THIS_FOLDERS_PASSWORD =
 const WRONG_PASSWORD = {
   folder: "Incorrect password. This shared folder already has a password, and that isn't it: enter the folder's current one.",
   device: "Incorrect password. That isn't the one this device's backups and sync are protected with.",
+  /** This tab showed none, and has just heard of the one that is in use. */
+  otherTab: "That password wasn't taken. This browser already has another one, entered in another tab: use that one.",
   /** The folder couldn't be asked, and its password may be another one by now. */
   unreachable:
     "Incorrect password. Google Drive couldn't be reached, so it was checked against the last password this device knows, and that one still works here. If you changed it on another device, type the old one.",
 };
+
+/** A password that doesn't open the password file it was tried on. */
+class WrongPasswordError extends Error {}
 
 /** Said when a folder holds files and no password file this device can read. A key made here would
  *  be a second one, and every device that has the folder's real key would give that up for it. */
@@ -462,19 +484,38 @@ const KEY_UNSURE =
   "Nothing was sent: this device can't tell whether the key it keeps is the one your password opens. " +
   "In Settings, tap “Require password again” and enter the password, then tap Sync now. If you have forgotten it, try “Change password” first.";
 
-/** A backup needs the password first: the key is one as in `KEY_UNSURE`, and nobody could open a file
- *  sealed with it if it is the wrong one. The message is the question. */
-export class BackupNeedsPasswordError extends Error {
-  /** `lost`: the stored data is gone, so nothing that has to be written first can be offered. */
-  constructor(lost = false) {
-    super(
-      lost
-        ? "Enter your password, and the backup is sealed with it."
-        : "This device can't tell whether the key it keeps is the one your password opens, and a backup made with another key couldn't be opened. " +
-        "Enter your password, and the backup is made so that it opens. If you have forgotten it, close this and use “Change password” first.",
-    );
-  }
-}
+/** Are these the same password file? Each wrapping of a key has a ciphertext of its own. */
+const sameFile = (a: Keyring | null | undefined, b: Keyring | null | undefined): boolean =>
+  a?.wrappedDEK?.ciphertext === b?.wrappedDEK?.ciphertext;
+
+/** A backup needs the password first: nothing shows that the key held here is the one in the password file
+ *  on record, and nobody could open a file sealed with another. The message is the question. */
+export class BackupNeedsPasswordError extends Error {}
+
+/** Why the password is asked for, and what to do without it. */
+const BACKUP_ASKS = {
+  /** The key is one as in `KEY_UNSURE`. */
+  unsure:
+    "This device can't tell whether the key it keeps is the one your password opens, and a backup made with another key couldn't be opened. " +
+    "Enter your password, and the backup is made so that it opens. If you have forgotten it, close this and use “Change password” first.",
+  /** Another tab wrote the password file on record. */
+  changed:
+    "This device's password was changed after this tab last used it. Enter the current one, and the backup is made with it. " +
+    "If you have forgotten it, close this and use “Change password” first.",
+  // The stored data is gone, so nothing that has to be written first can be offered. The first also when
+  // this tab knows two password files: each opens the backup made with its own password.
+  lostTwo: "Enter your password, and the backup is sealed with it. If you changed it lately, the one from before works too.",
+  lost: "Enter your password, and the backup is sealed with it. If you changed it lately and it is refused, try the one from before.",
+};
+
+/** No backup was made with the password that was handed over: it isn't the one on record, or there is none. */
+export class PasswordNotInUseError extends Error {}
+
+/** Said when this tab had a password and the device has none on record any more: another tab moved it to
+ *  another folder, or a sync found that the folder has another key (`dropLocalVault`). */
+const NO_PASSWORD_ANY_MORE =
+  "No backup was made: this device has no password any more. It was changed or reset somewhere else, or another folder was picked. " +
+  "Set or enter one under Backup password first. A backup made without one isn't protected.";
 
 /** With the folder in Drive's bin, setting or changing a password stops before anything of it is saved, so
  *  this says so, instead of what a sync says there ("Your changes are saved on this device"). */
@@ -482,10 +523,13 @@ const passwordNotSaved = (e: unknown): never => {
   throw e instanceof FolderInBinError ? new Error("The folder is in Google Drive's bin, so the password wasn't saved. Take the folder out, then set the password again.") : e;
 };
 
+/** Said when another tab put a password file on record while a password step was at work in this one. */
+const PASSWORD_MOVED = "The password was set or changed in another tab just now, so the one you entered here wasn't taken. Try again.";
+
 /** Said when the new password was saved on the device and Google didn't confirm it after that. */
 const NEW_PASSWORD_HERE =
   "The new password is saved on this device, but Google Drive didn't confirm it for the shared folder. The next sync that goes through puts it there. " +
-  "Until then, your other devices may still need the old one.";
+  "Until then, your other devices may still need the old one. Backup files you downloaded before go on needing it, so download a new one.";
 
 /** Said when a new password would put this device's key into a folder it isn't shown to belong to. */
 const KEY_NOT_SHOWN = {
@@ -511,9 +555,14 @@ const KEY_NOT_SHOWN = {
  *  this tab can be pointed at another folder meanwhile (it catches up with a move made in another
  *  tab, and `this.provider` is that folder's from then on). A password file read from one folder
  *  and recorded on the device, or uploaded, for another locks that folder's devices out. */
-interface VaultTarget {
+interface VaultTarget extends OnRecord {
   provider: DriveSyncProvider | null;
+}
+
+/** What a password step goes by on the device's record: the stay in the folder, and the password file. */
+interface OnRecord {
   stay: SyncStay | undefined;
+  file: Keyring | undefined;
 }
 
 /** The persisted bookkeeping the hazard rule reads. */
@@ -716,14 +765,18 @@ export class SyncController {
    *  this tab, or the browser kept it under that id. Not so for a key v1.1.0 saved (BUG-62),
    *  until `keyShown`. */
   private keyKnown = false;
+  /** The newest password file that this tab knows to be for `dek`: it came out of it, or went into it. The
+   *  settings can name another one, which another tab wrote. */
+  private keyFile: Keyring | null = null;
 
   /** Take up a key, or let go of the one held (`null`): the key, the codec that seals with it and
    *  which key it is always change together, here. Only this tab's memory: what the device has on
    *  record, and the key the browser keeps, are written by whoever changes them. */
-  private hold(dek: CryptoKey | null, dekId: string | null = null, known = false): void {
+  private hold(dek: CryptoKey | null, keyring: Keyring | null = null, known = false): void {
     this.dek = dek;
     this.codec = dek ? createDekCodec<SnapshotDoc>(dek) : null;
-    this.dekId = dek ? dekId : null;
+    this.dekId = keyring?.dekId ?? null;
+    this.keyFile = keyring;
     this.keyKnown = known;
   }
 
@@ -925,9 +978,10 @@ export class SyncController {
    *  `allowCreate`) mint a fresh vault. A wrong passphrase throws before anything
    *  is committed. */
   private async openVault(passphrase: string, allowCreate: boolean): Promise<void> {
-    await this.caughtUp(); // the folder whose password this is: the one the device syncs with as stored
+    const unheard = this.showsNoPassword();
+    await this.caughtUp(); // the folder whose password this is, and the password file: the ones on record as stored
     const at = this.vaultTarget();
-    const local = this.store.getState().settings.vaultKeyring ?? null;
+    const local = at.file ?? null;
     let remote: Keyring | null = null;
     let remoteErrored = false;
     if (at.provider) {
@@ -964,9 +1018,10 @@ export class SyncController {
       // Whose password is asked for goes by whose file is being opened. The folder's may be
       // another one than this device has always had: it was pointed at somebody else's folder, or
       // the password was changed on another device.
-      const wrong = chosen === remote ? WRONG_PASSWORD.folder : remoteErrored ? WRONG_PASSWORD.unreachable : WRONG_PASSWORD.device;
+      const ours = remoteErrored ? WRONG_PASSWORD.unreachable : WRONG_PASSWORD.device;
+      const wrong = unheard && local && sameFile(chosen, local) ? WRONG_PASSWORD.otherTab : chosen === remote ? WRONG_PASSWORD.folder : ours;
       const dek = await this.unwrapOrThrow(passphrase, chosen, wrong);
-      await this.adoptKeyring(chosen, dek, at.stay);
+      await this.adoptKeyring(chosen, dek, at);
       // Only recover-push our keyring if our DEK actually decodes the folder's data
       // — never stamp it onto an unrelated/foreign folder (that would hijack it and
       // lock its own devices out). Empty or our-DEK folder → safe.
@@ -1005,27 +1060,28 @@ export class SyncController {
     try {
       return await unwrapDek(kek, keyring.wrappedDEK);
     } catch {
-      throw new Error(wrong);
+      throw new WrongPasswordError(wrong);
     }
   }
 
   /** Commit a keyring + its DEK as this device's active vault (keystore + local
    *  cache + codec). Clears superseded legacy fields.
    *
-   *  Only while the device, as stored, is still on `stay`: the folder the keyring was worked out
-   *  for, as the step that ends here found the device when it began (its `VaultTarget`). Every
+   *  Only while the device, as stored, is still as the step that ends here found it when it began (`at`): on
+   *  the folder the keyring was worked out for, and with the password file it replaces. Every
    *  such step waits on Google and on a slow key derivation first, and another tab can move the
    *  device meanwhile and unlock the folder it moved to. Adopted then, this would leave the device holding one folder's key and
    *  password file while it syncs with another, and its next sync could put that password file
    *  there, over the one every other device in that folder unlocks with. So: looked at before
    *  anything changes, and again inside the settings write itself. When that write doesn't happen
    *  (a move in the instant between the two, a full disk), the browser keeps the key it had. */
-  private async adoptKeyring(keyring: Keyring, dek: CryptoKey, stay: SyncStay | undefined): Promise<void> {
-    await this.stillOn(stay);
+  private async adoptKeyring(keyring: Keyring, dek: CryptoKey, at: VaultTarget): Promise<void> {
+    const { stay, passwordFile } = await this.store.persistedSyncState();
+    stillAt({ stay, file: passwordFile }, at, keyring);
     const before = await loadVaultKey();
     await saveVaultKey(dek, keyring.dekId);
     try {
-      await this.store.saveSettings(onlyOn(stay, { vaultKeyring: keyring, vaultKdf: undefined, vaultCheck: undefined }));
+      await this.store.saveSettings(newFile(at, keyring));
     } catch (e) {
       // Not put back either (or the app is closed right here): the id of the key left behind isn't
       // the one on record, so it is never taken up.
@@ -1034,7 +1090,7 @@ export class SyncController {
     }
     // Held only now, when the device's record names it: a key this tab holds is always one the
     // record named at the time, which is what `catchUp` goes by.
-    this.hold(dek, keyring.dekId, true);
+    this.hold(dek, keyring, true);
     this.unverified(); // the key held before may have been another one, whatever it was taken for
   }
 
@@ -1147,7 +1203,7 @@ export class SyncController {
         "This folder was just set up with a different password on another device — use that password, or pick a different folder.",
       );
     }
-    await this.adoptKeyring(remote, dek, at.stay);
+    await this.adoptKeyring(remote, dek, { ...at, file: minted });
     return true;
   }
 
@@ -1177,7 +1233,7 @@ export class SyncController {
         if (!dek) {
           throw new Error("This folder is already protected with a different password — enter that one.");
         }
-        await this.adoptKeyring(existing, dek, at.stay);
+        await this.adoptKeyring(existing, dek, at);
         this.refreshPhase();
         return;
       }
@@ -1186,19 +1242,19 @@ export class SyncController {
       const inUse = await this.folderInUse(at.provider);
       if (inUse) throw inUse;
     }
-    const keyring = await this.mintKeyring(passphrase, newSalt(), 1, at.stay);
+    const keyring = await this.mintKeyring(passphrase, newSalt(), 1, at);
     await this.pushKeyring(keyring, at.provider).catch(() => {});
     await this.reconcileMintRace(passphrase, keyring, at); // converge a concurrent first-mint
     this.refreshPhase();
   }
 
-  /** Build + adopt a keyring wrapping a FRESH DEK (new dekId), for the device on `stay`. */
-  private async mintKeyring(passphrase: string, kdf: KdfParams, version: number, stay: SyncStay | undefined): Promise<Keyring> {
+  /** Build + adopt a keyring wrapping a FRESH DEK (new dekId), for the device as it is in `at`. */
+  private async mintKeyring(passphrase: string, kdf: KdfParams, version: number, at: VaultTarget): Promise<Keyring> {
     const dek = await generateDek();
     const kek = await deriveKey(passphrase, kdf);
     const wrappedDEK = await wrapDek(kek, dek);
     const keyring: Keyring = { format: KEYRING_FORMAT, version, dekId: newId(), kdf, wrappedDEK };
-    await this.adoptKeyring(keyring, dek, stay);
+    await this.adoptKeyring(keyring, dek, at);
     return keyring;
   }
 
@@ -1218,7 +1274,7 @@ export class SyncController {
       if (!(await this.verifyLegacy(v1key, legacyKdf, null))) {
         throw new Error(WRONG_PASSWORD.device);
       }
-      await this.mintKeyring(passphrase, legacyKdf, 1, stay);
+      await this.mintKeyring(passphrase, legacyKdf, 1, at);
       this.refreshPhase();
       return;
     }
@@ -1232,7 +1288,7 @@ export class SyncController {
       if (!dek) {
         throw new Error("This folder was re-protected with a different password — enter that one.");
       }
-      await this.adoptKeyring(already, dek, stay);
+      await this.adoptKeyring(already, dek, at);
       this.refreshPhase();
       return;
     }
@@ -1402,7 +1458,7 @@ export class SyncController {
     }
 
     // Reuse the legacy salt for the KEK (no need to change it) — the DEK is fresh.
-    const minted = await this.mintKeyring(passphrase, legacyKdf, 1, stay);
+    const minted = await this.mintKeyring(passphrase, legacyKdf, 1, at);
     await this.pushKeyring(minted, provider);
     // A device that migrated concurrently may have won — adopt its DEK and let it
     // publish the baseline (never fork a second DEK for the folder).
@@ -1518,7 +1574,7 @@ export class SyncController {
     const onRecord = this.store.getState().settings.vaultKeyring;
     const stored = onRecord ? await loadVaultKey() : null;
     if (!onRecord || !stored || (stored.dekId ?? onRecord.dekId) !== onRecord.dekId) return false;
-    this.hold(stored.key, onRecord.dekId, stored.dekId !== undefined);
+    this.hold(stored.key, onRecord, stored.dekId !== undefined);
     this.keyringEnsured = false; // re-confirm the folder carries our keyring on next sync
     return true;
   }
@@ -1551,8 +1607,8 @@ export class SyncController {
     // new password is recorded on the device only while the device is still on it (`onlyOn`):
     // recorded after a move, it would be the old folder's password file on a device that syncs
     // with another folder, and could be put there by its next sync.
-    const { provider, stay } = this.vaultTarget();
-    const local = this.store.getState().settings.vaultKeyring;
+    const at = this.vaultTarget();
+    const { provider, stay, file: local } = at;
     if (!local) throw new Error("No vault to change — set a password first.");
     let baseVer = local.version;
     let tried = false; // whether the key was tried in a folder that has a password file for its id
@@ -1594,7 +1650,8 @@ export class SyncController {
     // Drive upload below fails transiently, the NEXT sync's ensureRemoteKeyring still
     // re-verifies and repairs the folder's keyring (rather than skipping it and
     // leaving Drive on the old keyring while this device is on the new password).
-    await this.store.saveSettings(onlyOn(stay, { vaultKeyring: keyring }));
+    await this.store.saveSettings(newFile(at, keyring));
+    if (this.dek === dek) this.keyFile = keyring;
     this.keyringEnsured = false;
     if (provider) {
       const unconfirmed = (): never => {
@@ -1638,7 +1695,7 @@ export class SyncController {
         }
         // Concurrent SAME-DEK change: our DEK is still correct; adopt the winner's
         // keyring so this device agrees on the current password, then report it.
-        if (remoteWinner) await this.store.saveSettings(onlyOn(stay, { vaultKeyring: remoteWinner }));
+        if (remoteWinner) await this.store.saveSettings(newFile({ stay, file: keyring }, remoteWinner));
         this.refreshPhase();
         throw new Error(
           "The password was also changed on another device at the same time — that one won. Use it (or change again).",
@@ -1692,12 +1749,12 @@ export class SyncController {
       }
     }
     // Fresh vault from local data (old-DEK files become unreadable, but no local data lost).
-    let baseVer = this.store.getState().settings.vaultKeyring?.version ?? 0;
+    let baseVer = at.file?.version ?? 0;
     if (at.provider) {
       const remote = await this.remoteKeyring(at.provider).catch(() => null);
       if (remote) baseVer = Math.max(baseVer, remote.version);
     }
-    const keyring = await this.mintKeyring(newPassphrase, newSalt(), baseVer + 1, at.stay);
+    const keyring = await this.mintKeyring(newPassphrase, newSalt(), baseVer + 1, at);
     await this.pushKeyring(keyring, at.provider).catch(() => {});
     await this.publishBaseline(at.stay);
   }
@@ -2208,7 +2265,8 @@ export class SyncController {
    *  heard of, and the step's writes to the device are refused if the device has left it. */
   private vaultTarget(): VaultTarget {
     this.rebuildProvider();
-    return { provider: this.provider, stay: stayIn(this.store.getState().settings) };
+    const { settings } = this.store.getState();
+    return { provider: this.provider, stay: stayIn(settings), file: settings.vaultKeyring };
   }
 
   /** Engine needs provider + codec (it encrypts). Preserves the session file
@@ -2342,13 +2400,6 @@ export class SyncController {
     return stored;
   }
 
-  /** Refuse (`SyncTargetChangedError`) to go on with work that is about `stay` once the device,
-   *  as stored, is no longer on it. `undefined`: the device had no folder when the work began,
-   *  and the work is refused once it has one. */
-  private async stillOn(stay: SyncStay | undefined): Promise<void> {
-    if (!sameStay((await this.store.persistedSyncState()).stay, stay)) throw new SyncTargetChangedError();
-  }
-
   /** Tabs share the settings row but not memory. When another tab has pointed this device at a
    *  different folder, this tab's engine still talks to the old one, while the shared sync record
    *  is now about the new one: read together, the old folder's listing and the new folder's
@@ -2365,6 +2416,11 @@ export class SyncController {
    *  other tab's unlock put it there) is taken up instead. Without one, this tab is locked and
    *  asks for the password, like the tab that made the move.
    *
+   *  And for the PASSWORD FILE, which another tab replaces when it sets or changes the password. From an
+   *  older one this tab would refuse the new password, take the old one and put that back on record (BUG-203).
+   *  A tab that showed no password takes up the key the browser keeps, as it would when loaded again (it may
+   *  have the file in memory: its own saves copy the stored settings). A locked one stays locked.
+   *
    *  Always through `caughtUp`, inside `serialize`: a push or a pull that is waiting on the
    *  network must finish against the folder it started on, not have its engine changed
    *  underneath it. */
@@ -2375,13 +2431,21 @@ export class SyncController {
     const engineCurrent =
       this.engineFolderId === stored.folderId && (stored.folderId === null || this.engineJoinedAt === stored.joinedAtVersion);
     const keyCurrent = this.dek === null || this.dekId === stored.dekId;
-    if (engineCurrent && keyCurrent && (this.syncAccount()?.id ?? null) === stored.accountId) return;
+    const fileCurrent = sameFile(this.store.getState().settings.vaultKeyring, stored.passwordFile);
+    const firstPassword = this.showsNoPassword() && stored.passwordFile !== undefined;
+    if (engineCurrent && keyCurrent && fileCurrent && !firstPassword && (this.syncAccount()?.id ?? null) === stored.accountId) return;
     await this.store.adoptStored();
-    if (!keyCurrent) {
+    if (!keyCurrent || firstPassword) {
       this.hold(null);
       await this.takeKeyFromBrowser().catch(() => {}); // not there, or unreadable: locked
     }
     this.refreshPhase();
+  }
+
+  /** Does this tab show that the device has no password? It has made none itself then, and if there is one on
+   *  record, another tab set it. */
+  private showsNoPassword(): boolean {
+    return this.dek === null && this.status.phase === "no-vault";
   }
 
   /** Catch up (see `catchUp`), once whatever sync operation is running has finished. */
@@ -2801,9 +2865,16 @@ export class SyncController {
       // Pull latest). Neither side's snapshot is lost (files are immutable); this just stops us from
       // believing we won. Exclude THIS session's prior file AND the file we just wrote
       // (persistSession hasn't recorded meta.id as our session yet) so they never self-trigger.
-      const after = (await engine.list()).filter(
-        (m) => m.id !== sessionFileId && m.id !== meta.id,
+      // Nor is a second copy of that file another writer's: when a connection breaks, the browser may
+      // send a new file again by itself, and the app hears of one of the two (BUG-152). The time of
+      // saving and the name are this session's own. A copy that can't be deleted stays, as one of this
+      // device's files: another device asks about it until this one sends again.
+      const all = await engine.list();
+      const copies = all.filter(
+        (m) => m.id !== meta.id && m.deviceId === meta.deviceId && m.version === meta.version && m.savedAt === meta.savedAt && m.name === meta.name,
       );
+      if (all.some((m) => m.id === meta.id)) for (const m of copies) void provider?.remove(m.id).catch(() => {});
+      const after = all.filter((m) => m.id !== sessionFileId && m.id !== meta.id && !copies.includes(m));
       // A conflict is any file at or above our version (it also catches a second tab on this
       // profile, whose files count as our own below), AND any file of another device this one
       // hasn't read, whatever its number. Another device that listed before our upload numbers its
@@ -3891,80 +3962,122 @@ export class SyncController {
     return this.codec !== null;
   }
 
+  /** Is the key held here known to be the one in this password file, so that data sealed with it opens with
+   *  the file's password? Only when this tab opened that file or wrote it. An id doesn't settle it, as 1.1.0
+   *  could give two keys the same one, and neither does the key the browser keeps: a tab that changes the
+   *  password writes the file and not its key. */
+  private keyIsIn(keyring: Keyring): boolean {
+    if (!this.keyKnown || this.dekId !== keyring.dekId || !sameFile(keyring, this.keyFile)) return false;
+    try {
+      validateKeyring(keyring); // a damaged one opens nothing
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /** Serialise the whole document to a downloadable file. Encrypted backups are
    *  SELF-CONTAINED: the body is DEK-sealed and the current keyring (wrapped DEK +
    *  its KDF) is embedded, so a fresh device can restore with just the passphrase.
    *  No vault → portable plaintext.
    *
-   *  A key that isn't known to be the password file's (`keyKnown`) seals nothing here: the file is
-   *  sealed with the key `passphrase` opens (`BackupNeedsPasswordError` without one). Asked for here
-   *  and not by locking the device: unlocking writes, and this has to work on a full disk.
+   *  The keyring is the STORED one, read with the data: another tab may have changed the password, and
+   *  this one's key says nothing about that (BUG-30). A key that isn't known to be the one in it (`keyIsIn`) seals
+   *  nothing here, so such a tab asks once for the new password: the file is sealed with the key
+   *  `passphrase` opens (`BackupNeedsPasswordError` without one). Asked for here and not by locking the
+   *  device: unlocking writes, and this has to work on a full disk.
    *
-   *  Once the browser took the stored data away (`lost`), it is made from what this tab holds. A
-   *  locked device then asks for the password here: it can't be unlocked, as that writes. */
+   *  With `passphrase` the file opens with that one, or there is none (`PasswordNotInUseError`). It is
+   *  never an open file then.
+   *
+   *  Once the browser took the stored data away (`lost`), it is made from what this tab holds, which can
+   *  be the last copy: sealed for the newest password file this tab knows, and with `passphrase` also for
+   *  the one its key is in. A locked device then asks for the password here: it can't be unlocked, as
+   *  that writes. */
   async exportBackup(passphrase?: string): Promise<Uint8Array> {
     const lost = await this.store.lostData();
-    // The file carries the password file on record beside data sealed with this tab's key: they
-    // have to be the same key, or the backup opens with no password at all.
+    const wasSealed = this.dek !== null;
     if (!lost) await this.caughtUp();
-    const doc = await this.store.exportDocument();
-    const { vaultKeyring, vaultKdf } = this.store.getState().settings;
-    // A vault is configured (envelope keyring OR a legacy v1 salt) — never silently
-    // emit PLAINTEXT for it. If it's locked on this device (no DEK / not yet
-    // migrated), require unlock rather than exporting the data in the clear.
-    if (vaultKeyring || vaultKdf) {
-      if (!lost && (!this.dek || !vaultKeyring)) {
-        throw new Error("Unlock with your password first to export an encrypted backup.");
-      }
-      const held = this.dek;
-      let dek = held;
-      if (!dek || !vaultKeyring || !this.keyKnown || (lost && this.dekId !== vaultKeyring.dekId)) {
-        if (passphrase === undefined) throw new BackupNeedsPasswordError(lost);
-        if (!vaultKeyring) {
-          const key = await deriveKey(passphrase, vaultKdf!);
-          if (!(await this.verifyLegacy(key, vaultKdf!, null))) throw new Error(WRONG_PASSWORD.device);
-          return createEncryptedCodec<SnapshotDoc>(key, vaultKdf!).encode(doc);
-        }
-        dek = await this.unwrapOrThrow(passphrase, vaultKeyring);
-        // The very key this tab holds: known from now on, and not asked about again.
-        if (held && (await keyPrint(dek)) === (await keyPrint(held))) this.keyShown(held, vaultKeyring.dekId);
-      }
-      return encodeBackup(dek, doc, {
-        dekId: vaultKeyring.dekId,
-        kdf: vaultKeyring.kdf,
-        wrappedDEK: vaultKeyring.wrappedDEK,
-      });
+    const { doc, vaultKeyring: onRecord, vaultKdf } = await this.store.exportForBackup();
+    const held = this.dek;
+    const own = lost && held ? this.keyFile : null;
+    const newer = own && (!onRecord || (own.dekId === onRecord.dekId && own.version > onRecord.version));
+    const vaultKeyring = newer ? own : onRecord;
+    if (!vaultKeyring && !vaultKdf && (wasSealed || passphrase !== undefined)) {
+      // The screen, or whoever handed the password over, said that this file is encrypted: no open one.
+      if (!lost) await this.caughtUp();
+      throw new PasswordNotInUseError(NO_PASSWORD_ANY_MORE);
     }
-    return createPlainCodec<SnapshotDoc>().encode(doc); // no vault configured → portable plaintext
+    // No vault configured → portable plaintext. With one (envelope keyring OR a legacy v1 salt), never
+    // silently emit PLAINTEXT. If it's locked on this device (no DEK / not yet migrated), require
+    // unlock rather than exporting the data in the clear.
+    if (!vaultKeyring && !vaultKdf) return createPlainCodec<SnapshotDoc>().encode(doc);
+    if (!lost && this.showsNoPassword()) await this.caughtUp(); // it was set just now, in another tab
+    const dek = this.dek;
+    if (!lost && (!dek || !vaultKeyring)) {
+      throw new Error("Unlock with your password first to export an encrypted backup.");
+    }
+    const sealed = (key: CryptoKey, { dekId, kdf, wrappedDEK }: Keyring): Promise<Uint8Array> => encodeBackup(key, doc, { dekId, kdf, wrappedDEK });
+    if (passphrase === undefined) {
+      if (dek && vaultKeyring && this.keyIsIn(vaultKeyring)) return sealed(dek, vaultKeyring);
+      if (lost) throw new BackupNeedsPasswordError(own && !sameFile(own, vaultKeyring) ? BACKUP_ASKS.lostTwo : BACKUP_ASKS.lost);
+      throw new BackupNeedsPasswordError(this.keyKnown ? BACKUP_ASKS.changed : BACKUP_ASKS.unsure);
+    }
+    if (!vaultKeyring) {
+      const key = await deriveKey(passphrase, vaultKdf!);
+      if (!(await this.verifyLegacy(key, vaultKdf!, null))) throw new PasswordNotInUseError(WRONG_PASSWORD.device);
+      return createEncryptedCodec<SnapshotDoc>(key, vaultKdf!).encode(doc);
+    }
+    for (const keyring of own && own !== vaultKeyring ? [vaultKeyring, own] : [vaultKeyring]) {
+      const key = await this.unwrapDekWith(passphrase, keyring);
+      if (!key) continue;
+      // The very key this tab holds: known from now on, and not asked about again.
+      if (dek && (await keyPrint(key)) === (await keyPrint(dek)) && this.dek === dek) {
+        this.keyFile = keyring;
+        this.keyShown(dek, keyring.dekId);
+      }
+      return sealed(key, keyring);
+    }
+    throw new PasswordNotInUseError(WRONG_PASSWORD.device);
   }
 
-  /** Adopt a vault after a CONFIRMED backup restore: prefer the connected folder's
-   *  existing keyring (so the restored data republishes under the folder's own DEK
-   *  and we never rotate/hijack it or lock its devices out); fall back to the
-   *  backup's own DEK / a freshly minted one only when there's no folder keyring or
-   *  the restore passphrase can't unwrap it. */
-  private async adoptForRestore(passphrase: string, fallback: (stay: SyncStay | undefined) => Promise<void>): Promise<void> {
-    await this.caughtUp(); // the folder whose password file is looked for: the one the device syncs with as stored
+  /** The password part of a CONFIRMED backup restore. A backup brings back data and not the password that was
+   *  in use when it was made (BUG-212): a device that has a password keeps it, and `passphrase`, which opened
+   *  the file, unlocks the device only when it is that one. It stays locked otherwise, as it was.
+   *
+   *  A device without one takes the connected folder's existing keyring when `passphrase` opens it (so the
+   *  restored data republishes under the folder's own DEK and we never rotate/hijack it or lock its devices
+   *  out), and else the backup's own DEK / a freshly minted one. */
+  private async adoptForRestore(passphrase: string, fallback: (at: VaultTarget) => Promise<void>): Promise<void> {
+    await this.caughtUp(); // the password this device has, and the folder it syncs with: the ones on record as stored
     const at = this.vaultTarget();
+    if (at.file) {
+      await this.unlock(passphrase).catch((e: unknown) => {
+        if (!(e instanceof WrongPasswordError)) throw e;
+      });
+      return;
+    }
     if (at.provider) {
       const remote = await this.remoteKeyring(at.provider).catch(() => null);
       if (remote) {
         const dek = await this.unwrapOrThrow(passphrase, remote).catch(() => null);
         if (dek) {
-          await this.adoptKeyring(remote, dek, at.stay);
+          await this.adoptKeyring(remote, dek, at);
           this.refreshPhase();
           this.passwordGiven();
           return;
         }
       }
     }
-    await fallback(at.stay);
+    // A password from before password files is kept too. Entering it upgrades the device, as always.
+    if (this.store.getState().settings.vaultKdf) return;
+    await fallback(at);
     this.refreshPhase();
   }
 
   /** DECODE-ONLY preview of a picked backup file (no side effects). Returns the
    *  document plus, for an encrypted file opened with a fresh passphrase, an
-   *  `adopt` callback that switches this device to the file's vault. Adoption is
+   *  `adopt` callback that settles this device's password (`adoptForRestore`). That is
    *  deferred to the caller so it only happens AFTER the restore is confirmed —
    *  previewing then cancelling must NOT change the active vault.
    *  - Plain files: decode directly.
@@ -4012,8 +4125,8 @@ export class SyncController {
         throw new UnusableFileError(UNUSABLE.backup.contents);
       });
       const doc = readDocument(contents, "backup");
-      // Fallback keyring (used only when NOT restoring into a folder that already
-      // has one): wrap this backup's DEK, PRESERVING its dekId if the backup carries
+      // Fallback keyring (used only on a device without a password, when its folder
+      // has none that this password opens): wrap this backup's DEK, PRESERVING its dekId if the backup carries
       // one — so restoring onto the folder it came from keeps the folder's data
       // identity instead of looking like a DEK rotation.
       const keyring: Keyring = {
@@ -4024,7 +4137,7 @@ export class SyncController {
         wrappedDEK: embedded.wrappedDEK,
       };
       const adopt = (): Promise<void> =>
-        this.adoptForRestore(passphrase, (stay) => this.adoptKeyring(keyring, dek, stay));
+        this.adoptForRestore(passphrase, (at) => this.adoptKeyring(keyring, dek, at));
       return { doc, adopt };
     }
     // Legacy pfdb-v1 backup: derive the direct key from the file's own KDF.
@@ -4041,8 +4154,8 @@ export class SyncController {
     // Adopt the folder's keyring if present; else mint a fresh v2 keyring from this
     // passphrase + the file's salt.
     const adopt = (): Promise<void> =>
-      this.adoptForRestore(passphrase, async (stay) => {
-        await this.mintKeyring(passphrase, kdf, 1, stay);
+      this.adoptForRestore(passphrase, async (at) => {
+        await this.mintKeyring(passphrase, kdf, 1, at);
       });
     return { doc, adopt };
   }

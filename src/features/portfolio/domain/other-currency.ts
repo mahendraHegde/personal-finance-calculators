@@ -6,7 +6,7 @@
 // (`countedAfter`) and on the Dashboard (`balanceChecks`).
 
 import type { CurrencyCode } from "../../../lib/money/currency";
-import { editTime, updatedAt, writtenByApp, type MergePlan } from "../../../lib/sync/merge";
+import { editTime, newerTimes, updatedAt, writtenByApp, type MergePlan } from "../../../lib/sync/merge";
 import { Collections } from "../model/schema";
 import type { Account, ID, Transaction } from "../model/types";
 import { isAutopayTransaction } from "./autopay";
@@ -79,7 +79,8 @@ export function alignMoney(a: Transaction, b: Transaction, onA: Currencies, onB:
   if (a.updatedAt === b.updatedAt || editTime(a) !== editTime(b) || a.type !== b.type || a.accountId !== b.accountId || a.transferToAccountId !== b.transferToAccountId) return [a, b]; // the first is true for nearly all
   const [atA, atB] = [updatedAt(a), updatedAt(b)];
   if (atA === undefined || atB === undefined) return [a, b];
-  const later = atA > atB ? a : b;
+  const [x, y] = newerTimes(a, b);
+  const later = x! > y! ? a : b;
   if (a.type !== "transfer") {
     const inEach = [onA, onB].every((on) => [a, b].some((t) => t.currency === on.get(t.accountId)));
     return a.currency !== b.currency && a.amount === b.amount && inEach ? [{ ...a, currency: later.currency }, { ...b, currency: later.currency }] : [a, b];
@@ -90,8 +91,8 @@ export function alignMoney(a: Transaction, b: Transaction, onA: Currencies, onB:
   const like = (t: Transaction): Transaction => {
     if (t === right) return t;
     const next = { ...t, transferToAmount: right.transferToAmount };
-    // The later one gets a time of its own: with the one it had, two amounts would go by one time.
-    return t === later ? writtenByApp(next, new Date(Math.max(atA, atB) + 1).toISOString()) : next;
+    // The one with the later time gets one of its own: with that one, two amounts would go by one time.
+    return t === (atA > atB ? a : b) ? writtenByApp(next, new Date(Math.max(atA, atB) + 1).toISOString()) : next;
   };
   return [like(a), like(b)];
 }

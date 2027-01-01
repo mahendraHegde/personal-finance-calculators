@@ -4,7 +4,7 @@
 
 import { createMemoryStorage } from "../src/lib/storage/memory-adapter";
 import type { StorageAdapter } from "../src/lib/storage/types";
-import { writtenByApp } from "../src/lib/sync/merge";
+import { keptAt, writtenByApp } from "../src/lib/sync/merge";
 import { AUTO_VALUATION_NOTE, autoValuationId } from "../src/features/portfolio/domain/marks";
 import { Collections, SCHEMA } from "../src/features/portfolio/model/schema";
 import type { Account, Category, Holding, HoldingEvent, Person, Transaction } from "../src/features/portfolio/model/types";
@@ -209,6 +209,11 @@ section("[137] what the app wrote by itself over something typed, or over an edi
   await put(writtenByApp({ ...typed, amount: 900 }, later(5)));
   eq(await asks(a.saveTransaction({ ...typed, amount: 1300 }, typed)), "amount", "the same figure typed here and written by the app");
   eq(await asks(a.saveTransaction({ ...typed, note: "Boots" }, typed)), "saved", "not when something else was typed (the premise)");
+
+  // The same after a merge kept the entry (BUG-174).
+  const kept = a.getState().transactions[0]!;
+  await put(writtenByApp({ ...keptAt(kept, later(5)), amount: 950 }, later(6)));
+  eq(await asks(a.saveTransaction({ ...kept, note: "Red boots" }, kept)), "saved", "…nor when a merge kept the entry before that");
 
   const edited = a.getState().transactions[0]!;
   await put(writtenByApp({ ...edited, amount: 800, updatedAt: later(6) }, later(7)));

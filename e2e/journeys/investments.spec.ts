@@ -1,7 +1,7 @@
 // Investments: what they are worth, and the money that moves between them and an account.
 
 import * as app from "../support/screens";
-import { type Book, safe, untilFixed } from "../support/safety";
+import { type Book, safe } from "../support/safety";
 import { expect, test } from "../support/test";
 
 test("a fund and a coin: bought, sold and priced", async ({ world }) => {
@@ -44,8 +44,9 @@ test("a fund and a coin: bought, sold and priced", async ({ world }) => {
 
   await test.step("half of the coins are sold, and the rest goes up overnight", async () => {
     await app.trade(phone, "Bitcoin", { type: "Sell", units: "1", price: "3300" });
-    world.services.coins.bitcoin = 50;
     await world.days(1);
+    // Not before: the app reads the price in the background after a sale, and could store 50 today.
+    world.services.coins.bitcoin = 50;
     await app.go(phone, "Investments");
     await app.press(phone, /Refresh prices$/);
     await expect(phone.page.getByText(/^Updated 1/)).toBeVisible();
@@ -197,7 +198,7 @@ test("a deposit that pays out, and a flat that is let", async ({ world }) => {
   await app.addPerson(phone, "Asha");
   await app.addAccount(phone, { name: "City Bank", currency: "INR", opening: "1000", asOf: "01/11/2026" });
   await app.addDeposit(phone, { name: "Year deposit", currency: "INR", amount: "100000", date: "15/12/2025", rate: "7", maturity: "15/12/2026" });
-  await app.addHolding(phone, { name: "Flat", currency: "INR", kind: "Real estate", paysOut: true, cost: "60000", since: "01/12/2026", value: "60000", cashThrough: "City Bank" });
+  await app.addHolding(phone, { name: "Flat", currency: "INR", kind: "Real estate", paysOut: true, cost: "60000", since: "20/11/2026", value: "60000", cashThrough: "City Bank" });
   // A year at 7% simple: 100,000 has become 107,000, and it is due today.
   const book: Book = { balances: { "City Bank": 1_000 }, entries: {}, investments: { "Year deposit": 107_000, Flat: 60_000 } };
   await safe(book, phone);
@@ -260,11 +261,17 @@ test("a deposit that pays out, and a flat that is let", async ({ world }) => {
   await test.step("the payout's entry in the bank says that it belongs to the deposit", async () => {
     await app.openEntry(phone, "FD settled: Year deposit");
     const form = await app.dialog(phone).innerText();
-    // Passes once BUG-146 is fixed: today it can be changed or deleted without a hint, and the
-    // deposit still shows the old payout.
-    await untilFixed("BUG-146", () => expect(form).toMatch(/payout|sale of|deposit's/i));
+    expect(form).toContain("This money is the payout of the deposit Year deposit.");
+    // And before it is deleted.
+    await app.button(app.dialog(phone), "Delete").click();
+    const question = app.dialog(phone).getByRole("alertdialog");
+    await expect(question).toContainText("Delete the payout of Year deposit from this account?");
+    await expect(question).toContainText("\u20B91,07,000 on record as paid out");
+    await app.button(question, "Keep it").click();
+    await expect(question).toHaveCount(0);
     await app.finish(phone, "Cancel");
   });
+  await safe(book, phone);
 
   await test.step("the rent comes in: the flat is worth what it was", async () => {
     await world.days(2);
@@ -283,9 +290,62 @@ test("a deposit that pays out, and a flat that is let", async ({ world }) => {
 
   await test.step("and net worth has the flat in it", async () => {
     await app.go(phone, "Dashboard");
-    await app.press(phone, /^Net worth/);
+    await app.press(phone, app.NET_WORTH);
     // 108,500 in the bank and 61,000 at 80 rupees to a dollar: 2,118.75. Without the flat 1,356.25.
     await expect(phone.page.getByRole("main")).toContainText("Net worth (USD)$2.1K");
+  });
+
+  await test.step("how it grew, month by month, beside the money put in", async () => {
+    const main = phone.page.getByRole("main");
+    const before = await phone.stored();
+    await app.press(phone, /^Net worth over time/);
+    const month = main.getByRole("status").filter({ hasText: /^(Today|End of )/ });
+    const shows = async (when: string, figures: Record<string, string>): Promise<void> => {
+      await expect(month).toHaveText(when);
+      for (const [name, value] of Object.entries(figures)) {
+        const term = main.getByRole("term").filter({ hasText: new RegExp(`^${name}`) });
+        await expect(term.locator("xpath=following-sibling::dd"), `${name}, ${when}`).toHaveText(value);
+      }
+    };
+    // 2,118.75, as worked out above. Put in: 1,000 in the bank, 100,000 for the deposit and 60,000 for the flat, at 80 rupees to a dollar.
+    // The rest is 7,000 of interest, 500 of rent and 1,000 that the flat went up. From 1,000 on, no cents show.
+    await shows("Today", { "Net worth": "$2,119", "Money put in": "$2,013", Growth: "+$106.25", "In accounts": "$1,356", Investments: "$762.50", Debts: "$0.00" });
+    await app.press(phone, "Month before");
+    // The deposit after 350 of its 365 days is 106,712.33. The flat had no value yet, so it counts at its cost.
+    await shows("End of Nov 2026", { "Net worth": "$2,096", "Money put in": "$2,013", Growth: "+$83.90", Investments: "$2,084" });
+    const atCost = main.getByText(/^Counted at what you paid.*: Flat\. /);
+    await expect(atCost).toBeVisible();
+    // A tap at the left end picks the first month: the deposit alone, after 16 days.
+    const chart = main.getByRole("img", { name: /^Line chart of net worth and money put in, from Dec 2025/ });
+    await chart.scrollIntoViewIfNeeded();
+    const at = (await chart.boundingBox())!;
+    await phone.page.touchscreen.tap(at.x + at.width * 0.15, at.y + at.height / 2);
+    await shows("End of Dec 2025", { "Net worth": "$1,254", "Money put in": "$1,250", Growth: "+$3.84" });
+    await expect(atCost).toBeHidden();
+    const back = app.button(main, "Month before");
+    await expect(back).toBeDisabled();
+    await app.press(phone, "Month after");
+    await shows("End of Jan 2026", {});
+    await back.focus();
+    for (const press of ["the first month", "nothing before it"]) {
+      await phone.page.keyboard.press("Enter");
+      await shows("End of Dec 2025", {});
+      await expect(back, `${press}: the keyboard stays where it is`).toBeFocused();
+    }
+
+    await app.press(phone, "Show as a table");
+    const table = main.getByRole("region", { name: "Net worth at the end of each month" });
+    const rows = table.getByRole("row");
+    await expect(rows, "a year, and the names of the columns").toHaveCount(13);
+    await app.button(table, "Load more (1 more)").click();
+    await expect(rows).toHaveCount(14);
+    await expect(rows.last()).toContainText("Dec 2025");
+    await expect(app.button(table, /^Load more/)).toBeHidden();
+    await expect(rows.nth(1)).toHaveText("Today$2,119$2,013+$106.25$1,356$762.50$0.00");
+    await expect(rows.nth(2)).toHaveText("Nov 20261 at what you paid$2,096$2,013+$83.90$12.50$2,084$0.00");
+    await expect(main.getByText(/^Approximate/), "the rates of those days came in").toBeHidden();
+    expect(await phone.stored(), "looking at it saves nothing").toEqual(before);
+    await app.press(phone, /^Net worth over time/);
   });
 
   await test.step("in which currencies it all is, once there are two of them", async () => {
@@ -372,6 +432,112 @@ test("a deposit that pays out, and a flat that is let", async ({ world }) => {
       await section.click();
     });
   }
+
+  await test.step("the payout's entry is deleted after all", async () => {
+    // It is from an earlier year, and the list starts at this one.
+    await app.toEntries(phone);
+    await phone.page.getByRole("main").getByRole("combobox").filter({ hasText: "All years" }).selectOption({ label: "All years" });
+    await app.openEntry(phone, "FD settled: Year deposit");
+    await app.button(app.dialog(phone), "Delete").click();
+    await app.finish(phone, "Delete it");
+    // As the question said: the deposit keeps the payout it has on record.
+    const sales = Object.values((await phone.stored()).holdingEvents).filter((e) => e.type === "sell");
+    expect(sales.map((e) => e.amount)).toEqual([107_000]);
+  });
+  delete book.entries["FD settled: Year deposit"];
+  book.balances["City Bank"] = 110_000 - 107_000;
+  await safe(book, phone);
+
+  // 100,000 for a year at 7% is 107,000: 100,000 go into a new deposit, and 7,000 to the bank.
+  await test.step("what is left over from a renewed deposit isn't called its payout", async () => {
+    await app.addDeposit(phone, { name: "Second deposit", currency: "INR", amount: "100000", date: "17/12/2026", rate: "7", maturity: "17/12/2027" });
+    await app.recordRenewal(phone, "Second deposit", "Next deposit", "100000");
+    book.balances["City Bank"] = 3_000 + 7_000;
+    book.entries["FD renewed: Second deposit (rest)"] = 7_000;
+    book.investments!["Next deposit"] = 100_000;
+    await safe(book, phone);
+    await app.openEntry(phone, "FD renewed: Second deposit (rest)");
+    const form = app.dialog(phone);
+    // The new deposit has the rest of that money, so it gives no advice on what to change.
+    await expect(form.getByText(/^This money/)).toHaveText(
+      "This money was left over when the deposit Second deposit was renewed. The deposit keeps its own record of its whole payout, \u20B91,07,000 on Dec 17, 2027: a change here, or deleting this entry, doesn't touch that, and Total return can then be wrong.",
+    );
+    await app.button(form, "Delete").click();
+    const question = form.getByRole("alertdialog");
+    await expect(question).toContainText("Delete what was left over when Second deposit was renewed?");
+    await expect(question).toContainText("\u20B91,07,000 on record as its whole payout");
+    await app.button(question, "Keep it").click();
+    await app.finish(phone, "Cancel");
+  });
+});
+
+// The entry of a payout says where else to change it, but only where that is all there is to do (BUG-146).
+test("what a settled deposit paid is put right afterwards, as its entry says", async ({ world }) => {
+  const phone = await world.device("phone");
+  const main = phone.page.getByRole("main");
+  await app.addPerson(phone, "Asha");
+  await app.addAccount(phone, { name: "City Bank", currency: "INR" });
+  await app.addAccount(phone, { name: "Dollar Bank", currency: "USD" });
+  const deposit = (name: string) => app.addDeposit(phone, { name, currency: "INR", amount: "100000", date: "15/12/2025", rate: "7", maturity: "15/12/2026" });
+  const settle = async (name: string, into: string, received: string, rate?: string): Promise<void> => {
+    await app.go(phone, "Dashboard");
+    await app.press(phone, `Record maturity of ${name}`);
+    await app.pick(app.choice(phone, "Paid into"), into);
+    await app.field(phone, /^Amount received/).fill(received);
+    if (rate) await app.field(phone, /^Rate/).fill(rate);
+    await app.finish(phone, "Settle");
+  };
+  const returns = async (rate: string): Promise<void> => {
+    await app.go(phone, "Dashboard");
+    const card = app.button(main, /^Total return/);
+    if ((await card.getAttribute("aria-expanded")) !== "true") await card.click();
+    await expect(main).toContainText(new RegExp(`Return p\\.a\\.\\s*${rate.replace(".", "\\.")}`, "i"));
+  };
+  const note = app.dialog(phone).getByText(/^This money/);
+  const paid = (name: string, amount: string): string =>
+    `This money is the payout of the deposit ${name}. The deposit keeps its own record of it, ${amount} on Dec 15, 2026: a change here, or deleting this entry, doesn't touch that, and Total return can then be wrong.`;
+  const where = " If the amount is wrong, change it here and also in the Sell of Dec 15, 2026 in the deposit's history, under Investments, Closed.";
+  const book: Book = { balances: { "City Bank": 87_000, "Dollar Bank": 0 }, entries: { "FD settled: Home": 87_000 }, investments: {} };
+
+  await test.step("in the deposit's own currency, after a part was taken out", async () => {
+    await deposit("Home");
+    // That it is a day before the payout doesn't show in the first decimal of the return.
+    await app.trade(phone, "Home", { type: "Sell", date: "14/12/2026", amount: "20000" });
+    await settle("Home", "City Bank", "87000");
+    await safe(book, phone);
+    await returns("7.0%"); // (20,000 + 87,000) / 100,000, in a year
+
+    await app.openEntry(phone, "FD settled: Home");
+    await expect(note).toHaveText(paid("Home", "\u20B987,000") + where);
+    await app.fillEntry(phone, { account: "Dollar Bank" });
+    await expect(note, "in another account's currency it is not that simple").toHaveText(paid("Home", "\u20B987,000"));
+    await app.fillEntry(phone, { account: "City Bank", amount: "86000" });
+    await app.finish(phone, "Save");
+    await app.listHoldings(phone, "Closed (sold/matured/settled)");
+    await app.changeTrade(phone, "Home", "Dec 15, 2026", { amount: "86000" });
+    await app.listHoldings(phone, "Active (held)");
+    book.balances["City Bank"] = 86_000;
+    book.entries["FD settled: Home"] = 86_000;
+    await safe(book, phone);
+    await returns("6.0%"); // (20,000 + 86,000) / 100,000
+  });
+
+  await test.step("in another currency it gives no advice, also once the entry is on an account in rupees", async () => {
+    await deposit("Abroad");
+    await settle("Abroad", "Dollar Bank", "1311", "0.01225"); // 107,020.408163... rupees
+    await app.openEntry(phone, "FD settled: Abroad");
+    await expect(note).toHaveText(paid("Abroad", "\u20B91,07,020.41"));
+    await app.fillEntry(phone, { account: "City Bank" });
+    await app.finish(phone, "Save");
+    await app.openEntry(phone, "FD settled: Abroad");
+    await expect(note).toHaveText(paid("Abroad", "\u20B91,07,020.41"));
+    await app.fillEntry(phone, { paidIn: "INR" });
+    await expect(note, "it was paid out in dollars all the same").toHaveText(paid("Abroad", "\u20B91,07,020.41"));
+    await app.finish(phone, "Cancel");
+    book.balances["City Bank"] = 86_000 + 1_311 * 80;
+    book.entries["FD settled: Abroad"] = 104_880;
+    await safe(book, phone);
+  });
 });
 
 // Half of 15/12/2026 is 15/12/20. A form that took it for a date in 2020 would drop what goes with

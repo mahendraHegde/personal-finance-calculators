@@ -18,6 +18,9 @@ export const dialog = (d: Screen): Locator =>
   d.page.getByRole("dialog").or(d.page.getByLabel("Close", { exact: true }).locator("xpath=../..")).last();
 export const button = (on: Page | Locator, name: string | RegExp): Locator => on.getByRole("button", { name, exact: true });
 
+/** The Dashboard's card with the figures of today, not the one below it, "Net worth over time". */
+export const NET_WORTH = /^Net worth(?! over time)/;
+
 export async function go(d: Screen, tab: Tab): Promise<void> {
   await button(d.page.getByRole("navigation"), tab).click();
 }
@@ -196,6 +199,8 @@ export interface NewAccount {
   /** For a card: the account that pays its statements by itself, the day a statement closes, and
    *  the day of the next month it is paid. */
   autoPay?: { from: string; closes: string; paid: string };
+  /** The interest it earns in a year, in percent, credited every month. */
+  earns?: string;
 }
 
 export async function addAccount(d: Screen, a: NewAccount): Promise<void> {
@@ -207,6 +212,11 @@ export async function addAccount(d: Screen, a: NewAccount): Promise<void> {
   if (a.opening) await field(d, /^(Opening balance|Amount you owe)/).fill(a.opening);
   if (a.asOf) await field(d, "As of (optional)").fill(a.asOf);
   if (a.lentTo) await field(d, "Lent to").fill(a.lentTo);
+  if (a.earns) {
+    await dialog(d).getByRole("checkbox", { name: /^Earns interest/ }).check();
+    await field(d, /^Interest rate/).fill(a.earns);
+    await choice(d, "Credited").selectOption({ label: "Monthly" });
+  }
   if (a.autoPay) {
     await dialog(d).getByRole("checkbox", { name: "Auto-pay the statement from another account" }).check();
     await pick(choice(d, "Pay from"), a.autoPay.from);
@@ -419,7 +429,7 @@ export async function trade(d: Screen, holding: string, t: Trade): Promise<void>
   if (t.date) await field(d, "Date").fill(t.date);
   if (t.units) await field(d, "Units").fill(t.units);
   if (t.price) await field(d, /^Price per unit/).fill(t.price);
-  if (t.amount) await field(d, /^(Amount|Current value|Value|Total value)/).fill(t.amount);
+  if (t.amount) await field(d, /^(Amount|Current value|Value|Total value|What the sale brought in)/).fill(t.amount);
   await finish(d, "Save");
   await close(d); // the holding's own window, which the form was opened from
 }
@@ -539,13 +549,21 @@ export async function unlock(d: Screen, password: string): Promise<void> {
 
 export const unlocked = (d: Screen): Promise<void> => button(d.page, "Change password").waitFor();
 
-/** A new password: "change" while the device is open, "reset" when nobody remembers the old one. */
-export async function newPassword(d: Screen, how: "change" | "reset", password: string): Promise<void> {
+/** A new password: "change" while the device is open, "reset" when nobody remembers the old one. The app
+ *  then offers a new backup. */
+export async function setPassword(d: Screen, how: "change" | "reset", password: string): Promise<void> {
   await go(d, "Settings");
   await press(d, how === "change" ? "Change password" : "Forgot your password? Reset it.");
   await field(d, "New password").fill(password);
   await field(d, "Confirm new password").fill(password);
   await finish(d, how === "change" ? "Change password" : "Reset password");
+  await dialog(d).getByRole("heading", { name: "New password set" }).waitFor();
+}
+
+/** The same, and the backup is left for later. */
+export async function newPassword(d: Screen, how: "change" | "reset", password: string): Promise<void> {
+  await setPassword(d, how, password);
+  await finish(d, "Not now");
   await unlocked(d);
 }
 
@@ -567,8 +585,13 @@ export async function connectDrive(d: Device): Promise<void> {
 /** Settings, Download backup: the file as it lands on the disk. */
 export async function downloadBackup(d: Screen): Promise<Buffer> {
   await go(d, "Settings");
+  return savedBy(d, () => press(d, "Download backup"));
+}
+
+/** The file that `tap` saves on the disk. */
+export async function savedBy(d: Screen, tap: () => Promise<void>): Promise<Buffer> {
   const download = d.page.waitForEvent("download");
-  await press(d, "Download backup");
+  await tap();
   return readFileSync(await (await download).path());
 }
 
@@ -675,7 +698,7 @@ export async function changeTrade(d: Screen, holding: string, day: string, t: Om
   if (t.date) await field(d, "Date").fill(t.date);
   if (t.units) await field(d, "Units").fill(t.units);
   if (t.price) await field(d, /^Price per unit/).fill(t.price);
-  if (t.amount) await field(d, /^(Amount|Current value|Value|Total value)/).fill(t.amount);
+  if (t.amount) await field(d, /^(Amount|Current value|Value|Total value|What the sale brought in)/).fill(t.amount);
   await finish(d, "Save");
   await close(d);
 }
@@ -725,8 +748,8 @@ export async function refreshPrices(d: Screen, wait: () => Promise<void>): Promi
   return text.replace(/\s+/g, " ").trim();
 }
 
-/** Which investments the list shows: those held now, or all that there ever were. */
-export async function listHoldings(d: Screen, which: "Active (held)" | "All (incl. closed)"): Promise<void> {
+/** Which investments the list shows: those held now, those that are over, or all that there ever were. */
+export async function listHoldings(d: Screen, which: "Active (held)" | "Closed (sold/matured/settled)" | "All (incl. closed)"): Promise<void> {
   await go(d, "Investments");
   await d.page.getByRole("main").getByRole("combobox").filter({ hasText: "Active (held)" }).selectOption({ label: which });
 }

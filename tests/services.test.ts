@@ -133,6 +133,23 @@ section("[fx] parse + overrides + rebase");
   }
   ok(threw, "error payload throws");
 
+  // BUG-147. JSON has no Infinity, but 1e999 is read as one.
+  const odd = JSON.parse('{"result":"success","rates":{"USD":1,"INR":80,"EUR":0,"GBP":-0.5,"SGD":null,"THB":"33","CLP":1e999,"AED":{}}}');
+  eq(JSON.stringify(parseErApi(odd).rates), '{"USD":1,"INR":80}', "only a finite number above 0 is a rate");
+  const refused = (json: unknown): boolean => {
+    try {
+      parseErApi(json);
+      return false;
+    } catch {
+      return true;
+    }
+  };
+  const ok1 = { result: "success", base_code: "USD" };
+  ok(refused({ ...ok1, rates: {} }) && refused({ ...ok1, rates: { INR: 0 } }) && refused({ ...ok1, rates: [] }) && refused({ ...ok1, rates: "none" }) && refused(null), "an answer without any rate is refused as a whole");
+  ok(refused({ ...ok1, base_code: "EUR", rates: { EUR: 1, INR: 96 } }), "and one for another currency than the dollar");
+  ok(refused({ ...ok1, rates: { USD: 1.17, EUR: 1, INR: 96 } }), "and one that says dollar, where a dollar isn't 1 dollar: every rate in it is off");
+  ok(!refused({ ...ok1, rates: { INR: 80 } }), "the dollar itself may be left out");
+
   const over = withOverrides(fx, { INR: 83 });
   eq(over.rates.INR, 83, "override applied");
   eq(over.rates.CLP, 950, "non-overridden kept");

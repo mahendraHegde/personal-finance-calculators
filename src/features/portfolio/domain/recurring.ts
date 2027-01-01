@@ -379,15 +379,33 @@ function likeness(t: Transaction, payment: Transaction, after: number, rule: Rec
   return same && IMPORTED_ROW.test(t.id) && isBankDay(rule, after) ? 2 : undefined;
 }
 
+/** Can the review of a file have asked whether its row `t` is `payment`? It asks up to 4 days off, also for a rule of
+ *  every week, where `likeness` goes 3. */
+const isComparable = (t: Transaction, payment: Transaction, after: number): boolean =>
+  Math.abs(after) <= TWIN_DAYS && roundCents(t.amount) === roundCents(payment.amount) && movesLike(t, payment) && IMPORTED_ROW.test(t.id);
+
+/** Is `t` one of `rows`, or does it stand for one? */
+const isApart = (t: Transaction, rows: ReadonlySet<ID> | undefined): boolean => rows !== undefined && [t.id, ...(t.importedAs ?? [])].some((id) => rows.has(id));
+
 /** A payment that is due, and that is still to be added or is there (`entry`). `payment`: as the rule has it, or
  *  that entry when a person changed it. `rows`: the rows of files that it stands for. Another row is another payment
  *  then, but what is typed by hand can still be the same one. An entry that is or stands for one of `rows` is: the file
- *  came in on two devices, and each said something else of it. */
+ *  came in on two devices, and each said something else of it. `saidAt`: a person said that no other entry is this
+ *  payment, and this is when the rule was last written, as the app does with each such answer. Only an entry that is
+ *  typed after that can still be it. */
 interface Watched {
   rule: RecurringRule;
   payment: Transaction;
   entry?: Transaction;
   rows?: readonly ID[];
+  saidAt?: number;
+}
+
+/** Was `t` typed by hand after `at`? Not a file's row: the review of its file asks about it. A time that is still to
+ *  come, of a device whose clock is ahead, doesn't tell: an answer that is given now would be before it. */
+function typedAfter(t: Transaction, at: number): boolean {
+  const typed = IMPORTED_ROW.test(t.id) || isAutopayTransaction(t) ? undefined : editTime(t);
+  return typed !== undefined && typed > at && typed <= Date.now();
 }
 
 /** A payment of every week that is taken 4 to 6 days late is nearer to the next one. With each entry a week off, the
@@ -411,8 +429,10 @@ function inStep(found: Map<Watched, Transaction>, pairs: readonly { w: Watched; 
 
 /** For the payments in `watched`, the entry of nobody (`isTaken`) that may be the same one. An entry is one payment
  *  at most: of the surest and nearest first. For a payment that isn't there yet the best one in any case, also when
- *  another payment has it: until the person said which it is, neither is added. Reads each entry once. */
-function alikes(watched: readonly Watched[], transactions: readonly Transaction[], isTaken: (id: ID) => boolean): Map<Watched, Transaction> {
+ *  another payment has it: until the person said which it is, neither is added. After an answer (`saidAt`) an entry is
+ *  only asked about when a person typed it later, and another one is there that the answer can have been about: else it
+ *  is that one, and a person has changed it since. Reads each entry once. */
+function alikes(watched: readonly Watched[], transactions: readonly Transaction[], isTaken: (id: ID) => boolean, apart?: Apart): Map<Watched, Transaction> {
   const out = new Map<Watched, Transaction>();
   if (watched.length === 0) return out;
   const days = new Map<string, { from: string; to: string; day: number }>();
@@ -447,11 +467,16 @@ function alikes(watched: readonly Watched[], transactions: readonly Transaction[
     return { found, least: Math.min(...amounts) / 2, most: Math.max(...amounts) * 2, day: daysBetweenIso("1970-01-01", date) };
   };
   const pairs: { w: Watched; t: Transaction; rank: number; after: number }[] = [];
+  // With two of its name and other amounts, as for "Groceries", the name says nothing.
+  const priced = new Map<Watched, number>();
+  /** Of those with an answer, the ones that have an entry which that can have been about. A row of a file always can:
+   *  a merge writes it anew, and so does reading the file again. */
+  const answeredFor = new Set<Watched>();
   for (const t of transactions) {
     const account = by.get(t.accountId);
     if (byRow.size > 0) {
       const row = byRow.get(t.id) ?? t.importedAs?.map((id) => byRow.get(id)).find((w) => w);
-      if (row && !isTaken(t.id) && !isRecurringTransaction(t)) pairs.push({ w: row, t, rank: 0, after: 0 });
+      if (row && !isTaken(t.id) && !isRecurringTransaction(t) && row.saidAt === undefined) pairs.push({ w: row, t, rank: 0, after: 0 });
     }
     if (!account) continue;
     let day = account.on.get(t.date);
@@ -461,14 +486,17 @@ function alikes(watched: readonly Watched[], transactions: readonly Transaction[
       if (w.rows && (t.importedAs?.length || IMPORTED_ROW.test(t.id))) continue;
       const after = day.day - due;
       const rank = likeness(t, w.payment, after, w.rule, isNamed);
-      if (rank !== undefined) pairs.push({ w, t, rank, after });
+      if (rank === undefined) {
+        if (w.saidAt !== undefined && isComparable(t, w.payment, after)) answeredFor.add(w);
+        continue;
+      }
+      if (rank === 1) priced.set(w, (priced.get(w) ?? 0) + 1);
+      if (w.saidAt !== undefined && !typedAfter(t, w.saidAt)) answeredFor.add(w);
+      else if (!w.entry || !isApart(t, apart?.get(w.payment.id))) pairs.push({ w, t, rank, after });
     }
   }
-  // With two of its name and other amounts, as for "Groceries", the name says nothing.
-  const priced = new Map<Watched, number>();
-  for (const { w, rank } of pairs) if (rank === 1) priced.set(w, (priced.get(w) ?? 0) + 1);
   const left = pairs
-    .filter(({ w, rank }) => rank !== 1 || priced.get(w) === 1)
+    .filter(({ w, rank }) => (rank !== 1 || priced.get(w) === 1) && (w.saidAt === undefined || answeredFor.has(w)))
     // The nearest day, and of two that are as near the later one, as a bank is late more often than early.
     .sort((a, b) => a.rank - b.rank || Math.abs(a.after) - Math.abs(b.after) || b.after - a.after || (a.w.payment.id < b.w.payment.id ? -1 : a.w.payment.id > b.w.payment.id ? 1 : a.t.id < b.t.id ? -1 : 1));
   const used = new Set<ID>();
@@ -485,6 +513,17 @@ function alikes(watched: readonly Watched[], transactions: readonly Transaction[
   return out;
 }
 
+/** By the id of a payment, the entries that a person said are another one. */
+export type Apart = ReadonlyMap<ID, ReadonlySet<ID>>;
+
+export const joinApart = (a: Apart, b: Apart): Apart => new Map([...a, ...[...b].map(([id, others]) => [id, new Set([...(a.get(id) ?? []), ...others])] as const)]);
+
+/** `apart` without the rows that none of `entries` is or stands for: their import was undone, and its answers with it. */
+export function stillApart(apart: Apart, entries: readonly Transaction[]): Apart {
+  const there = new Set(entries.flatMap((t) => [t.id, ...(t.importedAs ?? [])]));
+  return new Map([...apart].map(([id, rows]) => [id, new Set([...rows].filter((r) => there.has(r)))] as const));
+}
+
 /** What else the plan goes by. The app's state has all of it. Left out, a name that is gone isn't noticed. */
 interface RecurringMore {
   people?: readonly Person[];
@@ -493,6 +532,8 @@ interface RecurringMore {
   fx?: FxTable;
   /** Only this rule. The others still say which entries are theirs. */
   only?: ID;
+  /** What the reviews of files heard already of payments that were there. Transactions doesn't ask it again. */
+  apart?: Apart;
 }
 
 /** What the rules have the app do by `today` (see the top). Reads each entry once. */
@@ -558,11 +599,12 @@ export function planRecurring(all: readonly RecurringRule[], accounts: readonly 
     for (const [due, entry] of have) {
       const is = becameOf(rule, due, known);
       const other = is === "other" ? present.get(rule.settled![due]!) : undefined;
+      const answered = is === "itself" ? { saidAt: updatedAt(rule) ?? Infinity } : {};
       if (!isUntouched(entry)) {
         if (other) plan.strays.push({ rule, due, entry, why: "same", other });
         // By what the person made of it, and whatever the rule says of that day by now. Also when it was deleted on
         // another device, and a merge kept this one.
-        else if ((is === "open" || is === "deleted") && !entry.excludeFromBalance && entry.type !== "transfer") standing.push({ rule, payment: entry, entry, ...(entry.importedAs?.length ? { rows: entry.importedAs } : {}) });
+        else if (!entry.excludeFromBalance && entry.type !== "transfer") standing.push({ rule, payment: entry, entry, ...(entry.importedAs?.length ? { rows: entry.importedAs } : {}), ...answered });
         continue;
       }
       const why =
@@ -578,7 +620,7 @@ export function planRecurring(all: readonly RecurringRule[], accounts: readonly 
         continue;
       }
       const now = paymentFor(rule, due);
-      if (is === "open") standing.push({ rule, payment: now, entry });
+      if (is === "open" || is === "itself") standing.push({ rule, payment: now, entry, ...answered });
       const why2 = whyNot(now);
       if ((why2 === undefined || why2 === "archived") && [...FOLLOWS_RULE].some((f) => !same(entry[f as keyof Transaction], now[f as keyof Transaction]))) plan.toAlign.push(following(entry, now));
     }
@@ -603,7 +645,7 @@ export function planRecurring(all: readonly RecurringRule[], accounts: readonly 
     }
   }
 
-  const alike = alikes([...missing, ...standing], transactions, (id) => named.has(id));
+  const alike = alikes([...missing, ...standing], transactions, (id) => named.has(id), more.apart);
   for (const w of standing) {
     const other = alike.get(w);
     if (other) plan.strays.push({ rule: w.rule, due: parseRecurringId(w.entry!.id)!.due, entry: w.entry!, why: "alike", other });
@@ -693,6 +735,15 @@ export const leftToAnother = (r: RecurringRule): ID[] =>
 /** `r` with `due` answered: the entry that is this payment, or "" as the person deleted it. Not an edit of
  *  the rule: beside a new price typed on another device this must not make it the older copy. */
 export const settledAs = (r: RecurringRule, due: string, by: ID, at: string): RecurringRule => writtenByApp(settling(r, due, by), at);
+
+/** `r` with "no, that is another payment" said of `due`. It counts as one more word also when `r` says so already, of an
+ *  entry that was there before. Only the time tells that this answer is newer (`Watched.saidAt`), and a sync takes two
+ *  copies that differ in nothing else for the same: it could keep the older one, and the question would come back. */
+export function saidNoOther(r: RecurringRule, due: string, at: string): RecurringRule {
+  const own = recurringTxnId(r.id, due);
+  if (r.settled?.[due] !== own) return settledAs(r, due, own, at);
+  return writtenByApp(saying(r, { settled: r.settled, resettled: { ...r.resettled, [due]: timesSaid(r, due) + 1 } }), at);
+}
 
 /**
  * The rules, changed, whose payments are among the entries that go (`gone`), as a payment that a person

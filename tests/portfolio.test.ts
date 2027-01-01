@@ -2316,14 +2316,17 @@ section("[transactions] excludeFromReports keeps a transaction out of income/exp
     txn({ type: "expense", amount: 50 }), // real expense
     txn({ type: "income", amount: 5000, excludeFromReports: true }), // FD settlement deposit
   ];
-  const flow = flowSummary(txns, "USD", usd);
+  const flow = flowSummary(txns, "USD", () => usd);
   eq(flow.income, 200, "flowSummary income excludes the settlement deposit");
   eq(flow.expense, 50, "flowSummary expense unaffected");
   eq(flow.net, 150, "flowSummary net unaffected by the settlement deposit");
   const months = monthlyTotals(txns, "USD", fxAt);
+  const some = (id: string, currency: string, type: string) => ({ id, date: "2026-01-05", amount: 10, currency, type, accountId: "a", personId: "p" }) as unknown as Transaction;
+  const part = monthlyTotals([some("1", "USD", "expense"), some("2", "INR", "expense"), some("3", "INR", "transfer")], "USD", () => ({ base: "USD", rates: {} }));
+  eq(`${part[0]!.expense} ${part[0]!.unrated?.join()}`, "10 INR", "an entry whose day has no rate is left out, and its currency is named");
   eq(months.length, 1, "one month present");
   eq(months[0]!.income, 200, "monthlyTotals income excludes the settlement deposit");
-  const cats = categoryTotals(txns, [], "income", "USD", usd);
+  const cats = categoryTotals(txns, [], "income", "USD", () => usd);
   eq(
     cats.reduce((s, c) => s + c.total, 0),
     200,
@@ -2471,7 +2474,7 @@ section("[transactions] a split expense counts each picked member's equal share"
     const { matches, share } = compileTxnFilter({ owners });
     const rows = txns.filter(matches);
     const fx = { base: "USD", rates: { USD: 1 } };
-    return { ids: rows.map((r) => r.id).join(","), expense: flowSummary(rows, "USD", fx, share).expense };
+    return { ids: rows.map((r) => r.id).join(","), expense: flowSummary(rows, "USD", () => fx, share).expense };
   };
   let r = run({ except: false, values: ["ravi"] });
   eq(r.ids, "dinner,coffee", "Ravi's view: his own row and the split he's in, not the everyone-shared bill");
@@ -2484,7 +2487,7 @@ section("[transactions] a split expense counts each picked member's equal share"
   near(r.expense, 450, 1e-12, "everyone picked adds back to the true total (no double counting)");
   eq(sharedMembers({ personId: "shared", sharedWith: ["ravi"] }), null, "a 'split' with one person is not a split");
   eq(sharedMembers({ personId: "ravi", sharedWith: ["asha", "ravi"] }), null, "only a SHARED transaction can be split");
-  near(flowSummary(txns, "USD", { base: "USD", rates: { USD: 1 } }).expense, 450, 1e-12, "with no owner filter every row counts in full");
+  near(flowSummary(txns, "USD", () => ({ base: "USD", rates: { USD: 1 } })).expense, 450, 1e-12, "with no owner filter every row counts in full");
 }
 
 section("[networth] a split transaction's balance effect is divided equally among its members");
@@ -2515,7 +2518,7 @@ section("[transactions] paid in another currency: balances use the charge, the f
   const only = (...values: string[]): Choice => ({ except: false, values });
   eq(filterTransactions([dinner], { currencies: only("AED") }).length, 1, "the currency filter matches the paid currency");
   eq(filterTransactions([dinner], { currencies: only("USD") }).length, 0, "…not the card's");
-  near(flowSummary([dinner], "USD", { base: "USD", rates: { USD: 1, AED: 3.6725 } }).expense, 41, 1e-12, "totals count what was charged");
+  near(flowSummary([dinner], "USD", () => ({ base: "USD", rates: { USD: 1, AED: 3.6725 } })).expense, 41, 1e-12, "totals count what was charged");
 }
 
 section("[helpers] split owners are named, and a split member counts as referenced");
@@ -3130,7 +3133,7 @@ section("[sort] the ledger's totals don't move when only the order changes");
   }));
   const byDate = sortTransactions(txns, "newest", "USD", fx);
   const everything = (): boolean => true;
-  const added = (rows: Transaction[]): number => flowSummary(rows, "USD", fx).expense;
+  const added = (rows: Transaction[]): number => flowSummary(rows, "USD", () => fx).expense;
   const largest = sortTransactions(txns, "largest", "USD", fx);
   const smallest = sortTransactions(txns, "smallest", "USD", fx);
   ok(added(largest) !== added(smallest), `(these amounts do add up differently in different orders: ${added(largest)} and ${added(smallest)})`);

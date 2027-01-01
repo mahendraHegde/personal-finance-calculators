@@ -550,6 +550,13 @@ section("[P4] Import: edge balances, tax only on interest, FX overrides, default
   const dollars = { people, holdings: [], holdingEvents: [], accounts: [{ ...(acct("Dollars", "bank", "p1", { openingBalance: 100 }) as object), currency: "USD" } as never], transactions: [] };
   const later = { id: "fx-later", date: "2099-01-01", base: "USD", rates: { USD: 1, INR: 60 } };
   eq(buildImportPreview({ ...dollars, fxRates: [...fxRates, later] }, "all", today).groups[0].amount, 8_300, "rates dated after today don't count");
+  const without = { id: "without", date: "2026-11-02", base: "USD", rates: { USD: 1, EUR: 0.9 } };
+  eq(buildImportPreview({ ...dollars, fxRates: [...fxRates, without] }, "all", today).groups[0]?.amount, 8_300, "a day without a rupee rate: the last known one counts, as in Portfolio (BUG-147)");
+  // 10 dollars moved to an empty rupee account: today at the last known rate, and on a day that is over at none,
+  // so that the whole move is left out, as in Portfolio.
+  const moved = (date: string) =>
+    buildImportPreview({ ...dollars, fxRates: [...fxRates, without], accounts: [...dollars.accounts, acct("Rupees", "bank", "p1")], transactions: [{ id: "t", date, type: "transfer", amount: 10, currency: "USD", accountId: "Dollars", transferToAccountId: "Rupees", personId: "p1" } as never] }, "all", today).groups[0].items.length;
+  eq(`${moved(today)}|${moved("2026-11-07")}|${moved("2026-11-08")}`, "2|2|1", "a kept rate counts for today, and for days up to 6 after it");
 
   // Zero and negative (overdrawn) balances add nothing and aren't listed.
   const edge = buildImportPreview(
@@ -1046,6 +1053,9 @@ section("[P6] Import: each market group's actual return");
   const known = group(base(usd, usdEv, { rateHistory: { "2019-01-01": { INR: 70 } } }), "equity")!.actual!;
   eq(known.ratePct, Math.round((Math.pow(170_000 / 70_000, 365 / days) - 1) * 1000) / 10, "with the 2019 rate (70): 70,000 in, 1,70,000 now, 16.0% a year");
   eq(known.approximate, false, "and it isn't approximate");
+  const day = (date: string, rates: Record<string, number>) => ({ id: date, date, base: "USD", rates: { USD: 1, ...rates } });
+  const older = group(base(usd, usdEv, { fxRates: [day("2019-01-01", { INR: 70 }), day("2024-12-10", { INR: 85 }), day("2024-12-31", { EUR: 0.9 })] }), "equity")!.actual;
+  eq(older?.ratePct, known.ratePct, "today's value at the last known rate, when the newest day has none: the same figure (BUG-147)");
 
   // Whose money: another person's holding stays out of the figure.
   const ravi = h("R", "equity", { personId: "p2" });

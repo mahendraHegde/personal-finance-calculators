@@ -97,8 +97,8 @@ export function formatMoneyExact(amount: number, currency: CurrencyCode): string
   }
 }
 
-/** Compact form for big dashboard numbers (e.g. $1.2M; ₹9.9L / ₹1.2Cr for INR). */
-export function formatCompactMoney(amount: number, currency: CurrencyCode): string {
+/** Compact form for big dashboard numbers (e.g. $1.2M; ₹9.9L / ₹1.2Cr for INR), with at most `decimals`. */
+export function formatCompactMoney(amount: number, currency: CurrencyCode, decimals = 1): string {
   if (!Number.isFinite(amount)) return "—";
   const locale = localeFor(currency);
   try {
@@ -106,7 +106,8 @@ export function formatCompactMoney(amount: number, currency: CurrencyCode): stri
       style: "currency",
       currency,
       notation: "compact",
-      maximumFractionDigits: 1,
+      minimumFractionDigits: 0,
+      maximumFractionDigits: decimals,
     }).format(amount);
   } catch {
     return `${amount.toLocaleString(locale, { notation: "compact" })} ${currency}`;

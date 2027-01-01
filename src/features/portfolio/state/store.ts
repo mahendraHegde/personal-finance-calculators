@@ -6,10 +6,10 @@
 
 import type { BatchOp, Entity, StorageAdapter } from "../../../lib/storage/types";
 import type { CurrencyCode, FxTable } from "../../../lib/money/currency";
-import { withOverrides, type FetchedRates } from "../../../lib/fx/fx-service";
+import { isRate, type FetchedRates } from "../../../lib/fx/fx-service";
 import { newId } from "../../../lib/util/id";
 import { beforeForgotten, combineDeletions, combineDeletionsCut, DELETED_BEFORE, deletedAt, deletedBefore, deletionKey, goneBy, IMPORTED_ROW, keysOf, laterForgotten, marksOff, presentIn, ROW_DELETED, ROW_MARK, rowsByHand, rowsIn, rowsOf, sent, type Deletion } from "../../../lib/sync/deletions";
-import { restoredOver, revived, updatedAt, withoutMarks, writtenByApp, type MergeContext } from "../../../lib/sync/merge";
+import { keptAt, restoredOver, revived, updatedAt, withoutMarks, writtenByApp, type MergeContext } from "../../../lib/sync/merge";
 import { countable } from "../../../lib/sync/types";
 import { diffCollections, type Keyed } from "../../../lib/sync/diff";
 import { todayIso } from "../../../lib/util/format";
@@ -39,7 +39,8 @@ import { cantGo, standingFor } from "../domain/import/doubles";
 import { isValidIsoDate, lastSaved, latestValuation, netUnits, restoredValue, unitsIncomplete } from "../domain/holdings";
 import { isUnsaid, withAnswer } from "../domain/owed";
 import { buySource, cashLinkError, cashMovements, isAutoPayout } from "../domain/cash-link";
-import { makeFxAt, snapshotsUpTo } from "../domain/fx-history";
+import { makeFxAt, snapshotsUpTo, sortedByDate } from "../domain/fx-history";
+import { lastKnown, listedCurrencies, tableNow, takeAnswer, type KeptRate, type KeptRates } from "../domain/known-rates";
 import { asCorrection, correctionContext, oldCorrections } from "../domain/corrections";
 import { entriesSaved, movedRestId, restsOf } from "../domain/sale";
 import { planMarkSale, planRepairSale, planSettle, type PlanTools, type RepairRequest, type SettleContext, type SettleRequest } from "../domain/fd-settle";
@@ -48,7 +49,7 @@ import { isAutoMark, refreshTarget } from "../domain/prices";
 import { alignWalletMarks, countAgain, foundAgain, withoutPairs, type WalletWrites } from "../domain/wallet-watch";
 import { stoppedUnread, type WalletPlan } from "../domain/wallets";
 import { AUTOPAY_WORKED_OUT, desiredAutopayTransfers, inPayersFile, isAutopayTransaction, isWorkedOutPayment, olderPayments, planAutopayReconcile, withArrived, type AutopayHints } from "../domain/autopay";
-import { afterDeletion, deletedPayment, dueByAll, FOLLOWS_RULE, goingOn, hasPayments, isRecurringTransaction, isUntouched, joinSettled, leftToAnother, parseRecurringId, pausedFrom, planRecurring, recurringState, restoredWords, ruleByEntry, saying, settledAs, stoppedAfter, touchedWins, withDueRecurring, withoutPayments, withPaymentsBack } from "../domain/recurring";
+import { afterDeletion, deletedPayment, dueByAll, FOLLOWS_RULE, goingOn, hasPayments, isRecurringTransaction, isUntouched, joinApart, joinSettled, leftToAnother, parseRecurringId, pausedFrom, planRecurring, recurringState, restoredWords, ruleByEntry, saidNoOther, saying, settledAs, stillApart, stoppedAfter, touchedWins, withDueRecurring, withoutPayments, withPaymentsBack, type Apart } from "../domain/recurring";
 import { archivingStops, checkedRule, currencyHeld, namedByRules } from "../domain/recurring-rules";
 import { alignMoney, currenciesOf, type Currencies } from "../domain/other-currency";
 import type { ImportPlan } from "../domain/import/holdings";
@@ -74,12 +75,20 @@ export interface PortfolioState {
   holdingEvents: HoldingEvent[];
   /** The recurring expenses and income (`domain/recurring`), stopped ones too. */
   recurring: RecurringRule[];
+  /** The rows of files that, in an import since the app was opened, were said to be another payment than one of
+   *  these. In memory only. */
+  apart?: Apart;
   /** The payments of them that the app added by itself since it was opened, until the person dismisses the
    *  line about it. In memory only. One can be gone from `transactions` by now. */
   recurringAdded?: ID[];
   fxRates: FxRateSnapshot[];
+  /** The listed currencies that the last answer had no usable rate for, with the one that stays in use
+   *  (BUG-147), and what the answer said instead, by currency, when that can't be right. In memory only:
+   *  the rows say the first, and the next answer says the second again. */
+  keptRates?: KeptRates;
+  refusedRates?: Readonly<Record<CurrencyCode, number>>;
   settings: AppSettings;
-  /** USD-anchored table (latest cached rates + manual overrides). */
+  /** USD-anchored table (latest cached rates, or the last known ones, + manual overrides). */
   fx: FxTable;
   version: number;
   dirty: boolean;
@@ -89,7 +98,8 @@ export interface PortfolioState {
   backupMade?: boolean;
 }
 
-const USD_ONLY: FxTable = { base: "USD", rates: { USD: 1 } };
+type Listed = Pick<PortfolioState, "accounts" | "holdings">;
+type Rates = Pick<PortfolioState, "fxRates" | "keptRates" | "refusedRates" | "fx">;
 
 /** Something was about to be written from what one folder or account showed, on a device that
  *  (as stored) syncs with another by now: another tab changed that meanwhile. What was learned
@@ -209,7 +219,9 @@ export function stampEdits(
   const outOps = ops.map((op): BatchOp => {
     if (noted === true || op.op !== "put" || !EDIT_STAMPED.has(op.collection)) return op;
     if (noted?.has(op.value.id) || (op.collection === Collections.holdingEvents && isAutoMark(op.value as HoldingEvent))) return op;
-    const value: Entity = { ...op.value, editedAt: now } as Entity;
+    // Without the app's note on it (`writtenByApp`): that goes by its time, which can be this very millisecond.
+    const value = { ...op.value, editedAt: now } as Entity & { author?: string };
+    delete value.author;
     let byId = stamped.get(op.collection);
     if (!byId) stamped.set(op.collection, (byId = new Map()));
     byId.set(value.id, value);
@@ -266,11 +278,21 @@ export function deletionsFor(list: readonly Deletion[], data: Record<string, rea
   });
 }
 
+/** Does an entry that is kept against a deletion count as edited then, as before BUG-148 (`MergeContext.keptAsEdit`)?
+ *  All that can stand for a row of a file, but a row itself: a merge can have kept another copy of it for such a row
+ *  (`forRows` in lib/sync/merge), and that one counts as edited then, as nothing says when it was. With its own last
+ *  edit this copy would lose to that one, that one to a later deletion, and the deletion to this copy: three devices
+ *  went round for ever, or lost the entry. A payment of a recurring rule is one of them: that no person has edited it
+ *  tells the app that it may change it. A typed value stands for a row only when the form made it of such a trade. It
+ *  isn't one of them, as that is rare and the figures go by its last edit. */
+const keptAsEdit = (collection: string, record: Keyed): boolean =>
+  !IMPORTED_ROW.test(record.id) && (collection === Collections.transactions || (collection === Collections.holdingEvents && (record as HoldingEvent).type !== "valuation"));
+
 /** What a merge of these two sides has to know of recurring payments that nobody edited. `byItself`: one that
  *  a device has, or added, without knowing that it was deleted on the other. `refs`: one that gets its category from
- *  its rule needs only the rule's, not the one that it has, which may have been merged into another. `lists`: what
- *  both say was deleted. */
-export function recurringIn(local: Record<string, readonly Keyed[]>, remote: Record<string, readonly Keyed[]>, lists: readonly Deletion[]): Required<Pick<MergeContext, "byItself" | "refs">> {
+ *  its rule needs only the rule's, not the one that it has, which may have been merged into another. And of all entries,
+ *  `keptAsEdit`. `lists`: what both say was deleted. */
+export function recurringIn(local: Record<string, readonly Keyed[]>, remote: Record<string, readonly Keyed[]>, lists: readonly Deletion[]): Required<Pick<MergeContext, "byItself" | "refs" | "keptAsEdit" | "untouched">> {
   const sides = [local, remote];
   const rules = new Map<string, RecurringRule[]>();
   for (const r of sides.flatMap((data) => (data[Collections.recurring] ?? []) as RecurringRule[])) rules.set(r.id, [...(rules.get(r.id) ?? []), r]);
@@ -279,19 +301,22 @@ export function recurringIn(local: Record<string, readonly Keyed[]>, remote: Rec
   let entries: Set<string> | undefined; // read only for a payment that one of them deleted
   const there = (id: ID): boolean => (entries ??= new Set(sides.flatMap((data) => (data[Collections.transactions] ?? []).map((t) => t.id)))).has(id);
   const byHand = deletedPayment(lists);
+  const untouched = (collection: string, record: Keyed): boolean => collection === Collections.transactions && isUntouched(record as Transaction);
   /** One that went with its rule: what becomes of the rule goes for it too. */
   const withRule = (id: ID): boolean => ruleOf(id).length < 2 && lists.some((d) => d.collection === Collections.recurring && d.id === parseRecurringId(id)?.ruleId);
   return {
     byItself: (collection, record, at, goes) =>
-      collection === Collections.transactions && isUntouched(record as Transaction)
+      untouched(collection, record)
         ? afterDeletion(record as Transaction, byHand({ collection, id: record.id, at }) || withRule(record.id) ? at : undefined, ruleOf(record.id), today, {
             isThere: (id) => there(id) && !goes(collection, id),
             isDeleted: (id) => lists.some((d) => d.id === id && byHand(d)),
           })
         : undefined,
+    keptAsEdit,
+    untouched,
     refs: (collection, record) => {
       const refs = recordRefs(collection, record);
-      const of = collection === Collections.transactions && isUntouched(record as Transaction) ? parseRecurringId(record.id) : undefined;
+      const of = untouched(collection, record) ? parseRecurringId(record.id) : undefined;
       return of && dueByAll(of.due, ruleOf(record.id), today) ? refs.filter(([to]) => to !== Collections.categories) : refs;
     },
   };
@@ -689,7 +714,7 @@ export class PortfolioStore {
       recurring: [],
       fxRates: [],
       settings: defaultSettings(),
-      fx: USD_ONLY,
+      fx: { base: "USD", rates: { USD: 1 } },
       version: 0,
       dirty: false,
     };
@@ -704,6 +729,7 @@ export class PortfolioStore {
 
   private emit(next: Partial<PortfolioState>): void {
     this.state = { ...this.state, ...next };
+    if (next.accounts || next.holdings) this.listNewCurrency();
     // What was written is written: a screen that fails to take it in mustn't make the save read as
     // failed, or the owner saves it again (BUG-33).
     for (const cb of this.listeners) {
@@ -805,7 +831,7 @@ export class PortfolioStore {
       await this.adapter.collection<AppSettings>(Collections.settings).put(settings);
     }
 
-    const fxRates = this.ratesUpToToday(storedRates);
+    const rates = this.ratesRead(storedRates, settings, { accounts, holdings });
     // Rehydrate the working version from persistence so unsynced edits made
     // before a reload aren't silently treated as already-synced.
     const version = Math.max(settings.localVersion, settings.lastSyncedVersion);
@@ -819,9 +845,8 @@ export class PortfolioStore {
       holdings,
       holdingEvents,
       recurring,
-      fxRates,
       settings,
-      fx: this.computeFx(fxRates, settings),
+      ...rates,
       version,
       dirty: version > settings.lastSyncedVersion,
     });
@@ -849,8 +874,7 @@ export class PortfolioStore {
       }
       const newRates = this.ratesLeftOutOn !== undefined && this.ratesLeftOutOn !== todayIso();
       if (newRates) {
-        const fxRates = this.ratesUpToToday(await this.repo.fxRates.getAll());
-        this.emit({ fxRates, fx: this.computeFx(fxRates, this.state.settings) });
+        this.emit(this.ratesRead(await this.repo.fxRates.getAll(), row));
       }
       const version = Math.max(row.localVersion, row.lastSyncedVersion);
       const dirty = version > row.lastSyncedVersion;
@@ -870,17 +894,52 @@ export class PortfolioStore {
     return changed;
   }
 
-  private ratesUpToToday(stored: FxRateSnapshot[]): FxRateSnapshot[] {
+  /** What all the stored rates mean for this tab, `settings` being the row that was stored with them. */
+  private ratesRead(stored: FxRateSnapshot[], settings: AppSettings, data: Listed = this.state): Rates {
     const today = todayIso();
-    const rates = snapshotsUpTo(stored, today);
-    this.ratesLeftOutOn = rates.length < stored.length ? today : undefined;
-    return rates;
+    const fxRates = snapshotsUpTo(stored, today);
+    this.ratesLeftOutOn = fxRates.length < stored.length ? today : undefined;
+    // Also from rows that don't count themselves, when all are of days to come.
+    const newest = fxRates.reduce((d, r) => (r.date > d ? r.date : d), "");
+    const known = sortedByDate(stored.filter((r) => r.date <= newest));
+    return this.standing(fxRates, known, settings, data);
   }
 
-  private computeFx(fxRates: FxRateSnapshot[], settings: AppSettings): FxTable {
-    const latest = [...fxRates].sort((a, b) => (a.date < b.date ? 1 : -1))[0];
-    const base: FxTable = latest ? { base: latest.base, rates: latest.rates } : USD_ONLY;
-    return withOverrides(base, settings.fxOverrides);
+  /** What this tab said about the last answer, as far as `rows` still bear it out: another tab may have
+   *  had a good answer since, or taken the new rate. It stands while the last known rate is the very one
+   *  that was kept. For one of the newest row's own day that isn't enough, as a good answer can bring the
+   *  same rate again: then no tab may have asked since. */
+  private standing(fxRates: FxRateSnapshot[], rows: readonly FxRateSnapshot[], settings: AppSettings, data: Listed = this.state): Rates {
+    const keptRates: Record<CurrencyCode, KeptRate> = { ...lastKnown(rows, this.listed(data)) };
+    const refusedRates: Record<CurrencyCode, number> = {};
+    const newest = rows[rows.length - 1];
+    for (const [code, was] of Object.entries(this.state.keptRates ?? {})) {
+      if (settings.fxUpdatedAt === this.answerAt && newest?.rates[code] === was.rate) keptRates[code] = was;
+      const [rate, now] = [this.state.refusedRates?.[code], keptRates[code]];
+      if (rate !== undefined && now?.rate === was.rate && now.since === was.since) refusedRates[code] = rate;
+    }
+    this.answerAt = settings.fxUpdatedAt;
+    return { fxRates, keptRates, refusedRates, fx: this.computeFx(fxRates, settings, keptRates, data) };
+  }
+
+  /** `fxUpdatedAt` of the answer that the rates in memory are from. */
+  private answerAt: string | undefined;
+
+  private readonly listed = ({ accounts, holdings }: Listed = this.state): Set<CurrencyCode> => listedCurrencies(accounts, holdings);
+
+  private computeFx(fxRates: FxRateSnapshot[], settings: AppSettings, kept: KeptRates = this.state.keptRates ?? {}, data?: Listed): FxTable {
+    return tableNow(fxRates, kept, this.listed(data), settings.fxOverrides);
+  }
+
+  /** An account or investment in a currency that wasn't listed until now: its newest rate counts, or its last
+   *  known one, and a past day without one goes by the days before it (`makeFxAt`).
+   *  In memory only: what is stored stays, as it may be a rate that the person has taken. */
+  private listNewCurrency(): void {
+    const { accounts, holdings, fxRates, fx, settings } = this.state;
+    const listed = new Set(fx.listed);
+    if (![...accounts, ...holdings].some((x) => !listed.has(x.currency))) return;
+    const keptRates = { ...this.state.keptRates, ...lastKnown(sortedByDate(fxRates), this.listed()) };
+    this.state = { ...this.state, keptRates, fx: this.computeFx(fxRates, settings, keptRates) };
   }
 
   // -- generic helpers -----------------------------------------------------
@@ -1495,8 +1554,7 @@ export class PortfolioStore {
       const stored = due?.rules.find((r) => r.id === rule.id) ?? rule;
       return {
         ops: [
-          // An edit of the person, also when the app settled something in it by the way.
-          { collection: Collections.recurring, op: "put", value: stored === rule ? rule : { ...stored, author: rule.author } },
+          { collection: Collections.recurring, op: "put", value: stored },
           ...(due?.put.transactions ?? []).map((value): BatchOp => ({ collection: Collections.transactions, op: "put", value })),
         ],
         patch: { recurring: due?.rules ?? rules, ...(due ? { transactions: due.transactions } : {}) },
@@ -1578,7 +1636,7 @@ export class PortfolioStore {
       const stray = planRecurring(recurring, accounts, transactions, todayIso(), this.state).strays.find((s) => s.entry.id === entryId);
       if (otherId !== undefined && stray?.other?.id !== otherId) throw new Error("That entry was changed or deleted meanwhile, so nothing was changed.");
       if (answer === "delete") return stray?.other ? this.leftTo(is, stray.other) : this.takingOut(entryId);
-      if (stray?.other) return { ...this.putRules([settledAs(stray.rule, stray.due, entryId, new Date().toISOString())]), byApp: true };
+      if (stray?.other) return { ...this.putRules([saidNoOther(stray.rule, stray.due, new Date().toISOString())]), byApp: true };
       const rec: Transaction = { ...is, updatedAt: new Date().toISOString(), author: this.state.settings.author };
       return { ops: [{ collection: Collections.transactions, op: "put", value: rec }], patch: { transactions: this.replace(this.state.transactions, rec) }, byApp: true };
     });
@@ -2449,16 +2507,25 @@ export class PortfolioStore {
       // A recurring payment that goes is the card's payment that it went for. And a new row that isn't one of them
       // was said to be another payment: the rule notes it, or the app would ask the same under Transactions.
       const added = new Set(addedTransactionIds);
-      const apart = (plan.apart ?? []).filter((id) => storedById.has(id) && isRecurringTransaction({ id }));
+      const apart = [...(plan.apart ?? [])].filter(([id]) => storedById.has(id) && isRecurringTransaction({ id }));
       const recurring = out.size + apart.length > 0 ? await this.storedRules() : [];
+      // While Transactions still asks whether another entry is that payment, the rule doesn't note it: the answer was
+      // about the row alone, and a rule can only say it of all entries. Nor while it asks about an entry that was typed
+      // after an answer, as anything the rule notes is a newer one (`Watched.saidAt`).
+      const open = [...new Set(apart.map(([id]) => parseRecurringId(id)!.ruleId))].flatMap((only) =>
+        planRecurring(recurring, storedAccounts, storedTxns, todayIso(), { ...this.state, only }).strays.filter((s) => s.why === "alike"),
+      );
+      const waits = (r: RecurringRule, id: ID): boolean => open.some((s) => s.entry.id === id || (s.rule.id === r.id && r.settled?.[s.due] === s.entry.id));
       const rules = withoutPayments(recurring, storedTxns, out, todayIso(), now, new Map(Object.entries(paidBy).map(([id, p]) => [id, p.payment])));
-      for (const id of apart) {
+      for (const [id] of apart) {
         const { ruleId, due } = parseRecurringId(id)!;
         const at = rules.findIndex((r) => r.id === ruleId);
         const is = at < 0 ? recurring.find((r) => r.id === ruleId) : rules[at];
         // Another entry that it names stays the payment, unless it is one of the rows that were just answered.
         const by = is?.settled?.[due];
-        if (is && (by === undefined || added.has(by))) rules.splice(at < 0 ? rules.length : at, 1, settledAs(is, due, id, now));
+        if (!is || (by !== undefined && !added.has(by))) continue;
+        const noted = waits(is, id) ? withPaymentsBack([is], [id], now)[0] : settledAs(is, due, id, now);
+        if (noted) rules.splice(at < 0 ? rules.length : at, 1, noted);
       }
       for (const value of rules) ops.push({ collection: Collections.recurring, op: "put", value });
       written = {
@@ -2535,6 +2602,7 @@ export class PortfolioStore {
             ...payments.filter((t) => !storedById.has(t.id)),
           ],
           ...(rules.length > 0 ? { recurring: recurring.map((r) => rules.find((x) => x.id === r.id) ?? r) } : {}),
+          ...(apart.length > 0 ? { apart: joinApart(this.state.apart ?? new Map(), new Map(apart)) } : {}),
         },
       };
     });
@@ -2670,7 +2738,7 @@ export class PortfolioStore {
       const rules = withPaymentsBack(recurring, recurring.length > 0 ? plan.after.transactions.flatMap((t) => (was.has(t.id) ? [] : [t.id])) : [], now);
       return {
         ops: [...plan.ops, ...rules.map((value): BatchOp => ({ collection: Collections.recurring, op: "put", value }))],
-        patch: { ...plan.after, ...(rules.length > 0 ? { recurring: recurring.map((r) => rules.find((x) => x.id === r.id) ?? r) } : {}) },
+        patch: { ...plan.after, ...(this.state.apart ? { apart: stillApart(this.state.apart, plan.after.transactions) } : {}), ...(rules.length > 0 ? { recurring: recurring.map((r) => rules.find((x) => x.id === r.id) ?? r) } : {}) },
         noted: true,
         settings: () => ("aliases" in plan ? { importAliases: plan.aliases } : {}),
         byImport: unshared ? "unshared" : "listed",
@@ -2734,7 +2802,8 @@ export class PortfolioStore {
     });
   }
 
-  /** Count with these rates from now on, and store them as today's. `unasked`: they came by
+  /** Count with these rates from now on, and store them as today's. A listed currency that has none in
+   *  them, or one that can't be right, keeps its last known one (`takeAnswer`). `unasked`: they came by
    *  themselves, without a tap on Refresh rates. Then a date that is behind may not change what is
    *  stored (BUG-136): a row of today stays as it is, and a missing one isn't added before a row of a
    *  later day. The date is behind when the rates were made after what this device takes for now.
@@ -2745,12 +2814,9 @@ export class PortfolioStore {
       const date = todayIso();
       // Deterministic per-day id → refreshing twice the same day overwrites the
       // row instead of leaving two snapshots with the same date.
-      const snap: FxRateSnapshot = { id: `fx-${date}`, date, base: table.base, rates: table.rates };
-      // From storage, as memory may not have those after today: today's and later ones, or all when
-      // the date was put right with the app open.
-      const all = this.ratesLeftOutOn !== undefined && this.ratesLeftOutOn !== date;
-      const stored = await this.repo.fxRates.getAll(all ? undefined : { lower: snap.id });
-      const fxRates = [...(all ? stored : this.state.fxRates).filter((r) => r.date < date), snap];
+      const { stored, rows, kept } = await this.ratesUntil(date);
+      const { row: snap, kept: keptRates, refused } = takeAnswer(table, date, rows[rows.length - 1], kept, this.listed());
+      const fxRates = [...rows.filter((r) => r.date < date), snap];
       const later = stored.some((r) => r.date > date);
       const there = stored.some((r) => r.date === date);
       const behind = table.madeAt === undefined ? later && there : table.madeAt * 1000 > Date.now();
@@ -2762,8 +2828,44 @@ export class PortfolioStore {
         ...(leave ? [] : [{ collection: Collections.fxRates, op: "put" as const, value: snap }]),
         { collection: Collections.settings, op: "put", value: settings },
       ]);
-      this.emit({ fxRates, settings, fx: this.computeFx(fxRates, settings) });
+      this.answerAt = settings.fxUpdatedAt;
+      this.emit({ fxRates, keptRates, refusedRates: refused, settings, fx: this.computeFx(fxRates, settings, keptRates) });
     });
+  }
+
+  /** The person says that a rate which wasn't believed is right: count with it from now on, and store it
+   *  with the newest rates there are. The other currencies stay as they are. Not when a later answer, here
+   *  or in another tab, had a good one: the tap was meant for what the screen said before. */
+  async acceptRate(code: CurrencyCode, rate: number): Promise<void> {
+    return this.exclusive(async () => {
+      const settings = (await this.settingsRow()) ?? this.state.settings;
+      const { rows } = await this.ratesUntil(todayIso());
+      const now = this.standing([...rows], rows, settings);
+      if (!isRate(rate) || now.refusedRates?.[code] !== rate) {
+        this.emit(now);
+        throw new Error("Nothing was changed, as there are newer exchange rates than the screen showed. Look at them again.");
+      }
+      const newest = rows[rows.length - 1];
+      const row: FxRateSnapshot = { ...newest, rates: { ...newest.rates, [code]: rate } };
+      await this.repo.fxRates.put(row);
+      const fxRates = [...rows.slice(0, -1), row];
+      const keptRates = { ...now.keptRates };
+      delete keptRates[code];
+      this.emit({ ...now, fxRates, keptRates, fx: this.computeFx(fxRates, settings, keptRates) });
+    });
+  }
+
+  /** The rows that count on `date`, in date order, and the kept rates: from memory, and from its newest row
+   *  on from storage, as another tab may have changed it. All from storage when the date was put right with
+   *  the app open, as memory was for another day. `stored`: the rows read, also those of later days. */
+  private async ratesUntil(date: string): Promise<{ stored: FxRateSnapshot[]; rows: readonly FxRateSnapshot[]; kept: KeptRates }> {
+    const all = this.ratesLeftOutOn !== undefined && this.ratesLeftOutOn !== date;
+    const held = all ? [] : this.state.fxRates;
+    const from = held.reduce((newest, r) => (r.date <= date ? r.date : newest), "") || date;
+    const stored = await this.repo.fxRates.getAll(all ? undefined : { lower: `fx-${from}` });
+    const read = new Set(stored.map((r) => r.date));
+    const rows = sortedByDate(snapshotsUpTo([...held.filter((r) => !read.has(r.date)), ...stored], date));
+    return { stored, rows, kept: { ...this.state.keptRates, ...lastKnown(rows, this.listed()) } };
   }
 
   // -- snapshot (backup / sync) -------------------------------------------
@@ -2805,6 +2907,14 @@ export class PortfolioStore {
   }
 
   async exportDocument(): Promise<SnapshotDoc> {
+    return (await this.exportForBackup()).doc;
+  }
+
+  /** The document, and the password file (or its older form) that this device has on record: read in
+   *  the same lock, so both are of the same moment, and stored, as another tab may have changed the
+   *  password since this one looked (BUG-30). From memory once the stored data is gone (`lost`). */
+  async exportForBackup(): Promise<{ doc: SnapshotDoc } & Pick<AppSettings, "vaultKeyring" | "vaultKdf">> {
+    const withPassword = (doc: SnapshotDoc, { vaultKeyring, vaultKdf }: AppSettings) => ({ doc, vaultKeyring, vaultKdf });
     // Read the data AND stamp the version inside the serialization mutex, so a
     // concurrent commit can't bump the version between exportAll() (which spans
     // multiple IndexedDB transactions) and reading state.version — which would
@@ -2812,7 +2922,7 @@ export class PortfolioStore {
     // synced and silently drop the edit. (No caller runs inside `exclusive`, so
     // no re-entrancy.)
     return this.exclusive(async () => {
-      if (this.state.lost) return this.documentInMemory();
+      if (this.state.lost) return withPassword(this.documentInMemory(), this.state.settings);
       const data = this.stripLocal(await this.adapter.exportAll());
       // Version from STORAGE, not just memory: a second tab may have written since, and a
       // snapshot labelled below the database's version could collide on the next push.
@@ -2820,7 +2930,8 @@ export class PortfolioStore {
       const version = this.versionFloorFrom(row);
       await this.noteShared(row, version);
       // Not the list of deletions, only what the next import of a file has to know (BUG-70).
-      return { schemaVersion: docSchemaVersion(data), version, data, ...withDeletions(this.rowsLeft(row, data)) };
+      const doc = { schemaVersion: docSchemaVersion(data), version, data, ...withDeletions(this.rowsLeft(row, data)) };
+      return withPassword(doc, row ?? this.state.settings);
     });
   }
 
@@ -3034,7 +3145,7 @@ export class PortfolioStore {
       const now = new Date().toISOString();
       const ownList = (storedRow ?? this.state.settings).deletions ?? [];
       const asGiven = this.stripLocal(doc.data);
-      const incoming = this.revivedOver(asGiven, ownList, now);
+      const incoming = this.revivedOver(asGiven, ownList, now, opts.recordRemoved === true);
       if (!opts.dirty) {
         // Loading keeps this device's time of an entry that is the same, when it is the earlier one, as a
         // merge does. It then has something to send, so that the other device gets that time too. The same for
@@ -3195,15 +3306,17 @@ export class PortfolioStore {
     return { again, changed };
   }
 
-  /** `data` with each record that this device had deleted given an edit time after the deletion
+  /** `data` with each record that this device had deleted given a time after the deletion
    *  (see `revived`). Writing one brings it back: a restore, a snapshot loaded with it, or a merge
    *  that keeps it. That is a decision made now, newer than the deletion, so a device that still
    *  remembers the deletion takes the record back without offering to delete it again, and the
-   *  next merge doesn't pre-select deleting what was just restored (BUG-04). */
+   *  next merge doesn't pre-select deleting what was just restored (BUG-04). Only a restore (`restored`)
+   *  decides on what the record says too: else it isn't an edit, as in a merge (BUG-148). */
   private revivedOver(
     data: Record<string, Entity[]>,
     list: readonly Deletion[],
     now: string,
+    restored: boolean,
   ): Record<string, Entity[]> {
     if (list.length === 0) return data;
     const listed = new Map(list.map((d) => [deletionKey(d.collection, d.id), d]));
@@ -3214,7 +3327,8 @@ export class PortfolioStore {
         if (!deleted) return r;
         const back = revived(r, deleted.at, now) as Entity;
         // A payment that had gone with its rule, and nobody had deleted it, goes on with the rule.
-        return back !== r && deleted.undone && isUntouched(r as Transaction) ? writtenByApp(r, new Date(updatedAt(back)!).toISOString()) : back;
+        const byApp = isUntouched(r as Transaction) ? deleted.undone : !restored && !keptAsEdit(collection, r);
+        return back !== r && byApp ? keptAt(r, new Date(updatedAt(back)!).toISOString()) : back;
       });
     }
     return out;
@@ -3400,7 +3514,9 @@ export class PortfolioStore {
     stay: SyncStay | undefined;
     /** The Google account the device syncs with (null: none remembered). */
     accountId: string | null;
-    /** Which key the password file on record wraps (null: none on record). */
+    /** The password file on record. */
+    passwordFile: AppSettings["vaultKeyring"];
+    /** Which key it wraps (null: none on record). */
     dekId: string | null;
   }> {
     const row = await this.settingsRow();
@@ -3415,6 +3531,7 @@ export class PortfolioStore {
       folderId: drive?.folderId ?? null,
       stay: stayIn(row ?? mem),
       accountId: drive?.account?.id ?? null,
+      passwordFile: (row ?? mem).vaultKeyring,
       dekId: (row ?? mem).vaultKeyring?.dekId ?? null,
     };
   }

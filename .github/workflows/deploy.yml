@@ -1,7 +1,7 @@
 name: Deploy to GitHub Pages
 
 # Deploys a release: a tag vX.Y.Z (three numbers) on a commit of main whose package.json says
-# X.Y.Z (see "Releases" in CLAUDE.md). A push to main deploys nothing. To roll back, run this
+# X.Y.Z (see "Releases" in AGENTS.md). A push to main deploys nothing. To roll back, run this
 # workflow by hand (Actions, Run workflow) and pick an older tag in "Use workflow from".
 on:
   push:

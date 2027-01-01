@@ -4,7 +4,7 @@
 import type { FxTable } from "../../../../lib/money/currency";
 import { desiredAutopayTransfers, isAutopayTransaction, olderPayments, type AutopayHints } from "../autopay";
 import { SHARED, type Account, type Category, type ID, type ImportBatch, type Person, type Transaction } from "../../model/types";
-import { entriesFor, IMPORTED_TXN, type LookAlike, type TransferPair } from "./matches";
+import { entriesFor, IMPORTED_TXN, stillAlike, type LookAlike, type TransferPair } from "./matches";
 import type { EntryChange, TxnImportPlan } from "./transactions";
 
 /** Entries for payments that auto-pay will record as well, each with the id of that payment. `older`: the
@@ -44,6 +44,9 @@ export interface ReviewState {
   /** Rows said to be the entry by themselves, with "It is this one" or unticked under "different". That holds
    *  whichever answer the other rows get. By the same number, and never one of `same.except`. */
   known: ReadonlySet<number>;
+  /** `alikeAgain`: the same question once more, about the rows that `same` left with another entry. By the numbers of
+   *  those rows. Another answer to `same` takes this one back. */
+  again: Group<"same" | "different">;
   count: CountAnswer | null;
   /** `plan.pairs`: one transfer, or two entries. */
   pairs: Group<"transfer" | "separate">;
@@ -67,6 +70,7 @@ export const NO_ANSWERS: ReviewState = {
   same: { answer: null, except: NONE },
   instead: new Map(),
   known: NONE,
+  again: { answer: null, except: NONE },
   count: null,
   pairs: { answer: null, except: NONE },
   payments: { answer: null, except: NONE, from: "" },
@@ -102,6 +106,47 @@ export function lookAlikes(plan: TxnImportPlan, r: ReviewState): { n: number; ro
   });
 }
 
+/** Was the row that `n` stands for said to be another payment than its entry? */
+export const isApart = (r: ReviewState, n: number): boolean => (r.same.answer === "same" ? r.same.except.has(n) : r.same.answer === "different" && !r.known.has(n));
+
+/** The same for the second question, about `alikeAgain`. */
+export const isApartAgain = (r: ReviewState, n: number): boolean => r.again.answer === "different" || r.again.except.has(n);
+
+type Again = readonly { n: number; row: Transaction; stored: Transaction }[];
+/** What `alikeAgain` found last. One tap asks for it about ten times, for one and the same state of the answers. */
+const lastAgain = new WeakMap<TxnImportPlan, { r: ReviewState; found: Again }>();
+
+/** The rows that come in as new by the answer about `plan.same`, and that look like another entry that no row is. Of
+ *  two payments of one amount on nearly the same day the first look can take each for the other, and a truthful "no" to
+ *  both, or "It is this one" for one of them, would bring in what is there (BUG-181, BUG-188). Asked once: with three
+ *  or more of one amount, a pair that was never shown can be left. */
+export function alikeAgain(plan: TxnImportPlan, r: ReviewState): Again {
+  if (r.same.answer === null) return [];
+  const last = lastAgain.get(plan);
+  if (last && (["same", "instead", "known", "leaveOut"] as const).every((k) => last.r[k] === r[k])) return last.found;
+  const found = findAgain(plan, r);
+  lastAgain.set(plan, { r, found });
+  return found;
+}
+
+function findAgain(plan: TxnImportPlan, r: ReviewState): Again {
+  // Not the ones that were only offered: one of them can be in another question, as one side of a transfer.
+  const asked = new Set(plan.same.map((m) => m.row.id));
+  /** The rows and entries that are the same by now, and by entry the rows it was shown with, of both sides of a transfer. */
+  const done = new Set<ID>();
+  const shown = new Map<ID, Set<ID>>();
+  for (const { n, row, stored, others } of lookAlikes(plan, r)) {
+    asked.add(row.id);
+    if (isApart(r, n)) shown.set(stored.id, new Set([...(shown.get(stored.id) ?? []), ...[row, ...others].map((t) => t.id)]));
+    else done.add(row.id).add(stored.id);
+  }
+  const num = (t: Transaction): number => plan.rowOf.get(t.id)!;
+  const rows = plan.comparable.rows.filter((s) => asked.has(s.t.id) && !done.has(s.t.id) && !r.leaveOut.has(num(s.t)));
+  if (rows.length === 0) return [];
+  const entries = plan.comparable.entries.filter((s) => !done.has(s.t.id));
+  return stillAlike({ rows, entries }, (row, stored) => shown.get(stored)?.has(row) === true).map((m) => ({ n: num(m.row), ...m }));
+}
+
 const without = (from: ReadonlySet<number>, these: ReadonlySet<number>): ReadonlySet<number> => new Set([...from].filter((n) => !these.has(n)));
 
 /** "It is this one": `row` is the entry, not the row that `n` stands for so far. That says "the same" of this
@@ -109,7 +154,7 @@ const without = (from: ReadonlySet<number>, these: ReadonlySet<number>): Readonl
  *  answer. A row that is left out for now counts as one of the others: it can be ticked again. */
 export function itIsThisOne(plan: TxnImportPlan, r: ReviewState, n: number, row: Transaction): ReviewState {
   const known = new Set(r.known).add(n);
-  const next = { ...r, instead: new Map(r.instead).set(n, plan.rowOf.get(row.id)!), known, same: { ...r.same, except: without(r.same.except, new Set([n])) } };
+  const next = { ...r, again: NO_ANSWERS.again, instead: new Map(r.instead).set(n, plan.rowOf.get(row.id)!), known, same: { ...r.same, except: without(r.same.except, new Set([n])) } };
   return plan.same.every((m) => known.has(plan.rowOf.get(m.row.id)!)) ? { ...next, same: { ...next.same, answer: "same" } } : next;
 }
 
@@ -122,10 +167,18 @@ export function answerSame(plan: TxnImportPlan, r: ReviewState, g: ReviewState["
   const tick = g.answer === r.same.answer;
   if (g.answer === "different") {
     const known = tick ? g.except : lookAlikes(plan, r).every((m) => r.known.has(m.n)) ? NONE : r.known;
-    return { ...r, known, same: { answer: "different", except: without(r.same.except, known) } };
+    return { ...r, again: NO_ANSWERS.again, known, same: { answer: "different", except: without(r.same.except, known) } };
   }
   const except = tick ? g.except : r.same.except;
-  return { ...r, known: without(r.known, except), same: { answer: g.answer, except } };
+  return { ...r, again: NO_ANSWERS.again, known: without(r.known, except), same: { answer: g.answer, except } };
+}
+
+/** Other rows are left out. That can pair the rows and entries for the second question in another way. With a pair that
+ *  wasn't asked about before, it is asked anew. */
+export function leavingOut(plan: TxnImportPlan, r: ReviewState, leaveOut: ReadonlySet<number>): ReviewState {
+  const next = { ...r, leaveOut };
+  const asked = new Map(alikeAgain(plan, r).map((m) => [m.row, m.stored]));
+  return alikeAgain(plan, next).every((m) => asked.get(m.row) === m.stored) ? next : { ...next, again: NO_ANSWERS.again };
 }
 
 /** The stored entries that are here for reporting only and are a row of the file again: each once,
@@ -164,17 +217,29 @@ export function reviewedPlan(plan: TxnImportPlan, r: ReviewState, covered: Cover
   /** New rows that aren't an entry of their own, and the ones that are another kind of entry. */
   const gone = new Set<ID>();
   const as = new Map<ID, Partial<Transaction>>();
-  const apart: ID[] = [];
+  const apart = new Map<ID, ReadonlySet<ID>>();
+  const saidApart = (stored: Transaction, row: Transaction): void => void apart.set(stored.id, new Set([...(apart.get(stored.id) ?? []), row.id]));
   const quiet = r.count === "no" ? true : undefined;
 
   if (r.turned === "turn") for (const { stored, row } of plan.turnedRows) change(stored, { type: row.type });
   if (r.makeCount) for (const stored of reportingOnly(plan)) change(stored, { excludeFromBalance: undefined });
   if (r.same.answer !== null) {
     for (const { n, row, stored } of lookAlikes(plan, r)) {
-      if (r.same.answer === "same" ? r.same.except.has(n) : !r.known.has(n)) {
-        apart.push(stored.id);
+      if (isApart(r, n)) {
+        saidApart(stored, row);
         continue;
       }
+      gone.add(row.id);
+      standsFor(stored, row);
+    }
+  }
+  if (r.again.answer !== null) {
+    for (const { n, row, stored } of alikeAgain(plan, r)) {
+      if (isApartAgain(r, n)) {
+        saidApart(stored, row);
+        continue;
+      }
+      apart.delete(stored.id);
       gone.add(row.id);
       standsFor(stored, row);
     }
@@ -270,7 +335,7 @@ export function reviewedPlan(plan: TxnImportPlan, r: ReviewState, covered: Cover
 }
 
 /** The questions the review still has to ask, in the order it shows them. */
-export type OpenQuestion = "turned" | "same" | "count" | "pairs" | "payments" | "covered" | "older";
+export type OpenQuestion = "turned" | "same" | "again" | "count" | "pairs" | "payments" | "covered" | "older";
 
 /** Which questions matter with the answers so far: one about rows that are all left out doesn't. */
 export function questions(plan: TxnImportPlan, r: ReviewState, covered: Covered = new Map()): Set<OpenQuestion> {
@@ -278,6 +343,7 @@ export function questions(plan: TxnImportPlan, r: ReviewState, covered: Covered 
   const out = new Set<OpenQuestion>();
   if (plan.turnedRows.length > 0) out.add("turned");
   if (lookAlikes(plan, r).length > 0) out.add("same");
+  if (alikeAgain(plan, r).length > 0) out.add("again");
   if (reviewedPlan(plan, r).transactions.length > 0) out.add("count");
   if (joinable(plan, r).some((p) => ticked(p.row))) out.add("pairs");
   if (plan.payments.some(ticked)) out.add("payments");
@@ -290,6 +356,7 @@ export function answeredPlan(plan: TxnImportPlan, r: ReviewState, covered: Cover
   const answer: Record<OpenQuestion, unknown> = {
     turned: r.turned,
     same: r.same.answer,
+    again: r.again.answer,
     count: r.count,
     pairs: r.pairs.answer,
     payments: r.payments.answer === "from" && r.payments.from === "" ? null : r.payments.answer,

@@ -2,7 +2,8 @@ import { useEffect, useId, useRef, type ReactNode } from "react";
 import type { DeleteQuestion } from "../domain/delete-question";
 import { Button, SaveError } from "./components";
 
-/** The question over a holding's buttons before it is deleted. It takes the focus, so it is read out, and
+/** The question over a holding's buttons before it is deleted, and over those of an entry that a
+ *  deposit's payout arrived as. It takes the focus, so it is read out, and
  *  gives it back when it goes. "Delete it" stands on the right: "Delete holding", which opened it, is on
  *  the left, so the second tap of a double tap never lands on it. */
 export function DeleteHoldingQuestion({
@@ -12,7 +13,7 @@ export function DeleteHoldingQuestion({
   onDelete,
   onKeep,
 }: {
-  question: DeleteQuestion;
+  question: Pick<DeleteQuestion, "title" | "says">;
   deleting: boolean;
   /** Why the last try didn't delete it. */
   failed: ReactNode;

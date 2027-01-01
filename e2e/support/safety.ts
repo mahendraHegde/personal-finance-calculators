@@ -5,7 +5,7 @@
 import { stripVTControlCharacters } from "node:util";
 import { expect, test } from "@playwright/test";
 import type { Device, Row, Stored } from "./devices";
-import { close, dialog, go, listHoldings, openHolding, type Screen, shownValue } from "./screens";
+import { close, dialog, go, listHoldings, NET_WORTH, openHolding, type Screen, shownValue } from "./screens";
 
 export interface Book {
   /** What each account must show, in its own currency. */
@@ -84,7 +84,7 @@ const asShown = (amount: number): number => (Math.abs(amount) >= 1000 ? Math.rou
 async function readNetWorth(d: Screen, people: string[]): Promise<Record<string, number>> {
   await go(d, "Dashboard");
   const main = d.page.getByRole("main");
-  const eye = main.getByRole("button", { name: /^Net worth/ });
+  const eye = main.getByRole("button", { name: NET_WORTH });
   if ((await eye.getAttribute("aria-expanded")) === "false") await eye.click();
   await main.getByText("By family member", { exact: true }).waitFor();
   const text = await main.innerText();

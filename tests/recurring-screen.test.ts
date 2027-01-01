@@ -119,7 +119,7 @@ section("[recurring] the filter in the ledger");
   eq(ruleOf([{ ...netflix, settled: { "2026-12-05": "" } }])({ id: "" }), undefined, "a payment that was deleted (an empty name) is no entry's");
   const { matches } = compileTxnFilter(eff(only(netflix.id)), [], undefined, of);
   const fx: FxTable = { base: "INR", rates: { INR: 1 } };
-  eq(flowSummary(book.filter(matches), "INR", fx).expense, 1298, "the total is of the rows shown: 2 x 649");
+  eq(flowSummary(book.filter(matches), "INR", () => fx).expense, 1298, "the total is of the rows shown: 2 x 649");
 
   // What is stored is what was picked, also when another rule comes later.
   eq(rows(recurringPick(only(RECURRING, netflix.id), [netflix.id])), "netflix 10, typed, rent 10, rent 11, gone 10", "any recurring, picked when Netflix was the only one, has Rent too");

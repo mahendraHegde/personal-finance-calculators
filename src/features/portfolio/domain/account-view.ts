@@ -10,7 +10,7 @@ import type { Account, Holding, HoldingEvent, HoldingEventType, ID, Transaction 
 import { isAutoPayout, type CashMovement } from "./cash-link";
 import { isHeld } from "./holdings";
 import { transferEnds, type FxSource } from "./networth";
-import { hasPeriod, touchesAccount, type MonthlyPoint, type TxnFilter } from "./transactions";
+import { hasPeriod, leavesOut, touchesAccount, type MonthlyPoint, type TxnFilter } from "./transactions";
 
 /** One account on the Accounts list. Amounts in the display currency are at today's rates, as in
  *  net worth. */
@@ -229,27 +229,33 @@ export function listNarrowedBy(f: TxnFilter): "period" | "filters" | "both" | un
   return period ? (filters ? "both" : "period") : filters ? "filters" : undefined;
 }
 
+export interface CreditedInterest {
+  date: string;
+  amount: number;
+  unrated?: CurrencyCode;
+}
+
 /** The interest estimate as the reports count it: income on the day each period is credited, like
- *  a bank's credit entry, in the display currency at the rate `fxAt` gives for that day (the
- *  monthly chart passes each day's rate, the category list and "This month" today's, as they do
- *  for entries). The period still running is left out until it is credited: it is in the balance
+ *  a bank's credit entry, in the display currency at the rate of that day, as an entry of that day
+ *  counts (`ownDayRates`). The period still running is left out until it is credited: it is in the balance
  *  already, and booking all of it on today would put months of interest in one month. One amount
- *  per account per credited period. Without a rate it counts as 0, as an entry would (the reports
- *  say which currencies have no rate). */
+ *  per account per credited period. Without a rate that day it counts as 0, as an entry would, and
+ *  `unrated` names its currency. */
 export function creditedInterest(
   credits: ReadonlyMap<ID, readonly InterestCredit[]>,
   accounts: readonly Pick<Account, "id" | "currency">[],
   base: CurrencyCode,
   fxAt: (date: string) => FxTable,
-): { date: string; amount: number }[] {
-  const out: { date: string; amount: number }[] = [];
+): CreditedInterest[] {
+  const out: CreditedInterest[] = [];
   // Accounts in id order, so totals don't depend on the order accounts are stored in.
   const ordered = [...accounts].sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
   for (const a of ordered) {
     for (const c of credits.get(a.id) ?? []) {
       if (!c.credited) continue;
       const v = tryConvert({ amount: c.amount, currency: a.currency }, base, fxAt(c.date));
-      out.push({ date: c.date, amount: v !== null && Number.isFinite(v) ? v : 0 });
+      const leftOut = v === null && withoutResidue(c.amount) !== 0;
+      out.push({ date: c.date, amount: v !== null && Number.isFinite(v) ? v : 0, ...(leftOut ? { unrated: a.currency } : {}) });
     }
   }
   return out;
@@ -263,27 +269,30 @@ export interface MonthlyPointWithInterest extends MonthlyPoint {
 
 /** `points` (`monthlyTotals`) with the interest estimate added to each month's income, adding the
  *  months that have only interest, unless it prints as 0.00 (an emptied account earns a fraction of
- *  a cent every month). Ascending by month. */
-export function withInterest(points: readonly MonthlyPoint[], interest: readonly { date: string; amount: number }[]): MonthlyPointWithInterest[] {
+ *  a cent every month) or can't be converted. Ascending by month. */
+export function withInterest(points: readonly MonthlyPoint[], interest: readonly CreditedInterest[]): MonthlyPointWithInterest[] {
   const map = new Map<string, MonthlyPointWithInterest>(points.map((p) => [p.month, { ...p, interest: 0 }]));
   for (const i of interest) {
-    if (i.amount === 0) continue;
+    if (i.amount === 0 && !i.unrated) continue;
     const m = monthKey(i.date);
     const p = map.get(m) ?? { month: m, income: 0, expense: 0, interest: 0 };
     p.income += i.amount;
     p.interest += i.amount;
+    if (i.unrated) leavesOut(p, i.unrated);
     map.set(m, p);
   }
   const entered = new Set(points.map((p) => p.month));
   return [...map.values()]
-    .filter((p) => entered.has(p.month) || withoutResidue(p.interest) !== 0)
+    .filter((p) => entered.has(p.month) || p.unrated || withoutResidue(p.interest) !== 0)
     .sort((a, b) => (a.month < b.month ? -1 : a.month > b.month ? 1 : 0));
 }
 
-/** The years whose interest estimate has something to show: more than prints as 0.00. */
-export function interestYears(interest: readonly { date: string; amount: number }[]): string[] {
+/** The years whose interest estimate has something to show: more than prints as 0.00, or interest without a
+ *  rate, which is named. */
+export function interestYears(interest: readonly CreditedInterest[]): string[] {
   const years = [...new Set(interest.map((i) => i.date.slice(0, 4)))];
-  return years.filter((y) => withoutResidue(interestInYear(interest, y)) !== 0);
+  const named = new Set(interest.filter((i) => i.unrated).map((i) => i.date.slice(0, 4)));
+  return years.filter((y) => named.has(y) || withoutResidue(interestInYear(interest, y)) !== 0);
 }
 
 /** The interest estimate dated in `year` ("" for all years), in the display currency. */

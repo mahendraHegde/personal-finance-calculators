@@ -41,7 +41,8 @@ import {
   SKIP_ROWS,
   type SkippedImportRow,
 } from "./common";
-import { cardPayments, IMPORTED_TXN, importTxnIdPrefix, sameEntries, transferPairs, type LookAlike, type TransferPair } from "./matches";
+import type { Apart } from "../recurring";
+import { cardPayments, IMPORTED_TXN, importTxnIdPrefix, sameEntries, transferPairs, type Comparable, type LookAlike, type TransferPair } from "./matches";
 
 export { importTxnIdPrefix };
 export { IGNORE_VALUE, NEW_ENTITY, newNamed, SKIP_ROWS };
@@ -446,6 +447,8 @@ export interface TxnImportPlan {
   leftOut: LeftOutRow[];
   /** New rows that look like an entry already there. */
   same: LookAlike[];
+  /** The rows that `same` shows, and the entries near them, for a second question (`alikeAgain`). */
+  comparable: Comparable;
   /** New rows that look like one side of a transfer between two of the person's accounts. */
   pairs: TransferPair[];
   /** The other new rows that look like a payment into a card or loan. */
@@ -454,8 +457,8 @@ export interface TxnImportPlan {
   corrections: Transaction[];
   /** Which record each name in the file went to, by `aliasKey`, when it was one record. */
   filed: NonNullable<AppSettings["importAliases"]>;
-  /** New rows that were said to be another payment than an entry they look like. */
-  apart?: ID[];
+  /** The entries that new rows look like and were said to be another payment than, each with those rows. */
+  apart?: Apart;
   /** What the review's answers change in stored entries, and take out (`reviewedPlan`). */
   changes?: EntryChange[];
   remove?: Transaction[];
@@ -919,7 +922,7 @@ export function planTransactionImport(rows: TxnCanonicalRow[], ctx: TxnImportCon
     else leftOut.push({ row: t, stored });
   }
 
-  const found = sameEntries(isNew, ctx.transactions, accounts, (id, accountId) => here.has(`${id}|${accountId}`), ctx.recurring);
+  const { same: found, rows: compared, entries } = sameEntries(isNew, ctx.transactions, accounts, (id, accountId) => here.has(`${id}|${accountId}`), ctx.recurring);
   const matched = new Set(found.flatMap((m) => [m.row.id, m.stored.id]));
   const rest = isNew.filter((t) => !matched.has(t.id));
   const pairs = transferPairs(rest, ctx.transactions.filter((t) => !matched.has(t.id)), accounts);
@@ -953,6 +956,8 @@ export function planTransactionImport(rows: TxnCanonicalRow[], ctx: TxnImportCon
     turnedRows,
     leftOut,
     same,
+    // An entry that another question is about isn't offered as this one as well.
+    comparable: { rows: compared, entries: entries.filter((s) => !pairs.some((p) => p.other.id === s.t.id)) },
     pairs,
     payments,
     corrections,

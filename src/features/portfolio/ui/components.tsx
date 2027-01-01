@@ -11,6 +11,7 @@ import { hasNoDecimals } from "../../../lib/money/currency";
 import { numberProblem } from "../../../lib/util/number";
 import { ALL, choiceSummary, normalizeChoice, picker, setPicked, type Choice } from "../domain/choice";
 import { InfoTip } from "../../../components/retirement/ui";
+import { monthAbbr, monthLong } from "./chart-ticks";
 import { InDialog } from "./in-dialog";
 import { DATE_ID, FieldAround, ReportToDialog, TypedPoints, UnreadableFields, unreadableText, unreadBesideSave, useProblems } from "./number-fields";
 
@@ -20,6 +21,7 @@ export function Button({
   variant = "primary",
   type = "button",
   disabled,
+  atEnd,
   label,
   className = "",
 }: {
@@ -30,13 +32,16 @@ export function Button({
   variant?: "primary" | "ghost" | "danger";
   type?: "button" | "submit";
   disabled?: boolean;
+  /** For a button that steps through a row and has come to its end: it looks and reads as disabled, but keeps
+   *  the focus of the keyboard. What it does must then change nothing. */
+  atEnd?: boolean;
   className?: string;
 }) {
   // The primary button saves the dialog it is in: off while a number or a date in it can't be read.
   const cantRead = useContext(UnreadableFields).size > 0 && variant === "primary";
   const styles: Record<string, string> = {
     primary: "bg-blue-600 text-white hover:bg-blue-700 disabled:bg-blue-300",
-    ghost: "bg-slate-100 text-slate-700 hover:bg-slate-200 disabled:opacity-60",
+    ghost: "bg-slate-100 text-slate-700 hover:bg-slate-200 disabled:opacity-60 aria-disabled:opacity-60",
     danger: "bg-red-50 text-red-700 hover:bg-red-100 disabled:opacity-60",
   };
   return (
@@ -44,6 +49,7 @@ export function Button({
       type={type}
       onClick={onClick}
       disabled={disabled || cantRead}
+      aria-disabled={atEnd || undefined}
       aria-label={label}
       // Exposes the variant so Modal can find the PRIMARY action button for
       // Enter-to-submit (and deliberately never the "danger"/"ghost" ones).
@@ -368,16 +374,36 @@ export function MultiSelect({
 }
 
 /** The amber note under a return when some foreign-currency amount had no exchange rate for its
- *  own day, so a later rate stood in. One wording for every screen that shows a return. */
+ *  own day, so another day's rate stood in. One wording for every screen that shows a return. */
 export function ApproxRatesNote({ count, what, fetching }: { count: number; what: [string, string]; fetching: boolean }) {
   if (count <= 0) return null;
   return (
     <p className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-700" role="status">
       Approximate: {count} {count === 1 ? what[0] : what[1]} {count === 1 ? "has" : "have"} a past amount in another currency
-      with no exchange rate known for its day, so a later rate stands in and the currency's gain or loss isn't fully counted.
+      with no exchange rate known for its day, so another day's rate stands in and the currency's gain or loss isn't fully counted.
       {fetching
         ? " Fetching past rates now…"
         : " Past rates are fetched automatically when online; a date or currency the rate source doesn't cover stays approximate."}
+    </p>
+  );
+}
+
+/** What to know about amounts in another currency, for the ⓘ of every total of income and expenses (B07). */
+export const OWN_DAY_HELP =
+  "An amount in another currency counts at the exchange rate of its own day, so a month that is over stays the same when " +
+  "today's rate changes. The app saves the rates on the days you use it, on this device. A day you didn't use it goes by the " +
+  "last ones saved before, and the time before the first saved ones goes by those first ones. If a day's rates lack a currency, " +
+  "its last rate of up to 6 days before counts, and for today its last known one. Without one, amounts that need it are left out, and a note says so. A rate you typed in Settings counts only since the day the app last got new ones.";
+
+/** The amber line under a total of income or expenses that leaves amounts out, as their day has no
+ *  exchange rate (`OnUnrated`). `total` names it, as other figures around it may leave nothing out.
+ *  `none`: this device has no rates at all yet, so getting them helps. */
+export function LeftOutNote({ total, currencies, none }: { total: string; currencies: ReadonlySet<string>; none: boolean }) {
+  if (currencies.size === 0) return null;
+  return (
+    <p className="mt-2 w-full rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-700">
+      Not counted in {total}: amounts in {[...currencies].sort().join(", ")} from days without an exchange rate.
+      {none && " This device has no exchange rates yet: get them with Refresh rates in Settings."}
     </p>
   );
 }
@@ -1064,11 +1090,7 @@ export function Donut({
   );
 }
 
-/** Grouped income/expense bars per month (dependency-free SVG). */
-const MONTH_ABBR = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-const monthAbbr = (ym: string): string => MONTH_ABBR[Number(ym.slice(5, 7)) - 1] ?? ym;
-const monthLong = (ym: string): string => `${monthAbbr(ym)} ${ym.slice(0, 4)}`;
-
+/** Grouped income/expense bars, one pair for each month given (dependency-free SVG). */
 export function BarTrend({
   data,
   width = 360,
@@ -1084,12 +1106,11 @@ export function BarTrend({
 }) {
   const [hi, setHi] = useState<number | null>(null);
   if (data.length === 0) return <EmptyState>No activity yet.</EmptyState>;
-  const recent = data.slice(-12);
-  const max = Math.max(1, ...recent.flatMap((d) => [d.income, d.expense]));
+  const max = Math.max(1, ...data.flatMap((d) => [d.income, d.expense]));
   const fmt = format ?? ((v: number) => String(v));
-  const groupW = width / recent.length;
+  const groupW = width / data.length;
   const barW = Math.min(groupW / 3, 18);
-  const active = hi !== null ? recent[hi] : null;
+  const active = hi !== null ? data[hi] : null;
   return (
     <div>
       {/* Legend at rest; the hovered month's figures when hovering. */}
@@ -1112,13 +1133,13 @@ export function BarTrend({
         )}
       </div>
       <svg width="100%" viewBox={`0 0 ${width} ${height + 30}`} preserveAspectRatio="none">
-        {recent.map((d, i) => {
+        {data.map((d, i) => {
           const cx = i * groupW + groupW / 2;
           const ih = (d.income / max) * height;
           const eh = (d.expense / max) * height;
           // Label the year under the first bar of each year (data may skip months
           // and cross year boundaries), so "Mar" is never ambiguous on the axis.
-          const showYear = i === 0 || d.month.slice(0, 4) !== recent[i - 1].month.slice(0, 4);
+          const showYear = i === 0 || d.month.slice(0, 4) !== data[i - 1].month.slice(0, 4);
           return (
             <g key={d.month} onMouseEnter={() => setHi(i)} onMouseLeave={() => setHi(null)} onClick={() => setHi(i)}>
               {/* full-height hit area so hovering anywhere in the column works */}

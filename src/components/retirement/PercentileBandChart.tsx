@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "react";
 import type { MonteCarloPercentilePoint } from "../../types/retirement";
 import { HELP } from "./help";
+import { useMeasuredWidth } from "../useMeasuredWidth";
 import { InfoTip } from "./ui";
 
 interface PercentileBandChartProps {
@@ -17,22 +17,8 @@ export const PercentileBandChart = ({
   retirementAge,
   unitLabel,
 }: PercentileBandChartProps) => {
-  // Draw at the container's real pixel width so text stays ~11px on phones
-  // instead of shrinking with a fixed viewBox.
-  const containerRef = useRef<HTMLDivElement>(null);
-  const [measuredWidth, setMeasuredWidth] = useState(480);
-  const isEmpty = percentiles.length === 0;
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(([entry]) => {
-      const w = Math.round(entry.contentRect.width);
-      if (w > 0) setMeasuredWidth(w);
-    });
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [isEmpty]);
-  if (isEmpty) return null;
+  const [containerRef, measuredWidth] = useMeasuredWidth(480);
+  if (percentiles.length === 0) return null;
 
   const width = Math.max(260, measuredWidth);
   const height = Math.round(Math.min(260, Math.max(190, width * 0.45)));

@@ -5,10 +5,14 @@
 import { account, Book, goTo, group, later, ruleOf, typedBy, type Row } from "./_book";
 import { Household } from "./_recurring"; // after _book: its days follow the clock that one sets
 import { hasName } from "../src/features/portfolio/domain/names";
-import { editedFields, planRecurring } from "../src/features/portfolio/domain/recurring";
+import { autopayId } from "../src/features/portfolio/domain/autopay";
+import { editedFields, planRecurring, saidNoOther } from "../src/features/portfolio/domain/recurring";
 import { addedAgain, showValue } from "../src/features/portfolio/ui/merge-labels";
 import type { RecurringRule, Transaction } from "../src/features/portfolio/model/types";
+import { editTime, updatedAt, writtenByApp } from "../src/lib/sync/merge";
+import { addDaysIso } from "../src/lib/util/date";
 import type { Device } from "./_fake-google";
+import { mock } from "node:test";
 import { done, eq, section } from "./_harness";
 
 const refused = async (f: () => Promise<unknown>): Promise<string> => f().then(() => "(not refused)", (e: Error) => e.message);
@@ -65,9 +69,6 @@ section("[the same payment] typed by hand after the app had added it");
   await b.store.answerRecurringStray(OWN, "keep", "typed");
   await b.look();
   eq(`${b.entries()} | ${b.balance()} | ${b.settled()} | ${b.asks()}`, `01-05 Netflix 649, 01-05 TV 649 | 98702 | {"2027-01-05":"${OWN}"} | `, "no, another one: both stay, and nothing is asked again");
-  await b.type(typedBy("one more", "2027-01-06", 649));
-  eq(b.asks(), "", "…also not about one more");
-  await b.store.deleteTransaction("one more");
   await b.price("recurring:netflix", 699, "2027-01-05");
   eq(b.entries(), "01-05 Netflix 699, 01-05 TV 649", "the kept one still follows a new price");
   await b.store.deleteTransaction(OWN);
@@ -94,6 +95,213 @@ section("[the same payment] typed by hand after the app had added it");
   await b.store.answerRecurring("recurring:netflix", "2027-01-05", "add");
   await b.look();
   eq(`${b.entries()} | ${b.settled()} | ${b.asks()}`, `01-04 typed 649, 01-05 Netflix 649 | {"2027-01-05":"${OWN}"} | `, "no, add it: added, and not asked a second time now that both are there");
+}
+
+section("[the same payment] typed after the answer (BUG-187)");
+{
+  const ASKS = "stray Netflix 2027-01-05 alike";
+  /** "TV" is typed on the day of the payment, and the person says that it is another one. A minute goes by after each. */
+  const answered = async (before?: (b: Book) => Promise<unknown>, note = "TV"): Promise<Book> => {
+    const b = await withPayment();
+    await before?.(b);
+    later();
+    await b.type(typedBy("tv", "2027-01-05", 649, { note }));
+    later();
+    await b.store.answerRecurringStray(OWN, "keep", "tv");
+    later();
+    await b.look();
+    eq(b.asks(), "", "(answered)");
+    return b;
+  };
+  const types = async (b: Book, over: Partial<Transaction> = {}): Promise<void> => {
+    await b.type(typedBy("late", "2027-01-06", 649, { note: "Netflix", ...over }));
+    later();
+  };
+  {
+    const b = await answered();
+    await types(b);
+    eq(`${b.asks()} | ${b.recurring().strays[0]?.other?.id}`, `${ASKS} | late`, "asked, about the new one");
+    await b.store.answerRecurringStray(OWN, "delete", "late");
+    await b.look();
+    eq(`${b.entries()} | ${b.balance()} | ${b.settled()} | ${b.asks()}`, '01-05 TV 649, 01-06 Netflix 649 | 98702 | {"2027-01-05":"late"} | ', "yes, the same: 100,000 - 2 x 649");
+  }
+  {
+    const b = await answered();
+    await types(b);
+    await b.store.answerRecurringStray(OWN, "keep", "late");
+    later();
+    await b.look();
+    eq(`${b.balance()} | ${b.asks()}`, "98053 | ", "no, keep both: 100,000 - 3 x 649, and that ends it");
+    // A known limit: an entry has the time of its last edit only.
+    await b.type({ ...b.state.transactions.find((t) => t.id === "tv")!, note: "TV, January" });
+    later();
+    eq(`${b.asks()} | ${b.recurring().strays[0]?.other?.id}`, `${ASKS} | tv`, "one of the two answered ones is changed: asked about that one once more");
+    await b.store.answerRecurringStray(OWN, "keep", "tv");
+    await b.look();
+    eq(b.asks(), "", "no: that ends it again");
+  }
+  {
+    const b = await answered();
+    await b.type({ ...b.state.transactions.find((t) => t.id === "tv")!, note: "TV, January" });
+    eq(b.asks(), "", "the answered entry is changed: not asked about it again");
+    await b.store.deleteTransaction("tv");
+    await types(b);
+    eq(b.asks(), "", "that one is deleted and a new one typed: it can be the same one again, so nothing is asked");
+  }
+  for (const [over, is, says] of [
+    [{ date: "2027-01-09", note: "Films" }, true, "4 days later, in other words"],
+    [{ date: "2027-01-10", note: "Films" }, false, "5 days later"],
+    [{ date: "2027-01-15" }, true, "10 days later, with the name"],
+    [{ amount: 699 }, true, "another amount, with the name"],
+    [{ amount: 699, note: "Films" }, false, "another amount"],
+    [{ id: "imptxn:Bank:2027-01-06:7:-64900" }, false, "a row of a file: the review of that file asks"],
+  ] as [Partial<Transaction>, boolean, string][]) {
+    const b = await answered();
+    await types(b, over);
+    eq(b.asks(), is ? ASKS : "", `${says}: ${is ? "asked" : "not asked"}`);
+  }
+  {
+    // The bank's file has the payment, and "TV" is another one.
+    const b = await answered((x) => x.brings([["2027-01-06", "NETFLIX.COM", -649]], { same: group("same") }));
+    await types(b);
+    eq(b.asks(), ASKS, "a payment that a file has too: asked as well");
+  }
+  {
+    // Typed before the app had added it, and "no, add it".
+    const b = await Book.on("2027-01-06");
+    await b.type(typedBy("tv", "2027-01-04", 649));
+    later();
+    await b.rule(NF());
+    later();
+    await b.store.answerRecurring("recurring:netflix", "2027-01-05", "add");
+    later();
+    await b.look();
+    eq(b.asks(), "", "(added)");
+    await types(b);
+    eq(`${b.asks()} | ${b.recurring().strays[0]?.other?.id}`, `${ASKS} | late`, 'after "No, add it" too');
+  }
+  {
+    // The bug as it was found: 1,237 on Feb 28, "SHOP 7" of a file is said to be another payment, and Netflix is typed for March 3.
+    const b = await Book.on("2027-03-03");
+    await b.rule(ruleOf("Netflix", 1237, "2027-02-28"));
+    later();
+    await b.brings([["2027-02-20", "TEA", -20], ["2027-02-27", "SHOP 7", -1237]], { same: group("different") });
+    later();
+    eq(`${b.balance()} | ${b.asks()}`, "97506 | ", "(100,000 - 2 x 1,237 - 20, and nothing is asked)");
+    await b.type(typedBy("late", "2027-03-03", 1237, { note: "Netflix" }));
+    eq(`${b.asks()} | ${b.recurring().strays[0]?.other?.id}`, "stray Netflix 2027-02-28 alike | late", 'after "a different payment" in an import too');
+  }
+  {
+    // Known limits. No time of an answer is kept, but the rule is written with each one: the last one counts.
+    const b = await answered();
+    await types(b);
+    await b.price("recurring:netflix", 649, "2027-02-05");
+    const rule = b.state.recurring[0]!;
+    await b.store.saveRecurring({ ...rule, name: "Netflix 4K" }, rule);
+    later();
+    await b.look();
+    eq(b.asks(), "", "the rule is changed before that is answered: the question goes");
+  }
+  for (const [days, minutes, says] of [[0, 5, "five minutes"], [0, 720, "twelve hours"], [7, 0, "a week"]] as const) {
+    // Typed on a device whose clock is ahead. Until that time has come here too, the answer could not be the later one.
+    const b = await answered();
+    const now = Date.now(), typedAt = now + (days * 1440 + minutes) * 60_000;
+    mock.timers.setTime(typedAt);
+    await b.store.saveTransaction(typedBy("late", "2027-01-06", 649, { note: "Netflix" }));
+    goTo("2027-01-06");
+    mock.timers.setTime(now + 60_000);
+    eq(b.asks(), "", `typed on a device that is ${says} ahead: not asked before that time`);
+    mock.timers.setTime(typedAt + 60_000);
+    eq(b.asks(), ASKS, "then it is");
+    await b.store.answerRecurringStray(OWN, "keep", "late");
+    later();
+    eq(b.asks(), "", "…and one answer ends it");
+  }
+  for (const [day, days] of [["2027-01-01", 4], ["2027-01-02", 3]] as const) {
+    // Every week. The review of a file asks about a row up to 4 days off, and Transactions about one up to 3 days off.
+    const b = await Book.on("2027-01-06");
+    await b.rule(ruleOf("Gym", 500, "2027-01-05", { every: "week" }));
+    later();
+    await b.brings([["2027-01-01", "TEA", -20], [day, "NEFT 7", -500], ["2027-01-06", "TEA", -21]], { same: group("different") });
+    later();
+    eq(b.asks(), "", "(answered)");
+    await b.type(typedBy("late", "2027-01-05", 500, { note: "Flat" }));
+    eq(`${b.asks()} | ${b.recurring().strays[0]?.other?.id}`, "stray Gym 2027-01-05 alike | late", `every week, after "a different payment" about a row ${days} days before: asked`);
+  }
+  {
+    // A known limit: nothing tells a row that a file brings after the answer from one that a merge wrote anew.
+    const b = await answered();
+    await b.brings([["2027-01-01", "TEA", -20], ["2027-01-09", "SHOP 7", -649]], { same: group("different"), again: group("different") });
+    later();
+    await b.type({ ...b.state.transactions.find((t) => t.id === "tv")!, note: "TV, January" });
+    later();
+    eq(`${b.asks()} | ${b.recurring().strays[0]?.other?.id}`, `${ASKS} | tv`, "a file brings another one after the answer, and the answered entry is changed: asked about that one once more");
+    await b.store.answerRecurringStray(OWN, "keep", "tv");
+    later();
+    await b.look();
+    eq(b.asks(), "", "no: that ends it");
+  }
+  for (const again of [false, true]) {
+    // An import is undone, and its answer still counts for the payment.
+    const b = await withPayment();
+    later();
+    const rows: Row[] = [["2027-01-01", "TEA", -20], ["2027-01-06", "SHOP 7", -649]];
+    const id = await b.brings(rows, { same: group("different") });
+    later();
+    await b.undo(id);
+    later();
+    if (again) await b.brings(rows, { same: group("different") });
+    later();
+    await types(b);
+    eq(b.asks(), again ? ASKS : "", again ? "the file is undone and read again: an entry typed after that is asked about" : "a known limit: the file is undone, and an entry typed after that isn't asked about");
+  }
+  {
+    // The app writes the answered entry itself: a file has it too.
+    const b = await answered(undefined, "Television");
+    await types(b);
+    await b.store.answerRecurringStray(OWN, "keep", "late");
+    later();
+    await b.brings([["2027-01-01", "TEA", -20], ["2027-01-05", "TELEVISION 7", -649]], { same: group("same") });
+    eq(`${b.entries()} | ${b.asks()}`, "01-01 TEA 20, 01-05 Netflix 649, 01-05 Television 649*, 01-06 Netflix 649 | ", "written by the app and by no person: not asked again");
+  }
+  {
+    // A card's auto-pay isn't typed by hand, also when a person changed what it had recorded.
+    const b = await answered();
+    const { recurring, accounts, transactions } = b.state;
+    const asks = (t: Transaction): number => planRecurring(recurring, accounts, [...transactions, t], b.day, b.state).strays.length;
+    const paid = typedBy("late", "2027-01-05", 649, { updatedAt: new Date().toISOString() });
+    eq(`${asks(paid)} ${asks({ ...paid, id: autopayId("Card", "2027-01-05") })}`, "1 0", "auto-pay's own payment isn't asked about");
+  }
+}
+
+section("[the same payment] by the times of the rule and the entries");
+{
+  goTo("2027-03-10");
+  const at = (minute: number): string => new Date(Date.UTC(2027, 2, 9, 9, minute)).toISOString();
+  const DUE = "2027-03-01", RENT = "recurring:rent:2027-03-01", ROW = "imptxn:Bank:2027-03-02:7:-2500000";
+  /** The rule, written by the app at minute 30 as the person said that the payment is no other one. */
+  const said: RecurringRule = writtenByApp({ ...ruleOf("Rent", 25_000, DUE), settled: { [DUE]: RENT }, editedAt: at(0) }, at(30));
+  const own = (over: Partial<Transaction> = {}, minute = 1): Transaction => writtenByApp(typedBy(RENT, DUE, 25_000, { note: "Rent", updatedAt: "", ...over }), at(minute));
+  const typed = (id: string, minute: number, over: Partial<Transaction> = {}): Transaction => typedBy(id, "2027-03-02", 25_000, { updatedAt: at(minute), ...over });
+  const about = (rule: RecurringRule, ...entries: Transaction[]): string => planRecurring([rule], [account("Bank")], entries, "2027-03-10").strays.map((s) => `${s.why} ${s.other?.id}`).join() || "nothing";
+  const tv = typed("tv", 10), late = typed("late", 40);
+  eq(about(said, own(), tv, late), "alike late", "typed after the answer");
+  eq(about(said, own(), tv, writtenByApp(typed("two", 11), at(40))), "nothing", "typed before it, and written by the app after it, as an undo does");
+  eq(about(said, own(), writtenByApp(tv, at(40)), typed("late", 41)), "alike late", "the answered one is written by the app after it: still the one that the answer was about");
+  eq(about({ ...said, editedAt: undefined }, own(), typedBy("old", DUE, 25_000), late), "nothing", "a rule without a time doesn't say what came later");
+  // A bank's row that the payment stands for, and that is here by itself too, as after a merge.
+  const both = [own({ importedAs: [ROW] }), typed(ROW, 20)];
+  eq(`${about({ ...said, settled: undefined }, ...both, tv)}, ${about(said, ...both, tv)}`, `alike ${ROW}, nothing`, "one answer ends that question");
+  // Every week: a file's row counts as answered up to 4 days off, as far as its review asks, and a typed entry up to 3.
+  const weekly: RecurringRule = { ...said, every: "week", end: DUE };
+  const off = (date: string, over: Partial<Transaction> = {}): string => ["other", ROW].map((id) => about(weekly, own(), typed(id, 10, { date, ...over }), late)).join(", ");
+  eq([off("2027-02-26"), off("2027-02-25"), off("2027-02-24"), off("2027-02-25", { amount: 24_000 }), off("2027-02-25", { type: "income" })].join(" | "), "alike late, alike late | nothing, alike late | nothing, nothing | nothing, nothing | nothing, nothing", "3, 4 and 5 days before, and 4 days with another amount or the other way");
+  eq(about(weekly, own(), typed(ROW, 35, { date: "2027-02-25" }), late), "alike late", "a row that was written after the answer, as a merge does");
+  // What the review of a file heard in this session. A payment that isn't there yet waits for its own question, or
+  // the screen and the app's own look at what is due would differ.
+  const heard = new Map([[RENT, new Set([ROW])]]), open: RecurringRule = { ...said, settled: undefined };
+  const plan = (...entries: Transaction[]) => planRecurring([open], [account("Bank")], entries, "2027-03-10", { apart: heard });
+  eq(`${plan(own(), typed(ROW, 20), tv).strays.map((s) => s.other?.id).join()} | ${plan(own(), typed(ROW, 20)).strays.length} | ${plan(typed(ROW, 20)).asks.map((x) => x.alike.id).join()}`, `tv | 0 | ${ROW}`, "a row that the review asked about isn't asked about again beside its payment");
 }
 
 section("[the same payment] which entries it asks about");
@@ -276,6 +484,21 @@ section("[the same payment] a ledger full of similar names");
   eq(`${b.asks()} | ${b.state.transactions.filter((t) => t.id.startsWith("recurring:")).length}`, " | 6", "more than one of them is as near: the name says nothing then. Six payments, and no question");
 }
 
+{
+  // The same with an answer: a bank's row of 650 is said to be another payment, and Groceries of any amount go on (BUG-187).
+  const b = await Book.on("2027-01-16");
+  await b.type(typedBy("g1", "2027-01-14", 480, { note: "Groceries" }));
+  await b.type(typedBy("g2", "2027-01-15", 720, { note: "Groceries" }));
+  await b.rule(ruleOf("Groceries", 650, "2027-01-15"));
+  later();
+  await b.brings([["2027-01-10", "TEA", -20], ["2027-01-15", "SHOP 7", -650]], { same: group("different") });
+  later();
+  await b.type(typedBy("g3", "2027-01-16", 510, { note: "Groceries" }));
+  eq(b.asks(), "", "one more of the name, with another amount: the ones from before the answer say too that the name tells nothing");
+  await b.type(typedBy("g4", "2027-01-16", 650, { note: "Groceries" }));
+  eq(`${b.asks()} | ${b.recurring().strays[0]?.other?.id}`, "stray Groceries 2027-01-15 alike | g4", "one of its amount is asked about");
+}
+
 section("[the same payment] from two devices");
 {
   goTo("2027-03-10");
@@ -331,6 +554,68 @@ section("[the same payment] from two devices");
     eq(`${h.bank(h.phone)} ${h.bank(h.tablet)} | ${JSON.stringify(h.rule(h.phone).settled)} | ${h.differences()}`, `7953 7953 | {"${back(0)}":""} | `, "deleted after that on one: gone from both");
   }
   {
+    // "No" on the phone, and another entry is typed on the tablet after that (BUG-187).
+    const h = await Household.start();
+    const own = `recurring:nf:${back(0)}`, one = `stray Netflix ${back(0)} alike`;
+    await h.phone.store.saveRecurring(nf);
+    await h.phone.store.saveTransaction(h.expense("typed", back(0), 649, "TV"));
+    later();
+    await both(h);
+    await h.phone.store.answerRecurringStray(own, "keep", "typed");
+    await both(h);
+    await h.tablet.store.saveTransaction(h.expense("late", back(0), 649, "Netflix"));
+    await both(h);
+    eq(`${asked(h.phone)} / ${asked(h.tablet)}`, `${one} / ${one}`, "typed on the tablet after a \"No\" on the phone: asked on both");
+    await h.tablet.store.answerRecurringStray(own, "keep", "late");
+    await both(h);
+    eq(`${h.bank(h.phone)} ${h.bank(h.tablet)} | ${asked(h.phone)}${asked(h.tablet)} | ${h.differences()}`, "6755 6755 |  | ", '"No" once more, on the tablet: it ends on both. 10,000 - 5 x 649');
+    eq(JSON.stringify(h.rule(h.phone).resettled), `{"${back(0)}":2}`, "it is the second word about that day");
+    // And one more. The phone has sent something else when the tablet answers, so the two copies of the rule meet.
+    await h.phone.store.saveTransaction(h.expense("later", back(0), 649, "Netflix 2"));
+    await both(h);
+    await h.phone.store.saveTransaction(h.expense("tea", back(1), 12, "Tea"));
+    later();
+    await h.syncs(h.phone);
+    await h.tablet.store.answerRecurringStray(own, "keep", "later");
+    await both(h);
+    eq(`${h.bank(h.phone)} ${h.bank(h.tablet)} | ${asked(h.phone)}${asked(h.tablet)} | ${h.differences()}`, "6094 6094 |  | ", "the answer isn't lost: it ends on both. 10,000 - 6 x 649 - 12");
+  }
+  for (const [first, second] of [["phone", "tablet"], ["tablet", "phone"]] as const) {
+    // Both read the same file before they sync, and the person says "a different payment" on the phone. The merge writes
+    // the row anew, after that answer.
+    const h = await Household.start();
+    await h.phone.store.saveRecurring({ ...nf, start: back(0), terms: [{ ...nf.terms[0]!, from: back(0) }] });
+    later();
+    const rows: Row[] = [[addDaysIso(back(0), 1), "SHOP 7", -649]];
+    await book(h.phone).brings(rows, { same: group("different") }, "BANK");
+    later();
+    await book(h.tablet).brings(rows, {}, "BANK");
+    later();
+    for (const d of [first, second, first]) await h.syncs(h[d]);
+    later();
+    await h.phone.store.saveTransaction(h.expense("late", back(0), 649, "Netflix"));
+    await both(h);
+    eq([h.phone, h.tablet].map((d) => book(d).recurring().strays.map((s) => s.other?.note).join()).join(" / "), "Netflix / Netflix", `the same file on both, and the ${first} syncs first: an entry typed after the answer is asked about`);
+    await h.phone.store.answerRecurringStray(`recurring:nf:${back(0)}`, "delete", "late");
+    await both(h);
+    eq(`${h.bank(h.phone)} ${h.bank(h.tablet)} | ${asked(h.phone)}${asked(h.tablet)}`, "8702 8702 | ", "yes, the same: 10,000 - 2 x 649");
+  }
+  for (const note of ["NETFLIX.COM", "CARD 4471"]) {
+    // The rule is made on the phone. The tablet doesn't know of it yet and reads the bank's file, so its review asks
+    // nothing. An entry that was typed is further off than the bank's row.
+    const h = await Household.start();
+    await h.phone.store.saveRecurring({ ...nf, start: back(0), terms: [{ ...nf.terms[0]!, from: back(0) }] });
+    later();
+    await book(h.tablet).brings([[back(1), "TEA", -20], [addDaysIso(back(0), 1), note, -649]], {}, "BANK");
+    later();
+    await h.phone.store.saveTransaction(h.expense("shop", addDaysIso(back(0), -2), 649, "Shop"));
+    await both(h);
+    eq(book(h.phone).recurring().strays.map((s) => s.other?.note).join(), note, `${note}: Transactions asks about the bank's row first`);
+    await h.phone.store.answerRecurringStray(`recurring:nf:${back(0)}`, "delete", book(h.phone).recurring().strays[0]!.other!.id);
+    await both(h);
+    eq(`${h.bank(h.phone)} ${h.bank(h.tablet)} | ${asked(h.phone)}${asked(h.tablet)}`, "8682 8682 | ", "yes, the same: 10,000 - 2 x 649 - 20");
+  }
+  {
     // Said to be the bank's on one device, while a person typed a note into it on the other.
     const h = await Household.start();
     await h.phone.store.saveRecurring(nf);
@@ -349,6 +634,16 @@ section("[the same payment] from two devices");
     await both(h);
     eq(`${h.bank(h.phone)} ${h.bank(h.tablet)} | ${asked(h.phone)}${asked(h.tablet)} | ${h.differences()}`, "7404 7404 |  | ", "both kept: 10,000 - 4 x 649, and not asked again");
   }
+}
+
+section("[the same payment] a second no counts, and changes nothing else of the rule");
+{
+  const at = "2027-03-10T10:00:00.000Z";
+  const r: RecurringRule = { ...NF(), editedAt: "2027-01-01T10:00:00.000Z", settled: { "2027-01-05": OWN, "2027-02-05": "" }, resettled: { "2027-02-05": 3 } };
+  const once = saidNoOther(r, "2027-01-05", at), twice = saidNoOther(once, "2027-01-05", at);
+  eq(JSON.stringify([once.settled, once.resettled, twice.resettled]), JSON.stringify([r.settled, { "2027-02-05": 3, "2027-01-05": 2 }, { "2027-02-05": 3, "2027-01-05": 3 }]), "the other day that was answered stays as it is");
+  eq(`${new Date(updatedAt(twice)!).toISOString()} ${new Date(editTime(twice)!).toISOString()}`, `${at} ${r.editedAt}`, "written by the app then, and no edit of the rule");
+  eq(JSON.stringify(saidNoOther(r, "2027-03-05", at).settled), JSON.stringify({ ...r.settled, "2027-03-05": OWN.replace("2027-01-05", "2027-03-05") }), "a first no names the payment itself");
 }
 
 section("[the same payment] what a review says of the answers");

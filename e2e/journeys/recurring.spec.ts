@@ -308,10 +308,42 @@ test("payments that are there already, and what a recurring one holds on to", as
     await app.addEntry(phone, { amount: "399", date: "16/02/2027", account: "City Bank", note: "Phone for Ravi" });
     await expect(rec.questions(phone)).toHaveCount(1);
     await expect(rec.questions(phone)).toContainText("Phone for Ravi");
-    await rec.settle(phone, "Phone plan", "Feb 15, 2027", "No, keep both");
   });
   book.entries["Phone for Ravi"] = 399;
   book.balances["City Bank"] -= 399;
+
+  await test.step("before that is answered, the bank's file has a third one of that amount: the question stays, and is still about the one that was typed (BUG-181)", async () => {
+    await app.startImport(phone, "City Bank", "february.csv", app.statement(45_751, ["15/02/2027", "UPI 99", 399, 0]));
+    await app.reviewImport(phone);
+    await app.answer(phone, /^A different payment: import it too/);
+    const again = app.dialog(phone).getByRole("radiogroup", { name: "Is this row another entry you already have?" });
+    await again.getByRole("radio", { name: /^A different payment/ }).click();
+    await app.answer(phone, /^Yes, count/);
+    expect(await app.doImport(phone)).toContain("Imported 1 transaction");
+    await app.finish(phone, "Done");
+    await expect(rec.questions(phone)).toHaveCount(1);
+    await expect(rec.questions(phone)).toContainText("Phone for Ravi");
+    await expect(rec.questions(phone)).not.toContainText("UPI 99");
+    book.entries["UPI 99"] = 399;
+    book.balances["City Bank"] -= 399;
+    await holds(book, phone, "with the file's row, while the question is open");
+    await rec.settle(phone, "Phone plan", "Feb 15, 2027", "No, keep both");
+    await rec.nothingAsked(phone);
+    expect(await app.undoLastImport(phone)).toBe("Import undone. Took out 1 transaction.");
+  });
+  delete book.entries["UPI 99"];
+  book.balances["City Bank"] += 399;
+  await safe(book, phone);
+  await rec.nothingAsked(phone);
+
+  await test.step("the phone plan is typed as well, after that answer: asked about too, and this one is the same (BUG-187)", async () => {
+    await app.addEntry(phone, { amount: "399", date: "16/02/2027", account: "City Bank", note: "Phone plan, February" });
+    await expect(rec.questions(phone)).toHaveCount(1);
+    await expect(rec.questions(phone)).toContainText("Phone plan, February");
+    await rec.settle(phone, "Phone plan", "Feb 15, 2027", "Yes, the same");
+  });
+  book.entries["Phone plan, February"] = 399;
+  delete paid["Phone plan"]["2027-02-15"];
   await safe(book, phone);
   await rec.nothingAsked(phone);
 

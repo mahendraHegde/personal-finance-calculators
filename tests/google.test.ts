@@ -545,6 +545,97 @@ section("[google/reconnect] one tap, the same account, and sync picks up where i
   eq(await holds(google, b, "F1"), "one,two", "…and another device joining the folder gets all of it");
 }
 
+section("[google/sync] the browser sent a new file twice, and the app heard of one: it isn't another device's (BUG-152)");
+{
+  const google = pretendGoogle();
+  const b = google.account("b@example.com");
+  const twice = (): void => {
+    google.trouble = { kind: "asked-twice", only: /^\/upload/, times: 1 };
+  };
+  const files = (folder: string, d: Device): string => google.files(folder, "portfolio").filter((f) => f.appProperties.deviceId === d.store.getState().settings.deviceId).map((f) => f.appProperties.version).join(",");
+  const status = (d: Device): string => `${d.sync.getStatus().phase}, ${d.store.getState().dirty ? "unsent" : "sent"}`;
+  google.folder("F1", "Family", b);
+  const phone = await openAgain(google, await connected(google, b, "F1", ["one"]));
+  const laptop = await connected(google, b, "F1");
+  const before = google.files("F1", "portfolio").length;
+  await add(phone, "two");
+  twice();
+  await phone.sync.syncNow();
+  eq(status(phone), "ready, sent", "it is sent, and sending goes on");
+  await settle();
+  eq(google.files("F1", "portfolio").length, before + 1, "the second copy is taken out of the folder");
+  await add(phone, "three");
+  await phone.sync.syncNow();
+  eq(status(phone), "ready, sent", "the next one goes out as well");
+  await settle();
+  eq(google.files("F1", "portfolio").length, before + 1, "…in the one file");
+  eq((await laptop.sync.startupCheck()).kind, "applied", "another device loads it, and is asked nothing");
+  eq(rows(laptop), "one,three,two", "…with every row");
+
+  // The copy can't be deleted. This device still knows it as its own, now and after the app is opened again.
+  google.folder("F2", "Family 2", b);
+  const tablet = await openAgain(google, await connected(google, b, "F2", ["one"]));
+  await add(tablet, "two");
+  twice();
+  const deleting = google.holdNext(/^DELETE/);
+  const sending = tablet.sync.syncNow();
+  await deleting.reached;
+  google.trouble = { kind: "server-error", times: 1 };
+  deleting.release();
+  await sending;
+  await settle();
+  eq(status(tablet), "ready, sent", "a copy that can't be deleted stops nothing");
+  const copies = files("F2", tablet);
+  await add(tablet, "three");
+  await tablet.sync.syncNow();
+  eq(status(tablet), "ready, sent", "…nor the next one");
+  const later = await openAgain(google, tablet);
+  await add(later, "four");
+  await later.sync.syncNow();
+  eq(`${status(later)}, ${copies}`, "ready, sent, 3,4,4", "…nor the first one after the app is opened again");
+  eq(await holds(google, b, "F2"), "four,one,three,two", "and the folder has every row");
+
+  // Another file with this device's id and this version is no copy, as from a second device made from a copy of its data.
+  for (const [what, other, name] of [["saved at another time", { savedAt: "2026-12-31T00:00:00.000Z" }], ["of another version", { version: "99" }], ["of another device", { deviceId: "other" }], ["of another tab", {}, "another name"]] as const) {
+    google.folder("F3", "Family 3", b);
+    const clone = await openAgain(google, await connected(google, b, "F3", ["one"]));
+    await add(clone, "two");
+    twice();
+    const upload = google.holdNext(/^POST \/upload/);
+    const sent = clone.sync.syncNow();
+    await upload.reached;
+    const check = google.holdNext(/^GET \/files .*value='portfolio' /);
+    upload.release();
+    await check.reached;
+    const own = google.files("F3", "portfolio").at(-1)!;
+    const dropped = google.drop("F3", { ...own, name: name ?? own.name, appProperties: { ...own.appProperties, ...other } });
+    check.release();
+    await sent;
+    await settle();
+    ok(/another device synced at the same time/.test(clone.sync.getStatus().message ?? ""), `a file ${what} is still a conflict`);
+    ok(google.files("F3").some((f) => f.id === dropped.id), "…and stays in the folder");
+  }
+
+  // Drive's list can lag behind. While it doesn't show the file that the app heard of, the other copy may be all there is.
+  google.folder("F4", "Family 4", b);
+  const early = await openAgain(google, await connected(google, b, "F4", ["one"]));
+  await add(early, "two");
+  twice();
+  const answered = google.holdNext(/^POST \/upload/);
+  const sends = early.sync.syncNow();
+  await answered.reached;
+  const list = google.holdNext(/^GET \/files .*value='portfolio' /);
+  answered.release();
+  await list.reached;
+  const heard = google.files("F4", "portfolio").at(-1)!;
+  heard.trashed = true;
+  list.release();
+  await sends;
+  await settle();
+  heard.trashed = false;
+  eq(`${status(early)}, ${files("F4", early)}`, "ready, sent, 3,4,4", "the list doesn't have the file that was heard of yet: no copy is deleted");
+}
+
 section("[google/reconnect] picking the WRONG account syncs nothing, anywhere");
 {
   // The mistake this whole change exists for. The person has two Google accounts and, in Google's
@@ -3394,7 +3485,7 @@ section("[google/tabs] a tab opened before any folder was connected doesn't give
     const onRecord = await joins();
     eq(`${drive(phone)?.account?.email} / ${drive(phone)?.folderId ?? "no folder"}`, "b@example.com / no folder", "(the first tab knows the account, and of no folder)");
     const outcome = text(await failure(() => phone.sync.setupVault("a password of its own")));
-    ok(/Incorrect password/.test(outcome), `the first tab is told that isn't the folder's password ("${outcome}")`);
+    ok(/^That password wasn't taken\. This browser already has another one/.test(outcome), `the first tab is told that there is a password already ("${outcome}")`);
     eq(drive(phone)?.folderId, "F1", "(it has caught up with the folder the phone syncs with)");
     eq(await passwordOnRecord(second), onRecord, "the phone keeps the family folder's password file");
     eq((await openAgain(google, second)).sync.hasVault(), true, "…and its key: a reload isn't asked for a password");

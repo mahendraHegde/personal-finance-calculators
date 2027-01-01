@@ -16,7 +16,8 @@ import {
   overtakenReading,
   usedFallbackRate,
 } from "../features/portfolio/domain/holdings";
-import { rateIsExact, snapshotDates, snapshotsUpTo, withRateHistory, type RateHistory } from "../features/portfolio/domain/fx-history";
+import { lastKnown, listedCurrencies, tableNow } from "../features/portfolio/domain/known-rates";
+import { rateIsExact, snapshotDates, snapshotsUpTo, sortedByDate, withRateHistory, type RateHistory } from "../features/portfolio/domain/fx-history";
 import { loadRateCache } from "../features/portfolio/services/fx-history-service";
 import { daysBetweenIso } from "../lib/util/date";
 import { xirr, type Cashflow } from "../lib/money/xirr";
@@ -37,7 +38,6 @@ import {
   type Transaction,
 } from "../features/portfolio/model/types";
 import { makeFxAt } from "../features/portfolio/ui/helpers";
-import { withOverrides } from "../lib/fx/fx-service";
 import { tryConvert, type FxTable } from "../lib/money/currency";
 import { compoundValue, effectiveRatePct, type Compounding } from "../lib/money/interest";
 import { settingOn, storedSchedule } from "../features/portfolio/domain/interest-terms";
@@ -216,14 +216,12 @@ const effectiveAnnualPct = (ratePct: number, compounding: Compounding): number |
     ? (compoundValue(1, ratePct, compounding, "2001-01-01", "2002-01-01") - 1) * 100
     : undefined;
 
-// The Portfolio's FX table: newest cached snapshot + the user's manual
-// overrides (same rule as its store).
+// The Portfolio's FX table: newest cached snapshot, the last known rate of a
+// currency it lacks, and the user's manual overrides (same rule as its store).
 const portfolioFx = (snapshot: PortfolioSnapshot): FxTable => {
-  const latest = [...snapshot.fxRates].sort((a, b) => (a.date < b.date ? 1 : -1))[0];
-  const base: FxTable = latest
-    ? { base: latest.base, rates: latest.rates }
-    : { base: "USD", rates: { USD: 1 } };
-  return withOverrides(base, snapshot.settings?.fxOverrides ?? {});
+  const listed = listedCurrencies(snapshot.accounts ?? [], snapshot.holdings);
+  const kept = lastKnown(sortedByDate(snapshot.fxRates), listed);
+  return tableNow(snapshot.fxRates, kept, listed, snapshot.settings?.fxOverrides ?? {});
 };
 
 const QUALITY_REASON: Record<string, string> = {
@@ -270,14 +268,14 @@ export function buildImportPreview(
   // Past-date rates for actual returns: the cached snapshots plus the
   // Portfolio's fetched past rates, the same lookup its returns use.
   const pastFx = withRateHistory(
-    makeFxAt(snapshot.fxRates, fx.base, fx),
+    makeFxAt(snapshot.fxRates, fx.base, fx, asOf),
     snapshot.rateHistory ?? {},
     fx.base,
     snapshotDates(snapshot.fxRates),
     asOf,
   );
   const exact = (date: string, ccy: string) =>
-    rateIsExact(snapshot.rateHistory ?? {}, snapshotDates(snapshot.fxRates), date, ccy);
+    rateIsExact(snapshot.rateHistory ?? {}, snapshotDates(snapshot.fxRates), date, ccy, snapshot.fxRates);
   // Per market group: the INR flows of holdings with a known cost.
   const actualFlows = new Map<ImportGroupKey, { flows: Cashflow[]; covered: number; first: string; approximate: boolean; putIn: number; putInYears: number }>();
   const groups = new Map<ImportGroupKey, ImportGroup & { rateWeight: number; ratedAmount: number }>();
@@ -389,7 +387,7 @@ export function buildImportPreview(
   // as the Portfolio's Dashboard includes them.
   const accounts = snapshot.accounts ?? [];
   if (accounts.length > 0) {
-    const fxAt = makeFxAt(snapshot.fxRates, fx.base, fx);
+    const fxAt = makeFxAt(snapshot.fxRates, fx.base, fx, asOf);
     // Linked holdings' buys, sales and payouts move their accounts' cash, as in the Portfolio.
     const moved = cashMovements(snapshot.holdings, snapshot.holdingEvents, accounts, asOf);
     const balances = accountBalances(accounts, snapshot.transactions ?? [], fxAt, asOf, moved);

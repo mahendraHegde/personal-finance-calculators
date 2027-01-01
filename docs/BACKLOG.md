@@ -1,5 +1,7 @@
 # Backlog: proposed next work
 
+**Before you work on an item:** what is needed, why, and what the owner has decided count. In an item that isn't done yet, the rest is unverified: how to build it, its size, its risk, its cost in speed and storage, and the references to files and lines. They are estimates from older versions of the code. Research them again on the latest `main`, as `AGENTS.md` says under "Entries in `docs/BUGS.md` and `docs/BACKLOG.md`".
+
 Date: 2026-12-06
 
 This is a list of things the app could do next, most useful first. It was written by reading the code in the working tree as it stands today, including the uncommitted Google sync work. The app was not run and the tests were not run, so every statement about current behaviour comes from the code and is pointed at with a file and line.
@@ -55,9 +57,9 @@ What the app costs today, as the baseline for both ratings:
 | B02 | Backup and storage health shown in the app | You: you can see when the last backup was made and whether this device has unsaved changes | S | low | Neutral | Negligible | Proposed |
 | B03 | A way back after Replace, Merge or Restore | Every synced device: the app keeps a copy before it overwrites data, and can undo the last load | M | medium | Small cost | Medium (this device only) | Partly done |
 | B04 | Balance per account, with a running-balance view | Whoever checks the app against a bank or card statement | M | none | Small cost | None | Partly done |
-| B05 | Net worth over time | You: see whether the household is getting richer, month by month | M | none | Small cost | Small (this device only) | Proposed |
+| B05 | Net worth over time | You: see whether the household is getting richer, month by month | M | none | Small cost | Small (this device only) | Done |
 | B06 | Spending answers: parent categories, any period, comparisons | Whoever asks "where did the money go this month" | M | none | Small cost | None | Proposed |
-| B07 | One exchange-rate rule for every total | Households with accounts in more than one currency: totals for the same period agree | S | none | Small cost | None | Proposed |
+| B07 | One exchange-rate rule for every total | Households with accounts in more than one currency: totals for the same period agree | S | none | Improves | None | Done |
 | B08 | Import that remembers each bank and suggests categories | Whoever imports statements: far less re-mapping and re-categorising each month | M | low | Small cost | Per device: Small. Synced: Small, in every snapshot | Partly done |
 | B09 | Change several transactions at once | Whoever tidies up after an import | M | low | Improves | None | Proposed |
 | B10 | Faster entry on a phone | Whoever adds expenses on the go: fewer taps per entry | S | none | Neutral | Negligible | Proposed |
@@ -234,6 +236,8 @@ The merge screen also shows, when you tap Show, what the merge does to your mone
 
 ## B05. Net worth over time
 
+**Status.** Done (2026-12-31), approved by the owner with a second line for the money put in. The card "Net worth over time" on the Dashboard has both lines, the figures of the month you tap, step buttons, and a table that shows a year at a time. `P/domain/networth-history.ts` works the points out from the records, and the last point is the net worth figure itself. A month in which an investment counts at what was paid for it is dashed, and names the investment. An opening balance counts from its "As of" day, or from the account's first entry if that is earlier. An investment whose cost isn't known (coins read from a wallet, shares entered by quantity only) counts as money put in at its value, so it shows no growth, and the card names it. A month without an exchange rate for one of its currencies, or for the display currency, is a gap that says why. A sale in units takes off its share, or what it brought where part of the investment has no quantity. For coins read from a wallet, a buy or sale dated after the last reading counts in a month that is over. Today such coins count at that reading, as in net worth, and no growth is shown until the wallet is read again. Left as it is: an investment that needs a new value today is out of the last point, as it is out of net worth, and the card names it. The line reaches back 600 months at the most.
+
 **What you get.** A line on the Dashboard with net worth at each month end, back to your first record. Tap a month to see the figure and its split into cash, investments and debts.
 
 **Why it is worth doing.**
@@ -247,7 +251,7 @@ The merge screen also shows, when you tap Show, what the merge does to your mone
 **Risks and what must not break.** Read-only, nothing new is stored. The picture has honest limits that the chart must state: before a holding's first saved value it counts at cost, so early gains are understated, and "reports only" imports never moved a balance.
 
 **Performance and storage.**
-- Performance: Small cost. Built as one walk through transactions and holding events in date order, giving a point at each month end, the work grows with the number of records, not with records times months. It runs only when the section is opened, like the other Dashboard sections (`P/ui/Dashboard.tsx:174-186`). Past rates are fetched in ranges of up to a year, at most 12 requests per run, one second apart (`P/services/fx-history-service.ts:25-29`). Five years in three foreign currencies is about 15 requests the first time on a device, then none.
+- Performance: Small cost. One walk through transactions and holding events in date order gives a point at each month end, so the work grows with the number of records, not with records times months. It runs only while the card is open, like the other Dashboard sections, on top of the pass they share. Measured in Node with made-up data over 10 years, in three currencies: about 0.45 s for 200,000 transactions, 300 holdings and 138,000 trades and saved values, where working out today's balances takes 0.6 s; 0.06 s for 10,000 transactions, 45 holdings and 20,000 trades and saved values. When past rates come in, the walk isn't done again, only the conversion (0.01 s) and the figures of the open cards. Past rates are fetched in ranges of up to a year, at most 12 requests per run, one second apart (`P/services/fx-history-service.ts:25-29`). One request asks for all currencies of its year, so ten years are about 10 requests the first time on a device, then one for a month that ended while the app wasn't opened.
 - Storage: Small, on this device only. Month-end rates are cached in localStorage (`P/services/fx-history-service.ts:20`): about 180 entries, around 5 KB, for five years and three currencies. Nothing is added to IndexedDB or Drive.
 
 **Done when.**
@@ -261,7 +265,7 @@ The merge screen also shows, when you tap Show, what the merge does to your mone
 
 **Depends on.** B07 for the rate rule. B13 for the tap pattern on charts.
 
-**Open questions for the owner.** Before a holding's first saved value, show it at cost or leave a gap?
+**Open questions for the owner.** None left. Before a holding's first saved value it is shown at cost, and marked.
 
 ## B06. Spending answers: parent categories, any period, comparisons
 
@@ -296,6 +300,8 @@ The merge screen also shows, when you tap Show, what the merge does to your mone
 
 ## B07. One exchange-rate rule for every total
 
+**Status.** Done (2026-12-31), approved by the owner. The monthly chart, the category list, "This month" and the totals above the ledger convert each entry, and each credit of estimated interest, at the rate of its own day (`ownDayRates` in `P/domain/fx-history.ts`). An ⓘ at each says so. A day whose saved rates lack a currency goes by the last rate of up to 6 days before (BUG-147). An entry without a rate for its currency by then, or for the display currency, is left out, and the total names the currency. Left at today's rate: the order of the ledger by amount, which says so, and what recurring payments come to in an average month.
+
 **What you get.** Every spending and income total converts each transaction at the rate of its own day. A past month's total stops moving when today's rate moves, and two figures for the same period agree.
 
 **Why it is worth doing.**
@@ -310,7 +316,7 @@ The merge screen also shows, when you tap Show, what the merge does to your mone
 **Risks and what must not break.** No stored data changes. Past totals for accounts in another currency will shift once, to the correct figure. An admitted limit remains: on a fresh device, dates older than the oldest saved rate use a recent one (`P/ui/helpers.ts:134-139`).
 
 **Performance and storage.**
-- Performance: Small cost. Each transaction gets a rate lookup by date. The lookup is a quick search, but it rebuilds a converted rate table on every call (`P/ui/helpers.ts:122-151`). On a ledger of 10,000 rows the totals would redo that 10,000 times for each filter change. Keeping one converted table per rate date removes the repeat, and would also speed up the monthly chart that pays this cost today. Measured in Node with ten years of daily rates: 10,000 lookups take 113 ms as they are and 3 ms with one table per date; 200,000 take 2.2 s and 0.1 s. So the table per date has to be part of it. The ledger already applies filters at low priority, so ticking and typing stay instant (`P/ui/Expenses.tsx:143-147`). No new network requests.
+- Performance: Improves. No converted table is made any more: an amount is converted straight from the saved rates of its day, so a day that has all its rates needs no memory for it. Only a day that lacks a currency in use gets a table of its own, about 4 KB, for as long as the screen is open: under 1 MB when one currency is missing on one day of each month for ten years, and 8 MB when five are missing on every other day. Measured in Node with ten years of daily rates and 200,000 entries: the monthly chart takes 0.06 s where it took 1.9 s, the ledger totals 0.04 s where they took 0.01 s, and the category list 0.05 s. With 10,000 entries: 3 ms, 2 ms and 3 ms, where the chart took about 100 ms. No new network requests.
 - Storage: None. It reads the rates this device already keeps.
 
 **Done when.**
@@ -825,8 +831,8 @@ Files for B: `src/utils/storage.ts`, `src/lib/sync/`, `P/state/sync-controller.t
 **What you get.**
 - A push to `main` no longer reaches anyone. Only a version tag such as v1.0.0, on a commit of `main` whose `package.json` says the same version, is checked, built and published.
 - The app shows its version at the top right ("v1.0.0"), and Settings, App version shows it with the time it was built. A development copy says "dev".
-- A bad release can be rolled back by running the deploy by hand on an older tag. `CLAUDE.md` lists the releases never to roll back past (none yet).
-- After each push to `main`, Claude asks whether to release it and suggests the version (`CLAUDE.md`, Releases).
+- A bad release can be rolled back by running the deploy by hand on an older tag. `AGENTS.md` lists the releases never to roll back past.
+- After each push to `main`, Claude asks whether to release it and suggests the version (`AGENTS.md`, Releases).
 - Each sync file records the app version that wrote it, for later changes that need to know which version another device runs.
 
 **Why it was worth doing.**
@@ -839,9 +845,9 @@ Files for B: `src/utils/storage.ts`, `src/lib/sync/`, `P/state/sync-controller.t
 - `.github/workflows/deploy.yml` runs on `v*` tags and by hand. It refuses a branch, a tag that isn't `v` and three numbers, a tag that doesn't match `package.json`, and a commit that isn't on `main`, and runs one deploy at a time.
 - The label (`src/components/UpdateNotice.tsx`, `src/App.tsx`) and the App version card (`P/ui/Settings.tsx`).
 - `appVersion` on each snapshot file (`src/lib/sync/engine.ts`, `src/lib/google/drive-provider.ts`, `P/state/sync-controller.ts`), recorded in `docs/MIGRATION_HISTORY.md`.
-- `CLAUDE.md` Releases.
+- `AGENTS.md` Releases.
 
-**Risks and what must not break.** Sync: the new file property is optional, read back only in the form the app writes, and never asked for by older copies (`tests/release.test.ts` lists files with it, without it and with junk in it). A tag that doesn't match `package.json` is refused, so the label can't disagree with the release. Rolling back past a data change is the one dangerous move; the list in `CLAUDE.md` is the guard, and it is a rule, not a check.
+**Risks and what must not break.** Sync: the new file property is optional, read back only in the form the app writes, and never asked for by older copies (`tests/release.test.ts` lists files with it, without it and with junk in it). A tag that doesn't match `package.json` is refused, so the label can't disagree with the release. Rolling back past a data change is the one dangerous move; the list in `AGENTS.md` is the guard, and it is a rule, not a check.
 
 **Performance and storage.**
 - Performance: Neutral. Nothing new runs while the app is used; the label is a constant.
@@ -1017,7 +1023,7 @@ The dialog counts what is owed as the list and net worth do (an entry dated afte
 - `P/state/PortfolioProvider.tsx`: `CorrectionConverter`, held like the card auto-payments. `P/state/merge-result.ts`: a converted merge converts the old ones it holds (`withCorrectionsConverted`). `P/ui/Settings.tsx`: the card. `P/ui/Expenses.tsx`: the label, sign, filter and form. `P/ui/CorrectBalance.tsx`, `P/ui/merge-labels.ts` (`changesToShow`), `P/ui/DiffModal.tsx`. `P/ui/components.tsx`: `MultiSelect` takes a short summary for its button.
 
 **Risks and what must not break.**
-- An older copy reads `"correction"` as money leaving whatever its direction, and saving a correction from its edit form drops `lowersBalance`, so a lowering correction becomes a raising one (checked on the 1.0.0 build, `docs/MIGRATION_HISTORY.md`). The device check before converting is the guard; it can only see devices that wrote to the folder. Rolling back past v1.1.0 is ruled out in CLAUDE.md.
+- An older copy reads `"correction"` as money leaving whatever its direction, and saving a correction from its edit form drops `lowersBalance`, so a lowering correction becomes a raising one (checked on the 1.0.0 build, `docs/MIGRATION_HISTORY.md`). The device check before converting is the guard; it can only see devices that wrote to the folder. Rolling back past v1.1.0 is ruled out in AGENTS.md.
 - An older copy's start doesn't load a version 4 snapshot by itself, but its review, backup restore and merge undo don't check the version.
 - Converting is one write over every old correction. A device that receives it gets a review at its next start, as for any changed records.
 - Every figure must be the same before and after converting: balances, net worth, total return, interest, reports, the checks and the last repayment of money lent (tested on one ledger both ways).

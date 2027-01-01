@@ -65,6 +65,15 @@ Tap an ⓘ anywhere in the app to read what something is for.
 Net worth, how it is spread by type, by currency and by account, and income against spending by month and by
 category. It shows no amounts until you tap a card. Transactions and Investments show them right away.
 
+**Net worth over time** is a line with your net worth at the end of each month since your first record, beside a
+line with the money you put in, so you can tell what grew from what you saved. Tap a month to see what was in
+accounts, in investments and owed, or open the table. An investment counts at the last value the app had by then.
+Months before its first value count it at what you paid, and the line is dashed there.
+
+Income and spending in another currency count at the exchange rate of their own day, so a month that is over
+stays the same when today's rate changes. The app saves the rates on the days you use it. For days before the
+first ones it saved, it uses those.
+
 ### Retirement calculator
 
 Tap **Retirement** at the top. It opens with example numbers for you to replace, and shows your savings year by
@@ -111,7 +120,7 @@ sync. To run and to look up public figures, the app asks these services:
 |---|---|---|
 | The app itself, and new versions of it | GitHub, where it is hosted | Nothing about you |
 | Today's exchange rates | open.er-api.com | Nothing about you |
-| Exchange rates of past days | frankfurter.dev | Currencies, and between which dates you had entries or investments in another currency |
+| Exchange rates of past days | frankfurter.dev | Currencies, and between which dates you had money, entries or investments in another currency |
 | Prices of crypto and Indian funds | CoinGecko, mfapi.in | Which coin or fund |
 | Prices of shares and ETFs | Google, through a sheet in your own Drive | Which share or ETF, under your Google account |
 | When a US Treasury bond matures | The US Treasury | The bond's number (CUSIP) |
@@ -121,10 +130,10 @@ sync. To run and to look up public figures, the app asks these services:
 Think twice before you add a crypto wallet: whoever has its public address can see what is in it.
 
 Today's exchange rates are asked when you open the app, and at most once an hour while it is open. Those of past
-days are asked when the app works out a return, in Investments or on the Dashboard. Prices are looked up when you
-tap **Refresh prices**, when you add or change an investment that has a live price, and by themselves when the app
-opens and hasn't read them for 30 days. Wallets are read along with the prices, and again when you change or delete
-one of their coins, or stop or start tracking it.
+days are asked when the app works out a return, in Investments or on the Dashboard, and when you open net worth over
+time. Prices are looked up when you tap **Refresh prices**, when you add or change an investment that has a live
+price, and by themselves when the app opens and hasn't read them for 30 days. Wallets are read along with the
+prices, and again when you change or delete one of their coins, or stop or start tracking it.
 
 As with any website, a service that is asked also sees your internet address. There are no ads and no
 tracking, and your browser blocks the app from connecting to anyone who isn't in this table.
@@ -191,7 +200,7 @@ The app is then on [http://localhost:5173](http://localhost:5173).
 
 Where to find things:
 
-- [CLAUDE.md](CLAUDE.md): the rules for every change, how to release and how to roll back.
+- [AGENTS.md](AGENTS.md): the rules for every change, how to release and how to roll back.
 - [docs/PLAN.md](docs/PLAN.md): how the app is built, and why.
 - [docs/MIGRATION_HISTORY.md](docs/MIGRATION_HISTORY.md): the stored data, its changes and the encryption.
 - [docs/BACKLOG.md](docs/BACKLOG.md) and [docs/BUGS.md](docs/BUGS.md): what is planned, and what is known to be wrong.

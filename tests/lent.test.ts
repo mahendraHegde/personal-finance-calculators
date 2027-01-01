@@ -84,7 +84,7 @@ section("[lent] balances, net worth and reports through a year of lending");
   eq(`${y.nw.owedToYou}|${y.nw.byAssetClass.cash}`, "35000|65000", "the allocation shows 35,000 owed to you, and only the bank as cash");
   eq(lastRepayment("L", year), "2026-06-02", "last paid back on 2 Jun");
   eq(lastRepayment("L", year.slice(0, 1)), "", "nothing paid back yet after the loan alone");
-  const flows = (txns: Transaction[]) => flowSummary(txns, "INR", inr);
+  const flows = (txns: Transaction[]) => flowSummary(txns, "INR", () => inr);
   eq(JSON.stringify(flows(year)), JSON.stringify({ income: 0, expense: 0, net: 0 }), "no income or spending from any of it");
 
   // 5 Jul: 2,000 more lent in cash the app never saw: Ravi owes 37,000 and net worth rises to
@@ -220,7 +220,7 @@ section("[lent] record only: the same year of lending, with the account left out
     eq(said(record), wordFor(nw.total - before.only), `${name}: the dialog says what net worth does, as a record only`);
     eq(said(lent), wordFor(worthOf(lent, txns).nw.total - before.counted), `${name}: and counted`);
   }
-  eq(JSON.stringify(flowSummary(txns, "INR", inr)), JSON.stringify({ income: 0, expense: 36000, net: -36000 }), "the forgiven 36,000 is still spending, and nothing else is");
+  eq(JSON.stringify(flowSummary(txns, "INR", () => inr)), JSON.stringify({ income: 0, expense: 36000, net: -36000 }), "the forgiven 36,000 is still spending, and nothing else is");
   eq(
     lentEffect(record, "lend", "Savings", "₹50,000"),
     "Records a transfer of ₹50,000 from Savings to Lent to Ravi. Net worth goes down by it: the money leaves Savings, and net worth leaves out Lent to Ravi.",

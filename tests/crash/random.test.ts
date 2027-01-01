@@ -58,16 +58,17 @@ function duesOf(r: RecurringRule): string[] {
 /** How many payments of rules there were in the ends, and to how many a person had done something. */
 const checked = { payments: 0, told: 0 };
 
-/** The histories that ran into a bug that is known and not fixed yet. */
-const known = new Set<number>();
-
 /** One history. Returns what is wrong at its end. */
 async function history(n: number): Promise<string[]> {
   const roll = dice(n);
   const pick = <T>(list: readonly T[]): T | undefined => (list.length ? list[roll(list.length)] : undefined);
   const wrong: string[] = [];
-  /** Per record: what it was last saved as (undefined: deleted), and all that happened to it. */
-  const ledger = new Map<string, { last: string | undefined; story: string[] }>();
+  /** Per record: what it was last saved as (undefined: deleted), all that it was saved as, and all that happened to
+   *  it. `or`: of one that is there again after it was deleted, and that nobody edited since (`sinceThen`). */
+  const ledger = new Map<string, { last: string | undefined; saved: string[]; or?: string[]; story: string[] }>();
+  /** What a record was saved as after `copy`, which is the one that is there again. That one can be behind what a third
+   *  device made of the record before the deletion, and what a person did last counts for more (BUG-148). */
+  const sinceThen = (saved: string[], copy: string): string[] => (saved.includes(copy) ? saved.slice(saved.lastIndexOf(copy) + 1) : []);
   /** Per payment of a rule: what a person did to it last, on a device that had it so. "back": a restore changed
    *  or took it. Then it goes by the rule again, or it is as `said`, what any person made of it before. */
   const payments = new Map<string, { is: "deleted" | "theirs" | "back"; as?: string; said: Set<string | undefined>; story: string[] }>();
@@ -102,8 +103,8 @@ async function history(n: number): Promise<string[]> {
         // else the app wrote it by the rule, and what a person did to it elsewhere counts for more
         continue;
       }
-      const entry = ledger.get(key) ?? { last: undefined, story: [] };
-      ledger.set(key, { last: now, story: [...entry.story, `${clock} ${phone.name}, ${what}: ${now ?? "deleted"}`] });
+      const entry = ledger.get(key) ?? { last: undefined, saved: [], story: [] };
+      ledger.set(key, { last: now, saved: now === undefined ? entry.saved : [...entry.saved, now], ...(settledSince ? { or: sinceThen(entry.saved, now) } : {}), story: [...entry.story, `${clock} ${phone.name}, ${what}: ${now ?? "deleted"}`] });
     }
     if (how === "stuck") wrong.push(`${what} on the ${phone.name} hangs`);
     if (how === "closed") await phone.reopen();
@@ -138,7 +139,8 @@ async function history(n: number): Promise<string[]> {
     for (const key of phone.kept) {
       const entry = ledger.get(key);
       if (!entry || entry.last !== undefined || !all.has(key) || !need.has(key)) continue;
-      ledger.set(key, { last: plain(all.get(key)), story: [...entry.story, `${clock} ${phone.name} kept it in a merge: still needed`] });
+      const last = plain(all.get(key))!;
+      ledger.set(key, { ...entry, last, or: sinceThen(entry.saved, last), story: [...entry.story, `${clock} ${phone.name} kept it in a merge: still needed`] });
     }
     phone.kept = [];
   };
@@ -334,15 +336,9 @@ async function history(n: number): Promise<string[]> {
     }
   });
   wrong.push(...dangling(await phones[0].stored()));
-  for (const [key, { last, story }] of ledger) {
+  for (const [key, { last, or, story }] of ledger) {
     const now = plain(end.get(key));
-    if (now === last) continue;
-    // BUG-148: a record that was deleted, and kept in a merge because another one needs it, wins over
-    // a newer change to it. Take these four lines out once that is fixed.
-    if (now !== undefined && last !== undefined && story.some((line) => line.endsWith(": deleted"))) {
-      known.add(n);
-      continue;
-    }
+    if (now === last || (now !== undefined && or?.includes(now))) continue;
     const what = now === undefined ? "is gone" : last === undefined ? "is back after it was deleted" : "isn't what was saved last";
     wrong.push(`${key} ${what}:\n      ${story.slice(-4).join("\n      ")}\n      in the end: ${now ?? "not there"}`);
   }
@@ -381,5 +377,4 @@ for (let n = first; n < first + histories; n++) {
   ok(wrong.length === 0, `history ${n}`);
 }
 console.log(`\n  ${checked.payments} recurring payments, ${checked.told} deleted or changed by hand`);
-if (known.size > 0) console.log(`\n  BUG-148 showed in ${known.size} of them (${[...known].join(", ")})`);
 done();

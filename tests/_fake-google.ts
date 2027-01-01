@@ -54,9 +54,10 @@ interface Folder {
 /** A way for Drive to misbehave, for every request or only those whose path matches `only`, and
  *  for good or only the next `times` such requests. "full": the account has no room left, so
  *  Drive refuses uploads and goes on answering everything else. "lost-answer": Drive does what it
- *  is asked, and the connection breaks before the app hears of it. */
+ *  is asked, and the connection breaks before the app hears of it. "asked-twice": the same, but the browser
+ *  asks again by itself, as it may on a connection that was used before, and the app hears of that one only. */
 export interface Trouble {
-  kind: "offline" | "server-error" | "rate-limit" | "full" | "lost-answer";
+  kind: "offline" | "server-error" | "rate-limit" | "full" | "lost-answer" | "asked-twice";
   only?: RegExp;
   times?: number;
 }
@@ -232,12 +233,12 @@ export class FakeGoogle {
     if (!who) return refusal(401, "authError");
     if (!/^(\/upload)?\/drive\/v3\//.test(url.pathname)) throw new Error(`fake Drive: no answer for ${method} ${url.pathname}`);
 
-    if (trouble === "lost-answer") {
+    if (trouble === "lost-answer" || trouble === "asked-twice") {
       const still = this.trouble;
       this.trouble = null;
       await this.fetch(input, init);
       this.trouble = still;
-      throw new TypeError("fetch failed");
+      if (trouble === "lost-answer") throw new TypeError("fetch failed");
     }
 
     if (path === "/about") return fields ? json(200, only(fields, { user: { emailAddress: who.email, permissionId: who.id } })) : refusal(400, "required");

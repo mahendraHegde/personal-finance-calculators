@@ -46,6 +46,7 @@ import {
   label,
   makeNameResolver,
   newerBy,
+  newerText,
   showValue,
   SYNC_HELP,
   twiceLines,
@@ -1251,8 +1252,7 @@ const ConflictRow = memo(function ConflictRow({
       </div>
       {c.suggestionFromTimestamps && (
         <p className="mt-1 text-xs text-slate-400">
-          Suggested: the {c.suggestion === "mine" ? "copy on this device" : "other device's copy"} was {newerBy(c)}{" "}
-          more recently.{checkAhead}
+          {newerText(c)}{checkAhead}
         </p>
       )}
       {c.suggestionFromOneTimestamp && (

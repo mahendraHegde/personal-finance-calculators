@@ -158,6 +158,9 @@ export interface InterestCredit {
  *
  * When `creditsOut` is given, each period's interest is pushed onto it, oldest first, with
  * nothing for a period that earned nothing. They add up to the result (bar rounding).
+ *
+ * When `earnedBy` is given, each date in it gets the interest earned up to then: what this
+ * function gives with that date as `asOf`, from this one walk.
  */
 export function accruedInterest(
   openingBalance: number,
@@ -167,7 +170,9 @@ export function accruedInterest(
   frequency: CreditFrequency,
   asOf: string,
   creditsOut?: InterestCredit[],
+  earnedBy?: Map<string, number>,
 ): number {
+  for (const date of earnedBy?.keys() ?? []) earnedBy?.set(date, 0);
   // One plain rate is a schedule of one setting from the start. Otherwise each setting
   // applies from its date until the next one's; the first also covers anything before it.
   const schedule = (typeof rate === "number" ? [{ from: "", ratePct: rate }] : [...rate])
@@ -216,7 +221,9 @@ export function accruedInterest(
   }
   const creditSet = new Set(credits);
   const changes = schedule.map((x) => x.ms).filter((ms) => ms > startMs && ms < endMs);
-  const points = [...new Set([...future.map((f) => f.ms), ...credits, ...changes, endMs])].sort((a, b) => a - b);
+  const asked = new Map<number, string>();
+  for (const date of earnedBy?.keys() ?? []) if (Date.parse(date) > startMs && Date.parse(date) <= endMs) asked.set(Date.parse(date), date);
+  const points = [...new Set([...future.map((f) => f.ms), ...credits, ...changes, ...asked.keys(), endMs])].sort((a, b) => a - b);
   // The setting in force at `ms`: the latest that started on or before it, else the first.
   const settingAt = (ms: number): RatePeriod => {
     let cur = schedule[0].p;
@@ -242,6 +249,8 @@ export function accruedInterest(
     const seg = annualInterest(balance, settingAt(prev)) * (days / DAYS_PER_YEAR);
     total += seg;
     periodAccrued += seg;
+    const date = asked.get(p);
+    if (date !== undefined && Number.isFinite(total)) earnedBy?.set(date, total);
     // At a crediting boundary the period's interest joins the balance (compounds).
     if (creditSet.has(p)) {
       if (creditsOut && periodAccrued > 0) creditsOut.push({ date: isoDay(p), amount: periodAccrued, credited: true });

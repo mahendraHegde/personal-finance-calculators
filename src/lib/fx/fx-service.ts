@@ -9,7 +9,7 @@ export const FX_ENDPOINT = "https://open.er-api.com/v6/latest/USD";
 interface ErApiResponse {
   result?: string;
   base_code?: string;
-  rates?: Record<string, number>;
+  rates?: Record<string, unknown>;
   time_last_update_unix?: unknown;
 }
 
@@ -17,12 +17,22 @@ interface ErApiResponse {
  *  behind they are from after its own time (BUG-136). */
 export type FetchedRates = FxTable & { madeAt?: number };
 
-/** Pure: turn an open.er-api.com payload into a USD-anchored FxTable. */
+/** A rate that can be counted with: a finite number above 0. */
+export const isRate = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v > 0;
+
+const UNUSABLE = "The exchange rate service sent an answer the app can't use, so the rates stay as they were. Try again later.";
+
+/** Pure: turn an open.er-api.com payload into a USD-anchored FxTable. A rate in it that is none is left
+ *  out. The answer is refused as a whole when it has no rate at all, or isn't for one US dollar: then
+ *  every rate in it is off (BUG-147). */
 export function parseErApi(json: unknown): FetchedRates {
-  const r = json as ErApiResponse;
-  if (r.result !== "success" || !r.rates) throw new Error("FX provider returned an error");
+  const r = json as ErApiResponse | null;
+  if (r?.result !== "success" || !r.rates) throw new Error(UNUSABLE);
+  const rates: Record<string, number> = {};
+  for (const [code, rate] of Object.entries(r.rates)) if (isRate(rate)) rates[code] = rate;
+  if (Object.keys(rates).length === 0 || (r.base_code ?? "USD") !== "USD" || (r.rates.USD ?? 1) !== 1) throw new Error(UNUSABLE);
   const at = r.time_last_update_unix;
-  return { base: r.base_code ?? "USD", rates: r.rates, madeAt: typeof at === "number" && at > 0 ? at : undefined };
+  return { base: "USD", rates, madeAt: typeof at === "number" && at > 0 ? at : undefined };
 }
 
 export async function fetchUsdRates(
@@ -37,7 +47,7 @@ export async function fetchUsdRates(
 export function withOverrides(fx: FxTable, overrides: Record<CurrencyCode, number>): FxTable {
   const rates = { ...fx.rates };
   for (const [code, rate] of Object.entries(overrides)) {
-    if (Number.isFinite(rate) && rate > 0) rates[code] = rate;
+    if (isRate(rate)) rates[code] = rate;
   }
   return { base: fx.base, rates };
 }

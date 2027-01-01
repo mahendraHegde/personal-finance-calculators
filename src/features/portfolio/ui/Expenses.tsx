@@ -3,7 +3,7 @@
 import { useDeferredValue, useMemo, useState } from "react";
 import type { BadgeTone } from "./components";
 import { formatDate, formatMoney, formatMoneyExact, todayIso, withoutResidue } from "../../../lib/util/format";
-import { tryConvert, type FxTable } from "../../../lib/money/currency";
+import { roundCents, tryConvert, type FxTable } from "../../../lib/money/currency";
 import { readNumber } from "../../../lib/util/number";
 import { newId } from "../../../lib/util/id";
 import { accountExtraRows, extraRowsShown, ledgerAccount, ledgerFacts, listNarrowedBy, transferDirection, yearChoices, type AccountExtraRow } from "../domain/account-view";
@@ -28,9 +28,10 @@ import { formatRate, fxEntry, movedAmount, postedAmounts, transferEntry, type Tr
 import { isAutopayTransaction } from "../domain/autopay";
 import { correctionContext, txnKind } from "../domain/corrections";
 import { newestOnOrBefore, snapshotDates, sortedByDate } from "../domain/fx-history";
+import { isRenewal } from "../domain/fd-settle";
 import { firstOwnAccount, isRecordOnly } from "../domain/lent";
 import { usePortfolio } from "../state/context";
-import type { Category, HoldingEventType, RecurringRule, Transaction, TxnType } from "../model/types";
+import type { Category, Holding, HoldingEvent, HoldingEventType, RecurringRule, Transaction, TxnType } from "../model/types";
 import { SHARED } from "../model/types";
 import {
   Badge,
@@ -44,11 +45,14 @@ import {
   Modal,
   MultiSelect,
   type MultiOption,
+  LeftOutNote,
   NumberInput,
+  OWN_DAY_HELP,
   SaveError,
   Select,
   TextInput,
 } from "./components";
+import { DeleteHoldingQuestion } from "./DeleteHoldingQuestion";
 import { ImportTransactions } from "./ImportTransactions";
 import {
   accountLabel,
@@ -59,8 +63,10 @@ import {
   accountFilterChoices,
   CURRENCY_CHOICES,
   displayFx,
+  rateDay,
   ledgerOrderNote,
   makeFxAt,
+  ownDayRates,
   peopleChoices,
   scanBalances,
   shownBalance,
@@ -269,15 +275,15 @@ export function Expenses({ startImport = false, onSaid }: { startImport?: boolea
   // balance change that isn't earnings/spending). flowSummary enforces the latter.
   const totals = useMemo(() => {
     const { fx, base } = rates;
-    // Currencies in the filtered rows with NO rate to the display base silently
-    // count as 0 in flowSummary — surface them (like the Dashboard does) so the
-    // totals are never quietly wrong.
-    const unconvertible = [...new Set(counted.map((r) => r.currency))]
-      .filter((c) => tryConvert({ amount: 1, currency: c }, base, fx) === null)
-      .sort();
-    return { ...flowSummary(counted, base, fx, share), base, unconvertible };
-  }, [counted, share, rates]);
-  const orderNote = ledgerOrderNote(sortOrder, counted, totals.base, totals.unconvertible);
+    // Each entry at the rate of its own day, as in the Dashboard's chart and categories (B07).
+    const unrated = new Set<string>();
+    return { ...flowSummary(counted, base, ownDayRates(state.fxRates, fx), share, (c) => unrated.add(c)), base, unrated };
+  }, [counted, share, rates, state.fxRates]);
+  // The amount orders compare at today's rates, so a currency without one today can't be ranked.
+  const orderNote = useMemo(() => {
+    const unranked = [...new Set(counted.map((r) => r.currency))].filter((c) => tryConvert({ amount: 1, currency: c }, rates.base, rates.fx) === null);
+    return ledgerOrderNote(sortOrder, counted, rates.base, unranked.sort());
+  }, [counted, sortOrder, rates]);
 
   // Any filter change resets pagination to the first page (uniform with the year
   // selector), so you don't keep an inflated "load more" count after narrowing.
@@ -502,11 +508,16 @@ export function Expenses({ startImport = false, onSaid }: { startImport?: boolea
       )}
 
       <Card className="flex flex-wrap items-center justify-between gap-2 py-3">
-        <span className="text-sm font-medium text-slate-600">
+        <span className="flex items-center text-sm font-medium text-slate-600">
           {periodLabel}
           {/* Corrections left out with no type picked (B28) aren't a filter the user set: the Type
               button says so. */}
           {(filter.types && effFilter.types) || filter.text || filter.ids || secondaryCount > 0 ? " (filtered)" : ""}
+          <InfoTip
+            large
+            label="Income, expenses and net"
+            text={`What the entries in this list add up to. Entries marked "not in reports", transfers and corrections aren't counted. ${OWN_DAY_HELP}`}
+          />
         </span>
         <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm">
           <span className="text-green-600">Income {formatMoney(totals.income, totals.base)}</span>
@@ -518,6 +529,7 @@ export function Expenses({ startImport = false, onSaid }: { startImport?: boolea
             Transactions split between people count only the selected owners' equal share.
           </p>
         )}
+        <LeftOutNote total="these totals" currencies={totals.unrated} none={state.fxRates.length === 0} />
       </Card>
 
       {sole && accountView && (
@@ -584,13 +596,6 @@ export function Expenses({ startImport = false, onSaid }: { startImport?: boolea
             );
           })()}
         </Card>
-      )}
-
-      {totals.unconvertible.length > 0 && (
-        <p className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-700">
-          No exchange rate for {totals.unconvertible.join(", ")} → those transactions count as 0 in
-          the totals above. Set a rate in Settings for an accurate total.
-        </p>
       )}
 
       {/* The order sits with the list it changes, out of the way of the filters above. */}
@@ -826,6 +831,45 @@ function PaymentNote({ rule, entry }: { rule: RecurringRule; entry: Transaction 
   );
 }
 
+/** A settled deposit, and its closing sale, which names the entry that its money arrived as. */
+interface Payout {
+  deposit: Holding;
+  sale: HoldingEvent;
+}
+
+/** What the deposit has on record as paid out. A sale worked out from another currency has more decimals. */
+const paidOut = ({ deposit, sale }: Payout): string => formatMoneyExact(roundCents(sale.amount ?? 0), deposit.currency);
+
+/** On the form of such an entry: the deposit has its own record of the payout, and a change here doesn't
+ *  reach it (BUG-146). The entry is the whole payout, or, after a renewal, what the new deposits didn't take.
+ *  `simple`: a payout that is right again once the same amount is typed in both places. */
+function PayoutNote({ payout, simple }: { payout: Payout; simple: boolean }) {
+  const { deposit, sale } = payout;
+  const renewed = isRenewal(sale);
+  return (
+    <p className="rounded-lg bg-slate-50 p-3 text-xs text-slate-600 [overflow-wrap:anywhere]">
+      {renewed ? "This money was left over when the deposit " : "This money is the payout of the deposit "}
+      <b>{deposit.name}</b>
+      {renewed && " was renewed"}. The deposit keeps its own record of {renewed ? "its whole payout" : "it"}, {paidOut(payout)} on {formatDate(sale.date)}: a change here, or deleting this
+      entry, doesn't touch that, and Total return can then be wrong.
+      {simple && !renewed && ` If the amount is wrong, change it here and also in the Sell of ${formatDate(sale.date)} in the deposit's history, under Investments, Closed.`}
+    </p>
+  );
+}
+
+/** The question before such an entry is deleted. */
+function deletePayoutQuestion(payout: Payout): { title: string; says: string[] } {
+  const { deposit, sale } = payout;
+  const renewed = isRenewal(sale);
+  return {
+    title: renewed ? `Delete what was left over when ${deposit.name} was renewed?` : `Delete the payout of ${deposit.name} from this account?`,
+    says: [
+      `${deposit.name} stays settled, with ${paidOut(payout)} on record as ${renewed ? "its whole payout" : "paid out"} on ${formatDate(sale.date)}. Total return can then be wrong.`,
+      "This can't be undone.",
+    ],
+  };
+}
+
 /** A typed rate, or the amount it follows from, that is far from today's. */
 function RateWarning({ kind, from, to, liveRate, source }: { kind: "inverted" | "far"; from: string; to: string; liveRate: number; source: string }) {
   return (
@@ -869,8 +913,15 @@ function TransactionForm({
   onRepeat?: () => void;
 }) {
   const { state } = usePortfolio();
-  const { saving, failed, save: write } = useSaving();
+  const { saving, failed, save: write, forget } = useSaving();
   const tooSoon = useTooSoon(true); // Delete or Save can come up right under the tap on the entry
+  // The settled deposit whose money this entry is, with the sale that says so.
+  const payout = useMemo(() => {
+    const sale = initial ? state.holdingEvents.find((e) => e.type === "sell" && e.txnId === initial.id) : undefined;
+    const deposit = sale && state.holdings.find((h) => h.id === sale.holdingId);
+    return deposit && { deposit, sale };
+  }, [initial, state.holdingEvents, state.holdings]);
+  const [askDelete, setAskDelete] = useState(false); // only for such an entry
   // One id for the whole time the form is open, so saving again after a failure can't add a second
   // entry (BUG-33).
   const [id] = useState(() => initial?.id ?? newId());
@@ -912,12 +963,9 @@ function TransactionForm({
   const [payCcy, setPayCcy] = useState<string>(foreignInitial ? initial!.originalCurrency! : inOwnCurrency ? "" : initial!.currency);
   // A bank rarely charges exactly the live rate, so the user can fix EITHER the rate or the charged
   // total; the other follows. Only one is held at a time, as typed (null = not set), so neither
-  // field rewrites itself mid-keystroke. With neither set, the live rate is used.
-  // What the bank charged for the stored purchase, when the form is at it, or back at it: the same two
-  // currencies and the same amount paid.
-  const storedCharge = (accountIn: string | undefined, paidIn: string): string | null =>
-    foreignInitial && accountIn === initial!.currency && paidIn === initial!.originalCurrency && readNumber(amount) === initial!.originalAmount ? String(initial!.amount) : null;
-  const [chargedOverride, setChargedOverride] = useState<string | null>(storedCharge(currency, payCcy));
+  // field rewrites itself mid-keystroke. With neither set, `fxEntry` follows the stored purchase, or
+  // the live rate for a new one.
+  const [chargedOverride, setChargedOverride] = useState<string | null>(null);
   const [rateOverride, setRateOverride] = useState<string | null>(null);
   // Category is stored as a single leaf id; the form edits it as parent + sub.
   const initialCat = state.categories.find((c) => c.id === initial?.categoryId);
@@ -942,6 +990,8 @@ function TransactionForm({
   const [note, setNote] = useState(initial?.note ?? "");
   const [touched, setTouched] = useState(false);
   const [excludeFromBalance, setExcludeFromBalance] = useState(initial?.excludeFromBalance ?? false);
+  // Ticked at some point in this form: a transfer then has the box too, also once it is unticked.
+  const [wasExcluded, setWasExcluded] = useState(excludeFromBalance);
 
   // Stored category = the most specific chosen (sub if set, else parent).
   const leafCategoryId = subCat || parentCat || undefined;
@@ -955,7 +1005,7 @@ function TransactionForm({
     // (moving a payment between two USD cards); only a different currency re-suggests it.
     if (acc?.currency !== currency) {
       forgetReceived();
-      setChargedOverride(storedCharge(acc?.currency, payCcy));
+      setChargedOverride(null);
       setRateOverride(null);
       // A stored entry is money that moved, so its amount stays in the currency it is in and the new
       // account's side is worked out. What a transfer brought to the other account stays too. In a new
@@ -995,7 +1045,7 @@ function TransactionForm({
     const then = list !== newest ? tryConvert(one, to, list) : null;
     if (then !== null) return { rate: then, source: ofDay(list) };
     const byHand = from in state.settings.fxOverrides || to in state.settings.fxOverrides;
-    return { rate: tryConvert(one, to, state.fx), source: byHand ? "rate you set in Settings" : ofDay(newest) };
+    return { rate: tryConvert(one, to, state.fx), source: byHand ? "rate you set in Settings" : ofDay(rateDay(newest, state.fx, from, to)) };
   };
 
   const dest = state.accounts.find((a) => a.id === transferTo);
@@ -1013,10 +1063,15 @@ function TransactionForm({
   // --- Paid in another currency (income/expense only; transfers have their own target amount) ---
   const paidIn = flow && payCcy ? payCcy : currency;
   const isForeign = paidIn !== currency;
+  // Not where another currency is or was involved: the sale also has what arrived in it (`received`), and
+  // no form changes that.
+  const simplePayout = payout !== undefined && !payout.sale.received && [initial!.currency, currency, paidIn].every((c) => c === payout.deposit.currency);
   // Live rate: 1 paid-currency unit = ? account-currency units (null when no rate is known).
   const { rate: liveRate, source } = suggested(paidIn, currency);
+  // What the stored purchase cost, when the form is at its two currencies, or back at them.
+  const storedPurchase = foreignInitial && currency === initial!.currency && paidIn === initial!.originalCurrency ? { paid: initial!.originalAmount!, charged: initial!.amount } : undefined;
   // Rate and charge, either of which the user may fix (see fxEntry).
-  const fx = fxEntry({ amount, rateOverride, chargedOverride, liveRate });
+  const fx = fxEntry({ amount, rateOverride, chargedOverride, liveRate, stored: storedPurchase });
   // What would be saved: null while a foreign payment has no valid charge.
   const posted = postedAmounts(amountNum, paidIn, currency, fx.charged);
   const payOptions = [...new Set([currency, ...CURRENCY_CHOICES, paidIn])].map((c) => ({
@@ -1098,9 +1153,9 @@ function TransactionForm({
       // is while the account it went to isn't on this device (any more).
       transferToAmount: transfer ? transfer.received : type === "transfer" && !dest && transferTo === initial?.transferToAccountId ? initial.transferToAmount : undefined,
       note: note || undefined,
-      // Reporting-only (historical) transactions don't move account balances. A transfer has no
-      // choice for it: one an import made from two such rows keeps its mark.
-      excludeFromBalance: (flow || initial?.type === "transfer") && excludeFromBalance ? true : undefined,
+      // Reporting-only (historical) transactions don't move account balances. One that is made a
+      // transfer keeps its mark (BUG-145), as does a transfer an import made from two such rows.
+      excludeFromBalance: type !== "correction" && excludeFromBalance ? true : undefined,
       importedAs: initial?.importedAs,
       lowersBalance: type === "correction" && lowers ? true : undefined,
       // The MIRROR flag (in balance, out of income/expense reports) is set
@@ -1112,7 +1167,11 @@ function TransactionForm({
       lentCash: (flow && initial?.lentCash) || undefined,
       updatedAt: new Date().toISOString(),
     };
+    setAskDelete(false);
     write(() => onSave(entry), onClose);
+  };
+  const remove = (): void => {
+    if (onDelete) write(onDelete, onClose, "Not deleted");
   };
 
   if (state.accounts.length === 0) {
@@ -1127,6 +1186,7 @@ function TransactionForm({
     <Modal title={initial ? "Edit transaction" : "Add transaction"} onClose={onClose} leave={saving ? "busy" : undefined} ownNote wide>
       <div className="space-y-3" onChange={() => setTouched(true)}>
         {rule && initial && <PaymentNote rule={rule} entry={initial} />}
+        {payout && <PayoutNote payout={payout} simple={simplePayout} />}
         <Field label="Type">
           <Select
             value={type}
@@ -1171,7 +1231,7 @@ function TransactionForm({
                 onChange={(v) => {
                   if (v === "") return toAccountCurrency();
                   setPayCcy(v);
-                  setChargedOverride(storedCharge(currency, v)); // re-suggested for a new currency
+                  setChargedOverride(null); // re-suggested for a new currency
                   setRateOverride(null);
                 }}
                 options={payOptions}
@@ -1194,11 +1254,13 @@ function TransactionForm({
                 <Field
                   label={`Charged to account (${currency})`}
                   hint={
-                    liveRate === null && rateOverride === null && chargedOverride === null
-                      ? `No live ${paidIn}→${currency} rate: enter the rate, or the amount from your statement.`
-                      : rateOverride === null && chargedOverride === null
-                        ? `From the ${source}. Banks usually differ a little: enter your bank's rate above, or the exact amount here.`
-                        : "Edit the rate or this amount; the other follows."
+                    fx.stored
+                      ? "By the rate this entry was saved with. Change the amount and this follows. Or edit the rate or this amount; the other follows."
+                      : liveRate === null && rateOverride === null && chargedOverride === null
+                        ? `No live ${paidIn}→${currency} rate: enter the rate, or the amount from your statement.`
+                        : rateOverride === null && chargedOverride === null
+                          ? `From the ${source}. Banks usually differ a little: enter your bank's rate above, or the exact amount here.`
+                          : "Edit the rate or this amount; the other follows."
                   }
                 >
                   <NumberInput
@@ -1307,20 +1369,23 @@ function TransactionForm({
         <Field label="Note">
           <TextInput value={note} onChange={setNote} placeholder="Optional" />
         </Field>
-        {flow && (
+        {(flow || (type === "transfer" && wasExcluded)) && (
           <label className="flex cursor-pointer items-start gap-2 text-sm text-slate-600">
             <input
               type="checkbox"
               className="mt-0.5"
               checked={excludeFromBalance}
-              onChange={(e) => setExcludeFromBalance(e.target.checked)}
+              onChange={(e) => {
+                setExcludeFromBalance(e.target.checked);
+                if (e.target.checked) setWasExcluded(true);
+              }}
             />
             <span>
               For reporting only — don't change account balance
               <span className="block text-xs text-slate-400">
-                Use for past/imported transactions already reflected in your current balance, so
-                they don't double-count against net worth. They still appear in income/expense
-                totals.
+                {flow
+                  ? "Use for past/imported transactions already reflected in your current balance, so they don't double-count against net worth. They still appear in income/expense totals."
+                  : "Ticked, this transfer is only listed: neither account's balance changes. Untick it if the money still has to move from one balance to the other."}
               </span>
             </span>
           </label>
@@ -1337,10 +1402,29 @@ function TransactionForm({
             </p>
           </div>
         )}
-        <SaveError text={failed} />
+        {payout && askDelete ? (
+          <DeleteHoldingQuestion
+            question={deletePayoutQuestion(payout)}
+            deleting={saving}
+            failed={failed}
+            onDelete={remove}
+            onKeep={() => setAskDelete(false)}
+          />
+        ) : (
+          <SaveError text={failed} />
+        )}
         <FormButtons>
           {onDelete && (
-            <Button variant="danger" className="order-first min-h-11" onClick={() => write(onDelete, onClose, "Not deleted")} disabled={saving || tooSoon}>
+            <Button
+              variant="danger"
+              className="order-first min-h-11"
+              onClick={() => {
+                if (!payout) return remove();
+                forget();
+                setAskDelete(true);
+              }}
+              disabled={saving || tooSoon || (payout !== undefined && askDelete)}
+            >
               Delete
             </Button>
           )}

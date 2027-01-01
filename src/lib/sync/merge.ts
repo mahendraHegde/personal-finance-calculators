@@ -22,6 +22,10 @@
 //      suggestion is to delete it, unless the record was edited after it was deleted, and no
 //      choice deletes one that a record staying in the merge points at.
 //
+// What a merge keeps against something later, a deletion or the other copy, gets a time after that one, but as
+// written by the app: keeping a record is no edit of it (`keptCopy`, `keptOver`). Without that three devices can go
+// round for ever, each with a state of the record that wins over the next one's.
+//
 // A deletion nobody recorded (made before the record existed, by an older copy of the app, or
 // pushed out of the capped list) still looks like "not seen yet": that record is kept, and comes
 // back. That's the recoverable direction (delete it again), unlike silent data loss.
@@ -107,6 +111,8 @@ export interface MergeDeletion {
   reason: DeletionReason;
   /** The app wrote the record by itself, and nobody edited it (`MergeContext.byItself`). */
   byApp?: true;
+  /** See `MergeContext.keptAsEdit`. */
+  keptAsEdit?: true;
 }
 
 /** The records a record points at (an expense's account and category, a trade's investment), as
@@ -141,6 +147,11 @@ export interface MergeContext {
    *  depend on another record, so those are looked at first: `goes` tells whether the merge deletes one, as
    *  suggested. */
   byItself?: (collection: string, record: Keyed, at: string, goes: (collection: string, id: string) => boolean) => "deleted" | "again" | undefined;
+  /** When this one is kept against a deletion, does it count as edited then? Without it, none does (BUG-148), but for
+   *  one that is kept for a row of a file. */
+  keptAsEdit?: (collection: string, record: Keyed) => boolean;
+  /** Is it one that `byItself` answers for? When the app wrote it then says nothing against a deletion. */
+  untouched?: (collection: string, record: Keyed) => boolean;
   /** Is a deletion of this record ever listed? One whose deletion never is (a record that doesn't
    *  travel, an automatic card payment) is never "maybe deleted". Without it, every record can be. */
   remembers?: (collection: string, id: string) => boolean;
@@ -253,22 +264,99 @@ export function updatedAt(rec: Keyed): number | undefined {
  *  in its new form. `at` goes where the edit time goes, as the record is newer than an earlier deletion
  *  of it. But no person edited it then, and over a copy that one did edit it isn't suggested. So the
  *  time of the last edit is kept in `author`, which no version of the app compares, next to `at`: a
- *  later save changes one of the two, and is an edit again. */
+ *  later save changes one of the two, and is an edit again. After it comes the time that a restored
+ *  value had in its backup, when there is one (`typedTime`). */
 export function writtenByApp<T extends Keyed>(rec: T, at: string): T {
   const edited = editTime(rec);
-  return { ...rec, [timeField(rec)]: at, author: `app ${at}${edited === undefined ? "" : ` ${new Date(edited).toISOString()}`}` };
+  return noted(rec, at, edited === undefined ? "" : new Date(edited).toISOString());
+}
+
+/** `rec` as a merge, a loaded snapshot or a restore keeps it, with the later time `at` (`keptCopy`, `keptOver`). That time is only
+ *  for deletions. Beside another copy `rec` still counts for what it did, so the note has more digits in the time of the
+ *  last edit, which say what that was (`noteOf`):
+ *  - `0` when a person had saved `rec`. The time is a millisecond early then. Versions 1.2.0 to 1.5.0 know nothing of
+ *    the digits, and of two copies of one edit they take the one written later. So `rec` would win over the undo of an
+ *    import there.
+ *  - `0` and five more when the app had made it: how long after the edit (`shortSpan`). */
+export function keptAt<T extends Keyed>(rec: T, at: string): T {
+  const edited = editTime(rec);
+  if (edited === undefined) return noted(rec, at, "");
+  const note = noteOf(rec);
+  const own = !note?.byApp || note.kept?.own === true;
+  const time = new Date(own ? Math.max(edited - 1, -LAST_DATE) : edited).toISOString();
+  return noted(rec, at, time.replace("Z", `0${own ? "" : shortSpan((note.kept?.written ?? updatedAt(rec)!) - edited)}Z`));
+}
+
+/** The last time that a `Date` can hold, and with a minus the first. */
+const LAST_DATE = 8.64e15;
+
+/** A number of milliseconds in five digits, to a thousandth: how many zeros were taken off, and the four that are left.
+ *  With more than nine digits after the point, Chrome reads another time. */
+function shortSpan(ms: number): string {
+  let [left, zeros] = [Math.max(0, ms), 0];
+  for (; left > 9999; zeros++) left = Math.floor(left / 10);
+  return `${zeros}${String(left).padStart(4, "0")}`;
+}
+
+function noted<T extends Keyed>(rec: T, at: string, edited: string): T {
+  const { typed } = noteOf(rec) ?? {};
+  return { ...rec, [timeField(rec)]: at, author: ["app", at, edited || (typed === undefined ? "" : "-"), typed === "" ? "-" : typed].filter(Boolean).join(" ") };
+}
+
+interface Note {
+  byApp: boolean;
+  /** Undefined when there was none, or it can't be read. */
+  edited?: number;
+  /** Kept by a merge, a loaded snapshot or a restore (`keptAt`): when it had been written, and whether that was a person's save. */
+  kept?: { written: number; own: boolean };
+  /** Only of a value that was restored: the time in the backup, empty when it had none. */
+  typed?: string;
+}
+
+/** What `author` says of the time that `rec` was written, while it is still that one: `app <time> <last edit>
+ *  <time in the backup>`, or `restored <time> <time in the backup>` (`restoredValue` in domain/holdings). */
+function noteOf(rec: Keyed): Note | undefined {
+  const { author } = rec as { author?: unknown };
+  const [, by, at, x = "", y] = (typeof author === "string" && /^(app|restored) (\S+)(?: (\S*)(?: (\S*))?)?$/.exec(author)) || [];
+  if (at === undefined || Date.parse(at) !== updatedAt(rec)) return undefined;
+  if (by !== "app") return { byApp: false, typed: x };
+  const more = y ? { typed: y === "-" ? "" : y } : {};
+  const [, time, zeros, left] = /^(.+\.\d{3})0(?:(\d)(\d{4}))?Z$/.exec(x) ?? [];
+  const own = time !== undefined && zeros === undefined;
+  const edited = time === undefined ? Date.parse(x) : Math.min(Date.parse(`${time}Z`) + (own ? 1 : 0), LAST_DATE);
+  if (Number.isNaN(edited)) return { byApp: true, ...more };
+  const kept = time === undefined ? {} : { kept: { written: own ? edited : edited + Number(left) * 10 ** Number(zeros), own } };
+  return { byApp: true, edited, ...kept, ...more };
 }
 
 /** When a person last edited `rec` (`updatedAt`, but see `writtenByApp`). */
 export function editTime(rec: Keyed): number | undefined {
-  const t = updatedAt(rec);
-  const [, at, edited] = /^app (\S+) ?(\S*)$/.exec(String((rec as { author?: unknown }).author)) ?? [];
-  if (at === undefined || Date.parse(at) !== t) return t;
-  return edited ? Date.parse(edited) : undefined;
+  const note = noteOf(rec);
+  return note?.byApp ? note.edited : updatedAt(rec);
 }
 
-/** The two times that say which copy is the newer: of the last edit, or, when that is the same, of the
- *  last write. */
+/** Was `rec` kept by a merge, a loaded snapshot or a restore (`keptAt`)? The time that it has is of that, and it says nothing new. */
+export const wasKept = (rec: Keyed): boolean => noteOf(rec)?.kept !== undefined;
+
+/** When a person typed what `rec` says, for the figures that go by it: its last edit (`editTime`), or for a value
+ *  that a restore brought back the time that it had in the backup. */
+export function typedTime(rec: Keyed & { editedAt?: string }): string | undefined {
+  const note = noteOf(rec);
+  if (!note) return rec.editedAt;
+  if (note.typed !== undefined) return note.typed || undefined;
+  return note.edited === undefined ? undefined : new Date(note.edited).toISOString();
+}
+
+/** The two times that say which of two copies that differ is the newer, and what they are of: the last edit, or, when
+ *  that is the same, the last write. For one that a merge kept (`keptAt`) that is the write before it was. */
+export function newerTimes(a: Keyed, b: Keyed): [number | undefined, number | undefined, "edited" | "saved"] {
+  const [x, y] = [editTime(a), editTime(b)];
+  // A millisecond apart is of one edit too: what a version up to 1.5.0 makes of a kept copy has the time as it is noted.
+  if (x !== y && Math.abs(x! - y!) !== 1) return [x, y, "edited"];
+  return [noteOf(a)?.kept?.written ?? updatedAt(a), noteOf(b)?.kept?.written ?? updatedAt(b), "saved"];
+}
+
+/** The same for two copies that say the same. Of those the one with the later time stays, also when a merge gave it that. */
 function times(a: Keyed, b: Keyed): [number | undefined, number | undefined] {
   const [x, y] = [editTime(a), editTime(b)];
   return x === y ? [updatedAt(a), updatedAt(b)] : [x, y];
@@ -307,7 +395,7 @@ export function suggestFor(
   theirs: Keyed,
   now: number = Date.now(),
 ): Pick<MergeConflict, "suggestion" | "suggestionFromTimestamps" | "suggestionFromOneTimestamp" | "timestampsEqual" | "clockAhead"> {
-  const [aAt, bAt] = times(mine, theirs);
+  const [aAt, bAt] = newerTimes(mine, theirs);
   const bothTimestamped = aAt !== undefined && bAt !== undefined;
   const oneTimestamped = !bothTimestamped && (aAt !== undefined || bAt !== undefined);
   const latest = now + CLOCK_SLACK_MS;
@@ -509,6 +597,7 @@ export function findDeletions(
             suggestion: reason === "deleted" ? "delete" : "keep",
             reason,
             ...(itself ? { byApp: true } : {}),
+            ...(ctx.keptAsEdit?.(collection, record) ? { keptAsEdit: true } : {}),
           };
           out.set(deletionKey(collection, record.id), found);
           const more = [record.id, ...rowsOf(record)].filter((id) => (id === record.id || d.rows?.includes(id) ? news.has(id) : !off.has(id)));
@@ -597,6 +686,10 @@ export function planMerge(
 
   // Each collection's rows in merge order: a record that stays, or a deletion to settle first.
   const order: [string, (Keyed | MergeDeletion)[]][] = [];
+  const keep = (collection: string, kept: Keyed, other: Keyed): Keyed => {
+    const written = keptOver(kept, other, now);
+    return written !== kept && ctx.untouched?.(collection, other) ? kept : written;
+  };
   // Every collection either side knows about, so the PLAN never drops one.
   // Caveat, deliberately not solved here: if the other device runs a newer app version with a
   // collection this build has no store for, the storage layer skips it on write (see
@@ -642,7 +735,7 @@ export function planMerge(
         // the user to choose there is a question with no answer. Keep the newer copy so the
         // timestamps converge (the stamped one when only one has a stamp), otherwise ours.
         // Compared with `undefined`, not by truthiness: a stamp of 0 (1970) is still a stamp.
-        const kept = bAt !== undefined && (aAt === undefined || bAt > aAt) ? b : a;
+        const kept = bAt !== undefined && (aAt === undefined || bAt > aAt) ? keep(collection, b, ours) : keep(collection, a, other);
         out.push(kept);
         noteUses(collection, kept);
         summary.identical++;
@@ -658,7 +751,7 @@ export function planMerge(
         differences,
         ...suggested,
       });
-      out.push(suggested.suggestion === "mine" ? a : b);
+      out.push(suggested.suggestion === "mine" ? keep(collection, a, other) : keep(collection, b, ours));
       noteUses(collection, a, "mine");
       noteUses(collection, b, "theirs");
       summary.conflicts++;
@@ -1016,7 +1109,7 @@ export function applyChoices(
     const chosen = choices[conflictKey(c)] ?? c.suggestion;
     if (chosen === c.suggestion) continue;
     const byId = swaps.get(c.collection) ?? new Map<string, Keyed>();
-    byId.set(c.id, chosen === "mine" ? c.mine : c.theirs);
+    byId.set(c.id, chosen === "mine" ? keptOver(c.mine, c.theirs, now) : keptOver(c.theirs, c.mine, now));
     swaps.set(c.collection, byId);
   }
   // Likewise only the deletions whose outcome differs: a record to put back, or one to leave out.
@@ -1077,26 +1170,55 @@ export function carriedOut(plan: Pick<MergePlan, "deletions">, data: Record<stri
 }
 
 /** The record a merge keeps for a deletion: as it is when it was changed after the deletion (or
- *  the deletion's time can't be compared), else stamped as just edited (see `revived`). One of the app's own
- *  that comes back only `asPart` of another stays the app's. */
+ *  the deletion's time can't be compared), else with a time after it (see `revived`). Keeping it says nothing
+ *  about what the record says, so that is no edit: a change made on another device meanwhile counts for more
+ *  (BUG-148). Except for one that stands for a row of a file (`forRows`), and one that can (`MergeContext.keptAsEdit`),
+ *  unless the app wrote it by itself and it only comes back `asPart` of another. */
 function keptCopy(d: MergeDeletion, now: string, asPart: boolean): Keyed {
   // "with", "used", "joining", "in-file" and a kept "deleted" were not changed after the deletion: stamped.
   if (d.reason === "edited-after" || d.reason === "clock") return d.record;
-  let kept = revived(d.record, d.at, now);
-  if (d.byApp && asPart) return kept === d.record ? kept : writtenByApp(d.record, new Date(updatedAt(kept)!).toISOString());
+  const kept = revived(d.record, d.at, now);
+  if (d.byApp && asPart) return writtenByApp(d.record, isoOf(kept));
   // Written after the deletion, but not edited (`MergeContext.byItself`): a person keeps it now.
-  if (kept === d.record && updatedAt(kept) !== undefined) kept = { ...kept, [timeField(kept)]: new Date(Math.max(instant(now), updatedAt(kept)! + 1)).toISOString() } as Keyed;
-  return d.reason === "in-file" && kept !== d.record ? writtenByApp(kept, new Date(updatedAt(kept)!).toISOString()) : kept;
+  if (kept === d.record) return updatedAt(kept) === undefined ? kept : ({ ...kept, [timeField(kept)]: new Date(Math.max(instant(now), updatedAt(kept)! + 1)).toISOString() } as Keyed);
+  if (d.reason === "in-file" && !IMPORTED_ROW.test(d.id)) return forRows(d.record, isoOf(kept));
+  return d.keptAsEdit ? kept : keptAt(d.record, isoOf(kept));
 }
 
-/** Did `keptCopy` write `r` last, for a row of a file? It then has one time for both the edit and the write. */
+/** `kept`, one of two copies, as a merge writes it. When `other` was written later, `kept` gets a time just after
+ *  that one's, as written by the app: it then counts for more than a deletion that `other` counts for more than.
+ *  Without that three devices can go round for ever: an edited copy wins over one that an import wrote later, that
+ *  one over a deletion in between, and the deletion over the edited copy (BUG-174). Not the time of the merge: a
+ *  deletion made after both were written still holds. A time that can't be compared isn't taken over (see
+ *  `trustedTime`), and a copy without a time gets none, as that would say that it was edited or written then. Nor
+ *  does one that has a single time for the edit and the write (`forRows`): it would win over a later edit. It doesn't
+ *  give its time either: the other copy would say more than the deletion, and stay beside the row itself. `from`: the
+ *  earliest time for it, of a restore. */
+function keptOver(kept: Keyed, other: Keyed, now: string, from = -Infinity): Keyed {
+  const [a, b] = [kept, other] as { updatedAt?: unknown; editedAt?: unknown }[];
+  if (a!.updatedAt === b!.updatedAt && a!.editedAt === b!.editedAt) return kept; // true for most, and quick
+  const [at, later] = [updatedAt(kept), updatedAt(other)];
+  if (later === undefined || at === undefined || at >= later || later > instant(now) + CLOCK_SLACK_MS) return kept;
+  return keptForRows(kept) || keptForRows(other) ? kept : keptAt(kept, new Date(Math.max(later + 1, from)).toISOString());
+}
+
+const isoOf = (r: Keyed): string => new Date(updatedAt(r)!).toISOString();
+
+/** `r` as a merge keeps it at `at` for a row of a file that no other entry is: with one time for both the write and
+ *  the edit. So it counts as edited then, but versions 1.2.0 to 1.5.0 know such a record only by this very text
+ *  (`keptForRows`), and beside one that they don't know they keep the row as well, which then counts twice. */
+const forRows = (r: Keyed, at: string): Keyed => ({ ...r, [timeField(r)]: at, author: `app ${at} ${at}` }) as Keyed;
+
+/** Did a merge write `r` last, for a row of a file (`forRows`)? */
 function keptForRows(r: Keyed): boolean {
-  const at = new Date(updatedAt(r)!).toISOString();
-  return (r as { author?: unknown }).author === `app ${at} ${at}`;
+  const { author } = r as { author?: unknown };
+  if (typeof author !== "string" || !author.startsWith("app ")) return false; // true for most, and quick
+  const at = isoOf(r);
+  return author === `app ${at} ${at}`;
 }
 
 /**
- * `rec`, brought back over a deletion made at `deletedAt`, with an edit time after it: the later
+ * `rec`, brought back over a deletion made at `deletedAt`, with a time after it: the later
  * of `now` and one millisecond past the deletion, so a deleting device whose clock runs ahead
  * still sees the record as changed after it deleted it, and doesn't suggest to delete it again. Unchanged when it
  * was already edited after the deletion, or the deletion's time can't be compared (see
@@ -1113,15 +1235,17 @@ export function revived(rec: Keyed, deletedAt: string, now: string): Keyed {
 
 /** `rec` from a backup, as a restore writes it over `was`, the copy that is there. A restore is a decision
  *  made now, so a merge on a device that still has `was` starts on `rec` (BUG-155): with the time of the
- *  restore, or just after `was` when that has a later one (see `revived`). Unchanged when a merge starts on
- *  it anyway. When only the app wrote `was` since, `rec` reads as written by the app too, and an edit made
+ *  restore, or just after `was` when that has a later one (see `revived`). When a merge starts on it anyway, that
+ *  time is no edit (`keptOver`), and only there when `was` was written later: it can be kept against a deletion that
+ *  `rec` is older than. When only the app wrote `was` since, `rec` reads as written by the app too, and an edit made
  *  elsewhere counts for more. When both say the same, the later time stays: it can be that of a restore. A
  *  time that can't be compared (see `trustedTime`) counts as none. */
 export function restoredOver(rec: Keyed, was: Keyed, now: string): Keyed {
   const at = instant(now);
   const written = updatedAt(was);
   const same = differencesBetween(was, rec).length === 0;
-  if ((same && written === updatedAt(rec)) || suggestFor(was, rec, at).suggestion === "theirs") return rec;
+  if (same && written === updatedAt(rec)) return rec;
+  if (suggestFor(was, rec, at).suggestion === "theirs") return keptOver(rec, was, now, at);
   const timed = (t: number): Keyed => ({ ...rec, [timeField(rec)]: new Date(t).toISOString() });
   const near = written !== undefined && written <= at + CLOCK_SLACK_MS;
   if (same) {

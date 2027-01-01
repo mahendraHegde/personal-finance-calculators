@@ -22,7 +22,16 @@ export interface FxTable {
   base: CurrencyCode;
   /** units of <code> per 1 <base>. The base may be omitted (implicitly 1). */
   rates: Record<CurrencyCode, number>;
+  /** The currencies whose rate is older than the rest, with the day it is from (BUG-147): right for
+   *  now, for want of a newer one, and only for a few days that are over (`ownDayRates`). */
+  keptFrom?: Readonly<Record<CurrencyCode, string>>;
+  /** The currencies in use here: the ones that a past day without their rate is looked at for (`ownDayRates`).
+   *  Without it, all in the table. */
+  listed?: readonly CurrencyCode[];
 }
+
+/** The currencies that the app lets people choose from. */
+export const CURRENCY_CHOICES = ["AED", "CLP", "EUR", "GBP", "INR", "SGD", "THB", "USD"];
 
 function rateOf(code: CurrencyCode, fx: FxTable): number | undefined {
   if (code === fx.base) return 1;
@@ -76,5 +85,5 @@ export function rebase(fx: FxTable, newBase: CurrencyCode): FxTable {
     if (code === newBase) continue;
     rates[code] = r / anchor;
   }
-  return { base: newBase, rates };
+  return { ...fx, base: newBase, rates };
 }

@@ -1,10 +1,12 @@
 # Portfolio app: bug audit
 
+**Before you work on an entry:** what happens, the steps, and what the owner has decided count. In an entry that is still open, the rest is unverified: the cause, the suggested fix, the effort, the risk, its cost in speed and storage, and the references to files and lines. They are estimates from older versions of the code. Reproduce it on the latest `main` and research them again, as `AGENTS.md` says under "Entries in `docs/BUGS.md` and `docs/BACKLOG.md`".
+
 ## What this is
 
 An audit of the Portfolio (investment) app at commit 3b065d6, the version that is deployed. The aim was to find and document problems, not to fix them. No source or test file was changed.
 
-There are 202 entries: 3 Critical, 44 High, 79 Medium and 76 Low. 131 are fixed and 70 are still open. 1 stays as it is, as the owner decided. BUG-80 and BUG-81 were added on 2026-12-18 by a later review of sync, BUG-82 and BUG-83 on 2026-12-19, and BUG-84 on 2026-12-19 while measuring B22 on the large test data. BUG-85 to BUG-107 were added on 2026-12-23 by a second check of the CSV import, which also ran every open import entry again on v1.1.0. All of them still happened there. `docs/BACKLOG.md` groups them into B30 to B38, which fixed them the same day. BUG-108 and BUG-109 were added on 2026-12-24 by the last review of what a deletion leaves behind. BUG-110 to BUG-125 were added on 2026-12-25 and 2026-12-26 by the reviews of the changes planned as v1.2.0, and are open. BUG-126 to BUG-129 were added on 2026-12-26 by the review before that release. BUG-130 to BUG-149 were added on 2026-12-26, after it, by a round of tests that use the app in a browser as a person does. All of them were seen there. BUG-130 to BUG-143 were fixed on 2026-12-26 and 2026-12-27. BUG-150 and BUG-151 were added the same day, each the cause of a journey that failed now and then: one in the browser, when the app is killed in the middle of a write, and one in the app, when "Review now" is tapped twice. BUG-152 was seen the same day, while testing what a lost answer from Drive does. BUG-153 to BUG-156 were found while the first 14 of them were fixed. BUG-157 to BUG-159 were found on 2026-12-27, while the journeys for broker files, bank files and wallets were written, and BUG-160 the same day, while checking what BUG-157 leaves behind. BUG-161 to BUG-174 were found the same day by the reviews of the fixes for BUG-150 to BUG-160. BUG-175 was found on 2026-12-28 by the first run of the journeys on GitHub, and fixed that day. BUG-176 to BUG-180 were found the same day by the reviews before the next release. BUG-176 was fixed that day, the others are open. BUG-181 to BUG-184 were found on 2026-12-29 by the last reviews of recurring payments, and are open. BUG-185 to BUG-197 were found the same day by two more reviews, GitHub's test run and the fixes for both, before recurring payments were released. BUG-185, BUG-186 and BUG-192 were fixed that day, the others are open. BUG-198 was found on 2026-12-28, while a new feature was planned, and fixed that day. BUG-199 was found on 2026-12-29 and fixed that day. BUG-200 and BUG-201 were found at that time too, and are open. BUG-202 was found on 2026-12-30 by the review of B40, and fixed the day after. What to fix first is in "Order of work" below the summary. Several entries are small and share one cause, so the number of separate fixes is lower than the number of entries.
+There are 212 entries: 3 Critical, 44 High, 85 Medium and 80 Low. 144 are fixed and 67 are still open. 1 stays as it is, as the owner decided. BUG-80 and BUG-81 were added on 2026-12-18 by a later review of sync, BUG-82 and BUG-83 on 2026-12-19, and BUG-84 on 2026-12-19 while measuring B22 on the large test data. BUG-85 to BUG-107 were added on 2026-12-23 by a second check of the CSV import, which also ran every open import entry again on v1.1.0. All of them still happened there. `docs/BACKLOG.md` groups them into B30 to B38, which fixed them the same day. BUG-108 and BUG-109 were added on 2026-12-24 by the last review of what a deletion leaves behind. BUG-110 to BUG-125 were added on 2026-12-25 and 2026-12-26 by the reviews of the changes planned as v1.2.0, and are open. BUG-126 to BUG-129 were added on 2026-12-26 by the review before that release. BUG-130 to BUG-149 were added on 2026-12-26, after it, by a round of tests that use the app in a browser as a person does. All of them were seen there. BUG-130 to BUG-143 were fixed on 2026-12-26 and 2026-12-27. BUG-150 and BUG-151 were added the same day, each the cause of a journey that failed now and then: one in the browser, when the app is killed in the middle of a write, and one in the app, when "Review now" is tapped twice. BUG-152 was seen the same day, while testing what a lost answer from Drive does. BUG-153 to BUG-156 were found while the first 14 of them were fixed. BUG-157 to BUG-159 were found on 2026-12-27, while the journeys for broker files, bank files and wallets were written, and BUG-160 the same day, while checking what BUG-157 leaves behind. BUG-161 to BUG-174 were found the same day by the reviews of the fixes for BUG-150 to BUG-160. BUG-175 was found on 2026-12-28 by the first run of the journeys on GitHub, and fixed that day. BUG-176 to BUG-180 were found the same day by the reviews before the next release. BUG-176 was fixed that day, the others are open. BUG-181 to BUG-184 were found on 2026-12-29 by the last reviews of recurring payments. BUG-181 was fixed on 2026-12-31, the others are open. BUG-185 to BUG-197 were found the same day by two more reviews, GitHub's test run and the fixes for both, before recurring payments were released. BUG-185, BUG-186 and BUG-192 were fixed that day, BUG-187 and BUG-188 on 2026-12-31, and the others are open. BUG-198 was found on 2026-12-28, while a new feature was planned, and fixed that day. BUG-199 was found on 2026-12-29 and fixed that day. BUG-200 and BUG-201 were found at that time too, and are open. BUG-202 was found on 2026-12-30 by the review of B40, and fixed the day after. BUG-203 to BUG-211 were found on 2026-12-31 by the reviews of net worth over time (B05) and of the bug fixes of that day. BUG-203 was fixed that day, the others are open. BUG-212 was found by the last of those reviews, and fixed on 2027-01-01. What to fix first is in "Order of work" below the summary. Several entries are small and share one cause, so the number of separate fixes is lower than the number of entries.
 
 **In scope.** Everything under `src/features/portfolio/` and the libraries it uses (`src/lib/money`, `fx`, `prices`, `sync`, `storage`, `crypto`, `google`, `solana`, `evm`, `util`), and how `src/App.tsx` mounts it. The retirement calculator was out of scope.
 
@@ -58,7 +60,7 @@ There are 202 entries: 3 Critical, 44 High, 79 Medium and 76 Low. 131 are fixed 
 | BUG-27 | Number fields do not accept a decimal comma, and two places drop the typed value silently | Forms | Medium | Confirmed by reading | S | Low | None | Fixed |
 | BUG-28 | Card auto-pay pays a statement a second time when it was paid by hand before the due date | Accounts, card auto-pay | Medium | Confirmed by probe | M | Medium (auto-pay rows are derived on every device) | Needs OK: payments change on every device | Later |
 | BUG-29 | Restore applies any JSON that parses: a file without a numeric version cuts the device off from sync while it says "synced" | Sync, restore | Medium | Confirmed by probe | S to M | Low (files that load today could be refused, so keep accepting numbers written as text) | Small: 90 ms per file at 200,000 entries | Fixed |
-| BUG-30 | "Change password" says existing backups stay readable, but a backup downloaded earlier opens on a new device only with the old password | Backup, password | Medium | Confirmed by probe | S | Low | None | Yes, soon |
+| BUG-30 | "Change password" says existing backups stay readable, but a backup downloaded earlier opens on a new device only with the old password | Backup, password | Medium | Confirmed by probe | S | Low | None | Fixed |
 | BUG-31 | A restore cannot be completed when the folder holds a snapshot this device has not read | Sync, restore | Medium | Confirmed by probe | M | High (it is exactly the overwrite the upload guard exists to stop) | Needs OK: one upload, on a tap | Partly fixed. The rest: Later |
 | BUG-32 | The merge dialog lists conflicts that are not real differences | Sync, merge | Medium | Confirmed by probe | S | Low | Less: 60 ms for a merge, not 69 | Fixed |
 | BUG-33 | If a save or delete fails, the form still closes and nothing is said | Forms, robustness | Medium | Confirmed by reading | M | Low | None | Fixed |
@@ -172,15 +174,15 @@ There are 202 entries: 3 Critical, 44 High, 79 Medium and 76 Low. 131 are fixed 
 | BUG-141 | The header says "Synced" before anything was sent | Sync, messages | Medium | Confirmed by probe and in the browser | S | Low | None | Fixed |
 | BUG-142 | A failed answer during an app update replaces the offline copy of the app | App update, offline use | Medium | Confirmed by probe and in the browser | S to M | Medium (a mistake here reaches every device and is hard to take back) | No request more. BUG-153 has since added a few milliseconds at each opening | Fixed |
 | BUG-143 | A Drive folder in the bin still says "Synced" | Sync, Google Drive | High | Confirmed by probe and in the browser | S to M | Low | One small request, only when the folder lists nothing | Fixed |
-| BUG-144 | Correcting the price of a purchase made in another currency leaves the charge as it was | Transactions, currencies | Medium | Confirmed by probe and in the browser | S | Low | None | Yes |
-| BUG-145 | An expense marked "reporting only" starts to move money when it is made a transfer | Transactions, transfers | Medium | Confirmed by probe and in the browser | S | Low | None | Yes |
-| BUG-146 | The bank entry of a settled deposit can be changed or deleted without a hint | Transactions, fixed deposits | Medium | Confirmed by probe and in the browser | S | Low | None: 0.03 ms when a form opens | Yes |
-| BUG-147 | The exchange rate service is believed whatever it answers | Exchange rates | Medium | Confirmed by probe and in the browser | S | Low | None: 0.02 ms per answer | Yes |
-| BUG-148 | A merge can suggest an older name over a newer one, for a record that was deleted and kept | Sync, merge | Medium | Confirmed by probe and in the browser | S | Low to Medium (what a merge suggests) | Small: 65 bytes on a record a merge keeps | Yes |
+| BUG-144 | Correcting the price of a purchase made in another currency leaves the charge as it was | Transactions, currencies | Medium | Confirmed by probe and in the browser | S | Low | None | Fixed |
+| BUG-145 | An expense marked "reporting only" starts to move money when it is made a transfer | Transactions, transfers | Medium | Confirmed by probe and in the browser | S | Low | None | Fixed |
+| BUG-146 | The bank entry of a settled deposit can be changed or deleted without a hint | Transactions, fixed deposits | Medium | Confirmed by probe and in the browser | S | Low | None: 0.03 ms when a form opens | Fixed |
+| BUG-147 | The exchange rate service is believed whatever it answers | Exchange rates | Medium | Confirmed by probe and in the browser | S | Low | Under 0.5 ms per answer and when the app opens. Up to 2 ms with ten years of stored rates | Fixed |
+| BUG-148 | A merge can suggest an older name over a newer one, for a record that was deleted and kept | Sync, merge | Medium | Confirmed by probe and in the browser | S | Low to Medium (what a merge suggests) | About 65 bytes on a record that a merge keeps against a deletion | Fixed |
 | BUG-149 | The form for a category drops fields it doesn't know | Forms, older copies | Low | Confirmed by probe and in the browser | S | Low | None. Keeps later fields | Before the next new field on a category |
 | BUG-150 | After the browser was killed in the middle of a write, it can lose the whole database at a later start | Storage, backup | High | Confirmed by probe, without the app | S to L (see the options) | Medium | A note of 34 characters. Needs OK for the rest: a second copy takes storage | Partly fixed. The rest: Later |
 | BUG-151 | "Review now" tapped twice opens the question a second time, after it was answered | Sync | Low | Confirmed by probe | S | Low | None | Yes, small |
-| BUG-152 | A new file that the browser sent twice reads as another device's, and sending stops | Sync, messages | Medium | Confirmed by probe | S | Low | None | Yes |
+| BUG-152 | A new file that the browser sent twice reads as another device's, and sending stops | Sync, messages | Medium | Confirmed by probe | S | Low | None. One request more in this rare case, to delete the second file | Fixed |
 | BUG-153 | A new release whose page arrives without its scripts opens empty, also offline for ten minutes | App update, offline use | Medium | Confirmed by probe and in the browser | S | Medium (a mistake here reaches every device and is hard to take back) | A few milliseconds at each opening (measured in the entry); the owner agreed | Fixed |
 | BUG-154 | An entry in another currency than its account counts with its bare number | Accounts, balances, merge | Medium | Confirmed in the browser | S to M | Low (nothing is converted) | About 2 ms in a merge and 3 ms in the balance check with 200,000 entries | Partly fixed. The rest: Later |
 | BUG-155 | After an older backup is restored, the other device's merge deletes a deposit's payout but keeps the deposit ended, so its money is nowhere | Sync, restore | High | Confirmed by probe | S to M | Medium (the app's own prices must not get a new edit time) | At a restore 0.6 to 1.1 s more with 200,000 entries, up to 38 bytes on a record that it changes back, and 70 more on a value of an investment. The owner agreed | Fixed |
@@ -202,21 +204,21 @@ There are 202 entries: 3 Critical, 44 High, 79 Medium and 76 Low. 131 are fixed 
 | BUG-171 | A bank file with a column for what is still to be paid can come in with that in place of the amounts | Import | Medium | Confirmed by probe and in the browser | S | Low to Medium (which columns are guessed) | None | Fixed |
 | BUG-172 | A double press on a line of the list also answers for that holding in its window, and one on "delete" in Manage archives | Investments, wallets, Manage | Medium | Confirmed in the browser | S | Low | Seven buttons are off for a second. No timer more | Fixed |
 | BUG-173 | A double press on the bin of a row in the retirement calculator removes the next row too | Retirement calculator | Low | Confirmed in the browser | S | Low | Needs OK: the bins are off for a second after each. One timer | Yes, small |
-| BUG-174 | A merge asks about one entry again and again, on three devices, after a correction, a deletion and the same file again | Sync, merge, import | Medium | Confirmed by probe | S to M | Medium (which copy a merge suggests) | Needs OK: up to 65 bytes on such a record, and a merge changes its time | Yes, after BUG-148 |
+| BUG-174 | A merge asks about one entry again and again, on three devices, after a correction, a deletion and the same file again | Sync, merge, import | Medium | Confirmed by probe | S to M | Medium (which copy a merge suggests) | About 65 bytes on a copy that a merge keeps over one that was written later, and a merge changes its time. The owner agreed to the 65 | Fixed |
 | BUG-175 | Help that nobody asked for opens when an ⓘ comes up under a resting mouse, and can cover the × of the window | Every screen with an ⓘ | Low | Confirmed in the browser | S | Low | None | Fixed |
 | BUG-176 | The yearly return of an investment is far too high once rent, a dividend or interest came in after its last value | Returns, investments, Dashboard | High | Confirmed by probe and in the browser | S | Low to Medium (returns of holdings with an old value change) | None | Fixed |
 | BUG-177 | Help can stay open after the page was scrolled with the mouse wheel | Every screen with an ⓘ | Low | Confirmed in the browser | S | Low | None | Yes, small |
 | BUG-178 | The journey for a broker's file fails when the browser has a wider font | Tests | Low | Confirmed in the browser | S | Low | None | Yes, small |
 | BUG-179 | A device that never synced isn't told that the folder it picks is in Drive's bin | Sync, Google Drive | Low | By reading only | S | Low | One request more when such a device connects | Later |
 | BUG-180 | A deposit can be left unarchived beside its closing sale, after a restore on one of three devices | Sync, restore, deposits | Low | Confirmed by probe | S to M | Medium (what a merge suggests) | None | Later |
-| BUG-181 | Two payments of one amount on nearly the same day: the import can ask about the rows the wrong way round | Import | Medium | Confirmed by probe | S | Medium (which entry a row is asked about) | Small, at an import only | Yes |
+| BUG-181 | Two payments of one amount on nearly the same day: the import can ask about the rows the wrong way round | Import | Medium | Confirmed by probe | S | Medium (which entry a row is asked about) | At an import: 0.50 s instead of 0.43 s with 200,000 entries and 3,000 rows | Fixed |
 | BUG-182 | Two recurring payments of one amount: near the end of a file the import can ask about the wrong one | Import, recurring payments | Low | Confirmed by probe | S | Low | None | Yes, small |
 | BUG-183 | The question about two entries for one recurring payment is long, and doesn't say what the bank took | Recurring payments, wording | Low | Confirmed in the browser | S | Low | None | Yes, small |
 | BUG-184 | "No, keep both" is asked again after each sync, for a payment that a merge kept after a deletion | Recurring payments, sync | Low | Confirmed by probe | S | Medium (what a merge takes of two answers) | None | Yes |
 | BUG-185 | Undo merge deletes every recurring payment's rule when a tab with version 1.3.0 did the merge | Recurring payments, sync | High | Confirmed by probe and in the browser | S | Low | None | Fixed |
 | BUG-186 | Recurring payments from before a balance correction count twice, and nothing asks | Recurring payments, balances | High | Confirmed by probe and in the browser | S to M | Low | Up to 5 ms for each change in the form with 200 corrections among 200,000 entries, more for a card with auto-pay | Fixed |
-| BUG-187 | After "No" or "a different payment", a later entry for the same recurring payment is never asked about | Recurring payments, import | Medium | Confirmed by probe | M | Medium (what a "No" means for entries that come later) | Not measured. Small, when due payments are looked for | Yes, with BUG-181 |
-| BUG-188 | The import can bring a row in twice after a truthful "It is this one" too, not only after "A different payment" | Import, recurring payments | Medium | Confirmed by probe | S | Medium (which entry a row is asked about) | Small, at an import only | Yes, with BUG-181 |
+| BUG-187 | After "No" or "a different payment", a later entry for the same recurring payment is never asked about | Recurring payments, import | Medium | Confirmed by probe | M | Medium (what a "No" means for entries that come later) | None measured with 200,000 entries. 29 bytes after a second "No" about one payment | Fixed |
+| BUG-188 | The import can bring a row in twice after a truthful "It is this one" too, not only after "A different payment" | Import, recurring payments | Medium | Confirmed by probe | S | Medium (which entry a row is asked about) | As BUG-181 | Fixed |
 | BUG-189 | An entry "for reporting only" is never compared with a recurring payment, and nothing says so | Recurring payments, wording | Low | Confirmed by probe | S | Low | None | Yes, small |
 | BUG-190 | A rule that can't be added at the moment still counts in "a month" | Recurring payments, wording | Low | Confirmed by probe | S | Low | None | Yes, small |
 | BUG-191 | A hand-edited file with a weekly rule from 1970 passes the check and plans 2,974 entries at once | Recurring payments, backup, sync | Low | Confirmed by probe | S | Low | None | Later |
@@ -231,81 +233,88 @@ There are 202 entries: 3 Critical, 44 High, 79 Medium and 76 Low. 131 are fixed 
 | BUG-200 | A name that is one very long word makes the Manage screen wider than the phone | Manage, layout | Low | Confirmed in the browser | S | Low | None | Yes, small |
 | BUG-201 | The search under Transactions can miss a note with an accent | Transactions, search | Low | Confirmed by probe | S | Low | Small cost while searching | Yes, small |
 | BUG-202 | An account that was emptied can show as "€0" on the Dashboard, with a warning about its cash | Dashboard, Allocation and By account / broker | Low | Confirmed in the browser | S | Low | None | Fixed |
+| BUG-203 | A second tab brings an old password back, without a word | Password, two tabs | Medium | Confirmed by probe and in the browser | S | Medium (every way to set, change, reset or enter a password) | None | Fixed |
+| BUG-204 | Undoing an import takes out the payout of a settled deposit without a word | Import, fixed deposits | Medium | Confirmed by probe and in the browser | S to M | Low | Next to nothing, at an undo only (estimate) | Yes |
+| BUG-205 | A payout in another currency can't be corrected: Total return goes on by what was recorded first | Returns, fixed deposits | Medium | Confirmed by probe and in the browser | M | Medium (Total return is worked out from it) | None (estimate) | Later |
+| BUG-206 | The "Sell" of a settled deposit doesn't say that the bank has an entry for the same money | Investments, fixed deposits | Medium | Confirmed in the browser | S | Low | Next to nothing (estimate) | Yes, small |
+| BUG-207 | "Review" of a settled deposit says "No matching entry" when the bank entry is marked Shared | Investments, fixed deposits | Low | Confirmed by probe and in the browser | S | Low | None (estimate) | Yes, small |
+| BUG-208 | A wrong exchange rate of a past day is believed, and kept for good | Exchange rates, returns | Medium | Confirmed by probe and in the browser | S to M | Low to Medium (a check that is too strict refuses a currency that really fell) | Next to nothing, perhaps a few more requests (estimate) | Later |
+| BUG-209 | An old transfer between two currencies is missing from both accounts when its day has no rate | Accounts, transfers, exchange rates | Low | Confirmed by probe | S to M | Medium (balances change) | None, or one small field on each such transfer (estimate) | Later |
+| BUG-210 | An exchange rate typed in Settings doesn't reach another open tab | Settings, exchange rates, two tabs | Low | Confirmed by probe and in the browser | S | Low | Next to nothing (estimate) | Yes, small |
+| BUG-211 | A new password that Google Drive didn't confirm isn't put into the folder by the next sync of another tab | Sync, password, two tabs | Low | Confirmed by probe | S | Medium (which password file counts in a shared folder) | At most one small request more at a sync (estimate) | Yes, small |
+| BUG-212 | Restoring an older backup brings its old password back, without a word | Password, backup | Medium | Confirmed by probe and in the browser | S | Medium (what a restore does on a new, a locked and an open device) | About 0.1 s more at a restore. Storage: none | Fixed |
 
 ## Order of work
 
 Everything that is still open, first things first. Ordered by the harm it does in ordinary use. An entry marked "Needs OK" in the summary waits for that answer.
 
 1. **BUG-25.** The rest of a partly fixed entry: a balance is wrong when older entries are typed later. Needs OK.
-2. **BUG-144.** A corrected price abroad leaves the balance as it was.
-3. **BUG-145.** An old entry that shouldn't move money does so after an edit.
-4. **BUG-146.** A payout corrected in the bank's list leaves the deposit with the old figure.
-5. **BUG-150.** The app now says it when the browser has lost the data. A second copy on the device is still missing, so somebody with neither Drive nor a backup file loses everything. Rare. Needs OK.
-6. **BUG-30.** A person can lose the way into an old backup because of a wrong sentence. A change of text.
-7. **BUG-52.** An entry dated ahead changes today's balance. Needs OK.
-8. **BUG-28.** A card is paid twice for some days when it was paid by hand first. Needs OK, all devices together.
-9. **BUG-113.** A deposit pays out without its interest after a part was taken out. Needs OK.
-10. **BUG-147.** One wrong answer of a free service changes every total.
-11. **BUG-161.** A wallet's question that stays after the coins were found. The wrong answer takes them out of the total until the next good refresh. Small.
-12. **BUG-154.** The app names the entries whose account has another currency, and changes none. The merge could ask once for each account which currency was meant. Rare. Needs OK.
-13. **BUG-36.** Returns show a loss that never happened, for people who move coins between positions.
-14. **BUG-181.** Two payments of one amount on nearly the same day, and a truthful answer in the import counts one twice.
-15. **BUG-188.** The same place as BUG-181, after the other answer.
-16. **BUG-187.** Two entries for one recurring payment count, when the second one is typed after a truthful "different payment". Together with BUG-181.
-17. **BUG-116.** An imported row can be left out, though the review lists it.
-18. **BUG-115.** Rare ways to write an amount are read wrongly in an import.
-19. **BUG-148.** A merge picks the older name in advance, for a category deleted on one device and renamed on the other.
-20. **BUG-174.** With three devices, a merge can ask the same question for ever. Picking the other answer once ends it, and no entry is lost. Needs OK.
-21. **BUG-152.** Sending stops after a broken connection, with a wrong reason. Rare, and nothing is lost.
-22. **BUG-196.** A reload can hang for a moment when a release comes out. Another reload helps, and no data is touched. A change to how updates arrive.
-23. **BUG-31.** After a restore, sync can only go on in a roundabout way. Needs OK and care.
-24. **BUG-165.** Nothing says that a restore is running, or that it is done. Small.
-25. **BUG-173.** Two presses on a bin in the retirement calculator remove two rows. One timer. Needs OK.
-26. **BUG-39.** One damaged file makes a device give up its key. Rare.
-27. **BUG-124.** Undoing an import can bring a card payment back for too much. Rare, and hard to fix.
-28. **BUG-125.** The same place as BUG-124, rarer.
-29. **BUG-121.** A payment can move between two paying accounts. Needs an unusual history.
-30. **BUG-184.** A question about a recurring payment comes back after each sync. Rare, and the money is right.
-31. **BUG-194.** Needs two tabs and two changes within a moment.
-32. **BUG-197.** Needs two tabs and a restore while a form is open.
-33. **BUG-183.** A wrong amount typed by hand stays without a word about it. A change of text.
-34. **BUG-189.** A sentence in the help is missing.
-35. **BUG-190.** A total has something in it that isn't added at the moment. A change of text.
-36. **BUG-182.** The wrong one of two recurring payments of one amount is named. One condition.
-37. **BUG-178.** A release can be held up by a test that depends on a font.
-38. **BUG-195.** Tests only, but the whole run fails on such a computer.
-39. **BUG-159.** Money at Kamino is missing from a new wallet without a word, until the next good refresh. Whether the real service ever answers that way isn't known.
-40. **BUG-122.** One kind of card file can't be imported.
-41. **BUG-120.** A wrong figure on the review, next to an answer that wasn't chosen.
-42. **BUG-170.** Small points on screens: a wrong word, small buttons, where the keyboard goes on.
-43. **BUG-177.** Help that stays on the screen after scrolling with a mouse, until Escape or a click.
-44. **BUG-123.** A small change of estimated interest isn't explained.
-45. **BUG-110.** A damaged backup is accepted. Files that the app wrote are fine.
-46. **BUG-191.** Only a file that somebody edited by hand.
-47. **BUG-193.** Only a file that somebody edited by hand, and nothing is changed.
-48. **BUG-112.** Only after a password reset that was cut short.
-49. **BUG-111.** Only with a full list of 3,000 deletions.
-50. **BUG-179.** A folder in the bin, picked on a new device. Whether Google offers one isn't known.
-51. **BUG-109.** Only for folders from July 2026 or before.
-52. **BUG-180.** Needs three devices, a deleted payout and a restore. The money is right.
-53. **BUG-117.** No harm today. To be fixed before the next new field on an entry.
-54. **BUG-149.** The same for categories; together with BUG-117.
-55. **BUG-114.** Typing is slow in two forms with very large data.
-56. **BUG-151.** A question that comes twice. Its answer is refused, so nothing is lost.
-57. **BUG-118.** One kind of old entry can't be edited.
-58. **BUG-56.** A detour for editing a first deposit.
-59. **BUG-54.** A fee that is typed and not used.
-60. **BUG-53.** Rare cases of the yearly return: a total loss, tiny amounts, and the huge figure in the total return.
-61. **BUG-72.** A review that shows 50 rows of each kind only.
-62. **BUG-75.** Needs an unusual choice in a merge.
-63. **BUG-78.** A mistyped address shows an empty wallet.
-64. **BUG-79.** Small points about wallets.
-65. **BUG-77.** Not seen in real use.
-66. **BUG-55.** Needs two price refreshes at the same moment.
-67. **BUG-76.** Not seen in real use.
-68. **BUG-119.** Tests only; nothing a person can notice.
-69. **BUG-200.** The Manage screen with a name that is one very long word. Rare, and one line of code.
-70. **BUG-201.** The search and accents that are stored in two ways. Rare, and two lines of code.
+2. **BUG-150.** The app now says it when the browser has lost the data. A second copy on the device is still missing, so somebody with neither Drive nor a backup file loses everything. Rare. Needs OK.
+3. **BUG-52.** An entry dated ahead changes today's balance. Needs OK.
+4. **BUG-28.** A card is paid twice for some days when it was paid by hand first. Needs OK, all devices together.
+5. **BUG-113.** A deposit pays out without its interest after a part was taken out. Needs OK.
+6. **BUG-161.** A wallet's question that stays after the coins were found. The wrong answer takes them out of the total until the next good refresh. Small.
+7. **BUG-154.** The app names the entries whose account has another currency, and changes none. The merge could ask once for each account which currency was meant. Rare. Needs OK.
+8. **BUG-36.** Returns show a loss that never happened, for people who move coins between positions.
+9. **BUG-204.** Undoing an import can take out the payout of a settled deposit without a word. The money is gone from net worth, and counts as income once the file is imported again. Rare.
+10. **BUG-206.** The "Sell" of a payout doesn't name the bank entry that has to be changed with it. A change of text. The other half of BUG-146.
+11. **BUG-116.** An imported row can be left out, though the review lists it.
+12. **BUG-115.** Rare ways to write an amount are read wrongly in an import.
+13. **BUG-196.** A reload can hang for a moment when a release comes out. Another reload helps, and no data is touched. A change to how updates arrive.
+14. **BUG-31.** After a restore, sync can only go on in a roundabout way. Needs OK and care.
+15. **BUG-165.** Nothing says that a restore is running, or that it is done. Small.
+16. **BUG-173.** Two presses on a bin in the retirement calculator remove two rows. One timer. Needs OK.
+17. **BUG-205.** Total return is off after a payout in another currency was corrected. Rare, and there is a way round it.
+18. **BUG-39.** One damaged file makes a device give up its key. Rare.
+19. **BUG-208.** A wrong rate of a past day would spoil the returns for good. Not seen in real use.
+20. **BUG-124.** Undoing an import can bring a card payment back for too much. Rare, and hard to fix.
+21. **BUG-125.** The same place as BUG-124, rarer.
+22. **BUG-121.** A payment can move between two paying accounts. Needs an unusual history.
+23. **BUG-184.** A question about a recurring payment comes back after each sync. Rare, and the money is right.
+24. **BUG-194.** Needs two tabs and two changes within a moment.
+25. **BUG-197.** Needs two tabs and a restore while a form is open.
+26. **BUG-210.** Needs two tabs and a rate typed by hand.
+27. **BUG-211.** Needs two tabs and a Google Drive that fails while the password is changed. No data is touched.
+28. **BUG-183.** A wrong amount typed by hand stays without a word about it. A change of text.
+29. **BUG-189.** A sentence in the help is missing.
+30. **BUG-190.** A total has something in it that isn't added at the moment. A change of text.
+31. **BUG-182.** The wrong one of two recurring payments of one amount is named. One condition.
+32. **BUG-207.** "Review" of a settled deposit misses some bank entries and suggests an amount that can be too high. Rare, and it can be typed over.
+33. **BUG-178.** A release can be held up by a test that depends on a font.
+34. **BUG-195.** Tests only, but the whole run fails on such a computer.
+35. **BUG-159.** Money at Kamino is missing from a new wallet without a word, until the next good refresh. Whether the real service ever answers that way isn't known.
+36. **BUG-122.** One kind of card file can't be imported.
+37. **BUG-120.** A wrong figure on the review, next to an answer that wasn't chosen.
+38. **BUG-170.** Small points on screens: a wrong word, small buttons, where the keyboard goes on.
+39. **BUG-177.** Help that stays on the screen after scrolling with a mouse, until Escape or a click.
+40. **BUG-123.** A small change of estimated interest isn't explained.
+41. **BUG-110.** A damaged backup is accepted. Files that the app wrote are fine.
+42. **BUG-191.** Only a file that somebody edited by hand.
+43. **BUG-193.** Only a file that somebody edited by hand, and nothing is changed.
+44. **BUG-112.** Only after a password reset that was cut short.
+45. **BUG-111.** Only with a full list of 3,000 deletions.
+46. **BUG-179.** A folder in the bin, picked on a new device. Whether Google offers one isn't known.
+47. **BUG-109.** Only for folders from July 2026 or before.
+48. **BUG-180.** Needs three devices, a deleted payout and a restore. The money is right.
+49. **BUG-117.** No harm today. To be fixed before the next new field on an entry.
+50. **BUG-149.** The same for categories; together with BUG-117.
+51. **BUG-114.** Typing is slow in two forms with very large data.
+52. **BUG-151.** A question that comes twice. Its answer is refused, so nothing is lost.
+53. **BUG-118.** One kind of old entry can't be edited.
+54. **BUG-209.** One kind of old transfer, on a day without a rate. Net worth is right.
+55. **BUG-56.** The amount of a deposit is corrected in a form that asks for a quantity. A detour.
+56. **BUG-54.** A fee that is typed and not used.
+57. **BUG-53.** Rare cases of the yearly return: a total loss, tiny amounts, and the huge figure in the total return.
+58. **BUG-72.** A review that shows 50 rows of each kind only.
+59. **BUG-75.** Needs an unusual choice in a merge.
+60. **BUG-78.** A mistyped address shows an empty wallet.
+61. **BUG-79.** Small points about wallets.
+62. **BUG-77.** Not seen in real use.
+63. **BUG-55.** Needs two price refreshes at the same moment.
+64. **BUG-76.** Not seen in real use.
+65. **BUG-119.** Tests only; nothing a person can notice.
+66. **BUG-200.** The Manage screen with a name that is one very long word. Rare, and one line of code.
+67. **BUG-201.** The search and accents that are stored in two ways. Rare, and two lines of code.
 
 ## The bugs in detail
 
@@ -1272,6 +1281,16 @@ Area: Backup, password. Severity: Medium. Confidence: Confirmed by probe. Effort
 
 **Worth fixing.** Yes, soon. The text is wrong in exactly the case where a backup is needed: after losing the devices.
 
+**Status. Fixed** (2026-12-31), approved by the owner. The texts about a new password (`P/ui/Settings.tsx`) now say that what is synced stays readable, and that a backup file from before opens on another device only with the password in use when it was downloaded. So does the message for a password that doesn't open a backup. After a change or a reset that went through, the app offers a new backup. When Google doesn't confirm a change, the message says to download one instead; after other errors nothing is offered. The offered file opens with the password that was just set, or there is none: when the password was changed or reset somewhere else meanwhile, or another folder was picked, the dialog says so.
+
+`exportBackup` takes the password file on record, read in the same lock as the data (`exportForBackup` in `P/state/store.ts`), not the one in the tab's memory. A tab seals with its own key only when it opened or wrote that very file itself (`keyIsIn` in `P/state/sync-controller.ts`). Otherwise it asks for the password, says why, and seals with the key that the password opens, so a file always opens with the password it was made with. The key that the browser keeps proves nothing here: 1.1.0 could give two keys one id, and a change of password writes the password file, not the key. So a tab that was open before a change asks once for the new password at its next backup. The tab that made the change doesn't ask. Someone who has forgotten the new password can use "Change password" in that tab, as the question says.
+
+Handing over a password never makes an open file. Two more cases of the same cause: a tab that hadn't heard of the first password made an open file, and is sealed now, or says that it is locked. In a tab whose password was taken off since, by another tab or by its own sync after a reset on another device, the first tap on Download backup makes no file and says why; the next one makes an open file, as the card says by then.
+
+Once the browser has cleared the data, a tab that still has it makes the file for the newest password file it knows to be for its key. It asks only when another one reached its settings, or when it is locked. It then takes the password before the change as well, when it knows that one, and the question says so.
+
+Not covered: when the app starts, and when a tab hears that another one set the first password or moved to another folder, it still takes the key the browser keeps for the one in the password file on record, by its id, as before (for the first password this is new: such a tab made an open file until now). Where 1.1.0 left two keys under one id, and a tab with the one the browser doesn't keep changed the password, a backup made after a reload, or in a tab that was open since before the first password, can be sealed with a key that the password doesn't open. No change to the file format or to what is stored. Cost: no further read, as the settings were read with the data already. A backup for a password that was typed or handed over takes one more key derivation, as long as an unlock. Tests: "a backup made in a tab that is behind another one" (`tests/folder-password.test.ts`), "the password was changed in another tab, and then the data is cleared" (`tests/cleared-data.test.ts`), and the journey "a password that is changed, locked, mistyped and forgotten" (`e2e/journeys/password.spec.ts`), with a second tab that is asked, with new devices that open the old and the new files, and with a folder picked in another tab while the new backup is offered.
+
 ### BUG-31. A restore cannot be completed when the folder holds a snapshot this device has not read
 
 Area: Sync, restore. Severity: Medium. Confidence: Confirmed by probe. Effort: M. Fix risk: High (it is exactly the overwrite the upload guard exists to stop). Worth fixing: Later.
@@ -1915,6 +1934,11 @@ Area: Investments, holding detail. Severity: Low. Confidence: Confirmed by readi
 **Stored data.** No repair.
 
 **Worth fixing.** Later. It is confusing more than harmful, but it is the only route to fix a mistyped deposit.
+
+**Checked again** (2026-12-31, by probe and in the browser, v1.5.0 and the code of that day). It still happens. A deposit of 100,000 rupees at 7% simple interest for a year should have been 90,000, so 96,300 is right at its end.
+- Quantity 1 with a cost of 90,000 gives 96,300. Quantity 90,000 with the cost left at 100,000 gives 107,000, and nothing says that nothing has changed. Quantity 90,000 without a cost gives 0, which the form says before saving.
+- A deposit that pays its interest out keeps the value it was added with: it still shows 100,000 after quantity 1 and a cost of 90,000, and a gain of 10,000 that never was. The form does say that the value stays, and asks for a new one.
+- A made-up quantity doesn't change how a deposit is sold later any more, as said above: the sale is typed as an amount.
 
 ### BUG-57. A manual exchange rate is applied on every keystroke while it is being typed
 
@@ -3325,7 +3349,7 @@ Area: Transactions, currencies. Severity: High. Confidence: Confirmed by probe a
 
 **Status. Fixed** (2026-12-26). An income or expense that is moved to an account in another currency keeps its amount in the old one: 1,200 rupees moved to a dollar account show as "Paid in INR", with 15 dollars charged. A transfer has no "Paid in", so its amount is worked out in the new currency, with the old one under the field ("Was ₹5,000. Type the exact amount if you know it."), and what arrived in the other account stays as it was. Each device keeps its own lists of rates by day, and the last list it had by the entry's own day counts, or its oldest one for an entry from before that. When that list doesn't have the currency, the newest one counts. The form names the day of the list, "From the app's rate of Dec 15, 2026", and says "the live rate" only of a list from today. The same goes for a new purchase or transfer, which still goes by the newest list: that one can be 12 days old when the phone was offline. A rate that was typed in Settings is called that. Either way the rate can be changed in the form. Without a rate the field is empty and Save is off, also when the type is then changed to Transfer, or "Paid in" to the account's currency: both took over the old number in the same way.
 
-1,200 rupees that are moved to a dollar account and back are 1,200 rupees again, in the same form and also later. What the bank charged for a purchase in another currency (80 euro, 101.37 dollars) is there again in the same form, as long as the 80 euro are unchanged. Once it was saved on an account in a third currency, that charge is gone, and back on the first account it is worked out from the rate. A transfer that was saved in another currency has its amount sent worked out from what arrived, or from the rate.
+1,200 rupees that are moved to a dollar account and back are 1,200 rupees again, in the same form and also later. What the bank charged for a purchase in another currency (80 euro, 101.37 dollars) is there again in the same form, and since BUG-144 another price goes by the rate it was saved with. Once it was saved on an account in a third currency, that charge is gone, and back on the first account it is worked out from the rate. A transfer that was saved in another currency has its amount sent worked out from what arrived, or from the rate.
 
 An entry can also be in another currency than its account without being moved: one device changes the currency of an account that has no entries yet, another one adds an entry at the same time, and the two are combined. The form took such an entry's number for the account's currency, both when it was saved as it was and when it was moved on (1,200 rupees became 96,000). It now opens as what it is, "Paid in INR" with 15 dollars charged, and is saved as that. A new entry of which only the number was typed keeps its number.
 
@@ -3646,7 +3670,7 @@ Area: Transactions, currencies. Severity: Medium. Confidence: Confirmed by probe
 
 **Confirmed how.** In a browser with the built app: after the correction the stored entry had 96 and 100, and the balance stayed at 24,900 where 24,880 is right.
 
-**Test.** `e2e/journeys/everyday.spec.ts` checks it in a browser (`untilFixed("BUG-144", ...)`): it notes the bug while it is there, and fails once it is fixed, so that the check becomes a plain one.
+**Status. Fixed** (2026-12-31). The charge follows the price by the rate the entry was saved with, until the person types a rate or a charge: a hotel for 80 euro, charged as 102.40 dollars, costs 122.88 when the price is corrected to 96. What was typed stays, whatever happens to the price after it. Opened and saved without a change of the price, both amounts stay exactly as stored, also when the date, the note or the account within one currency is changed. The line under the charge says which rate it goes by. Another currency on either side uses the app's rate, and back at the first two the entry's own counts again, now also with another price. The same goes for income, such as a refund. Left: a fixed fee in the charge grows with the price like the rest of it, so the exact charge has to be typed then. Entries that were saved with the old charge stay as they are. Tests: "the price of a purchase in another currency, corrected" and "a charge typed by hand is there again after a look at another account" (`e2e/journeys/everyday.spec.ts`), and the sections [144] in `tests/number-entry.test.ts`. The second one expected 112.50 dollars for 90 euro after a look at another account, by the app's rate. It is 114.04 now, by the rate of the entry: 90 x 101.37 / 80.
 
 ### BUG-145. An expense marked "reporting only" starts to move money when it is made a transfer
 
@@ -3672,7 +3696,7 @@ Area: Transactions, transfers. Severity: Medium. Confidence: Confirmed by probe 
 
 **Confirmed how.** In a browser with the built app: the stored entry had lost the mark, and both balances had moved as above.
 
-**Test.** `e2e/journeys/everyday.spec.ts` checks it in a browser (`untilFixed("BUG-145", ...)`): it notes the bug while it is there, and fails once it is fixed, so that the check becomes a plain one.
+**Status. Fixed** (2026-12-31). The entry keeps its mark when it is made a transfer, and the form shows the tick on a transfer that has it, with a line about what it does there. That includes the ones an import made. Unticked, the money moves in both accounts, and the tick stays in sight until the form is closed. A transfer without the mark isn't asked about it, as before. A new expense that is ticked and then made a transfer before it is saved keeps the tick as well. Test: "a "reporting only" expense made a transfer" in `e2e/journeys/everyday.spec.ts`.
 
 ### BUG-146. The bank entry of a settled deposit can be changed or deleted without a hint
 
@@ -3698,13 +3722,22 @@ Area: Transactions, fixed deposits. Severity: Medium. Confidence: Confirmed by p
 
 **Confirmed how.** In a browser with the built app: the form said nothing about the deposit, and after the change and after deleting, the stored sale still had 107,000 and named the entry.
 
-**Test.** `e2e/journeys/investments.spec.ts` checks it in a browser (`untilFixed("BUG-146", ...)`): it notes the bug while it is there, and fails once it is fixed, so that the check becomes a plain one.
+**Status. Fixed** (2026-12-31), as the small version: a hint, not a guide. The form of such an entry names the deposit, says what payout the deposit has on record and of which day, that a change here or deleting the entry doesn't touch that, and that Total return can then be wrong. After a renewal the entry is only what was left over, and it says that. For a payout in the deposit's own currency it also says where else to change the amount: in the "Sell" of that day in the deposit's history. "Delete" asks first there, and says the same about the record. Every other entry is still deleted at once. It goes by the sale that names the entry, so it is there for an entry of the bank that was picked when the deposit was settled too. Left, and the form gives no advice on it:
+
+- A payout in another currency can't be corrected easily. The sale also has what arrived (`received`), no form changes that, and Total return is off once the entry says something else. Removing the sale and adding it again under "Review" can put it right, but has limits of its own: "Review" only finds an entry that belongs to the deposit's own person and is still called "FD settled" with the deposit's name, and the date it suggests is the due date, not the day of the settlement, when the money arrived after that.
+- After a renewal, what was left over goes with what the new deposit took. The starting amount of that deposit is corrected in a form that asks for a quantity, and one that pays its interest out has a typed value beside it. In another currency the rest has the limit above, and "Review" doesn't find an entry of a renewal.
+- A deposit whose sale was edited in an old version that drops the link has lost it, and its entry shows nothing.
+- Undoing the import that brought a picked entry isn't covered.
+- When a part was sold on the day of the payout, the hint fits two sales of that day. The amount in it says which one is meant.
+- The type of the entry can still be changed to an expense or a transfer, and the hint says nothing about that in particular. The bank then loses the money, as before.
+
+Tests in `e2e/journeys/investments.spec.ts`: "what a settled deposit paid is put right afterwards, as its entry says", and in the journey of the deposit that pays out "the payout's entry in the bank says that it belongs to the deposit", "the payout's entry is deleted after all" and "what is left over from a renewed deposit isn't called its payout".
 
 ### BUG-147. The exchange rate service is believed whatever it answers
 
 Area: Exchange rates. Severity: Medium. Confidence: Confirmed by probe and in the browser. Effort: S. Fix risk: Low. Worth fixing: Yes.
 
-- **Performance and storage.** A look at the 166 rates of an answer takes 0.02 ms (measured in Node), once for each answer. No request more. The stored rates keep their shape, about 3 KB a day on this device only, so no other device or version sees anything of it.
+- **Performance and storage.** Measured in Node with 166 rates a day, for none, one and five currencies that the service dropped. With a year of days: 0.3 to 0.4 ms per answer (0.05 ms before), and 0.1 to 0.2 ms when the app opens or reads what another tab stored. With ten years: 1 to 2 ms each, and up to 5 ms the first time. Under 0.1 MB more memory for the rates of now. While a rate is kept, the Dashboard also looks through the entries to see whether a figure uses it, about 1 ms for 10,000. Going through 200,000 entries with ten years of rates, as the monthly chart does, takes about 0.1 s with US dollars as the display currency, as before, also with one currency missing for good, on one day of each month, or five on every other day. In another display currency it took far longer before (B07). While a screen is open that takes under 1 MB more memory, and some 4 KB for each day that lacks a currency which the days before it have (B07). No request more, also not for past rates. The stored rates keep their shape, about 3 KB a day on this device only. The row of a day leaves out a currency that got no usable rate on that day, as it did before when the service left one out.
 
 **What happens.** Any answer that says "success" is stored and used, whatever numbers are in it. A currency that is missing from it is gone: the app then has no rate for it, counts its accounts as 0 and says so on the Dashboard. A rate that can't be right is used for all totals.
 
@@ -3722,7 +3755,22 @@ Area: Exchange rates. Severity: Medium. Confidence: Confirmed by probe and in th
 
 **Stored data.** None. The next good answer puts things right.
 
-**Test.** `e2e/journeys/trouble.spec.ts` checks it in a browser (`untilFixed("BUG-147", ...)`): it notes the bug while it is there, and fails once it is fixed, so that the check becomes a plain one.
+**Status. Fixed** (2026-12-31). As suggested. A value that isn't a finite number above 0 is no rate. A currency that is missing from an answer, or more than 3 times off its last rate, keeps the last one (`P/domain/known-rates.ts`). This is for the currencies that Settings has a field for, and those of accounts and investments. Settings lists the kept ones with the day the rate is from, and a rate that was refused can be taken with "Use". The Dashboard shows a note when a figure on it uses a kept rate. An answer without any rate, or one that isn't for one US dollar, is refused as a whole, and the rates stay as they were. Nothing new is stored: the row of a day has only the rates of that day, so the rows say from when a kept one is.
+
+A kept rate counts for now. A past day whose row lacks a currency goes by the last rate before it, when that is at most 6 days old, as a day without a row does. With an older one it has none, so that an old rate never passes for that day's. Portfolio return and Total return then leave the holding or account out, and say which and why. The totals of income and expenses say in which currencies they left entries and interest out. A live price can come in a currency that Settings doesn't list. Such a rate is never kept: the price is left out with a reason, as before, and also when the rate is more than 3 times off the row before. Once an account or investment is in that currency, its answers are checked like the others.
+
+Left:
+- The refused figure is only in memory. After the app is opened again within the hour, the button is back with the next answer or with Refresh rates. When the kept rate is from the same day, the line about it is back only then too.
+- The first rate ever for a currency has nothing to be compared with. When that one was the mistake, the right one has to be taken by hand. An error of less than 3 times isn't noticed.
+- A currency that wasn't looked at for so long that it really moved more than 3 times has to be taken by hand.
+- For a currency that Settings doesn't list, a wrong rate is believed when it comes on two days in a row, or right after a day that had none for it. A price in that currency is converted with it until a good one comes.
+- When the first account or investment in a currency is added right after its rate jumped, the newest rate counts as it is, as before, and nothing is said. The next answer is compared with that one.
+- After a real reset, the days until "Use" was tapped go by the old rate, for up to 6 days, and have none after that.
+- When the display currency itself has no rate on a past day, nor in the 6 days before it, a return goes by today's rates for that day, as before, and says that it is approximate. While the currency is still missing today, that day has no rate, and the returns name what they leave out. The totals of income and expenses always leave that day's entries in other currencies out, and say so (B07). Net worth over time has a gap at such a month end (B05).
+- A gap on a past day is only filled for the currencies that Settings lists and those of accounts and investments. An entry in another one is left out on such a day, as before, and the totals now name its currency.
+- A version before this one shows no rate for a currency that the newest row leaves out, as it always did, until its next good answer.
+
+Tests: "a wrong date, wrong rates and a browser whose data is cleared" and "days whose rates had no rupee, and what they do to the returns" (`e2e/journeys/trouble.spec.ts`), "BUG-147" in `tests/store.test.ts`, and "[fx] parse" in `tests/services.test.ts`. Each rule was broken on purpose, and a check failed.
 
 ### BUG-148. A merge can suggest an older name over a newer one, for a record that was deleted and kept
 
@@ -3746,7 +3794,17 @@ Area: Sync, merge. Severity: Medium. Confidence: Confirmed by probe and in the b
 
 **Stored data.** None to repair. A name can be typed again.
 
-**Test.** `e2e/journeys/sync.spec.ts` checks it in a browser (`untilFixed("BUG-148", ...)`): it notes the bug while it is there, and fails once it is fixed, so that the check becomes a plain one. `tests/crash/random.test.ts` meets it now and then and says so.
+**Status. Fixed** (2026-12-31). What a merge keeps against a deletion gets its later time as written by the app, with the last edit of a person noted beside it (`keptCopy` in `src/lib/sync/merge.ts`). So a change that a person made on another device meanwhile is picked. It is the same for one that comes back when a snapshot is loaded (`revivedOver` in `P/state/store.ts`). A restore from a backup is a decision about what the record says, so that is still an edit, with the exceptions of before (see BUG-155). This goes for names, accounts, investments, recurring rules, typed values and rows of imported files.
+
+- The figures of an investment go by a person's last edit too. A typed value that a merge kept, that the undo of an import put back, or that the app wrote again, no longer counts as typed at that time (`typedTime`). When a purchase or sale was entered between the two, the investment shows a dash where it showed the old value for all units (as in BUG-22 and BUG-155).
+- A save by a person takes the app's note off the record (`stampEdits`). The random test found a case where the two were saved in the same millisecond, and the edit counted as the app's.
+- Left: an entry of a person's own that a merge keeps only because no other entry is there for a row of a file (reason "in-file") still counts as edited at the merge, so an amount that a person corrected on another device meanwhile isn't picked. Picking it by hand counts on that device only, and the next one suggests the kept entry again, as in 1.5.0. Versions 1.2.0 to 1.5.0 know such an entry only by that text (`forRows`, `keptForRows`). With the last edit noted instead, a device on 1.5.0 kept it beside the row itself, and the purchase counted twice. It can change once no device is on those versions.
+- Left, as in 1.5.0: an expense, income, transfer or trade that a person typed, and a payment of a recurring rule (`keptAsEdit` in `P/state/store.ts`). When a merge or a loaded snapshot keeps one against its deletion, it counts as edited then, so an amount that was corrected on another device meanwhile isn't picked. The merge asks and shows both. The same fix doesn't fit these. Such an entry can stand for a row of a bank file, and another copy of it can have been kept for that row (the point above), which counts as edited then. With its own last edit the kept copy loses to that one, that one to a second deletion, and the deletion to the kept copy: when it was tried, three devices asked in turns for ever, or lost the entry, where 1.5.0 settles. Nothing tells the device that keeps it whether there is such a copy. For a payment of a rule, the time of an edit is also all that tells that a person wants it.
+- Older versions: 1.2.0 to 1.5.0 read the note, so their merges pick the newer name as well once this version did the keeping. When they do the keeping themselves, the old name still wins, until they are updated. 1.1.0 doesn't read it.
+
+Cost: about 65 bytes on a record that is kept against a deletion, as said above (66 in fact), and 78 on one that had no edit time, as it gets that as well. The random test no longer passes over these cases: what is there at the end has to be what a person saved last. For a record that is there again after its deletion, it can also be what a person saved after the copy that came back.
+
+**Test.** The journeys "a tablet that was away for months, and one payout recorded on two devices" and "one device still has the release before this one" in `e2e/journeys/sync.spec.ts`, "[deletions] what a merge keeps against a deletion wins over no edit that a person made meanwhile" in `tests/deletions.test.ts`, "stampEdits" in `tests/store.test.ts`, and `tests/crash/random.test.ts`.
 
 ### BUG-149. The form for a category drops fields it doesn't know
 
@@ -3848,6 +3906,12 @@ Area: Sync, messages. Severity: Medium. Confidence: Confirmed by probe. Effort: 
 **Effort and risk.** S. Low: the time of saving is set by this device for each upload, so no other file has it.
 
 **Stored data.** None.
+
+**Status. Fixed** (2026-12-31). The check after an upload leaves out a file with this device's id, this version, this time of saving and this name, and deletes it with one request. The clean-up of old files wouldn't have taken it: that starts at 1,000 files. Checked in Chromium: a POST on a connection that was used before, broken before the answer, reaches the server twice, and the app hears of the second only. Asking Drive for the id of a new file first would keep the second one from being made, for one request more at the first upload after each start. A file that differs in one of the four is still a conflict, and is never deleted.
+
+Left: when the second file can't be deleted either, it stays in the folder. This device goes on as usual. Another device that opens the app before this one has sent its next change is asked to review a file that says the same as it has.
+
+**Test.** "[google/sync] the browser sent a new file twice" in `tests/google.test.ts`, and the journey "a Drive that fails, stalls, loses answers, is full and is put in the bin" in `e2e/journeys/trouble.spec.ts`.
 
 ### BUG-153. A new release whose page arrives without its scripts opens empty, also offline for ten minutes
 
@@ -3967,8 +4031,8 @@ Left:
 
 - A price typed over by hand on the device that restores, which the other device never got, while that one fetched the price of the same day again: the merge asks, and starts on the restored price of that day.
 - A device on version 1.1.0 or 1.2.0 doesn't read that note. Its merge starts on the restored value too, but it shows the value where this version shows a dash: for 10 units with a value of 1,000 and 5 more that were entered later, it says that the 15 are worth 1,000. Typing a value there or updating the app puts it right.
-- A merge in which a person keeps a typed value that the other device deleted gives it the time of the merge, without a note, so there it does count for a purchase entered after it. It was so before.
-- A backup of another device that has a record in a later state than this one: it keeps its own time and not that of the restore. A record that isn't here at all does too. A deletion or an edit on a third device that came after that time then wins, and the merge asks. Otherwise a new device that starts from an old backup would win over everything that was changed since.
+- A merge in which a person keeps a typed value that the other device deleted gave it the time of the merge, without a note, so there it counted for a purchase entered after it. Since the fix of BUG-148 it no longer does.
+- A backup of another device that has a record in a later state than this one: it keeps its own time and not that of the restore. A record that isn't here at all does too. A deletion or an edit on a third device that came after that time then wins, and the merge asks. Otherwise a new device that starts from an old backup would win over everything that was changed since. Since the fix of BUG-174 such a record gets the time of the restore when the copy here was written later. That is for deletions only: beside an edit it counts for what it did. A typed value is the exception, as its note makes the time of the restore count as an edit. So there the restored value wins over an edit made on another device before the restore, where 1.5.0 suggested that edit when the app had written the value here again. The merge asks.
 - With a clock that is more than a day wrong the merge can't compare the times, and starts on the copy of the device it runs on, as for any edit. With one that is wrong by less, for example by 5 or 20 hours, it takes the times as they are, so it can start on the wrong copy when both devices changed a record within that time. It asks each time.
 - The merge calls the time of the restore "Edited", and a value typed for what a sale left can read "(edited since)" in the question before that sale is deleted.
 - An import that version 1.1.0 made, undone after a restore that changed back an account, category, person or investment which that import had created: it stays, and the app says that you changed it. That version kept no copy of what an import created, so the undo goes by the edit time. It can be deleted by hand.
@@ -4199,8 +4263,8 @@ Without a rate nothing is saved on the transfer, and the payments that are recor
 Left:
 - A payment that falls due on a device without a rate is recorded as before, as if nothing had arrived. A device with a rate puts it right.
 - Two devices that are both on an older version go on taking turns.
-- What the app writes counts as newer than an older deletion. When a person deleted such a transfer on one device and hasn't sent that, and another one saves what arrived on it after that moment, the merge asks, and keeping it is chosen in advance. Nothing in the record tells this from an undone import, which means to bring the entry back. The dialog says that the app saved it and nobody changed it by hand.
-- With one device on this version and two on v1.2.0, that can go round without end: one edited the transfer, one deleted it after that, and this version saved what arrived after the deletion. Picking the other answer once ends it. Three devices on this version settle by themselves. BUG-174 is the same through an import.
+- What the app writes counts as newer than an older deletion. When a person deleted such a transfer on one device and hasn't sent that, and another one saves what arrived on it after that moment, the merge asks, and keeping it is chosen in advance. Nothing in the record tells this from an undone import, which means to bring the entry back. The dialog says that the app saved it and nobody edited it since.
+- With one device on this version and two on v1.2.0, that can go round without end: one edited the transfer, one deleted it after that, and this version saved what arrived after the deletion. Picking the other answer once ends it. Three devices on this version settle by themselves. BUG-174 was the same through an import.
 
 Tests: the journey "an old transfer from another currency into a card, on two devices with rates of their own" (`e2e/journeys/cards.spec.ts`), and `tests/other-currency.test.ts`, sections [162].
 
@@ -4538,7 +4602,33 @@ Area: Sync, merge, import. Severity: Medium. Confidence: Confirmed by probe. Eff
 
 **Stored data.** Up to about 65 bytes on such a record, in the field `author` that is there already. Edit times change.
 
-Test: "[three devices] BUG-174, open" in `tests/two-devices.test.ts`. It passes while the bug is there, and says what to turn round once it is fixed.
+**Status. Fixed** (2026-12-31). When a merge keeps the copy that was written earlier, that copy gets a time just after the other one's, as written by the app, with the person's last edit noted (`keptOver` in `src/lib/sync/merge.ts`). It then counts for more than a deletion that the other copy counts for more than, so nothing goes round. It is the same when a person picks that copy by hand, and when both say the same. A time that is more than a day ahead of this device's clock isn't taken over, and a copy without a time gets none.
+
+Two copies don't pass their time on or take one over. A payment that the app added for a recurring rule and that nobody touched (`MergeContext.untouched`) counts for nothing against a deletion, whenever it was written. With its time taken over, a payment that was corrected and then deleted came back. And an entry that was kept for a row of a file (`forRows`, see BUG-148) has one time for the edit and the write. With a later one it would win over a correction made in between. A copy that a person picks over it by hand doesn't get its time either: it would stay beside the row on a device that has the row as an entry, and the purchase would count twice. So with such an entry a merge can still ask again, as before, for example when it is deleted once more and the app then writes an old copy again on a third device.
+
+A model tried every order of up to four steps (edit, delete, import, undo it, restore a backup, a write of the app, keep, pick the other copy, sync) of one typed entry on three devices, from six states, five of them with such an entry. In none does this version go round where 1.5.0 settles, and it settles in many where 1.5.0 goes round. Of five steps, without the undo and the restore, there are 8 where it goes round and 1.5.0 doesn't: somebody picks an older copy over such an entry by hand and deletes it later, and somebody on another device then picks that older copy by hand too. Picking the other answer once ends it.
+
+Left: a trade that the form made a value of ("Update current value"). `keptAsEdit` doesn't have typed values. So when another device kept its copy of that trade for a row of a file, and both the trade and that copy were deleted, a value that a person then keeps by hand can make three devices ask in turns, as above, or end with the trade, with the trade beside the row itself, so that it counts twice, or with nothing in its place. 1.5.0 settles there, with the value. Each device asks before it changes anything, and picking the other answer once ends it.
+
+A kept copy counts for no more than before beside another one, but for what is left below and when it had no edit time, like a row of a file that nobody edited (`keptAt`, `newerTimes`). That one counts from when it was kept, as it did, and the merge says "Saved by the app" of it. What the app makes of an entry, as the undo of an import does, has the time of the same edit, and between two of one edit the later write wins. A merge that kept an imported transfer would win over the undo of that import with its later time, and savings would be too high on all devices. So the note also says when the copy had been written before it was kept, and between two of one edit that counts. Left, as in 1.5.0: an entry that a person had typed, that a file then made a transfer, and that was kept against a deletion. That counts as an edit (see BUG-148), so it wins over an undo of that import on another device. Left too: two devices worked out different amounts for what arrived on an imported transfer (BUG-162), and a merge kept the copy whose amount was worked out earlier. The next merge writes the other amount on it (`alignMoney`), with a time after both, and that wins over an undo of the import that a third device had made before. When the copy was kept against a deletion it was so in 1.5.0. When it was kept over a later copy it is new. The merge asks.
+
+- That is in one or six digits more in the time of the edit, which 1.2.0 to 1.5.0 read as the same time. They don't know what the digits say, so for them the time is a millisecond early on what a person had saved: an undo wins there too.
+- Left, only with two devices on 1.5.0: one undoes the import of an entry that this version had kept, so its copy has that earlier time. The other one still has the imported entry as it was, takes that for the newer one, and suggests it. This version suggests the undone one, so they can ask in turns. Picking the undone one there ends it, and so does the update.
+- Left, only beside a device on 1.5.0: a name, an account, an investment, a recurring rule, a typed value or a row of a file that somebody chose to keep can be suggested for deletion again. When that device still has the copy from before, it takes its own, which is a millisecond newer for it, and the later time is gone. Each device asks before it deletes it, but a person who takes the suggestions loses it. With 1.5.0 on all devices it stayed.
+- A restore of a backup goes the same way. When the backup has a newer copy than the one that was kept here, that copy is written with a time after the kept one's (`restoredOver`). With its own time the next merge took it for deleted. It is the time of the restore, as that is a decision made now, so a deletion made elsewhere before it doesn't hold either.
+- 1.5.0 still has the fault with the undone import where it does the keeping, until it is updated.
+- An entry that was corrected on one device, deleted on another, and then written again by the app on a third stays, as the app's write is newer than the deletion. When the device that deleted it had read the same purchase from a file as an entry of its own, both are there then. 1.5.0 ends the same when nobody had corrected it. With the correction it went round there, or ended with the row alone.
+
+It is not the time of the merge, as suggested above. A deletion that was made after both copies were written still counts then, and two devices that keep the same copy write the same record, so there is nothing to ask about.
+
+- Other ways that were looked at. Judging a deletion by a person's last edit too ends the round, but then a row that a file brings back after its deletion goes again. Judging two copies by the last write ends it as well, as in 1.1.0, but then a bank file wins over a person's correction. Marking a copy only when a deletion of it is known isn't enough: the device that has the row back from the file no longer remembers that deletion.
+- In the case above the last question comes at turn 3, and all three have the 122. When the deletion is the last of the three, all three end without the entry.
+- 5,400 random histories of three devices (import, correct, delete, sync, categories): all settled and all three agreed. Of 1,600 with 1.5.0 on all three, 5 never settled.
+- Beside an older version it can still go round: with 1.5.0 on one of the three it did in 2 of 1,800 histories, as before. It can also be where 1.5.0 on all three settles: a person keeps a name, an account, an investment, a recurring rule, a typed value or a row of a file against its deletion, and the device on 1.5.0 has an own edit of it from before that deletion. It ends once all are updated, or when somebody picks the other answer once.
+- Cost: about 65 bytes on such a copy (66 when a person had saved it), here and in every snapshot, until a person saves it again. An example: 500 rows that were corrected here, and whose file another device read later, take 26 to 33 kB. The note of a restored value (BUG-155) gets about 20 bytes longer, as both times stay in it. A merge of 200,000 entries takes as long as before (0.33 s). When the app had written all 200,000 again on the other device it takes about 0.7 s longer, so 4 ms for 1,000 of them.
+- The merge says "kept by the app with the time" of such a copy, as what the record says stays the same. When both copies are of the same edit, and the one that it suggests shows the earlier time, it says that the app set the later one, not an edit. That can be the time of the merge, the load or the restore that kept it, or a time just after the copy or the deletion it was kept over. Beside a deletion it says that the app saved the entry after it was deleted, for example as it was imported again or kept in a merge.
+
+Test: "[three devices] a corrected row, its deletion and the same file again" in `tests/two-devices.test.ts`, "[deletions] of two copies a merge keeps the one that was written earlier", "[deletions] an entry that stands for a row of a file" and "[deletions] what a restore changes back has the time of the restore" in `tests/deletions.test.ts`, and the journey "a tablet that was away for months, and one payout recorded on two devices" in `e2e/journeys/sync.spec.ts`.
 
 ### BUG-175. Help that nobody asked for opens when an ⓘ comes up under a resting mouse, and can cover the × of the window
 
@@ -4680,7 +4770,7 @@ Area: Sync, restore, deposits. Severity: Low. Confidence: Confirmed by probe. Ef
 
 Area: Import. Severity: Medium. Confidence: Confirmed by probe. Effort: S. Fix risk: Medium (which entry a row is asked about). Worth fixing: Yes.
 
-- **Performance and storage.** Performance: small, at an import only. Not measured yet. Storage: None.
+- **Performance and storage.** Performance: at an import only. Comparing 3,000 rows with 200,000 entries takes 0.50 s instead of 0.43 s, and 1.4 s instead of 0.4 s when all of them have one amount. With the first question answered "different", a tap in the review takes 14 ms instead of 7 ms with 305 rows that look like an entry, and 0.24 s instead of 0.01 s with 3,000 of them. An import with "a different payment" about a recurring payment looks for the open questions of that rule first, in about 40 ms for each such rule with 200,000 entries. Storage: None.
 
 **What happens.** Rent, 25,000, is a recurring payment due on Mar 1. On the same day the person types 25,000 to their parents, from the same account. The bank's file has "NEFT PARENTS 7" on Mar 1 and "NEFT SHARMA 88", the rent, on Mar 2. The review asks whether NEFT PARENTS 7 is the rent, and whether NEFT SHARMA 88 is the one to the parents. "The same" for both is right for the money. A truthful "a different payment" for the first brings that row in a second time, and 25,000 counts twice.
 - When the person had said before, under Transactions, that the two are different payments, the review says nothing more. "Doubles from imports" in Settings lists the pair.
@@ -4696,6 +4786,19 @@ Area: Import. Severity: Medium. Confidence: Confirmed by probe. Effort: S. Fix r
 **Effort and risk.** S. Medium: it changes which question is asked, so files without any recurring payment need to be compared before and after.
 
 **Stored data.** None.
+
+**Status. Fixed** (2026-12-31), and not by the suggested order alone. The cause: the review compared each row with one entry only. When the two rows were asked about crosswise, a truthful "no" to both left each row beside the entry that it is, and nothing asked about that. The order helps only when the bank's row has words that the app can recognise.
+- **A second question.** After "different payments", or "It is this one", the review looks at the rows that come in as new by that answer and at the entries that no row is. Where two of them have one account, amount and direction within the same days as before, it asks "Is this row another entry you already have?", never about two that were shown together before (`alikeAgain` in `P/domain/import/review.ts`, `stillAlike` in `matches.ts`). The import waits for the answer. After "the same" nothing more is asked.
+- **The order.** A row goes first to the recurring payment whose name it has, up to 10 days off, as before. Then to an entry whose words it has, or that has its words, up to 4 days off, and the rest by the days alone. So "NEFT PARENTS 7" is asked about with "Parents" at once, and the second question is rare.
+- "Of two entries as near, the typed one first", as suggested, isn't in. It made questions wrong that were right, and with the second question it gains nothing.
+- Measured with 252 made-up months, each with a rent and another entry of the same amount, every question answered truthfully. Each has up to 5 days until the bank takes it. With a recurring rent 142 ended with one too many or more, and 42 now, whatever the words are. With two entries typed by hand it was 156 to 161, and 77 now. All 42 and 77 have a typed entry whose row is 5 days off, which is further than such an entry is looked for.
+- Measured with 48,000 random files, with and without recurring payments and words. With 40 different amounts, 171 to 253 rows in about 17,000 came in twice after truthful answers, and 0 to 2 now. With only 3 different amounts it was 1,996 to 2,743, and 4 to 288 now. Without a word in common the first question is the same as before in every file. The second question comes in 21 to 188 of 4,000 files with 40 amounts.
+- Measured with 25,000 small files that have one amount only, within some days. Answered truthfully, with "It is this one" where it helps, 9,475 ended wrong before and 840 now. By a person who only says "the same" or "different" it was 12,067, and 4,422 now.
+- **Worse than before in a few.** In 38 and 161 of those 25,000 files one more counts twice now. There a new row has the words of an entry that is another payment: "UPI NETFLIX 1", a second one, is asked about with "Netflix" first, and the row that is that entry only after it, or as "another row of the file". Without the order by words no file was worse than before, but more ended wrong: 1,093 and 6,075.
+- Measured with 14,100 made-up stories of a month or two, with this and BUG-187 together: one or two recurring payments of one amount, by the month or the week, entries typed before and after them, changes, files, and in 300 of them two devices. All questions were answered truthfully. In 2,613 less counts twice at the end than before, and in 8 more. In those 8 a "no" about one entry closed the question about another one, which had been asked about first before.
+- **A question that is still open under Transactions.** "A different payment" about a row was noted as "no other entry is this payment", and that closed the open question about an entry that was typed. While the app asks such a question, the rule doesn't note it now. The app remembers which rows the review asked about, and Transactions doesn't ask about those again, or about an entry that stands for one of them (`apart` in `P/domain/recurring.ts` and in the state). That is in memory only, until the app is closed or the import is undone. Of 300 made-up cases with a question open, 170 ended with one too many before, and none now. When the app is closed between the import and the answer, 108 of them still do.
+- **Left.** There is no third question. With three or more entries and rows of one amount within some days, two that are the same and were never shown together can be left, also when there are words. And an entry typed by hand isn't looked for more than 4 days from its row. When the app is closed after the import, before a question that was open under Transactions is answered, or when that is answered on another device, the app can ask about the row once more and before the entry that was typed. A truthful "no" then closes the question about both, as a "no" there always does.
+- Tests: "[again] two of one amount" and "[same] two typed by hand of one amount" in `tests/import-matches.test.ts`, "[two of one amount] an entry typed by hand beside the payment (BUG-181, BUG-188)" in `tests/recurring-file.test.ts`, "[another payment] while Transactions still asks about another entry (BUG-181)" there, a step with "UPI 4471" in the first journey of `e2e/journeys/import.spec.ts`, and one with "UPI 99" in "payments that are there already, and what a recurring one holds on to" in `e2e/journeys/recurring.spec.ts`.
 
 ### BUG-182. Two recurring payments of one amount: near the end of a file the import can ask about the wrong one
 
@@ -4810,7 +4913,7 @@ Tests: in `tests/recurring-screen.test.ts` "[recurring] a balance that was corre
 
 Area: Recurring payments, import. Severity: Medium. Confidence: Confirmed by probe. Effort: M. Fix risk: Medium (what a "No" means for entries that come later). Worth fixing: Yes, with BUG-181.
 
-- **Performance and storage.** Performance: small, when the app looks for due payments. Not measured yet. Storage: none if an answer counts for the entries that were there when it was given. Needs OK if that has to be stored.
+- **Performance and storage.** Performance: a payment with such an answer costs as much as one without. The look for due payments takes 77 ms before and after, with 200,000 entries, 20 rules and ten such answers. With 6,000 weekly payments and an answer for each one it takes 0.3 to 0.7 s instead of 0.05 s, about as long as it does without any answer. Storage: none for the first "No" about a payment, and 29 bytes when a person says it once more about another entry of the same day. 15 more for each further day of that rule. Approved by the owner on 2026-12-31.
 
 **What happens.** Netflix, 1,237, is due on Feb 28, 2027. A file has "SHOP 7" of 1,237 on Feb 27, and the person says that it is a different payment. Later they type "Netflix", 1,237, for Mar 3 by hand. Nothing asks, and both count: 1,237 too much. The same after "No" under Transactions.
 
@@ -4822,13 +4925,26 @@ Area: Recurring payments, import. Severity: Medium. Confidence: Confirmed by pro
 
 **Effort and risk.** M. Medium: the question must not come back for the entry that was answered (BUG-184 is such a case).
 
-**Stored data.** None, or a new optional field, see above.
+**Stored data.** No new field. `resettled`, which says how often something was said of a day, counts a second "No" too.
+
+**Status. Fixed** (2026-12-31). An answer counts for the entries that were there when it was given. One that a person types after it is asked about under Transactions, by the same measure as any other. No time is stored for it: the app writes the rule with each answer, so the time of the rule's last write says what came later (`saidAt` in `P/domain/recurring.ts`). It holds for answers from before this version too.
+- While nothing else looks like the payment, the question doesn't come back for the entry that was answered, also not when a person changes it, or deletes it and types it again.
+- A row of a file that comes later isn't asked about because of this. The review of its file does that.
+- A second "No", about the entry that came later, is counted (`resettled`). Else the two copies of the rule on two devices would differ in the time only, which a sync takes for no difference. It could keep the older copy, and the question came back after each answer.
+- **Left.** The time is that of the rule's last write and not of each answer. In these cases an entry that is typed later isn't asked about, and both count, as before:
+  - The rule is changed, or another question about it is answered under Transactions, while the question about that entry is open. To keep the question, the time of each answer would have to be stored. An answer in an import leaves it open, but for one case: the rule names a row of an import that was undone, and the file is read again.
+  - The answer was given in an import that was undone, and the file wasn't read again. Before, the app did ask here when the import had compared the row with another entry and not with the recurring payment.
+  - The entry was typed on another device before the answer, and arrives after it. One that was typed on a device whose clock is ahead is asked about once that time has come.
+  - The answer was about a row that is an entry typed further off, so it is no entry of its own any more. The same when the recurring payment itself stands for another row of a file.
+  - One device says "No" to two entries that came later, and another one "Yes, the same" to a third before the two sync. The "No" counts as the later word, and the payment is back.
+- **Asked once more.** An entry that was answered can be asked about again, and a second "No" ends it. An entry has the time of its last edit only, so that happens when another entry or a row of a file looks like the payment too, and a person changes the answered one or merges its category. It also happens when a merge keeps the entry for a row of a file, and when it was deleted and a restored backup brings it back. It happens as well when a device that still has v1.5.0 holds the older one of two copies of the rule: it is asked once it has been updated.
+- Tests: "[the same payment] typed after the answer (BUG-187)" and "from two devices" in `tests/recurring-same.test.ts`, and a step in "payments that are there already, and what a recurring one holds on to" in `e2e/journeys/recurring.spec.ts`.
 
 ### BUG-188. The import can bring a row in twice after a truthful "It is this one" too, not only after "A different payment"
 
 Area: Import, recurring payments. Severity: Medium. Confidence: Confirmed by probe. Effort: S. Fix risk: Medium (which entry a row is asked about). Worth fixing: Yes, with BUG-181.
 
-- **Performance and storage.** Performance: small, at an import only. Not measured yet. Storage: None.
+- **Performance and storage.** Performance: as BUG-181. Storage: None.
 
 **What happens.** The other half of BUG-181. "SHOP 9", 1,237, is typed on Jan 25, 2027, and is also in the bank's file. Netflix, 1,237, is due that day, and the person says that it is the row of Jan 30, which is true. SHOP 9 of the file then comes in a second time without a question, and 1,237 counts twice.
 
@@ -4841,6 +4957,8 @@ Area: Import, recurring payments. Severity: Medium. Confidence: Confirmed by pro
 **Effort and risk.** As BUG-181.
 
 **Stored data.** None.
+
+**Status. Fixed** (2026-12-31), with BUG-181. SHOP 9 of the file is asked about with the SHOP 9 that was typed, and the row of Jan 30 with Netflix. Without such words, "It is this one" frees the row that was asked about first, and the second question then asks about that one. Tests: "[two of one amount] an entry typed by hand beside the payment (BUG-181, BUG-188)" in `tests/recurring-file.test.ts`, and "[again] two of one amount" in `tests/import-matches.test.ts`.
 
 ### BUG-189. An entry "for reporting only" is never compared with a recurring payment, and nothing says so
 
@@ -5130,6 +5248,302 @@ The Allocation card did the same by type: "Owed to you, 0%, $0" once somebody ha
 
 **Status. Fixed** (2026-12-31), approved by the owner. Cash below half a cent counts as none in either card now: no row, no text and no note. A type whose investments are all worth 0 has no row by type now either, as in the other two lists. The same leftover could put a person who has nothing in the filter "Whose money", which is fixed with it. Tests: "an emptied account has no row" in `tests/exposure.test.ts` and a check in the journey "a deposit that pays out, and a flat that is let".
 
+### BUG-203. A second tab brings an old password back, without a word
+
+Area: Password, two tabs. Severity: Medium. Confidence: Confirmed by probe and in the browser. Effort: S. Fix risk: Medium (every way to set, change, reset or enter a password). Worth fixing: Yes.
+
+- **Performance and storage.** One more read of the settings, once, when another tab has set or changed the password. Otherwise as many as before at each step (counted), no request more, and nothing stored differently.
+
+**What happens** (seen in v1.5.0). The app is open in two tabs of one browser, without a Google Drive folder. In the second tab, tap "Require password again". In the first one, change the password from "one" to "two". The second tab refuses "two" and opens with "one". From then on "one" is the password again, also after a reload, and "two" opens nothing. Nothing says so, and the next backup needs "one".
+
+The same with a folder, while Google Drive can't be reached. And when two open tabs each set a first password, the later one replaced the other: a backup that was made with the first one stayed as it was, but this device had another password than the first tab said.
+
+**How likely.** Rare: it needs two open tabs, of which one is locked, or a first password that is set twice. No entry is lost, and the old password is one that the person knows.
+
+**Decided.** The owner asked for the fix on 2026-12-31.
+
+**Status. Fixed** (2026-12-31). Tabs share what is stored and not what they hold in memory. A locked tab went by its own copy of the password file, which it had read when it was opened, and wrote that one back.
+- A tab now notices that the stored password file is another one before each step with a password, and goes by that. The tab that is behind refuses the old password and takes the new one.
+- A new password file is stored only in place of the one that the step began with. When two tabs set or change the password in the same moment, the second is told "The password was set or changed in another tab just now, so the one you entered here wasn't taken. Try again."
+- A first password is refused when another tab has already set one: "That password wasn't taken. This browser already has another one, entered in another tab: use that one." The tab then goes on with that one, without asking for it, as it would after a reload. When the other tab has locked it since, this one shows that it is locked.
+- Tests: "[BUG-203]" in `tests/folder-password.test.ts`, and the journey "a password that is changed in one tab while another one is locked, with no Drive folder" in `e2e/journeys/password.spec.ts`.
+
+### BUG-204. Undoing an import takes out the payout of a settled deposit without a word
+
+Area: Import, fixed deposits. Severity: Medium. Confidence: Confirmed by probe and in the browser. Effort: S to M (estimate). Fix risk: Low. Worth fixing: Yes.
+
+- **Performance and storage.** Estimate: next to nothing, and only when an import is undone. Storage: none.
+
+**What happens.** A deposit can be settled with an entry that is in the bank already, for example one that an import brought. Undoing that import later takes the entry out. The question before it and the message after it don't mention the deposit.
+
+Steps:
+1. City Bank has 1,000 rupees. A deposit of 100,000 rupees at 7% simple interest runs from Dec 15, 2025 to Dec 15, 2026.
+2. Import a file into City Bank with a purchase of 250 and a credit of 107,000 "FD CLOSURE 0042".
+3. Settle the deposit into City Bank and pick that credit under "Already in this account?". City Bank has 107,750.
+4. Undo the import in Settings.
+
+What should happen: before anything is taken out, the app says that one of the entries is the payout of the deposit, and what becomes of the deposit.
+
+What happens instead: the question says "This takes out what it added (2 transactions), including rows you edited since", and then "Import undone. Took out 2 transactions." City Bank is back at 1,000. The deposit stays settled, with a sale of 107,000 that belongs to an entry that is gone. So net worth has neither the deposit nor its money: it is 107,000 too low.
+
+Importing the file again doesn't put all of it right:
+- Into the same account: the money is back, and so is the tie to the deposit. But the entry isn't left out of reports any more, so 107,000 counts as income. It should be 0, as the money only moved.
+- Into another account, because the first one was the wrong one: the money is there, but nothing ties it to the deposit. The 107,000 counts as income here too, and "Review" isn't offered.
+
+Seen in v1.5.0, and in the code of 2026-12-31.
+
+**How likely.** Rare. It takes an import that is undone after a deposit was settled with one of its rows, on the same device and within 30 days. The usual reason to undo is a file in the wrong account, and then the second case follows.
+
+**What is right.** The bank's balance is right for the entries that are left. No entry is lost for good while the person has the file. There is a way back, but nothing on the screen names it: remove the "Sell" from the deposit's history, change the note of the bank entry to "FD settled: " and the deposit's name, and tap Review. That was tried, and it ties the entry again and leaves it out of reports.
+
+**Known.** The "Left" list of BUG-146 says that undoing such an import isn't covered.
+
+**Decided.** Nothing yet.
+
+### BUG-205. A payout in another currency can't be corrected: Total return goes on by what was recorded first
+
+Area: Returns, fixed deposits. Severity: Medium. Confidence: Confirmed by probe and in the browser. Effort: M (estimate). Fix risk: Medium (Total return is worked out from it). Worth fixing: Later.
+
+- **Performance and storage.** Estimate: none.
+
+**What happens.** When a deposit pays out into an account in another currency, its sale keeps three things: the amount in the deposit's currency, what arrived in the account's currency, and the rate. The form of the "Sell" shows only the first one. A correction there leaves the other two as they were, and nothing says so. Total return uses all three.
+
+Steps:
+1. A deposit of 100,000 rupees at 7% simple interest runs from Dec 15, 2025 to Dec 15, 2026. A dollar is 80 rupees on that day.
+2. Settle it into Dollar Bank: 1,284 dollars at the bank's rate of 0.012 dollars for a rupee, which is 107,000 rupees.
+3. The bank took tax off, so 105,000 rupees or 1,260 dollars is right. Change the "Sell" to 105,000, and the bank entry to 1,260.
+
+What should happen: Total return is 0.8%, as 1,260 dollars are worth 100,800 rupees on that day. The app shows 0.8% when the same payout is settled with these figures from the start.
+
+What happens instead: Total return is 5.0%. The sale still says that 1,284 dollars arrived.
+
+| | Total return | Right |
+|---|---|---|
+| Settled with 1,284 dollars at 0.012 | 2.7% | 2.7% |
+| Both corrected, to 105,000 and 1,260 dollars | 5.0% | 0.8% |
+| Settled with 1,337.50 dollars at the day's rate of 0.0125, both corrected | 5.0% | 5.0% |
+| The same, only the "Sell" corrected | 5.0% | 7.0%, as the bank still has 107,000 rupees in dollars |
+
+So with both corrected, the error is about as large as the gap between the bank's rate and the day's rate, 4% in the example.
+
+Seen in v1.5.0, and in the code of 2026-12-31.
+
+**How likely.** Rare: a deposit that pays out in another currency, and a payout that is corrected afterwards.
+
+**What is right.** Balances, net worth and Portfolio return go by the corrected figures. Nothing is lost. There is a way to put it right: correct the bank entry, remove the "Sell" from the deposit's history, tap Review, and type the bank's rate. Total return is then 0.8%. No screen says that this is the way.
+
+**Known.** The first point in the "Left" list of BUG-146, and "Known limits" of settled deposits in `docs/MIGRATION_HISTORY.md`. This entry adds the figures.
+
+**Decided.** Nothing yet.
+
+### BUG-206. The "Sell" of a settled deposit doesn't say that the bank has an entry for the same money
+
+Area: Investments, fixed deposits. Severity: Medium. Confidence: Confirmed in the browser. Effort: S (estimate). Fix risk: Low. Worth fixing: Yes, small.
+
+- **Performance and storage.** Estimate: next to nothing, when the form opens. Storage: none.
+
+**What happens.** Settling a deposit writes a "Sell" on the deposit and an entry in the bank. They are two records of the same money. Changing one leaves the other as it is. The form of the "Sell" doesn't say so, and names no entry.
+
+Steps:
+1. A deposit of 100,000 rupees paid out 107,000 into City Bank on Dec 15, 2026. City Bank had nothing before.
+2. The bank took tax off, and 105,000 is right. Under Investments, Closed, open the deposit, tap its "Sell", type 105,000 and save.
+
+What should happen: the form says that this money is also an entry in City Bank, and that it has to be changed there too.
+
+What happens instead: nothing is said, before or after. The deposit says 105,000, and City Bank still has 107,000. Net worth is 2,000 too high until somebody finds the entry. Total return says 5.0%, with 107,000 in the bank for the 100,000 that went in.
+
+The word "remove" beside the "Sell" takes it out at once, without a question. The bank entry stays. The deposit is then missing from the returns, and a line above the list says so and offers Review.
+
+Seen in v1.5.0, and in the code of 2026-12-31.
+
+**How likely.** A payout that is a little less than the app suggested is common, as banks take tax off. Most people see that in the bank's list. Those who go to the deposit first run into this.
+
+**What is right.** Nothing is lost. Changing the bank entry to 105,000 as well puts all figures right.
+
+**Known.** BUG-146 is the other direction, and was closed with a hint in the form of the bank entry. That hint sends people to this form. `docs/MIGRATION_HISTORY.md` has it as a known limit.
+
+**Decided.** Nothing yet.
+
+### BUG-207. "Review" of a settled deposit says "No matching entry" when the bank entry is marked Shared
+
+Area: Investments, fixed deposits. Severity: Low. Confidence: Confirmed by probe and in the browser. Effort: S (estimate). Fix risk: Low. Worth fixing: Yes, small.
+
+- **Performance and storage.** Estimate: none.
+
+**What happens.** A settled deposit without a sale is listed under "Review". The app looks for the bank entry of the payout and ties the two. It only takes an entry of the same person as the deposit. When a deposit is settled, an entry marked Shared can be picked too.
+
+Steps:
+1. Asha has a deposit of 100,000 rupees at 7% simple interest until Dec 15, 2026. On Dec 17 it paid 105,500 into City Bank. The entry is called "FD settled: Year deposit".
+2. Change the person of that entry to "Shared (everyone)".
+3. Remove the "Sell" from the deposit's history, and tap Review.
+
+What should happen: Review finds the entry, with 105,500.
+
+What happens instead: it says "No matching entry" and suggests 107,000 on Dec 15, the value with full interest. With "Add sale" the deposit has a return of 7.0% in place of 5.5%, and isn't tied to its entry.
+
+The same happens to every entry with a name of its own, also when its person is right: one that came with an import and was picked when the deposit was settled ("FD CLOSURE 0042"). That is the more likely case.
+
+Seen in v1.5.0, and in the code of 2026-12-31.
+
+**How likely.** Rare. Review is for deposits that were settled before the app recorded a sale, and for those whose "Sell" was removed. The entry that the app itself writes has the deposit's person, so somebody must have changed one of the two.
+
+**What is right.** Balances and net worth. The suggested amount can be typed over: with 105,500 on Dec 17 both returns are right. Nothing is lost.
+
+**Known.** The first point in the "Left" list of BUG-146 names both limits, and `docs/MIGRATION_HISTORY.md` says that the entry is found by its note and owner.
+
+**Decided.** Nothing yet.
+
+### BUG-208. A wrong exchange rate of a past day is believed, and kept for good
+
+Area: Exchange rates, returns. Severity: Medium. Confidence: Confirmed by probe and in the browser. Effort: S to M (estimate). Fix risk: Low to Medium (a check that is too strict refuses a currency that really fell). Worth fixing: Later.
+
+- **Performance and storage.** Estimate: next to nothing for a check of what arrives. More requests if a doubtful rate is asked for again. Storage: none, or a mark on a doubtful rate, on this device only.
+
+**What happens.** For days before the app's own rates begin, it asks frankfurter.dev. Any number between 0.0001 and 1,000,000 for a dollar is taken. It isn't compared with the rates of the days around it or with today's. It is kept on the device and never asked for again, and the figures that use it aren't marked "approx.".
+
+Steps, with a pretend service:
+1. Show the app in US dollars. A dollar is 80 rupees, today and in all these years. Asha has had 100,000 rupees in a bank since Dec 15, 2024, and bought a fund for 80,000 rupees on Dec 16, 2024. It is worth 96,800 now.
+2. Let the service answer 8 rupees for a dollar for past days.
+
+What should happen: a rate that is ten times off isn't used, or the figure says that it isn't sure.
+
+What happens instead:
+
+| | Shown | Right |
+|---|---|---|
+| Portfolio return: invested | $10,000 | $1,000 |
+| Portfolio return: gain | -$8,790 | $210 |
+| Portfolio return: a year | -65.3% | 10.0% |
+| Net worth over time: money put in | $22,500 | $2,250 |
+| Net worth over time: growth | -$20,040 | $210 |
+
+The service is right again after that, and the app is opened again: nothing changes. A probe with 40 days in between gives the same. No button asks anew. Only clearing the site's data in the browser helps, and that deletes the app's data too.
+
+Seen in v1.5.0, and in the code of 2026-12-31. The card "Net worth over time" (B05, new on 2026-12-31) is one more place that shows it. Total return uses the same rates.
+
+**How likely.** Not seen in real use. The service passes on the reference rates of central banks. BUG-147 was the same trust in the service for the rates of today, and that check doesn't cover past days. An error of ten times stands out, as here. One of a few percent would not.
+
+**What is right.** Balances and net worth of today don't use these rates. Nothing in the person's data is changed, and another device asks for its own rates. A rate outside the wide range is refused, and is asked for again later.
+
+**Decided.** Nothing yet.
+
+### BUG-209. An old transfer between two currencies is missing from both accounts when its day has no rate
+
+Area: Accounts, transfers, exchange rates. Severity: Low. Confidence: Confirmed by probe. Effort: S to M (estimate). Fix risk: Medium (balances change). Worth fixing: Later.
+
+- **Performance and storage.** Estimate: none for the balances. If what arrived is saved, one small field on each such transfer.
+
+**What happens.** A transfer between two currencies has the amount sent and the amount that arrived. When what arrived isn't saved, the app works it out with the rate of that day. When it has no rate for one of the two currencies on that day, it leaves the whole transfer out, on both accounts.
+
+Steps, with a probe:
+1. City Bank has 100,000 rupees and Dollar Bank 1,000 dollars.
+2. A transfer of 8,000 rupees from City Bank to Dollar Bank on June 10, 2026, without what arrived.
+3. The rates that the app stored on June 10 lack the rupee, and so do those of the 6 days before. Today a dollar is 80 rupees. The app shows US dollars.
+
+What should happen: 92,000 rupees and 1,100 dollars, or a clear word at the balance.
+
+What happens instead: 100,000 rupees and 1,000 dollars. The transfer has the mark "not in balance: no rate" in the list of entries. Its form says why, and that what arrived should be typed.
+
+It depends on the currency the app is shown in. In rupees the same data gives 92,000 and 1,100, as the app then uses today's rate for that day.
+
+A device that has no rates at all leaves the transfer out too, until the first ones arrive. A day on which the app wasn't opened is no problem: the last rates before it count, however old they are.
+
+Seen in v1.5.0. In the code of 2026-12-31 it is rarer, as a rate from up to 6 days before is used (BUG-147).
+
+**How likely.** Very rare, as two things have to come together.
+- The transfer has no amount that arrived. Since v1.0.0 the form asks for it, and no import of any release writes such a transfer. One way is left: one device adds a transfer between two accounts in rupees, while another one changes the second account to dollars, which is allowed while it is empty there. After the merge the transfer is like that. This was tried, and it still happens.
+- The stored rates of that day lack a currency. That needs a day on which the rate service left one out (BUG-147). Not seen in real use.
+
+**What is right.** Net worth: both ends are left out, so the money is still counted once. Nothing is lost. Opening the transfer and typing what arrived puts it right for good.
+
+**Decided.** Nothing yet.
+
+### BUG-210. An exchange rate typed in Settings doesn't reach another open tab
+
+Area: Settings, exchange rates, two tabs. Severity: Low. Confidence: Confirmed by probe and in the browser. Effort: S (estimate). Fix risk: Low. Worth fixing: Yes, small.
+
+- **Performance and storage.** Estimate: next to nothing. The settings are read already when a tab is looked at again. Storage: none.
+
+**What happens.** A tab that is looked at again reads the data anew when another tab has changed it (BUG-83). A rate typed in Settings doesn't count as such a change, so the tab goes on with the old one.
+
+Steps:
+1. City Bank has 100,000 rupees, and the app shows US dollars. The rate is 80 rupees for a dollar. Open the app in two tabs.
+2. In the first tab, type 90 as the rate in Settings. Net worth there is $1,111.
+3. Go to the second tab.
+
+What should happen: $1,111 there too.
+
+What happens instead: $1,250, and 80 in its Settings. An entry in the second tab uses the old rate as well: 10 dollars paid from City Bank are filled in as 800 rupees, not 900. Once saved, that amount stays.
+
+After the second tab has saved an entry of its own, it contradicts itself: Settings shows 90, and net worth is still counted with 80.
+
+The new rate arrives when the first tab saves an entry and the second is looked at again, when the second tab fetches rates (within an hour or two, with a connection), when a rate is typed in it, or when it is loaded again.
+
+Seen in v1.5.0, and in the code of 2026-12-31.
+
+**How likely.** Rare: two tabs, and a rate typed by hand. Then it happens every time.
+
+**What is right.** The typed rate is stored and isn't overwritten by the second tab. The rate and the amount can be seen and changed in the form before an entry is saved.
+
+**Decided.** Nothing yet.
+
+### BUG-211. A new password that Google Drive didn't confirm isn't put into the folder by the next sync of another tab
+
+Area: Sync, password, two tabs. Severity: Low. Confidence: Confirmed by probe. Effort: S (estimate). Fix risk: Medium (which password file counts in a shared folder). Worth fixing: Yes, small.
+
+- **Performance and storage.** Estimate: at most one small request more at a sync. Storage: none.
+
+**What happens.** The password is changed while Google Drive doesn't answer. The app says: "The new password is saved on this device, but Google Drive didn't confirm it for the shared folder. The next sync that goes through puts it there." That is so for the tab in which it was changed. A second tab of the same browser that has synced before doesn't put it there, however often it syncs.
+
+Steps, with a pretend Google:
+1. Open the app in two tabs, connected to a folder. Sync in both.
+2. In the first tab, change the password while uploads to Google Drive fail. The message above appears.
+3. Google Drive works again. Add three entries in the second tab, and sync after each one.
+4. Set up a new phone with the folder.
+
+What should happen: the phone gets in with the new password.
+
+What happens instead: all three syncs go through, and the phone gets in only with the old password. With the new one it says "Incorrect password".
+
+It ends with the next sync of the first tab, also with "Sync now" when there is nothing to send. If the first tab is closed, it ends when the app is loaded again and then syncs. Loading it alone isn't enough.
+
+Seen in v1.5.0, and in the code of 2026-12-31.
+
+**How likely.** Rare: Google Drive has to fail in that moment, and a second tab has to be open and be the one that is used on.
+
+**What is right.** No data is lost, and all devices that are connected go on syncing. The message says that other devices may still need the old password until then. Somebody who no longer knows it can't add a new device in the meantime.
+
+**Decided.** Nothing yet.
+
+### BUG-212. Restoring an older backup brings its old password back, without a word
+
+Area: Password, backup. Severity: Medium. Confidence: Confirmed by probe and in the browser. Effort: S. Fix risk: Medium (what a restore does on a new, a locked and an open device). Worth fixing: Yes.
+
+- **Performance and storage.** Only while a backup is restored on a device that has a password: without a Google Drive folder the password is checked once more, about 0.1 s (measured on a computer). With a folder that didn't get the password of now yet, typing that one sends four requests more, which put it there. One of them loads the newest snapshot. Nothing is stored differently.
+
+**What happens** (seen in v1.5.0, and in the code of 2026-12-31).
+1. Set the password "one" and download a backup.
+2. Change the password to "two", and tap "Require password again".
+3. Restore the backup. It asks for the password of that time, so enter "one".
+
+What should happen: the data of the backup is back, and the password is still "two".
+
+What happened instead: the data was back and the device was open, with "one" as its password again. After a reload "two" opened nothing, and the next backup needed "one". Nothing said so. With a Google Drive folder, "two" went on working while Google Drive could be reached.
+
+The same happened with a backup from somebody else or from another set of devices, and with one from before a password reset, also when the device was open. Its password became the password of this device. With a folder, the next sync then stopped and asked for the folder's password.
+
+**How likely.** Rare: it needs a backup from before a change of password, or from elsewhere. But it happens just when somebody is putting their data back. They can then be locked out without knowing why. No entry is lost.
+
+**Decided.** The owner asked for the fix on 2027-01-01.
+
+**Status. Fixed** (2027-01-01). A backup holds the password file of the time when it was made, and a restore took that one over, also on a device that had its own.
+- A device that has a password now keeps it. The password that is typed for the backup opens the file. It also unlocks the device when it is the password of now. Otherwise a locked device stays locked, with the data restored, and an open one stays open. A device that wasn't unlocked since July 2026, when the app got password files, stays locked and then opens with its own password, unless another device has given the folder such a file already.
+- The window that asks for the backup's password says: "The backup doesn't change this device's password." When the device stays locked, the page then says: "The backup is restored. This device is still locked: unlock it with its own password."
+- A device without a password still takes the folder's password when that is the one typed, and the backup's otherwise, as before. That is how a new phone is set up from a backup.
+- Left: a device that is connected to a folder and has no password yet takes the one of an older backup, without a word. After a reset, or with a backup from elsewhere, the next sync asks for the folder's password. After a change of password it goes on: the old one still opens this device while Google Drive can't be reached, until the new one is typed here.
+- Left: somebody who forgot the password of now can't open a locked device with an older backup and its password any more. "Forgot your password? Reset it." is the way for that. It refuses when the folder has newer changes than this device. If no other device is open either, those changes can still be reached when the password was changed and not reset: connect a browser that has no data of this app yet to the folder, and restore the older backup there.
+- Tests: "[BUG-212]" in `tests/folder-password.test.ts`, and the step "a backup from before a change of password brings its data to the locked phone, and not its password" in `e2e/journeys/backup.spec.ts`.
+
 ## Already in the backlog, not repeated as bugs
 
 These were seen again during the audit. `docs/BACKLOG.md` already describes them, so they have no entry above.
@@ -5137,7 +5551,7 @@ These were seen again during the audit. `docs/BACKLOG.md` already describes them
 - No confirmation and no undo when deleting a transaction, a holding or one entry of a holding (B01, partly done 2026-12-25: deleting a holding asks first).
 - No account shows its own balance anywhere, so a wrong balance cannot be spotted (B04, whose balances per account are built: Show balances on the Accounts screen, and one account's balance above its transactions). This made BUG-01 (fixed since) and the opening-balance items much harder to notice.
 - The category list is not added up under parent categories (B06).
-- The ledger totals and the category list use today's exchange rate, the monthly chart uses each day's rate, so the same period can show two totals (B07).
+- The ledger totals and the category list use today's exchange rate, the monthly chart uses each day's rate, so the same period can show two totals (B07, done 2026-12-31).
 - A value of any age counts as current, the fund price's own date is thrown away, and a value typed today loses to a price refresh (B11, done 2026-12-22 except the fund price's own date).
 - There is no way back after Replace, Merge or Restore (B03; Merge has one now, Undo merge). Several sync items above would hurt much less with it.
 - Import does not remember a bank's column mapping, and rows typed by hand are not compared with file rows (B08). Also seen in the import and in the same spirit: the first line with text is always taken as the header, only commas are accepted as the separator, "row N" in messages counts data rows and not file lines, and an import id contains the full note text.

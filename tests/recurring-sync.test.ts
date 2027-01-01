@@ -8,6 +8,7 @@ import { planMerge, applyChoices, conflictKey, editTime } from "../src/lib/sync/
 import { isUntouched, planRecurring } from "../src/features/portfolio/domain/recurring";
 import { readDocument, UNUSABLE, UnusableFileError } from "../src/features/portfolio/model/read-document";
 import { SCHEMA } from "../src/features/portfolio/model/schema";
+import { recordWhole } from "../src/features/portfolio/domain/references";
 import type { TxnImportPlan } from "../src/features/portfolio/domain/import/transactions";
 import type { RecurringRule, SnapshotDoc, Transaction } from "../src/features/portfolio/model/types";
 import { alignFor, createPortfolioStore, deletionsFor, isUndoGone } from "../src/features/portfolio/state/store";
@@ -1129,6 +1130,103 @@ section("[recurring sync] a second tab that is behind");
   const again = await createPortfolioStore(adapter);
   eq(again.getState().transactions.map((t) => t.amount).join(" "), "700 700 700 700", "its pass goes by the price that the other tab saved, and puts none of the old one back");
   eq(planRecurring(again.getState().recurring, again.getState().accounts, again.getState().transactions, NEXT, again.getState()).toAlign.length, 0, "…nothing left to bring up to date");
+}
+
+section("[recurring sync] a payment that a person keeps is theirs, whatever a file said of it");
+{
+  // Netflix's payment of last month was in the bank's file too, was deleted on the tablet, and the phone's person
+  // keeps it. When that import is undone, the entry goes on by itself no more: a new price or the end of the rule doesn't
+  // change it, and a third device that knows of the deletion doesn't take it away.
+  const h = await Household.start();
+  const { phone } = h;
+  await phone.store.saveRecurring(sampleRule());
+  const { recurringIn, remembered } = await import("../src/features/portfolio/state/store");
+  const rule = h.rule(phone);
+  const own = h.txn(phone, `${NF}:${back(1)}`)!;
+  const row = `imptxn:BANK:${back(1)}|expense|649|||NETFLIX#0`;
+  const later = new Date(Date.now() + 1000).toISOString();
+  const doc = (list: Transaction[], rules: RecurringRule[] = [rule]): Record<string, never[]> => ({ transactions: list, recurring: rules }) as unknown as Record<string, never[]>;
+  const follows = (t: Transaction): boolean => isUntouched({ ...t, importedAs: undefined });
+  const cases: [string, Transaction][] = [["as the app added it", own], ["with the row of a file", { ...own, importedAs: [row] }], ["with a time that can't be read", { ...own, updatedAt: "yesterday", importedAs: [row] }], ["without a time", { ...own, updatedAt: "", author: undefined }]];
+  for (const [what, t] of cases) {
+    const there = [{ collection: "transactions", id: t.id, at: later, rows: [row] }];
+    const plan = planMerge(doc([t]), doc([]), { here: [], there, remembers: remembered, ...recurringIn(doc([t]), doc([]), there) });
+    const kept = (applyChoices(plan, {}, { [`transactions:${t.id}`]: "keep" }).transactions as unknown as Transaction[]).find((x) => x.id === t.id)!;
+    eq(`${plan.deletions[0]!.suggestion} ${kept.updatedAt > later} ${follows(kept)}`, "delete true false", `${what}: kept by a merge, it is the person's`);
+    // The same when this device had deleted it, and a snapshot is loaded that has it.
+    const file = await phone.store.exportDocument();
+    file.data.transactions = file.data.transactions.map((x) => (x.id === t.id ? structuredClone(t) : x));
+    await phone.store.deleteTransaction(t.id);
+    await phone.store.applyDocument(file, {});
+    eq(`${h.txn(phone, t.id)!.amount} ${follows(h.txn(phone, t.id)!)}`, "649 false", `${what}: the same when it comes back with a snapshot`);
+  }
+  // Added by a device whose clock is a few minutes ahead: the time has to change, as it is all that tells.
+  const ahead = new Date(Date.now() + 120_000).toISOString();
+  const early = { ...own, updatedAt: ahead, author: `app ${ahead}` };
+  const there = [{ collection: "transactions", id: own.id, at: back(0) }];
+  const byClock = planMerge(doc([early]), doc([]), { here: [], there, remembers: remembered, ...recurringIn(doc([early]), doc([]), there) });
+  const wanted = (applyChoices(byClock, {}, { [`transactions:${own.id}`]: "keep" }).transactions as unknown as Transaction[])[0]!;
+  eq(`${byClock.deletions.map((d) => d.suggestion).join()} ${wanted.updatedAt > ahead} ${follows(wanted)}`, "delete true false", "added by a device whose clock is ahead: the same");
+  // Both went with the rule, and this device recorded the payment after that. A person keeps the rule: the payment
+  // comes back with it, goes on with it, and has the time that it had.
+  const gone = [rule, own].map((r) => ({ collection: r === rule ? "recurring" : "transactions", id: r.id, at: `${back(1)}T10:00:00.000Z` }));
+  const old = { ...rule, editedAt: `${back(2)}T10:00:00.000Z` };
+  const plan = planMerge(doc([own], [old]), doc([], []), { here: [], there: gone, partOf: recordWhole, remembers: remembered, ...recurringIn(doc([own], [old]), doc([], []), gone) });
+  const back1 = applyChoices(plan, {}, { [`recurring:${rule.id}`]: "keep" }).transactions as unknown as Transaction[];
+  eq(`${plan.deletions.map((d) => d.suggestion).join()} ${JSON.stringify(back1) === JSON.stringify([own])}`, "delete,delete true", "one that comes back with its rule stays the app's, as it was");
+}
+
+section("[recurring sync] a payment that a person corrected and then deleted doesn't come back with another device's copy");
+{
+  // Each device adds the next payment. On the phone it is corrected to 700, sent, and then deleted. The tablet hears of
+  // the correction first, and of the deletion later. Its own copy was written after the deletion, but nobody asked for it.
+  for (const how of ["the tablet adds its own later", "the tablet's price changes later"] as const) {
+    const h = await Household.start();
+    const { phone, tablet } = h;
+    await phone.store.saveRecurring(sampleRule());
+    await h.syncs(phone);
+    await h.syncs(tablet);
+    const id = `${NF}:${NEXT}`;
+    if (how !== "the tablet adds its own later") {
+      await phone.store.reconcileAutopay(NEXT);
+      await h.syncs(phone);
+      await h.syncs(tablet);
+    }
+    await phone.store.reconcileAutopay(NEXT);
+    await tick();
+    await phone.store.saveTransaction({ ...h.txn(phone, id)!, amount: 700 });
+    await h.syncs(phone);
+    await tick();
+    await phone.store.deleteTransaction(id);
+    await tick();
+    if (how !== "the tablet adds its own later") {
+      const r = h.rule(tablet);
+      await tablet.store.saveRecurring({ ...r, terms: [...r.terms, { ...r.terms[0]!, from: addDaysIso(TODAY, 1), amount: 699 }] }, r);
+    }
+    await tablet.store.reconcileAutopay(NEXT);
+    await tick();
+    eq(h.txn(tablet, id)!.updatedAt > phone.store.getState().settings.deletions!.find((d) => d.id === id)!.at, true, `(${how}: after the deletion on the phone)`);
+    await h.syncs(tablet);
+    eq(h.txn(tablet, id)?.amount, 700, "the tablet has the correction");
+    for (const d of [phone, tablet, phone, tablet]) await h.syncs(d);
+    eq([phone, tablet].map((d) => h.amounts(d)).join(), "649 649 649,649 649 649", "…and once it hears of the deletion, that holds on both");
+  }
+  // It is what the other device's copy was that counts: only the corrected one has the row of a file.
+  const h = await Household.start();
+  await h.phone.store.saveRecurring(sampleRule());
+  const { recurringIn } = await import("../src/features/portfolio/state/store");
+  const [rule, own] = [h.rule(h.phone), h.txn(h.phone, `${NF}:${back(1)}`)!];
+  const at = (hour: string): string => `${back(0)}T${hour}:00:00.000Z`;
+  const corrected = { ...own, amount: 700, updatedAt: at("01"), author: "me", importedAs: ["imptxn:row"] };
+  const added = { ...own, updatedAt: at("02"), author: `app ${at("02")}` };
+  const merged = (mine: Transaction, theirs: Transaction): string => {
+    const [a, b] = [mine, theirs].map((t) => ({ transactions: [t], recurring: [rule] }) as unknown as Record<string, never[]>) as [Record<string, never[]>, Record<string, never[]>];
+    const t = planMerge(a, b, { now: at("03"), ...recurringIn(a, b, []), align: alignFor(a, b) }).merged.transactions![0] as unknown as Transaction;
+    return `${t.amount} ${t.updatedAt}`;
+  };
+  eq([merged(corrected, added), merged(added, corrected)].join(), Array(2).fill(`700 ${at("01")}`).join(), "the correction keeps its time beside one that only the app wrote");
+  const named = { ...added, importedAs: ["imptxn:row"] };
+  eq([merged(corrected, named), merged(named, corrected)].join(), Array(2).fill(`700 ${at("02").replace(".000Z", ".001Z")}`).join(), "beside one that a file has too it gets the later time, as that one counts for more than a deletion before it");
 }
 
 done();

@@ -24,17 +24,22 @@ export interface FxEntryInput {
   chargedOverride: string | null;
   /** 1 paid unit = ? account units from live FX, or null when there's no rate. */
   liveRate: number | null;
+  /** What the entry being edited was saved with, while the form is at the same two currencies. */
+  stored?: { paid: number; charged: number };
 }
 
 export interface FxEntry {
   /** What the Charged field shows. */
   shownCharge: string;
-  /** What the Rate field shows: as typed, else implied by the typed charge, else live. */
+  /** What the Rate field shows: as typed, else implied by the typed charge, else the stored
+   *  entry's own, else live. */
   shownRate: string;
   /** The charge to SAVE as the transaction's `amount`, or null when it isn't a positive number
    *  (the form can't be saved then). */
   charged: number | null;
-  /** The typed rate or charge is far from the live rate: "inverted" when it looks like the rate
+  /** The charge comes from the stored entry, not from what was typed or from today's rate. */
+  stored: boolean;
+  /** The typed or stored rate or charge is far from the live rate: "inverted" when it looks like the rate
    *  the other way round (AED per USD typed where USD per AED is asked), else "far". */
   warning: "inverted" | "far" | null;
 }
@@ -58,31 +63,23 @@ function rateWarning(used: number | null, liveRate: number | null): "inverted" |
   return ratio > 1.25 || ratio < 0.8 ? "far" : null;
 }
 
-export function fxEntry({ amount, rateOverride, chargedOverride, liveRate }: FxEntryInput): FxEntry {
+/** What a payment in another currency was charged. A stored entry keeps its own rate: another price
+ *  changes the charge by it, to the cent, and the stored price has the stored charge, never worked
+ *  out again (BUG-144, as BUG-26 for a transfer). What the user typed comes before that. */
+export function fxEntry({ amount, rateOverride, chargedOverride, liveRate, stored }: FxEntryInput): FxEntry {
   const paid = positive(amount);
-  const typedRate = positive(rateOverride);
-  const shownCharge =
-    chargedOverride ??
-    (rateOverride !== null
-      ? typedRate !== null && paid !== null
-        ? roundMoney(paid * typedRate)
-        : ""
-      : liveRate !== null && paid !== null
-        ? roundMoney(paid * liveRate)
-        : "");
+  const typed = rateOverride !== null || chargedOverride !== null;
+  const same = stored !== undefined && readNumber(amount) === stored.paid;
+  const ownRate = stored !== undefined && stored.paid > 0 && stored.charged > 0 ? stored.charged / stored.paid : null;
+  const own = !typed && (same || ownRate !== null);
+  const rate = rateOverride !== null ? positive(rateOverride) : (ownRate ?? liveRate);
+  const shownCharge = chargedOverride ?? (own && same ? String(stored.charged) : rate !== null && paid !== null ? roundMoney(paid * rate) : "");
   const charged = positive(shownCharge);
-  const shownRate =
-    rateOverride ??
-    (chargedOverride !== null
-      ? charged !== null && paid !== null
-        ? formatRate(charged / paid)
-        : ""
-      : liveRate !== null
-        ? formatRate(liveRate)
-        : "");
-  // Only judge what the user typed; the live rate can't disagree with itself.
-  const used = rateOverride !== null ? typedRate : chargedOverride !== null && charged !== null && paid !== null ? charged / paid : null;
-  return { shownCharge, shownRate, charged, warning: rateWarning(used, liveRate) };
+  const implied = chargedOverride !== null && charged !== null && paid !== null ? charged / paid : null;
+  const shownRate = rateOverride ?? (chargedOverride !== null ? (implied !== null ? formatRate(implied) : "") : rate !== null ? formatRate(rate) : "");
+  // The live rate can't disagree with itself.
+  const used = chargedOverride !== null ? implied : rateOverride !== null || own ? rate : null;
+  return { shownCharge, shownRate, charged, stored: own, warning: rateWarning(used, liveRate) };
 }
 
 /** A transfer as it is stored: the currencies of its two accounts, what was sent, and what arrived

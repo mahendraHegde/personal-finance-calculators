@@ -3,7 +3,7 @@
 import type { Locator } from "@playwright/test";
 import type { Device } from "../support/devices";
 import * as app from "../support/screens";
-import { type Book, safe, shownBalances, SOON, untilFixed } from "../support/safety";
+import { type Book, safe, shownBalances, SOON } from "../support/safety";
 import * as sync from "../support/sync";
 import { expect, test } from "../support/test";
 
@@ -328,13 +328,37 @@ test("forms don't save something else than what was typed", async ({ world }) =>
   });
 
   await test.step("the price of a purchase in another currency, corrected", async () => {
+    const charged = app.field(phone, /^Charged to account/);
+    const stored = async () => Object.values((await phone.stored()).transactions).find((t) => /^Hotel/.test(String(t.note)));
     await app.openEntry(phone, "Hotel");
     await app.fillEntry(phone, { amount: "96" });
-    const charged = await app.field(phone, /^Charged to account/).inputValue();
-    expect(["100", "120"]).toContain(charged);
-    // Passes once BUG-144 is fixed: 96 euro cost 120 dollars, and today the charge stays at 100.
-    await untilFixed("BUG-144", () => expect(Number(charged)).toBe(120));
-    await app.finish(phone, "Cancel");
+    // 80 euro cost 100 dollars, so 96 cost 120.
+    await expect(charged).toHaveValue("120");
+    // The bank charged a little more: 102.40 for 80 euro is 1.28 for one, and today's rate is 1.25.
+    await app.fillEntry(phone, { amount: "80" });
+    await charged.fill("102.4");
+    await app.finish(phone, "Save");
+    await app.openEntry(phone, "Hotel");
+    await app.field(phone, /^Amount \(EUR\)/).fill("");
+    expect(await app.canSave(phone), "Save, without a price").toBe(false);
+    await app.fillEntry(phone, { amount: "96" });
+    await expect(charged, "96 x 1.28").toHaveValue("122.88");
+    await app.finish(phone, "Save");
+    expect(await stored()).toMatchObject({ amount: 122.88, currency: "USD", originalAmount: 96, originalCurrency: "EUR" });
+    book.entries.Hotel = 122.88;
+    book.balances["Dollar Bank"] = 25_000 - 122.88;
+    await safe(book, phone);
+    // Only the note is changed: both amounts stay.
+    await app.changeEntry(phone, "Hotel", { note: "Hotel in Rome" });
+    expect(await stored()).toMatchObject({ amount: 122.88, originalAmount: 96 });
+    // What is typed wins, also when the price is corrected after it.
+    await app.openEntry(phone, "Hotel in Rome");
+    await charged.fill("101");
+    await app.fillEntry(phone, { amount: "80", note: "Hotel" });
+    await expect(charged).toHaveValue("101");
+    await app.finish(phone, "Save");
+    book.entries.Hotel = 101;
+    book.balances["Dollar Bank"] = 25_000 - 101;
   });
   await safe(book, phone);
 
@@ -453,11 +477,25 @@ test("forms don't save something else than what was typed", async ({ world }) =>
   });
 
   await test.step("a \"reporting only\" expense made a transfer", async () => {
+    const tick = app.dialog(phone).getByRole("checkbox", { name: /^For reporting only/ });
+    // The shoes for 1,200 rupees were deleted above.
+    delete book.entries.Shoes;
+    book.balances["City Bank"] = 48_800 + 1_200;
     await app.changeEntry(phone, "Old rent", { type: "Transfer", to: "Dollar Savings" });
-    const shown = await shownBalances(phone, ["Dollar Savings"]);
-    expect([100, 800]).toContain(shown["Dollar Savings"]);
-    // Passes once BUG-145 is fixed: today it starts to move money.
-    await untilFixed("BUG-145", () => expect(shown["Dollar Savings"]).toBe(100));
+    expect(await shownBalances(phone, ["Dollar Savings"])).toEqual({ "Dollar Savings": 100 });
+    await safe(book, phone);
+    // The form shows the mark, and it can be taken off: then the 700 dollars move.
+    await app.openEntry(phone, "Old rent");
+    await expect(tick).toBeChecked();
+    await tick.uncheck();
+    await expect(tick, "it can be ticked again").toBeVisible();
+    await app.finish(phone, "Save");
+    Object.assign(book.balances, { "Dollar Bank": 25_000 - 101 - 700, "Dollar Savings": 100 + 700 });
+    await safe(book, phone);
+    // A transfer that moves money isn't asked about it.
+    await app.openEntry(phone, "Old rent");
+    await expect(tick).toHaveCount(0);
+    await app.finish(phone, "Cancel");
   });
 
   await test.step("the question before an account with money in it is deleted", async () => {
@@ -517,13 +555,56 @@ test("an entry of before, moved to an account in another currency, goes by the r
   await app.fillEntry(phone, { account: "Dollar Bank", amount: "80", paidIn: "EUR", note: "Hotel" });
   await app.field(phone, /^Charged to account/).fill("101.37");
   await app.finish(phone, "Save");
+  await app.addEntry(phone, { type: "Income", amount: "4000", account: "City Bank", note: "Gift" });
+  // 60 rupees of interest on 10 December: 10% a year for 30 days.
+  await app.addAccount(phone, { name: "Savings", currency: "INR", opening: "7300", asOf: "10/11/2026", earns: "10" });
+  await app.addAccount(phone, { name: "Baht Savings", currency: "THB", opening: "7300", asOf: "10/11/2026", earns: "10" });
+  // The service has no rate for Singapore dollars and baht at all, and none for pesos yet.
+  await app.addAccount(phone, { name: "Lion Bank", currency: "SGD" });
+  await app.addEntry(phone, { amount: "10", account: "Lion Bank", date: "20/11/2026", note: "Laksa" });
   await app.addAccount(phone, { name: "Banco", currency: "CLP" });
+  await app.addEntry(phone, { amount: "1900", account: "Banco", note: "Asado" });
   // Two days later a dollar is 100 rupees, not 80, and the list has the peso too.
   world.services.rates = { ...world.services.rates, INR: 100, CLP: 950 };
   await world.days(2);
   await app.go(phone, "Settings");
   await app.press(phone, "Refresh rates");
   await expect.poll(async () => Object.values((await phone.stored()).fxRates).some((r) => (r.rates as Record<string, number>).INR === 100)).toBe(true);
+
+  await test.step("every total counts them at the rates of their own day too", async () => {
+    // 1,200 and 1,200 rupees at 80 a dollar, and 101.37 dollars. At today's 100 it would be 125.37. The gift
+    // is 50 dollars and the interest 0.75, not 40 and 0.60. Pesos, Singapore dollars and baht had no rate
+    // on their days. The list has no interest, so it has no baht.
+    const main = phone.page.getByRole("main");
+    const leftOut = (total: string, currencies: string) => main.getByText(`Not counted in ${total}: amounts in ${currencies} from days without an exchange rate.`, { exact: true });
+    await app.go(phone, "Transactions");
+    await expect(main.getByText("Expenses $131.37")).toBeVisible();
+    await expect(main.getByText("Income $50.00")).toBeVisible();
+    await expect(leftOut("these totals", "CLP, SGD")).toBeVisible();
+    await main.getByRole("combobox", { name: "Order of the list" }).selectOption({ label: "Largest amount first" });
+    await expect(main.getByText("SGD has no rate, so those come last."), "today there is one for pesos").toBeVisible();
+    await main.getByRole("combobox", { name: "Order of the list" }).selectOption({ label: "Newest first" });
+    await app.go(phone, "Dashboard");
+    for (const card of [/^Monthly income vs expense/, /^Spending & income by category/]) await main.getByRole("button", { name: card }).click();
+    await main.locator("svg text", { hasText: "Dec" }).click();
+    await expect(main.getByText("Dec 2026 · +$50.8 / −$131.4 (income with $0.8 estimated interest)"), "the bars of December").toBeVisible();
+    await expect(leftOut("these bars", "CLP, SGD, THB")).toBeVisible();
+    await expect(main.getByText("Expenses$131.37"), "the categories of 2026").toBeVisible();
+    await expect(main.getByText("Income$50.75")).toBeVisible();
+    await expect(leftOut("these totals", "CLP, SGD, THB")).toBeVisible();
+    // Balances are of now, and those two have no rate now either. That is said where balances are, in the
+    // order of the accounts, which isn't always the same.
+    const noRate = main.getByText(/^No exchange rate for (THB, SGD|SGD, THB) /);
+    await expect(noRate, "no balance is on the screen yet").toBeHidden();
+    await app.press(phone, app.NET_WORTH);
+    await expect(noRate).toBeVisible();
+    await expect(main.getByText("−$131.37"), "this month").toBeVisible();
+    await expect(main.getByText("+$50.75 /")).toBeVisible();
+    await expect(leftOut("This month", "CLP, THB"), "the Singapore dollars were spent in November").toBeVisible();
+    // At 100 rupees and 950 pesos a dollar: 51,600 rupees, 8,000 in the purse, 7,360 of savings with 14.12 of
+    // interest since the 10th, 398.63 dollars, less 1,900 pesos.
+    await expect(main.getByText("$986.37"), "net worth").toBeVisible();
+  });
 
   await test.step("the form says which rate it goes by", async () => {
     const says = async (note: string, ...changes: app.Entry[]): Promise<string> => {
@@ -556,10 +637,10 @@ test("an entry of before, moved to an account in another currency, goes by the r
     await expect(charged, "80 pounds at 2 dollars").toHaveValue("160");
     await app.fillEntry(phone, { paidIn: "EUR" });
     await expect(charged).toHaveValue("101.37");
-    // It is what 80 euro cost, not 90.
+    // 80 euro cost 101.37 at that bank, so 90 cost 90 x 101.37 / 80 = 114.04.
     await app.fillEntry(phone, { account: "City Bank", amount: "90" });
     await app.fillEntry(phone, { account: "Dollar Bank" });
-    await expect(charged).toHaveValue("112.5");
+    await expect(charged).toHaveValue("114.04");
     await app.finish(phone, "Cancel");
   });
 
@@ -595,8 +676,9 @@ test("an entry of before, moved to an account in another currency, goes by the r
 
   // 1,200 / 80 = 15 and 8,000 / 80 = 100. One that is new goes by the newest list: 1,200 / 100 = 12.
   await app.addEntry(phone, { amount: "1200", account: "Dollar Bank", paidIn: "INR", note: "Socks" });
-  const balances = { "City Bank": 50_000 - 1_200, Purse: 8_000, Banco: 0, "Dollar Bank": 500 - 15 - 100 - 101.37 - 12 };
-  await safe({ balances, entries: { Shoes: 15, "Pocket money": 100, Umbrella: 1_200, Hotel: 101.37, Socks: 12 } }, phone);
+  const savings = 7_360 * (1 + (0.1 * 19) / 365); // 19 days after 10 December
+  const balances = { "City Bank": 50_000 - 1_200 + 4_000, Purse: 8_000, Savings: savings, "Lion Bank": -10, Banco: -1_900, "Dollar Bank": 500 - 15 - 100 - 101.37 - 12 };
+  await safe({ balances, entries: { Shoes: 15, "Pocket money": 100, Umbrella: 1_200, Hotel: 101.37, Socks: 12, Gift: 4_000, Laksa: 10, Asado: 1_900 } }, phone);
 });
 
 /** An account for the money that someone owes, whose row in Manage has a Record button. */
@@ -919,7 +1001,7 @@ test("an entry that the release before left in another currency than its account
   const note = (account: string): Locator => phone.page.getByRole("main").getByText(/in another currency than the account/).filter({ hasText: `${account} (USD)` });
   await test.step("the phone names both, and says first that there is nothing to do when the balance is right", async () => {
     await app.go(phone, "Dashboard");
-    await phone.page.getByRole("main").getByRole("button", { name: /^Net worth/ }).click();
+    await phone.page.getByRole("main").getByRole("button", { name: app.NET_WORTH }).click();
     const toDo = "If the balance is what the bank shows, there is nothing to do. If it isn't, open the entry, set its amount in the account's currency to what the bank shows, and save it.";
     await expect(note("Salary")).toContainText(`Rent on Dec 15, 2026, \u20B980,000. ${toDo}`);
     await expect(note("Spare")).toContainText(`Shoes on Dec 15, 2026, \u20B91,200. ${toDo}`);

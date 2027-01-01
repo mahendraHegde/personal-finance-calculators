@@ -241,7 +241,7 @@ test("a card's automatic payment that the release before left in another currenc
     return (await note.innerText()).replace(/\s+/g, " ");
   };
   await app.go(phone, "Dashboard");
-  await phone.page.getByRole("main").getByRole("button", { name: /^Net worth/ }).click();
+  await phone.page.getByRole("main").getByRole("button", { name: app.NET_WORTH }).click();
   const says =
     "City Bank (USD) \u00B7 Asha has an entry in another currency than the account, and its balance counts the amount as if in USD: Statement auto-pay on Jan 5, 2027, \u20B91,200. " +
     "If the balance is what the bank shows, there is nothing to do. If it isn't, use Correct balance on the account. A card's automatic payment can't be opened.";

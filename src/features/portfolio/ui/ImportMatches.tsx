@@ -7,7 +7,7 @@ import { formatDate, formatMoneyExact } from "../../../lib/util/format";
 import { isAutopayTransaction, parseAutopayId } from "../domain/autopay";
 import { isRecurringTransaction } from "../domain/recurring";
 import { autopays, importTxnIdPrefix } from "../domain/import/matches";
-import { answerSame, itIsThisOne, joinable, lookAlikes, olderAnswers, sameGroup, type Covered, type Group, type ReviewState } from "../domain/import/review";
+import { alikeAgain, answerSame, itIsThisOne, joinable, lookAlikes, olderAnswers, sameGroup, type Covered, type Group, type ReviewState } from "../domain/import/review";
 import type { NotInFile } from "../domain/import/not-in-file";
 import type { TxnImportPlan } from "../domain/import/transactions";
 import { isAssetAccount } from "../domain/networth";
@@ -145,8 +145,8 @@ function OtherRows({ rows, line, onPick }: { rows: Transaction[]; line: (t: Tran
   return (
     <div className="mb-2 rounded-md bg-slate-50 px-3 py-2">
       <p>
-        {rows.length === 1 ? "Another row of the file could be your entry instead. If it is, tap “It is this one”, or it is added" : "Other rows of the file could be your entry instead. If one of them is, tap “It is this one”, or it is added"} as
-        a new entry.
+        {rows.length === 1 ? "Another row of the file could be your entry instead. If it is, tap “It is this one”, or it is taken" : "Other rows of the file could be your entry instead. If one of them is, tap “It is this one”, or it is taken"} for
+        another payment.
       </p>
       <ul>
         {shown.map((t) => (
@@ -167,6 +167,23 @@ function OtherRows({ rows, line, onPick }: { rows: Transaction[]; line: (t: Tran
   );
 }
 
+/** A row of the file and the entry that it looks like, in two lines. */
+const twoSides = (state: PortfolioState, { row, stored }: { row: Transaction; stored: Transaction }, name: (id: ID | undefined) => string): ReactNode[] => [
+  <>In the file: {sentence(row, name)}</>,
+  <>Already here: {sentence(stored, name)} ({origin(state, stored)})</>,
+];
+
+/** The two answers for `n` rows that look like entries. `sameDay`: all of them are on the day of the entry. */
+const sameOrNot = (n: number, sameDay: boolean): Answer<"same" | "different">[] => [
+  {
+    value: "same",
+    label: n === 1 ? "The same: don't add it again" : "The same: don't add them again",
+    detail: `Your ${n === 1 ? "entry stays as it is" : "entries stay as they are"}. The app remembers it, so this file won't ask again.`,
+    ...(sameDay ? { likely: "account, amount and day all match." } : {}),
+  },
+  { value: "different", label: n === 1 ? "A different payment: import it too" : "Different payments: import them too", detail: "Both the entry you have and the file's row are then there." },
+];
+
 /** "These rows look like entries you already have": typed by hand, or read from another file. */
 export function SameQuestion({ state, plan, answers, onAnswers, accounts }: Props) {
   const name = nameIn(accounts);
@@ -184,21 +201,30 @@ export function SameQuestion({ state, plan, answers, onAnswers, accounts }: Prop
       intro={`The account, the amount and the direction are the same, and ${daysText(rows)}.`}
       items={rows.map((m) => ({
         n: m.n,
-        lines: [<>In the file: {sentence(m.row, name)}</>, <>Already here: {sentence(m.stored, name)} ({origin(state, m.stored)})</>],
+        lines: twoSides(state, m, name),
         after: orThese(m),
       }))}
       group={sameGroup(answers)}
       perRow={{ same: "Untick one that is a different payment: it is imported too.", different: "Untick one that is the entry you have: it isn't added again." }}
       onChange={(g) => onAnswers(answerSame(plan, answers, g))}
-      answers={[
-        {
-          value: "same",
-          label: n === 1 ? "The same: don't add it again" : "The same: don't add them again",
-          detail: `Your ${n === 1 ? "entry stays as it is" : "entries stay as they are"}. The app remembers it, so this file won't ask again.`,
-          ...(sameDay ? { likely: "account, amount and day all match." } : {}),
-        },
-        { value: "different", label: n === 1 ? "A different payment: import it too" : "Different payments: import them too", detail: "Both the entry you have and the file's row are then there." },
-      ]}
+      answers={sameOrNot(n, sameDay)}
+    />
+  );
+}
+
+/** "Is this row another entry you already have?" After the answer to `SameQuestion`, about what it left (BUG-181). */
+export function AgainQuestion({ state, plan, answers, onAnswers, accounts }: Props) {
+  const rows = alikeAgain(plan, answers);
+  const n = rows.length;
+  return (
+    <GroupQuestion<"same" | "different">
+      title={n === 1 ? "Is this row another entry you already have?" : `Are these ${n} rows other entries you already have?`}
+      intro={`By your answers, ${n === 1 ? "this row isn't the entry it was compared with. It looks like another one you have" : "these rows aren't the entries they were compared with. They look like others you have"}: the account, the amount and the direction are the same, and ${daysText(rows)}.`}
+      items={rows.map((m) => ({ n: m.n, lines: twoSides(state, m, nameIn(accounts)) }))}
+      group={answers.again}
+      perRow={{ same: "Untick one that is a different payment: it is imported too." }}
+      onChange={(again) => onAnswers({ ...answers, again })}
+      answers={sameOrNot(n, false)}
     />
   );
 }

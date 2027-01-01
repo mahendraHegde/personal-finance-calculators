@@ -448,7 +448,7 @@ section("[backup] the right password on a damaged file says the file is damaged,
   eq(await told(() => restoreInto(d, flipped(backup), "right password")), CONTENTS, "one changed character: the file is damaged");
   eq(await told(() => restoreInto(d, bytesOf({ ...jsonOf(backup), ciphertext: "not base64!" }), "right password")), CONTENTS, "contents that aren't even encoded: the same");
   // A key that doesn't open is a wrong password or a damaged key: nothing in the file says which.
-  const EITHER = "The password doesn't open this backup, or the file is damaged, so nothing on this device was changed: check the password, then try another copy of the file.";
+  const EITHER = "The password doesn't open this backup, or the file is damaged, so nothing on this device was changed: try the password in use when it was downloaded, then another copy of the file.";
   const { keyring } = jsonOf(backup) as { keyring: { wrappedDEK: { ciphertext: string } } };
   const key = keyring.wrappedDEK.ciphertext;
   const badKey = bytesOf({ ...jsonOf(backup), keyring: { ...keyring, wrappedDEK: { ...keyring.wrappedDEK, ciphertext: (key[0] === "A" ? "B" : "A") + key.slice(1) } } });

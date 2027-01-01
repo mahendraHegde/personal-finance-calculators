@@ -9,7 +9,7 @@ import { TWIN_DAYS } from "../balance-checks";
 import { hasName } from "../names";
 import { dueByAll, isUntouched, nextDue, parseRecurringId, ruleByEntry, termsOn } from "../recurring";
 import { importTxnIdPrefix } from "./matches";
-import { joinable, lookAlikes, type ReviewState } from "./review";
+import { alikeAgain, isApart, isApartAgain, joinable, lookAlikes, type ReviewState } from "./review";
 import { isImportedTransaction, type TxnImportPlan } from "./transactions";
 
 export interface NotInFile {
@@ -72,7 +72,13 @@ export function notInFile(plan: TxnImportPlan, r: ReviewState, reviewed: TxnImpo
   const asked = new Set<ID>();
   for (const { n, row, stored } of lookAlikes(plan, r)) {
     asked.add(row.id);
-    if (r.same.answer === "same" ? r.same.except.has(n) : r.same.answer === "different" && !r.known.has(n)) continue;
+    if (isApart(r, n)) continue;
+    has.add(stored.id);
+    taken.add(row.id);
+  }
+  for (const { n, row, stored } of alikeAgain(plan, r)) {
+    asked.add(row.id);
+    if (isApartAgain(r, n)) continue;
     has.add(stored.id);
     taken.add(row.id);
   }

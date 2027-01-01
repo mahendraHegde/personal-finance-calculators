@@ -1,13 +1,16 @@
 // Past exchange rates for RETURNS: a money-weighted return in the home currency must convert
 // each buy, sell and dividend at the rate of ITS day. The app's own rate cache only starts the
 // day it was first opened on a device, so anything older used to be converted at roughly
-// today's rate, quietly removing currency gains and losses from the figure.
+// today's rate, quietly removing currency gains and losses from the figure. Net worth over time
+// (networth-history) takes the rate of each month end from here too.
 //
 // Pure functions only: which past rates are needed, how they overlay the existing lookup, and
 // whether a conversion was exact. Fetching and caching live in services/fx-history-service.
 
 import { rebase, type CurrencyCode, type FxTable } from "../../../lib/money/currency";
 import { addDaysIso, daysBetweenIso } from "../../../lib/util/date";
+import { todayIso } from "../../../lib/util/format";
+import { isRate } from "../../../lib/fx/fx-service";
 import { isValidIsoDate, needsPastRate, type HoldingFlows } from "./holdings";
 import { convertedAmount, type AccountFlows } from "./networth";
 import type { FxRateSnapshot } from "../model/types";
@@ -93,7 +96,7 @@ export function snapshotsUpTo<T extends Dated>(snaps: readonly T[], today: strin
 }
 
 /** The index of the newest of `sortedDates` on or before `date`, or -1 (binary search). The live
- *  rate lookup (makeFxAt) picks its snapshot with this, so "a snapshot close before" here is
+ *  rate lookup (ownDayRates) picks its snapshot with this, so "a snapshot close before" here is
  *  always the one that lookup uses. */
 export function newestOnOrBefore(sortedDates: readonly string[], date: string): number {
   let lo = 0;
@@ -109,18 +112,49 @@ export function newestOnOrBefore(sortedDates: readonly string[], date: string): 
   return idx;
 }
 
-/** Build a per-date FX resolver from cached rate snapshots: for a given date it
- *  uses the newest snapshot on or before that date (else the earliest available,
- *  else the current table), rebased to `base`. Lets historical charts use
- *  period-appropriate rates instead of today's. */
-export function makeFxAt(
-  fxRates: readonly FxRateSnapshot[],
-  base: CurrencyCode,
-  current: FxTable,
-): (date: string) => FxTable {
+/** `table`, that of now, for a day that is over: without the kept rates that are too old for that day. */
+function withoutOldKept(table: FxTable, date: string): FxTable {
+  const { base, rates, keptFrom = {} } = table;
+  const old = new Set(Object.keys(keptFrom).filter((c) => daysBetweenIso(keptFrom[c]!, date) > NEAR_DAYS));
+  if (old.size === 0) return table;
+  if (old.has(base)) return { base, rates: {} };
+  return { base, rates: Object.fromEntries(Object.entries(rates).filter(([c]) => !old.has(c))) };
+}
+
+/** The rate of `ccy` for `date` in rows sorted by date, `idx` being the newest by then: the last one that is at most
+ *  NEAR_DAYS old on that day. A day whose answer left the currency out, or had a rate that can't be right,
+ *  goes by the days before it, as a day without a row does (BUG-147). */
+function nearRate(sorted: readonly FxRateSnapshot[], idx: number, date: string, ccy: string): number | undefined {
+  const from = addDaysIso(date, -NEAR_DAYS);
+  for (let i = idx; i >= 0 && sorted[i]!.date >= from && sorted[i]!.base === sorted[idx]!.base; i--) {
+    const rate = ccy === sorted[i]!.base ? 1 : sorted[i]!.rates[ccy];
+    if (isRate(rate)) return rate;
+  }
+  return undefined;
+}
+
+/** The rates of each day, as they are saved: those of the newest saved day on or before it, else the
+ *  earliest saved one. A currency in use that this day lacks has the rate of the days before it
+ *  (`nearRate`), or none when that is too old. What came in and what went out counts at the rate of its
+ *  own day (B07), so a month that is over doesn't change with today's rate. For adding up many entries: a
+ *  saved day's table is used as it is, not made anew for the display currency each time as `makeFxAt` does. */
+export function ownDayRates(fxRates: readonly FxRateSnapshot[], current: FxTable, today: string = todayIso()): (date: string) => FxTable {
+  const codes = [...new Set([current.base, ...(current.listed ?? Object.keys(current.rates))])];
   const sorted = sortedByDate(fxRates);
   const dates = snapshotDates(fxRates);
+  // The currencies in use that a saved day lacks, nearly always none: looked for once a day, not once an entry.
+  const gaps: CurrencyCode[][] = [];
+  const lacking = (i: number): CurrencyCode[] => (gaps[i] ??= codes.filter((c) => !isRate(sorted[i]!.rates[c])));
+  // The tables that aren't one of the saved ones: made once a day too.
+  const made = new Map<string, FxTable>();
+  const once = (date: string, make: () => FxTable): FxTable => {
+    const table = made.get(date) ?? make();
+    made.set(date, table);
+    return table;
+  };
   return (date: string): FxTable => {
+    // From today on it is always "now": the rates that net worth uses, with the ones typed in Settings.
+    if (date >= today) return current;
     // The newest snapshot on or before the target, by binary search: O(log n) per call, so
     // pricing a long transaction history against many daily snapshots stays linearithmic. The
     // same search tells returns whether a date's rate is exact (fx-history rateIsExact).
@@ -133,18 +167,45 @@ export function makeFxAt(
     // approximate. USD-base (or single-currency) data is unaffected.
     const snap = idx >= 0 ? sorted[idx] : sorted[0];
     if (!snap) return current;
-    // The newest snapshot period (today / future) uses `current`, which carries the
-    // user's manual FX OVERRIDES, so a date-accurate conversion for "now" matches
-    // net worth. Older dates use their historical snapshot: overrides are present-day
+    // The days since the newest snapshot go by `current` too, which carries the user's manual
+    // FX OVERRIDES. Older dates use their historical snapshot: overrides are present-day
     // corrections and must NOT be applied retroactively.
-    if (idx === sorted.length - 1) return current;
+    if (idx === sorted.length - 1) return once(date, () => withoutOldKept(current, date));
+    const missing = lacking(Math.max(idx, 0));
+    if (missing.length === 0) return snap;
+    return once(date, () => {
+      const near = missing.flatMap((c): [CurrencyCode, number][] => {
+        const rate = nearRate(sorted, idx, date, c);
+        return rate === undefined ? [] : [[c, rate]];
+      });
+      return near.length > 0 ? { base: snap.base, rates: { ...snap.rates, ...Object.fromEntries(near) } } : snap;
+    });
+  };
+}
+
+/** `ownDayRates`, with each table expressed in `base`: for returns, transfers and settlements, which
+ *  read rates from it. A day without a rate for `base` itself goes by the current table, or by `without`. */
+export function makeFxAt(
+  fxRates: readonly FxRateSnapshot[],
+  base: CurrencyCode,
+  current: FxTable,
+  today: string = todayIso(),
+  without: (date: string) => FxTable = (date) => withoutOldKept(current, date),
+): (date: string) => FxTable {
+  const own = ownDayRates(fxRates, current, today);
+  return (date: string): FxTable => {
     try {
-      return rebase({ base: snap.base, rates: snap.rates }, base);
+      return rebase(own(date), base);
     } catch {
-      return current;
+      return without(date);
     }
   };
 }
+
+/** `makeFxAt` for the months of net worth over time: a day without a rate for `base` has no rate at all. At
+ *  today's rates, a month that is over would change with them. */
+export const monthEndRates = (fxRates: readonly FxRateSnapshot[], base: CurrencyCode, current: FxTable, today?: string): ((date: string) => FxTable) =>
+  makeFxAt(fxRates, base, current, today, () => ({ base, rates: {} }));
 
 /** Is there a cached live snapshot on `date` or up to NEAR_DAYS before it? */
 function hasNearSnapshot(sortedDates: readonly string[], date: string): boolean {
@@ -166,9 +227,13 @@ export function historicalPerUsd(history: RateHistory, date: string, ccy: string
 }
 
 /** Is a `ccy` amount on `date` converted at that day's real rate? True for USD, a peg, a fetched
- *  past rate, or a live snapshot close before the date; false when it falls back to a later rate. */
-export function rateIsExact(history: RateHistory, sortedSnapshotDates: readonly string[], date: string, ccy: string): boolean {
-  return historicalPerUsd(history, date, ccy) !== null || hasNearSnapshot(sortedSnapshotDates, date);
+ *  past rate, or a live snapshot close before the date; false when it falls back to a later rate.
+ *  With the snapshots themselves (`rows`), those close before the date must have this very currency:
+ *  a lookup in a display currency that they lack falls back to a later rate (`makeFxAt`). */
+export function rateIsExact(history: RateHistory, sortedSnapshotDates: readonly string[], date: string, ccy: string, rows?: readonly FxRateSnapshot[]): boolean {
+  // Close to a snapshot the lookup never uses the fetched rates (`withRateHistory`).
+  if (!hasNearSnapshot(sortedSnapshotDates, date)) return historicalPerUsd(history, date, ccy) !== null;
+  return !rows || nearRate(sortedByDate(rows), newestOnOrBefore(sortedSnapshotDates, date), date, ccy) !== undefined;
 }
 
 /** One past rate to fetch: a currency on a date. */

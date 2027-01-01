@@ -38,5 +38,5 @@ export const RECURRING_HELP = {
     "Yes, the same: only your own entry counts. The app adds none, or deletes the one it had added, with what you changed in it. No: both count, as they are two payments. " +
     "It also asks about a payment that shouldn't be there, for example after you stopped something with an earlier day. Delete it: it goes, and balances and reports change. Keep it: it stays. " +
     "When the account's balance was corrected on that day or later, the text says by how much an answer would make it wrong. " +
-    "Nothing changes until you answer. You are asked once, on any one of your devices. A bill that a card's auto-pay records too is asked about again with each payment that looks alike: stop the recurring one, and that ends.",
+    "Nothing changes until you answer. You are asked once about the same two, on any one of your devices. If you change one of them later, or close the app after an import that asked about that payment, that can come once more. When you type another one that looks like the payment after a no, the app asks about that one too. A bill that a card's auto-pay records too is asked about again with each payment that looks alike: stop the recurring one, and that ends.",
 } as const;

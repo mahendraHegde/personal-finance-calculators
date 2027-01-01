@@ -9,6 +9,7 @@ import { DB_NAME, SCHEMA } from "../src/features/portfolio/model/schema";
 import { createPortfolioStore, type PortfolioStore } from "../src/features/portfolio/state/store";
 import { SyncController } from "../src/features/portfolio/state/sync-controller";
 import { createMemoryStorage } from "../src/lib/storage/memory-adapter";
+import { clearVaultKey } from "../src/lib/crypto/keystore";
 import { encryptJson, deriveKey, newSalt } from "../src/lib/crypto/vault";
 import type { AppSettings, SnapshotDoc } from "../src/features/portfolio/model/types";
 import { dataLost } from "../src/features/portfolio/state/failed-writes";
@@ -184,7 +185,7 @@ section("[140] with a password: sealed as always, and nobody is told to unlock w
   eq(d.sync.getStatus().phase, "locked", "a locked device");
   data.end("cleared");
   await noticed();
-  eq(await said(d.sync.exportBackup()), "Enter your password, and the backup is sealed with it.", "asks for the password");
+  eq(await said(d.sync.exportBackup()), "Enter your password, and the backup is sealed with it. If you changed it lately and it is refused, try the one from before.", "asks for the password");
   ok((await said(d.sync.exportBackup("wrong"))).startsWith("Incorrect password"), "a wrong one makes no file");
   eq((await opened(await d.sync.exportBackup(PASSWORD), PASSWORD)).data.transactions?.length, 2, "the right one does, and opens it");
 
@@ -208,6 +209,80 @@ section("[140] with a password: sealed as always, and nobody is told to unlock w
   await noticed();
   ok((await said(legacy.d.sync.exportBackup("wrong"))).startsWith("Incorrect password"), "an old kind of password is checked too");
   eq((await opened(await legacy.d.sync.exportBackup(PASSWORD), PASSWORD)).data.transactions?.length, 2, "and opens the backup made with it");
+}
+
+section("[30] the password was changed in another tab, and then the data is cleared: the tab that is behind still gets its file out");
+{
+  const SECOND = "second password";
+  const ASKS = "Enter your password, and the backup is sealed with it. If you changed it lately, the one from before works too.";
+  const ASKS_LOCKED = "Enter your password, and the backup is sealed with it. If you changed it lately and it is refused, try the one from before.";
+  /** Which of the passwords opens the file that a tab makes, or what it says instead. */
+  const backup = async (d: Device, typed?: string): Promise<string> => {
+    const file = await d.sync.exportBackup(typed).catch((e: unknown) => failedText(e, "No").replace(/^No: /, ""));
+    if (typeof file === "string") return file;
+    const by: string[] = [];
+    for (const p of [undefined, PASSWORD, SECOND]) if (await opened(file, p).then((doc) => doc.data.transactions?.length === 2, () => false)) by.push(p ?? "none");
+    return by.join() || "nothing opens it";
+  };
+  const twoTabs = async (): Promise<{ data: PretendIndexedDb; one: Device; two: Device }> => {
+    const google = pretendGoogle();
+    const data = browser(); // after it: the two tabs share this browser's key as well
+    const open = async () => device(google, { database: await openIndexedDB(DB_NAME, SCHEMA), fetch: google.fetch });
+    const one = await open();
+    await fill(one.store);
+    await one.sync.setupVault(PASSWORD);
+    const two = await open();
+    await two.sync.restoreFromKeystore();
+    await one.sync.changePassword(SECOND);
+    return { data, one, two };
+  };
+  const clear = async (data: PretendIndexedDb): Promise<void> => {
+    await clearVaultKey(); // the browser's key goes with the data
+    data.end("cleared");
+    await noticed();
+  };
+  /** The tab's settings take in the new password file by a write of something else. */
+  const otherWrite = (d: Device): Promise<void> => d.store.saveSettings({ displayCurrency: "INR" });
+
+  const behind = await twoTabs();
+  await behind.one.sync.lock();
+  eq(await backup(behind.two, SECOND), SECOND, "changed and locked in the other tab: (a backup is made with the new password)");
+  await clear(behind.data);
+  eq(await backup(behind.two), SECOND, "then the data is cleared: a file at once, for the new password");
+  eq(await backup(behind.two, SECOND), SECOND, "…and the new password isn't refused");
+
+  const heard = await twoTabs();
+  await otherWrite(heard.two);
+  await clear(heard.data);
+  eq(await backup(heard.two), ASKS, "the new password file came with another write, and nothing shows any more whose key it is: asked for");
+  eq(await backup(heard.two, "wrong"), "Incorrect password. That isn't the one this device's backups and sync are protected with.", "…a wrong one makes no file");
+  eq(await backup(heard.two, SECOND), SECOND, "…the new one does");
+  eq(await backup(heard.two), SECOND, "…and isn't asked for again");
+  const old = await twoTabs();
+  await otherWrite(old.two);
+  await clear(old.data);
+  eq(await backup(old.two, PASSWORD), PASSWORD, "…and so does the one before, which this tab's key is known to be under");
+
+  for (const typed of [PASSWORD, SECOND]) {
+    const locked = await twoTabs();
+    if (typed === SECOND) await otherWrite(locked.two); // so it heard of the new one
+    await locked.two.sync.lock();
+    await clear(locked.data);
+    const other = typed === SECOND ? PASSWORD : SECOND;
+    eq(await backup(locked.two), ASKS_LOCKED, "a locked tab: the password is asked for");
+    ok((await backup(locked.two, other)).startsWith("Incorrect password"), "…it knows one password file, so one of the two is refused");
+    eq(await backup(locked.two, typed), typed, "…and the other one, which the question names, makes the file");
+  }
+
+  const unheard = await twoTabs();
+  await clear(unheard.data);
+  eq(await backup(unheard.two), PASSWORD, "a tab that never heard of the new password: a file for the one it knows");
+  eq(await backup(unheard.one), SECOND, "…and the tab that changed it: for the new one");
+
+  const off = await twoTabs();
+  await off.two.store.saveSettings({ vaultKeyring: undefined });
+  await clear(off.data);
+  eq(await backup(off.two), PASSWORD, "the password file is gone from the settings, and the tab holds the key: still no open file");
 }
 
 section("[140] nothing is sent to Drive from a page that lost its data");

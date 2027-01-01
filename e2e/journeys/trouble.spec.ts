@@ -7,7 +7,7 @@ import type { Dialog } from "@playwright/test";
 import { expect, test } from "../support/test";
 import type { Device } from "../support/devices";
 import * as app from "../support/screens";
-import { type Book, holds, safe, untilFixed } from "../support/safety";
+import { type Book, holds, safe } from "../support/safety";
 import * as sync from "../support/sync";
 
 const ROWS = 400;
@@ -120,6 +120,20 @@ test("a Drive that fails, stalls, loses answers, is full and is put in the bin",
     });
   }
 
+  await test.step("the browser sent a new file twice, and the app heard of one: that isn't another device's (BUG-152)", async () => {
+    await phone.reopen();
+    const before = drive.files(world.folder, "portfolio").length;
+    drive.trouble = { kind: "asked-twice", only: /^\/upload/, times: 1 };
+    await spend(phone, "twice");
+    await sync.sent(world, phone);
+    expect(await app.syncStatus(phone)).toMatch(/Synced/);
+    await expect.poll(() => drive.files(world.folder, "portfolio").length).toBe(before + 1);
+    await spend(phone, "after twice");
+    await sync.sent(world, phone);
+    await sync.load(world, laptop);
+    await safe(book, phone, laptop);
+  });
+
   await test.step("an entry is added while the one before it is still on its way", async () => {
     const upload = drive.holdNext(/ \/upload/);
     await spend(phone, "first");
@@ -183,6 +197,57 @@ test("a Drive that fails, stalls, loses answers, is full and is put in the bin",
     await laptop.reopen();
     await safe(book, laptop);
   });
+});
+
+test("days whose rates had no rupee, and what they do to the returns", async ({ world }) => {
+  const phone = await world.device("phone");
+  const main = () => phone.page.getByRole("main");
+  await app.addPerson(phone, "Asha");
+  await app.addAccount(phone, { name: "Rupee Bank", currency: "INR", opening: "80000" });
+  await app.addAccount(phone, { name: "Dollar Bank", currency: "USD", opening: "1000" });
+  await app.addHolding(phone, { name: "Dollar Fund", currency: "USD", kind: "Equity / ETF", cost: "100", since: "01/12/2026", value: "110" });
+  const [good, bad] = [{ USD: 1, INR: 80, EUR: 0.8, GBP: 0.5 }, { USD: 1, EUR: 0.8, GBP: 0.5 }];
+  const next = async (days: number, rates: Record<string, number>): Promise<void> => {
+    world.services.rates = rates;
+    await world.days(days);
+    await app.refreshRates(phone);
+  };
+  const open = async (section: RegExp): Promise<void> => {
+    await app.go(phone, "Dashboard");
+    const card = main().getByRole("button", { name: section });
+    if ((await card.getAttribute("aria-expanded")) === "false") await card.click();
+  };
+
+  await test.step("after one such day the account still counts in the return", async () => {
+    await next(1, bad);
+    await app.addEntry(phone, { amount: "800", account: "Rupee Bank", note: "Tea" });
+    await next(1, good);
+    await open(/^Total return/);
+    // 79,200 rupees at 80 are 990, and 1,000 and 110 dollars: 2,100.
+    await expect(main()).toContainText("$2.1K");
+    await expect(main()).not.toContainText(/left out/i);
+  });
+
+  await test.step("after more than 6 of them it is left out, and named with the reason", async () => {
+    await next(1, bad);
+    await next(7, bad);
+    await app.addEntry(phone, { amount: "800", account: "Rupee Bank", note: "Milk" });
+    await app.addHolding(phone, { name: "Rupee Fund", currency: "INR", kind: "Equity / ETF", cost: "8000", since: "25/12/2026", value: "8800" });
+    await app.addHolding(phone, { name: "Gift Fund", currency: "USD", kind: "Equity / ETF", cost: "", since: "25/12/2026", value: "50" });
+    await next(1, good);
+    await open(/^Total return/);
+    // 1,000 and 110 dollars.
+    await expect(main()).toContainText("$1.1K");
+    await expect(main()).toContainText("excludes debt and what is left out");
+    await expect(main()).toContainText("Left out, as the app has no exchange rate for a day it needs: Rupee Bank \u00b7 Asha, Rupee Fund.");
+    await expect(main()).toContainText("Left out, with no cost on record or no fresh value: Gift Fund.");
+    await open(/^Portfolio return/);
+    await expect(main()).toContainText("Based on 1 of 3 holdings (2 skipped: 1 with no cost basis or no fresh value, 1 with no exchange rate for a day it needs).");
+    await open(/^Monthly income/);
+    await expect(main()).toContainText("Not counted in these bars: amounts in INR from days without an exchange rate.");
+  });
+  // 80,000 - 800 - 800 rupees, and 8,800 of the fund, are 1,090 dollars today. With 1,110, and the gift of 50: 2,250.
+  await safe({ balances: { "Rupee Bank": 78_400, "Dollar Bank": 1_000 }, entries: { Tea: 800, Milk: 800 }, netWorth: { Asha: 2_250 } }, phone);
 });
 
 test("a wrong date, wrong rates and a browser whose data is cleared", async ({ world }) => {
@@ -257,13 +322,106 @@ test("a wrong date, wrong rates and a browser whose data is cleared", async ({ w
     world.services.rates = { USD: 1, INR: 0.0103 };
     await app.refreshRates(phone);
     const [rupee, euro] = [await app.shownRate(phone, "INR"), await app.shownRate(phone, "EUR")];
-    expect([0.0103, 120]).toContain(rupee);
-    expect([0, 0.9], "nothing, or the last one known").toContain(euro);
-    // Pass once BUG-147 is fixed: today every amount in rupees is worth ten thousand times as much.
-    await untilFixed("BUG-147", () => expect(rupee).toBe(120));
-    await untilFixed("BUG-147", () => expect(euro).toBe(0.9));
+    expect([rupee, euro], "the last ones known").toEqual([120, 0.9]);
   });
   const book: Book = { balances: { "City Bank": 7_980 }, entries: { Tea: 20 } };
+
+  await test.step("the kept rates count, with the day they are from, until a good answer or the person says otherwise", async () => {
+    // The app is closed and opened in between, and has a new page then.
+    const kept = () => phone.page.getByRole("main").getByRole("group", { name: "Rates that weren't updated" });
+    const use = () => app.button(kept(), /^Use /);
+    const note = () => phone.page.getByRole("main").getByText(/^The exchange rate for INR couldn't be updated/);
+    await expect(kept()).toContainText("INR: 120 per USD, from Mar 21, 2027. The online service now says 0.0103.");
+    await expect(kept()).toContainText("EUR: 0.9 per USD, from Mar 21, 2027. The service's last answer had no usable rate for it.");
+    await expect(use(), "only the rupee has another rate to use").toHaveCount(1);
+    // 7,980 rupees at 120 for a dollar.
+    await safe({ ...book, netWorth: { Asha: 66.5 } }, phone);
+    // The next day the answer is as bad. The day's row gets neither of the two, so that nothing stored says
+    // that the rates are of that day.
+    await world.days(1);
+    await expect.poll(rupees).toContain("2027-03-22: undefined");
+    expect(await rupees()).toContain("2027-03-21: 120");
+    await safe({ ...book, netWorth: { Asha: 66.5 } }, phone);
+    await expect(note(), "said where the total is, and not of the euro, which nothing here is in").toBeVisible();
+    // With only the monthly chart open. The tea is of a day that is over, which has a rate of its own.
+    await app.press(phone, app.NET_WORTH);
+    await app.press(phone, /^Monthly income vs expense/);
+    await expect(phone.page.getByRole("main").getByText("Tap a month for the figures")).toBeVisible();
+    await expect(note()).toBeHidden();
+    await app.addEntry(phone, { amount: "12", account: "City Bank", note: "Coffee" });
+    await app.go(phone, "Dashboard");
+    await expect(note(), "one of today goes by the older rate").toBeVisible();
+    await app.press(phone, /^Monthly income vs expense/);
+    await expect(note(), "with no amount on the screen").toBeHidden();
+    await app.press(phone, /^Spending & income by category/);
+    await expect(note(), "in the categories of this year too").toBeVisible();
+    await app.deleteEntry(phone, "Coffee");
+    await app.go(phone, "Dashboard");
+    await expect(phone.page.getByRole("main").getByText(/^Expenses/)).toBeVisible();
+    await expect(note()).toBeHidden();
+    await app.press(phone, /^Spending & income by category/);
+    await app.press(phone, app.NET_WORTH);
+    await expect(note()).toBeVisible();
+    await app.press(phone, "See exchange rates");
+    // Loaded again, the app no longer knows what it refused, but still from when the rates are.
+    await expect(kept()).toContainText("INR: 120 per USD, from Mar 21, 2027. The service's last answer had no usable rate for it.");
+    await expect(kept()).toContainText("EUR: 0.9 per USD, from Mar 21, 2027.");
+    await expect(use()).toHaveCount(0);
+    // The form for an entry says so too, and doesn't call it the live rate.
+    await app.go(phone, "Transactions");
+    await app.press(phone, "+ Add");
+    await app.fillEntry(phone, { amount: "2", account: "City Bank", paidIn: "USD" });
+    await expect(app.dialog(phone).getByText(/^From the app's rate of Mar 21, 2027\./)).toBeVisible();
+    await app.finish(phone, "Cancel");
+    await app.refreshRates(phone);
+    await expect(use(), "asked again, it can be used").toHaveCount(1);
+    // With all of it in rupees no total uses a rate, so there is nothing to say where the totals are.
+    const show = (currency: string) => phone.page.getByRole("main").getByRole("combobox").first().selectOption(currency);
+    await show("INR");
+    await app.go(phone, "Dashboard");
+    await expect(phone.page.getByRole("main")).toContainText("₹7,980");
+    await expect(note()).toHaveCount(0);
+    await app.go(phone, "Settings");
+    await show("USD");
+    await app.go(phone, "Dashboard");
+    await expect(note()).toBeVisible();
+
+    // A good answer, with all of them: 7,980 / 125 = 63.84.
+    world.services.rates = { USD: 1, INR: 125, EUR: 0.9, GBP: 0.5 };
+    await app.refreshRates(phone);
+    await expect(kept()).toHaveCount(0);
+    expect(await app.shownRate(phone, "INR")).toBe(125);
+    await safe({ ...book, netWorth: { Asha: 63.84 } }, phone);
+    await expect(note()).toHaveCount(0);
+
+    // The country takes two zeros off its money: 1.25 for a dollar. 7,980 / 1.25 = 6,384.
+    world.services.rates = { USD: 1, INR: 1.25, EUR: 0.9, GBP: 0.5 };
+    await app.refreshRates(phone);
+    expect(await app.shownRate(phone, "INR")).toBe(125);
+    // Another tab gets a good answer meanwhile. This one still offers the rate it refused, and the tap
+    // doesn't go over the good one: it shows it, and says so.
+    await expect(use()).toHaveCount(1);
+    const other = await phone.anotherTab();
+    world.services.rates = { USD: 1, INR: 124, EUR: 0.9, GBP: 0.5 };
+    await app.refreshRates(other);
+    await other.page.close();
+    await use().click();
+    await expect(phone.page.getByRole("main")).toContainText("Nothing was changed, as there are newer exchange rates than the screen showed.");
+    await expect(kept()).toHaveCount(0);
+    expect(await app.shownRate(phone, "INR")).toBe(124);
+    expect(await rupees()).toContain("2027-03-22: 124");
+    world.services.rates = { USD: 1, INR: 1.25, EUR: 0.9, GBP: 0.5 };
+    await app.refreshRates(phone);
+    await use().click();
+    await expect(kept()).toHaveCount(0);
+    expect(await app.shownRate(phone, "INR")).toBe(1.25);
+    expect(await rupees()).toContain("2027-03-22: 1.25");
+    expect(await rupees(), "the day before keeps its own").toContain("2027-03-21: 120");
+    await safe({ ...book, netWorth: { Asha: 6_384 } }, phone);
+    await app.refreshRates(phone);
+    expect(await app.shownRate(phone, "INR"), "from now on it is the one to compare with").toBe(1.25);
+    await expect(kept()).toHaveCount(0);
+  });
   await safe(book, phone);
 
   await test.step("the phone is full: the entry isn't saved, that is said, and it goes in once there is room", async () => {

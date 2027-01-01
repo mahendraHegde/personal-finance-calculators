@@ -303,9 +303,9 @@ export function Investments({ startImport = false }: { startImport?: boolean }) 
       const { fx, base } = displayFx(state);
       return { base, fxAt: makeFxAt(state.fxRates, base, fx) };
     },
-    // displayFx reads only fxRates + settings (display currency + overrides).
+    // displayFx reads only fx + settings (display currency).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [state.fxRates, state.settings],
+    [state.fxRates, state.fx, state.settings],
   );
   // Real past exchange rates for the blended return (fetched once in the background, then cached
   // on this device), and the rate lookup the return uses with them.

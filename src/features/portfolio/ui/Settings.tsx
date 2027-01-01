@@ -20,13 +20,14 @@ import { formatDate, formatDateTime, todayIso } from "../../../lib/util/format";
 import { useLostHere, usePortfolio, useSyncStatus } from "../state/context";
 import { startNew } from "../state/had-data";
 import { isStaleReview, isWrittenButNotReloaded, type PortfolioState } from "../state/store";
-import { BackupNeedsPasswordError, type MergePreview, type StartupCheck } from "../state/sync-controller";
+import { BackupNeedsPasswordError, PasswordNotInUseError, type MergePreview, type StartupCheck } from "../state/sync-controller";
 import type { ImportBatch, SnapshotDoc } from "../model/types";
 import { UnusableFileError } from "../model/read-document";
 import { Badge, Button, Card, Field, Modal, NumberInput, SaveError, Select, SectionTitle, TextInput } from "./components";
-import { CURRENCY_CHOICES } from "./helpers";
+import { CURRENCY_CHOICES, keptRates, type ShownKeptRate } from "./helpers";
 import { isSolanaAddress } from "../../../lib/solana/address";
 import { isEvmAddress } from "../../../lib/evm/abi";
+import { TOO_FAR } from "../domain/known-rates";
 import { DEFAULT_SOLANA_TOKENS, trackedSolanaTokens } from "../domain/solana";
 import { DEFAULT_EVM_TOKENS, EVM_CHAIN_LABEL, EVM_CHAINS, EVM_CHAINS_TEXT, EVM_EXPLORER, evmTokenKey, trackedEvmTokens } from "../domain/evm";
 import { walletAccounts } from "../domain/wallets";
@@ -375,7 +376,7 @@ export function Settings({
       {msg && !(msg.untilSignedIn && sync.signedIn()) && (
         <div
           ref={msgRef}
-          className={`scroll-mt-3 rounded-lg p-3 text-sm ${
+          className={`scroll-mt-16 rounded-lg p-3 text-sm sm:scroll-mt-28 ${
             msg.tone === "error" ? "bg-amber-50 text-amber-800" : "bg-blue-50 text-slate-700"
           }`}
         >
@@ -401,7 +402,9 @@ export function Settings({
             await store.cacheFxRates(table);
           })
         }
+        onUse={(code, rate) => void run("fx-use", () => store.acceptRate(code, rate))}
         busy={busy === "fx"}
+        using={busy === "fx-use"}
       />
 
       <WalletTokensCard />
@@ -412,7 +415,7 @@ export function Settings({
       </Card>
 
       <Card>
-        <SectionTitle info="Download backup saves your data in one file. Restore from file replaces the data on this device with the file's, after showing you what changes; the settings here stay. The file is checked first: one that is damaged, or was made by a newer version of the app, isn't restored, and nothing changes.">
+        <SectionTitle info="Download backup saves your data in one file. Restore from file replaces the data on this device with the file's, after showing you what changes; the settings here stay. The file is checked first: one that is damaged, or was made by a newer version of the app, isn't restored, and nothing changes. An encrypted file opens on another device only with the password that was in use when it was downloaded, also after you changed the password here.">
           Backup &amp; restore
         </SectionTitle>
         <p className="mb-3 text-sm text-slate-500">
@@ -748,7 +751,7 @@ export function Settings({
       {restoreBytes && (
         <PassphraseModal
           title="Restore encrypted backup"
-          text="This file is encrypted. Enter the passphrase it was saved with to decrypt and restore it."
+          text={`This file is encrypted. Enter the password that was in use when it was downloaded. If you have changed your password since, that is the old one.${status.phase === "no-vault" ? "" : " The backup doesn't change this device's password."}`}
           label="Backup passphrase"
           action="Decrypt & restore"
           acting="Decrypting…"
@@ -759,7 +762,18 @@ export function Settings({
             const { doc, adopt } = await sync.previewBackup(restoreBytes, p);
             // The same review as doRestore, so the wording and the check match.
             const { diff, restore } = await reviewRestore(store, doc, adopt);
-            setPending({ doc, version: doc.version, diff, isRestore: true, apply: restore });
+            const apply = async (): Promise<void> => {
+              await restore();
+              // The file's password was accepted, and a device that stays locked looks as it did before.
+              if (sync.getStatus().phase === "locked")
+                setMsg({
+                  text: "The backup is restored. This device is still locked: unlock it with its own password.",
+                  tone: "info",
+                  untilUnlocked: true,
+                  reveal: true,
+                });
+            };
+            setPending({ doc, version: doc.version, diff, isRestore: true, apply });
             setRestoreBytes(null);
           }}
         />
@@ -876,6 +890,69 @@ function useMakeBackup(): (passphrase?: string) => Promise<void> {
     downloadBackup(await sync.exportBackup(passphrase));
     store.backupMade();
   };
+}
+
+/** After a new password: the files from before need the old one on another device (BUG-30). Another tab or a
+ *  sync can take the password out of use while this is open: then it says so, and offers no file for it. */
+function NewBackupModal({ password, onClose }: { password: string; onClose: () => void }) {
+  const { settings } = usePortfolio().state;
+  const makeBackup = useMakeBackup();
+  const onRecord = settings.vaultKeyring?.wrappedDEK.ciphertext;
+  const [setHere] = useState(onRecord);
+  const [refused, setRefused] = useState(false);
+  const over = refused || onRecord !== setHere;
+  const tooSoon = useTooSoon(false, over); // it comes up in place of the form, under the same finger
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const download = async (): Promise<void> => {
+    setBusy(true);
+    setErr(null);
+    try {
+      await makeBackup(password);
+      onClose();
+    } catch (e) {
+      if (e instanceof PasswordNotInUseError) setRefused(true);
+      else setErr(failedText(e, "No backup was made"));
+      setBusy(false);
+    }
+  };
+  if (over)
+    return (
+      <Modal title="No backup was made" onClose={onClose} waits={tooSoon}>
+        <div className="space-y-3 text-sm text-slate-600">
+          <p>
+            The password you just set isn't in use on this device any more. It was changed or reset somewhere else, or another folder was
+            picked. So no backup was made with it.
+          </p>
+          <p>Check “Backup password” in Settings first, then tap Download backup there. Without a password on this device, that file isn't protected.</p>
+          <div className="flex justify-end">
+            <Button className="min-h-11" onClick={onClose}>
+              Close
+            </Button>
+          </div>
+        </div>
+      </Modal>
+    );
+  return (
+    <Modal title="New password set" onClose={onClose} waits={tooSoon}>
+      <div className="space-y-3 text-sm text-slate-600">
+        <p>Download a new backup now. It opens with the new password.</p>
+        <p>
+          Backup files you downloaded before don't change: on another device they open only with the password that was in use when they
+          were downloaded. Keep that password for as long as you keep those files.
+        </p>
+        {err && <p className="text-red-600">{err}</p>}
+        <div className="flex flex-wrap justify-end gap-2">
+          <Button variant="ghost" className="min-h-11" onClick={onClose}>
+            Not now
+          </Button>
+          <Button className="min-h-11" disabled={busy} onClick={() => void download()}>
+            {busy ? "Encrypting…" : "Download backup"}
+          </Button>
+        </div>
+      </div>
+    </Modal>
+  );
 }
 
 /** The password for a backup that can't be made without it (`BackupNeedsPasswordError`). */
@@ -996,11 +1073,12 @@ export function LostHereScreen({ inDrive, onFile, onDrive }: { inDrive: boolean;
 }
 
 /** Set a new password. Two modes:
- *  - "change" (unlocked): re-wraps the SAME data key, so every existing backup and
- *    synced snapshot stays readable — nothing is re-encrypted or orphaned.
+ *  - "change" (unlocked): re-wraps the SAME data key, so every synced snapshot stays
+ *    readable: nothing is re-encrypted or orphaned. A backup file carries the key wrapped
+ *    with the password of its day, so without the key it opens only with that one.
  *  - "reset" (locked / forgotten): if this device still holds the key it's the same
  *    non-destructive re-wrap; if not, the vault is re-created from this device's
- *    local data and OLD-password Drive/backup files can no longer be opened. */
+ *    local data and the files in Drive from before can no longer be opened. */
 function PasswordChangeModal({
   mode,
   onClose,
@@ -1034,25 +1112,30 @@ function PasswordChangeModal({
         {mode === "change" ? (
           <>
             <p className="text-sm text-slate-600">
-              Choose a new password for your encrypted backups &amp; Google Drive sync. All your
-              existing backups and synced data stay readable — only the password that unlocks them
-              changes.
+              Choose a new password for your encrypted backups &amp; Google Drive sync. Your synced
+              data stays readable, and your other devices will need the new password the next time they
+              unlock.
             </p>
             <p className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-700">
-              Your other devices will need this new password the next time they unlock.
+              Backup files you already have keep their old password: on another device they open only
+              with the one that was in use when they were downloaded. The app offers you a new backup
+              right after this.
             </p>
           </>
         ) : (
           <>
             <p className="text-sm text-slate-600">
-              Set a new password without the old one. If this device still holds the key, everything
-              stays readable. If not, the vault is re-created from this device's local data.
+              Set a new password without the old one. If this device still holds the key, your synced
+              data stays readable. If not, sync starts again from the data on this device.
             </p>
             <p className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-700">
-              ⚠️ If any other device still has this open, use <b>Change password</b> there instead —
-              it keeps <b>everything</b> readable. Reset only if no device has it: backups and Drive
-              snapshots made with the OLD password can then no longer be opened (your data inside this
-              app is not lost).
+              ⚠️ If any other device still has this open, use <b>Change password</b> there instead: it
+              keeps all your synced data readable. Reset only if no device has it: the files in Google
+              Drive from before can then no longer be opened (your data inside this app is not lost).
+            </p>
+            <p className="text-xs text-slate-500">
+              Either way, a backup file from before opens on another device only with the password that was
+              in use when it was downloaded. The app offers you a new backup right after this.
             </p>
           </>
         )}
@@ -1106,6 +1189,8 @@ function DriveSetting({ stored, save, placeholder }: { stored: string; save: (v:
     </div>
   );
 }
+
+const FX_HELP = `How much of each currency one US dollar is. The app uses these rates to add up what you have in different currencies, for example in net worth. Income and expenses count at the rate of their own day, so a rate you type here counts for them only since the day the app last got new ones. New ones come when you open the app, at most once an hour, and with Refresh rates. If the service leaves a currency out, or its rate is more than ${TOO_FAR} times off the last one, the last good rate stays in use. This card then says from which day it is, and lets you take the new one. The Dashboard shows a note when your totals use such a rate. The rates here are for this device only.`;
 
 /** One exchange rate. What is typed is used, instead of the rate from the internet, once the field
  *  is left or Enter is pressed: on every key, "83.5" would be 8 and then 83 on the way, in every
@@ -1179,13 +1264,59 @@ function FxRateField({ code, own, online }: { code: string; own: number | undefi
   );
 }
 
-function FxSection({ onRefresh, busy }: { onRefresh: () => void; busy: boolean }) {
+/** The currencies that the last answer had no rate for, or one that can't be right (BUG-147): which rate
+ *  counts instead, from when it is, and the way to take the new one. */
+function KeptRates({ kept, own, onUse, off }: { kept: ShownKeptRate[]; own: Record<string, number>; onUse: (code: string, rate: number) => void; off: boolean }) {
+  // Taking one moves the next one's button under the finger.
+  const tooSoon = useTooSoon(false, kept.map((k) => `${k.code} ${k.refused}`).join());
+  const refused = kept.some((k) => k.refused !== undefined);
+  const missing = kept.some((k) => k.refused === undefined);
+  return (
+    <div role="group" aria-label="Rates that weren't updated" className="mb-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-800">
+      <p className="font-medium">{kept.length === 1 ? "This rate wasn't updated. The last good one stays:" : "These rates weren't updated. The last good ones stay:"}</p>
+      <ul className="divide-y divide-amber-100">
+        {kept.map((k) => (
+          <li key={k.code} className="flex items-center justify-between gap-3 py-2">
+            <span className="min-w-0 [overflow-wrap:anywhere]">
+              <span className="font-medium">{k.code}</span>: {k.rate} per USD, from {formatDate(k.since)}.{" "}
+              {k.refused !== undefined ? `The online service now says ${k.refused}.` : "The service's last answer had no usable rate for it."}
+              {k.code in own && ` Your own rate, ${own[k.code]}, counts until you empty its field.`}
+            </span>
+            {k.refused !== undefined && (
+              <Button variant="ghost" className="min-h-11 shrink-0" label={`Use ${k.refused} for ${k.code}`} disabled={off || tooSoon} onClick={() => onUse(k.code, k.refused!)}>
+                Use {k.refused}
+              </Button>
+            )}
+          </li>
+        ))}
+      </ul>
+      {refused && (
+        <p className="mt-1 text-xs">
+          A new rate more than {TOO_FAR} times off the last one is usually a mistake of the service. It can be right, when a country
+          resets its currency or when the last rate was the mistake. Look it up somewhere else, such as at your bank. If it is right, tap
+          Use: from then on it counts for all you have in that currency, and for income and expenses from today on.
+        </p>
+      )}
+      {missing && <p className="mt-1 text-xs">The app asks again by itself, about once an hour while it is open. Refresh rates asks now.</p>}
+    </div>
+  );
+}
+
+interface FxSectionProps {
+  onRefresh: () => void;
+  onUse: (code: string, rate: number) => void;
+  busy: boolean;
+  using: boolean;
+}
+
+function FxSection({ onRefresh, onUse, busy, using }: FxSectionProps) {
   const { state } = usePortfolio();
   const overrides = state.settings.fxOverrides;
+  const kept = useMemo(() => keptRates(state), [state]);
   return (
     <Card>
       <div className="mb-3 flex items-center justify-between">
-        <SectionTitle>Exchange rates</SectionTitle>
+        <SectionTitle info={FX_HELP}>Exchange rates</SectionTitle>
         <Button variant="ghost" onClick={onRefresh} disabled={busy}>
           {busy ? "Refreshing…" : "Refresh rates"}
         </Button>
@@ -1195,6 +1326,7 @@ function FxSection({ onRefresh, busy }: { onRefresh: () => void; busy: boolean }
         {state.settings.fxUpdatedAt ? formatDate(state.settings.fxUpdatedAt) : "never"}. A rate you type is used instead of the
         online one once you leave the field. Empty the field to go back to the online rate.
       </p>
+      {kept.length > 0 && <KeptRates kept={kept} own={overrides} onUse={onUse} off={busy || using} />}
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
         {CURRENCY_CHOICES.filter((c) => c !== "USD").map((c) => (
           <FxRateField key={c} code={c} own={overrides[c]} online={state.fx.rates[c]} />
@@ -1389,15 +1521,44 @@ function EvmTokens() {
   );
 }
 
+/** The card, and over it the dialogs for a new password. Those stand apart from what the card shows: a
+ *  password step can change that halfway, and an open dialog has to stay as it is, with its error. */
 function VaultSection() {
+  const { sync } = usePortfolio();
+  // "change" = re-key while unlocked (keeps everything); "reset" = forgotten-password
+  // path from the locked screen.
+  const [pwModal, setPwModal] = useState<"change" | "reset" | null>(null);
+  /** The password that was just set, while a new backup is offered. */
+  const [justSet, setJustSet] = useState<string | null>(null);
+  const [set, setSet] = useState(0);
+  return (
+    <>
+      <VaultCard onNewPassword={setPwModal} set={set} />
+      {/* "change" re-wraps the same data key (nothing orphaned); "reset" is the forgotten-password
+          path (non-destructive if the key is still held, else fresh). */}
+      {pwModal && (
+        <PasswordChangeModal
+          mode={pwModal}
+          onClose={() => setPwModal(null)}
+          onSubmit={async (p) => {
+            await (pwModal === "change" ? sync.changePassword(p) : sync.resetPassword(p));
+            setSet((n) => n + 1);
+            setJustSet(p);
+          }}
+        />
+      )}
+      {!pwModal && justSet !== null && <NewBackupModal password={justSet} onClose={() => setJustSet(null)} />}
+    </>
+  );
+}
+
+/** `set`: how often a new password was set over this card. */
+function VaultCard({ onNewPassword, set }: { onNewPassword: (how: "change" | "reset") => void; set: number }) {
   const { state, sync } = usePortfolio();
   const status = useSyncStatus();
   const [pass, setPass] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
-  // "change" = re-key while unlocked (keeps everything); "reset" = forgotten-password
-  // path from the locked screen.
-  const [pwModal, setPwModal] = useState<"change" | "reset" | null>(null);
   // "Join existing" only makes sense when a shared Drive folder is connected —
   // that's the only place an already-created password could exist to unlock.
   const folder = state.settings.drive?.folderId;
@@ -1407,6 +1568,21 @@ function VaultSection() {
   if (folder !== triedOn) {
     setTriedOn(folder);
     setErr(null);
+  }
+  // …and in the box it was typed into, which another tab's password can take away: what comes after that stays.
+  const open = status.phase !== "locked" && status.phase !== "no-vault";
+  const [wasOpen, setWasOpen] = useState(open);
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    setErr(null);
+    setPass("");
+  }
+  // What was typed here before, and refused, is over.
+  const [setBefore, setSetBefore] = useState(set);
+  if (set !== setBefore) {
+    setSetBefore(set);
+    setErr(null);
+    setPass("");
   }
 
   const act = async (fn: () => Promise<void>): Promise<void> => {
@@ -1423,24 +1599,9 @@ function VaultSection() {
     }
   };
 
-  // "change" re-wraps the same data key (nothing orphaned); "reset" is the
-  // forgotten-password path (non-destructive if the key is still held, else fresh).
-  const pwModalEl = pwModal ? (
-    <PasswordChangeModal
-      mode={pwModal}
-      onClose={() => setPwModal(null)}
-      onSubmit={async (p) => {
-        await (pwModal === "change" ? sync.changePassword(p) : sync.resetPassword(p));
-        // What was typed in the form before, and refused, is over.
-        setErr(null);
-        setPass("");
-      }}
-    />
-  ) : null;
-
   const forgotEl = (
     <button
-      onClick={() => setPwModal("reset")}
+      onClick={() => onNewPassword("reset")}
       className="text-left text-xs text-slate-500 underline hover:text-slate-700"
     >
       Forgot your password? Reset it.
@@ -1461,8 +1622,10 @@ function VaultSection() {
       </p>
       <p className="text-amber-700">
         ⚠️ Forgot it? While it's open on this device you can change it here without the old one, and
-        everything stays readable. If it's locked on every device and no one remembers it, only the
-        encrypted Drive/backup copies can't be opened — your data inside this app stays.
+        your synced data stays readable. Then download a new backup: on another device, an older file
+        still needs the password it was downloaded with. If it's locked on every device and no one
+        remembers it, only the encrypted Drive/backup copies can't be opened. Your data inside this app
+        stays.
       </p>
     </div>
   );
@@ -1490,7 +1653,6 @@ function VaultSection() {
           {hasFolder && " If it was changed or reset on another device, type the new one, or the old one while Google Drive can't be reached."}
         </p>
         {forgotEl}
-        {pwModalEl}
       </div>
     );
   }
@@ -1526,7 +1688,6 @@ function VaultSection() {
         </p>
         {/* A reset that was cut short ends here, with a folder that still has the forgotten password. */}
         {hasFolder && forgotEl}
-        {pwModalEl}
       </div>
     );
   }
@@ -1537,7 +1698,7 @@ function VaultSection() {
           Protected — your backups and Google Drive sync are encrypted.
         </span>
         <div className="flex gap-2">
-          <Button variant="ghost" onClick={() => setPwModal("change")}>
+          <Button variant="ghost" onClick={() => onNewPassword("change")}>
             Change password
           </Button>
           <Button variant="ghost" onClick={() => void sync.lock()}>
@@ -1545,13 +1706,13 @@ function VaultSection() {
           </Button>
         </div>
       </div>
+      {err && <p className="text-sm text-red-600">{err}</p>}
       <p className="text-xs text-slate-400">
         “Require password again” removes the password from this device until you type it again here
-        (nothing is deleted). “Change password” sets a new one — all your existing backups and synced
-        data stay readable.
+        (nothing is deleted). “Change password” sets a new one: your synced data stays readable, and
+        backup files from before keep the old one.
       </p>
       {lifecycle}
-      {pwModalEl}
     </div>
   );
 }

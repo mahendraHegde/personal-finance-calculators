@@ -105,9 +105,9 @@ export function SettleFdModal({ holding, onClose, onSettled }: { holding: Holdin
   const fxOn = useMemo(() => {
     const { fx, base } = displayFx(state);
     return makeFxAt(state.fxRates, base, fx);
-    // displayFx reads only fxRates and settings.
+    // displayFx reads only fx and settings.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state.fxRates, state.settings]);
+  }, [state.fxRates, state.fx, state.settings]);
 
   const [mode, setMode] = useState<"withdraw" | "renew">("withdraw");
   const [date, setDate] = useState(() => defaultSettleDate(holding, events, today));

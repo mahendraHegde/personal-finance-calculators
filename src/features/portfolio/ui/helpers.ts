@@ -2,7 +2,7 @@
 // category option lists, and per-holding event grouping.
 
 import type { CurrencyCode, FxTable } from "../../../lib/money/currency";
-import { rebase } from "../../../lib/money/currency";
+import { CURRENCY_CHOICES, rebase } from "../../../lib/money/currency";
 import { readNumber } from "../../../lib/util/number";
 import type { BadgeTone } from "./components";
 import type { PortfolioState } from "../state/store";
@@ -21,7 +21,8 @@ import type {
 import { isAutopayTransaction } from "../domain/autopay";
 import { sharedMembers } from "../domain/choice";
 import { correctionContext, txnKind } from "../domain/corrections";
-import { makeFxAt } from "../domain/fx-history";
+import { makeFxAt, ownDayRates } from "../domain/fx-history";
+import type { KeptRate } from "../domain/known-rates";
 import { accountBalancesByPerson, isAssetAccount, sumAccountBalances } from "../domain/networth";
 import { formatDate, withoutResidue } from "../../../lib/util/format";
 import { cashMovements, withAutoPayouts } from "../domain/cash-link";
@@ -46,7 +47,7 @@ export const XIRR_HELP =
   `${NO_RETURN_NOTE} Have you had the investment for longer? Then check the date of its first entry. ` +
   "It is a dash too when the cost or the value isn't known.";
 
-export { makeFxAt };
+export { makeFxAt, ownDayRates };
 
 /** Badge styling + label for a holding's data-quality classification. */
 export const QUALITY_TONE: Record<DataQuality, BadgeTone> = {
@@ -137,6 +138,19 @@ export function composeAccountExtras(input: {
 
   return { openingBalance, openingInFavour, openingBalanceDate, interest, autopay };
 }
+
+/** The currencies that count with an older rate, as the last answer had no usable one (BUG-147), and
+ *  `refused`: what the service says, when that was seen since the app was opened. */
+export interface ShownKeptRate extends KeptRate {
+  code: CurrencyCode;
+  refused?: number;
+}
+export const keptRates = ({ keptRates: kept = {}, refusedRates }: PortfolioState): ShownKeptRate[] =>
+  Object.keys(kept).sort().map((code) => ({ code, ...kept[code], refused: refusedRates?.[code] }));
+
+/** The day that the rate between two currencies is from: of the newest list, or an older one's. */
+export const rateDay = (list: { date: string } | undefined, { keptFrom = {} }: FxTable, ...codes: CurrencyCode[]): { date: string } | undefined =>
+  list && { date: codes.map((c) => keptFrom[c] ?? list.date).sort()[0] };
 
 /** FX table re-expressed in the user's chosen display currency (falls back). */
 export function displayFx(state: PortfolioState): { fx: FxTable; base: CurrencyCode } {
@@ -463,7 +477,7 @@ export function groupByHolding(events: readonly HoldingEvent[]): Map<string, Hol
   return map;
 }
 
-export const CURRENCY_CHOICES = ["AED", "CLP", "EUR", "GBP", "INR", "SGD", "THB", "USD"];
+export { CURRENCY_CHOICES };
 
 /** Categorical colour palette for charts/legends. */
 export const PALETTE = [

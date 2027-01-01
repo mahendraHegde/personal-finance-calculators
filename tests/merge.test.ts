@@ -1,7 +1,7 @@
 // Tests for two-sided sync reconciliation (lib/sync/merge): the union of both devices,
 // which records count as conflicts, and that a merge NEVER loses a record.
 
-import { applyChoices, baselineClaim, conflictKey, newerHere, planMerge, snapshotKey, unincorporatedFiles, type ConflictChoice } from "../src/lib/sync/merge";
+import { applyChoices, baselineClaim, conflictKey, keptAt, newerHere, planMerge, snapshotKey, unincorporatedFiles, type ConflictChoice } from "../src/lib/sync/merge";
 import { diffDatasets, type Keyed } from "../src/lib/sync/diff";
 import { done, eq, ok, section } from "./_harness";
 import { memoryUndoKeeper, timedUndoKeeper, type MergeUndoKeeper } from "../src/features/portfolio/state/merge-undo";
@@ -536,7 +536,7 @@ section("[merge/controller] device-local collections survive a merge");
 // recognises. These guard the two ways that broke.
 // ---------------------------------------------------------------------------
 
-import { AHEAD_OF_CLOCK_MS, aheadOfClock, choicesSoFar, describe, editedLabel, editedLabels, humanField, latestDeletionDay, savedAtText, sectionCounts, makeNameResolver, newerBy, rowsBackText, showValue, SYNC_HELP } from "../src/features/portfolio/ui/merge-labels";
+import { AHEAD_OF_CLOCK_MS, aheadOfClock, choicesSoFar, describe, editedLabel, editedLabels, humanField, latestDeletionDay, savedAtText, sectionCounts, makeNameResolver, newerBy, newerText, rowsBackText, showValue, SYNC_HELP } from "../src/features/portfolio/ui/merge-labels";
 import { readFileSync } from "node:fs";
 import { SYNC } from "../src/config";
 import { clockUnclear, editTime, isNewerHere, suggestFor, writtenByApp } from "../src/lib/sync/merge";
@@ -588,16 +588,29 @@ section("[merge] UX A: each copy in a conflict says when it was last edited, by 
   const [added, turned] = [writtenByApp(rec({}), iso(b)), writtenByApp(rec({ updatedAt: iso(a) }), iso(b))];
   ok(editedLabel(added, { now: b }).startsWith("Saved by the app ") && editedLabel(added, { now: b }).endsWith(", no edit time recorded"), "a row of a file, or an entry from before edit times that an undo put back");
   ok(/^Edited .+, changed by the app /.test(editedLabel(turned, { now: b })), "an entry that was edited before");
+  ok([rec({ updatedAt: iso(a) }), turned].every((r) => /^Edited .+, kept by the app with the time /.test(editedLabel(keptAt(r, iso(b + 1)), { now: b }))), "one that a merge kept: nobody changed it, and neither did the app");
   eq([editTime(added), editTime(turned), editTime(writtenByApp(turned, iso(b + 1)))].join(), `,${a},${a}`, "the edit time is a person's last, also after a second write");
   eq([{ ...added, editedAt: iso(b + 1) }, { ...added, author: undefined }, { ...added, author: "Asha" }].map(editTime).join(), `${b + 1},${b},${b}`, "a later save changes the time or the author, and is an edit");
   // Over an edit it isn't suggested, whatever its time. Between two that nobody edited the later write is.
   const sides = (x: Keyed, y: Keyed): string => `${suggestFor(x, y, b).suggestion} ${suggestFor(y, x, b).suggestion}`;
   eq(sides(rec({ updatedAt: iso(a) }), added), "mine theirs", "an edit and a row that a file brought later");
-  eq(sides(rec({ updatedAt: iso(a + 1) }), turned), "mine theirs", "an edit and one from before it that the app changed later");
+  // Not a millisecond after it: that is how a version up to 1.5.0 notes the same edit (`keptAt`, BUG-174).
+  eq(sides(rec({ updatedAt: iso(a + 2) }), turned), "mine theirs", "an edit and one from before it that the app changed later");
   eq(sides(rec({ updatedAt: iso(a) }), turned), "theirs mine", "the same edit on both: the app's copy is the newer one");
   eq(sides(writtenByApp(rec({}), iso(a)), added), "theirs mine", "no edit on either: the later write");
   const word = (mine: Keyed, theirs: Keyed): string => newerBy({ mine, theirs });
-  eq([word(rec({ updatedAt: iso(a) }), rec({ updatedAt: iso(b) })), word(rec({ updatedAt: iso(a + 1) }), turned), word(rec({ updatedAt: iso(a) }), turned), word(writtenByApp(rec({}), iso(a)), added)].join(), "edited,edited,saved,saved", "what the review calls the newer one: edited only when the edits differ, also when the app saved the other copy later");
+  eq([word(rec({ updatedAt: iso(a) }), rec({ updatedAt: iso(b) })), word(rec({ updatedAt: iso(a + 2) }), turned), word(rec({ updatedAt: iso(a) }), turned), word(writtenByApp(rec({}), iso(a)), added)].join(), "edited,edited,saved,saved", "what the review calls the newer one: edited only when the edits differ, also when the app saved the other copy later");
+  // Two that a merge kept, or that 1.5.0 made of such a one, have times a millisecond apart, and are of one edit.
+  eq([word(keptAt(rec({ updatedAt: iso(a) }), iso(b)), rec({ updatedAt: iso(a - 1) })), word(rec({ updatedAt: iso(a) }), rec({ updatedAt: iso(a + 1) }))].join(), "saved,saved", "a millisecond apart: the later write decided");
+  // When a merge kept a copy says nothing about which is newer, so the review says so where that time is the later one.
+  const [undone, keptLater] = [writtenByApp(rec({ updatedAt: iso(a) }), iso(a + 60_000)), keptAt(rec({ updatedAt: iso(a) }), iso(b))];
+  const says = (mine: Keyed, theirs: Keyed, suggestion: "mine" | "theirs"): string => newerText({ mine, theirs, suggestion });
+  eq(says(undone, keptLater, "mine"), "Suggested: the copy on this device was saved more recently. The later time on the other device's copy was set by the app, not by an edit.", "the other copy shows a later time, which the app set");
+  eq(says(keptLater, undone, "theirs"), "Suggested: the other device's copy was saved more recently. The later time on this device's copy was set by the app, not by an edit.", "…the other way round");
+  eq([says(keptLater, undone, "mine"), says(undone, rec({ updatedAt: iso(a) }), "mine"), says(undone, keptAt(rec({ updatedAt: iso(a) }), iso(a + 5)), "mine")].join("|"), Array(3).fill("Suggested: the copy on this device was saved more recently.").join("|"), "nothing more when the suggested copy shows the later time, or the app didn't keep the other one");
+  const inOne = [undone, rec({ updatedAt: iso(a) })].map((r) => keptAt(r, iso(b)));
+  eq(says(inOne[0]!, inOne[1]!, "mine"), "Suggested: the copy on this device was saved more recently.", "…nor when both were kept at the same time");
+  eq(says(rec({ updatedAt: iso(a + 60_000) }), keptLater, "mine"), "Suggested: the copy on this device was edited more recently.", "…or the edits tell");
 
   // A time more than a day past this device's clock is said to be; a day or less is not.
   const now = Date.UTC(2026, 11, 18, 9, 0);

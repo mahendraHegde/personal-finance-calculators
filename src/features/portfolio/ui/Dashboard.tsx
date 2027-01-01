@@ -14,25 +14,29 @@ import { maturityToRecord } from "../domain/fd-settle";
 import { exposureOwners, exposureParts, exposureRows, UNASSIGNED, type ExposureKind } from "../domain/exposure";
 import { balanceChecks, sureDoubles, type BalanceCheck } from "../domain/balance-checks";
 import { accountReturnFlows, netWorth, totalReturn, type AccountFlows } from "../domain/networth";
-import { currentHoldingValue, dataQuality, fdMaturityWatch, holdingNativeFlows, holdingXirr, portfolioReturn, settlementCredits, withFdAccrual, type NativeHoldingFlows } from "../domain/holdings";
+import { historyPoints, historyRatePoints, monthEnds } from "../domain/networth-history";
+import { currentHoldingValue, dataQuality, fdMaturityWatch, holdingNativeFlows, holdingXirr, portfolioReturn, settlementCredits, withFdAccrual, type NativeHoldingFlows, type PortfolioReturn } from "../domain/holdings";
+import { isRecordOnly } from "../domain/lent";
+import { listedNames } from "./merge-figures";
 import { UI } from "../../../config";
 import { categoryTotals, flowSummary, monthlyTotals, type CategoryTotal } from "../domain/transactions";
 import { creditedInterest, interestInYear, interestYears, withInterest, yearChoices } from "../domain/account-view";
 import type { InterestCredit } from "../../../lib/money/interest";
-import { accountRatePoints, holdingRatePoints, type RateHistory } from "../domain/fx-history";
+import { accountRatePoints, holdingRatePoints, monthEndRates, type RateHistory } from "../domain/fx-history";
 import { returnsFx, useRateHistory } from "./useRateHistory";
 import type { PortfolioState } from "../state/store";
 import type { AssetClass, Transaction } from "../model/types";
 import { usePortfolio } from "../state/context";
-import { ApproxRatesNote, Badge, BarTrend, Button, Donut, EmptyState, RevealCard, Select, StatCard } from "./components";
+import { ApproxRatesNote, Badge, BarTrend, Button, Donut, EmptyState, LeftOutNote, OWN_DAY_HELP, RevealCard, Select, StatCard } from "./components";
 import {
   accountLabel,
   accountLabelById,
   approxSub,
   displayFx,
   fdMaturityStatus,
+  keptRates,
   entryNameIn,
-  makeFxAt,
+  ownDayRates,
   ownerLabel,
   PALETTE,
   toPutRight,
@@ -44,6 +48,7 @@ import {
   XIRR_HELP,
 } from "./helpers";
 import { forgetKept, HOLDINGS_LIST_KEYS, useKeptState } from "./screen-memory";
+import { NetWorthHistory } from "./NetWorthHistory";
 import { OwedQuestions } from "./OwedQuestion";
 import { usePriceNews } from "./price-news";
 import { useWalletDoubts } from "./wallet-doubts";
@@ -52,6 +57,9 @@ import { SettleFdModal } from "./SettleFd";
 import { InfoTip } from "../../../components/retirement/ui";
 
 type Scan = ReturnType<typeof scanBalances>;
+
+/** How many months the income and expense chart shows, the last ones there are. */
+const TREND_MONTHS = 12;
 
 /** How the allocation names each slice. */
 const ALLOCATION_LABELS: Record<AssetClass, string> = {
@@ -63,6 +71,23 @@ const ALLOCATION_LABELS: Record<AssetClass, string> = {
   realestate: "Real estate",
   other: "Other",
 };
+
+/** What a return leaves out for want of an exchange rate, by name (BUG-147). */
+function NoRateNote({ names }: { names: string[] }) {
+  if (names.length === 0) return null;
+  return (
+    <p className="rounded-md bg-amber-50 px-3 py-2 text-xs text-amber-700">
+      Left out, as the app has no exchange rate for a day it needs: {listedNames(names)}.
+    </p>
+  );
+}
+
+/** Why some holdings aren't in the portfolio return. */
+function skippedText({ total, included, noRate }: PortfolioReturn): string {
+  const rest = total - included - noRate.length;
+  const why = [rest > 0 && `${rest} with no cost basis or no fresh value`, noRate.length > 0 && `${noRate.length} with no exchange rate for a day it needs`].filter(Boolean);
+  return why.length > 0 ? ` (${total - included} skipped: ${why.join(", ")})` : "";
+}
 
 /** The full net-worth-derived view, from the shared scan: net worth, allocation, by-account,
  *  holdings and the returns. Pure, run only when at least one of those sections is open.
@@ -97,12 +122,17 @@ function computeHeavy(
   const thisMonth = monthKey(todayIso());
   const monthTxns = state.transactions.filter((t) => monthKey(t.date) === thisMonth);
   // This month's income counts the interest the app estimates as credited this month, as the
-  // monthly chart does (`creditedInterest`), at today's rate like the entries here.
-  const entries = flowSummary(monthTxns, base, fx);
-  const monthInterest = creditedInterest(scan.credits, state.accounts, base, () => fx)
-    .filter((i) => monthKey(i.date) === thisMonth)
-    .reduce((t, i) => t + i.amount, 0);
-  const flow = { income: entries.income + monthInterest, expense: entries.expense, net: entries.net + monthInterest, interest: monthInterest };
+  // monthly chart does (`creditedInterest`), and both go by the rate of each day, as there.
+  const dayRates = ownDayRates(state.fxRates, fx, today);
+  const unrated = new Set<string>();
+  const entries = flowSummary(monthTxns, base, dayRates, undefined, (c) => unrated.add(c));
+  let monthInterest = 0;
+  for (const i of creditedInterest(scan.credits, state.accounts, base, dayRates)) {
+    if (monthKey(i.date) !== thisMonth) continue;
+    monthInterest += i.amount;
+    if (i.unrated) unrated.add(i.unrated);
+  }
+  const flow = { income: entries.income + monthInterest, expense: entries.expense, net: entries.net + monthInterest, interest: monthInterest, unrated };
 
   const holdings = activeHoldings
     .map((h) => {
@@ -183,7 +213,11 @@ function computeHeavy(
     scan.movements,
   );
 
-  return { base, nw, flow, holdings, allocation, currencies, people, exposure, checks, twice, ret, totalRet };
+  // In net worth, and in no return: nothing says what was paid.
+  const counted = new Set(holdingFlows.included.map((x) => x.holding.id));
+  const costless = holdings.filter((x) => x.value && !counted.has(x.holding.id)).map((x) => x.holding.name);
+
+  return { base, costless, nw, holdingValues, flow, holdings, allocation, currencies, people, exposure, checks, twice, ret, totalRet };
 }
 
 export function Dashboard() {
@@ -235,12 +269,16 @@ export function Dashboard() {
   // Shared heavy scan — computed once, and ONLY when a section that needs it is open.
   const needHeavy =
     isOpen("networth") ||
+    isOpen("history") ||
     isOpen("allocation") ||
     isOpen("exposure") ||
     isOpen("holdings") ||
     isOpen("return") ||
     isOpen("totalreturn");
-  // Past exchange rates, fetched only once a return is actually on screen.
+  const showNetWorth = isOpen("networth");
+  const showHistory = isOpen("history");
+  const needAccounts = isOpen("allocation") || isOpen("exposure") || isOpen("totalreturn") || showHistory;
+  // Past exchange rates, fetched only once a return, or net worth over time, is actually on screen.
   const showReturn = isOpen("return");
   const showTotalReturn = isOpen("totalreturn");
   const wantRates = showReturn || showTotalReturn;
@@ -267,18 +305,33 @@ export function Dashboard() {
     () => (scan ? holdingNativeFlows(state.holdings, scan.byHolding, today) : null),
     [scan, state.holdings, today],
   );
+  // Net worth at each month end, still in each account's and investment's own currency (B05).
+  const { accounts, transactions, holdings } = state;
+  const ends = useMemo(
+    () => (showHistory && scan ? monthEnds({ ...scan, accounts, transactions, holdings, today }) : null),
+    [showHistory, scan, accounts, transactions, holdings, today],
+  );
   // The past rates to fetch: the dated foreign amounts the open returns convert, read from the
-  // same flows they convert, so exactly those dates are asked for.
+  // same flows they convert, so exactly those dates are asked for, and the month ends of the line.
   const ratePoints = useMemo(() => {
-    if (!wantRates || !scan || !holdingFlows) return null;
-    const holdingPoints = holdingRatePoints(holdingFlows.included, scan.base, today);
-    return accountFlows ? [...holdingPoints, ...accountRatePoints(accountFlows, scan.base, today)] : holdingPoints;
-  }, [wantRates, scan, holdingFlows, accountFlows, today]);
+    if (!scan || !holdingFlows || !(wantRates || ends)) return null;
+    return [
+      ...(wantRates ? holdingRatePoints(holdingFlows.included, scan.base, today) : []),
+      ...(accountFlows ? accountRatePoints(accountFlows, scan.base, today) : []),
+      ...(ends ? historyRatePoints(ends) : []),
+    ];
+  }, [wantRates, scan, holdingFlows, accountFlows, ends, today]);
   const rateHistory = useRateHistory(ratePoints, base, state.fxRates, today);
   const heavy = useMemo(
     () => (scan && holdingFlows ? computeHeavy(state, rateHistory.history, scan, holdingFlows, accountFlows, today) : null),
     [state, scan, holdingFlows, rateHistory.history, accountFlows, today],
   );
+
+  const line = useMemo(() => {
+    if (!ends || !scan || !heavy) return null;
+    const rates = returnsFx(monthEndRates(state.fxRates, ends.base, scan.fx, today), rateHistory.history, ends.base, state.fxRates, today);
+    return historyPoints(ends, rates.fxAt, { netWorth: heavy.nw, holdingValues: heavy.holdingValues }, rates.exact);
+  }, [ends, scan, heavy, rateHistory.history, state.fxRates, today]);
 
   // By account / broker, filtered by owner and by kind (cash, holdings or both). An owner who
   // no longer has anything there falls back to everyone.
@@ -311,28 +364,49 @@ export function Dashboard() {
   const trend = useMemo(() => {
     if (!showTrend) return null;
     const { fx, base: b } = displayFx(state);
-    const fxAt = makeFxAt(state.fxRates, b, fx);
+    const fxAt = ownDayRates(state.fxRates, fx, today);
     const points = monthlyTotals(state.transactions, b, fxAt);
-    return withInterest(points, credits ? creditedInterest(credits, state.accounts, b, fxAt) : []);
-  }, [state, showTrend, credits]);
+    const data = withInterest(points, credits ? creditedInterest(credits, state.accounts, b, fxAt) : []).slice(-TREND_MONTHS);
+    return { data, unrated: new Set(data.flatMap((m) => m.unrated ?? [])) };
+  }, [state, showTrend, credits, today]);
 
-  // Currencies in use with no rate to the display base silently count as 0 in
-  // money figures. The warning only matters once a money figure is actually shown
-  // (everything's hidden by default), so we compute it only then — keeping the
-  // collapsed default free of scans. We DO scan transactions here: an imported /
-  // cross-device snapshot can carry a transaction in a currency that's on no
-  // current account or holding, and that amount would silently zero into the
-  // "This month" flow + trend; accounts+holdings alone wouldn't catch it.
-  const anyMoneyShown = needHeavy || showTrend || isOpen("categories");
+  // Balances and values in a currency with no rate today silently count as 0 in net worth and what
+  // is made from it. The warning only matters once such a figure is actually shown (everything's
+  // hidden by default). Income and expenses go by the rate of each entry's own day, so those totals
+  // say themselves what they leave out (`LeftOutNote`).
+  const anyMoneyShown = needHeavy || showTrend || showCategories;
   const unconvertible = useMemo(() => {
-    if (!anyMoneyShown) return [] as string[];
+    if (!needHeavy) return [] as string[];
     const { fx, base: b } = displayFx(state);
-    const ccy = new Set<string>();
-    state.accounts.forEach((a) => ccy.add(a.currency));
-    state.holdings.forEach((h) => ccy.add(h.currency));
-    state.transactions.forEach((t) => ccy.add(t.currency));
+    const ccy = new Set([...state.accounts, ...state.holdings].map((x) => x.currency));
     return [...ccy].filter((c) => tryConvert({ amount: 1, currency: c }, b, fx) === null);
-  }, [state, anyMoneyShown]);
+  }, [state, needHeavy]);
+  const [year, setYear] = useKeptState<string>("dashboard.categoryYear", () => todayIso().slice(0, 4));
+  // The older rates that a figure on the screen is converted with (BUG-147). One typed in Settings counts
+  // instead of it.
+  const older = useMemo(() => {
+    const kept = anyMoneyShown ? keptRates(state).map((k) => k.code).filter((c) => !(c in state.settings.fxOverrides)) : [];
+    if (kept.length === 0) return kept; // nearly always: nothing is walked for it
+    const used = new Set<string>();
+    if (heavy && scan && (needAccounts || showNetWorth)) {
+      for (const a of state.accounts) if (!isRecordOnly(a) && withoutResidue(scan.balances.get(a.id) ?? 0) !== 0) used.add(a.currency);
+    }
+    for (const { holding, value } of heavy?.holdings ?? []) if (value) used.add(holding.currency);
+    // Income and expenses of a day that is over go by the rates of that day, or of the few days before it. So
+    // an older one counts only in those of today or later: in this month's, in the chart, and in the year of
+    // the category list.
+    const month = monthKey(today);
+    const nowIn = (date: string): boolean => date >= today && (showTrend || (showNetWorth && monthKey(date) === month) || (showCategories && date.startsWith(year)));
+    for (const t of state.transactions) if (nowIn(t.date) && !t.excludeFromReports && (t.type === "income" || t.type === "expense")) used.add(t.currency);
+    for (const a of state.accounts) if (credits?.get(a.id)?.some((c) => nowIn(c.date))) used.add(a.currency);
+    // Between two currencies, both rates count.
+    if (used.size === 1 && used.has(base)) return [];
+    if (used.size > 0) used.add(base);
+    return kept.filter((c) => used.has(c));
+  }, [state, anyMoneyShown, heavy, scan, credits, needAccounts, showNetWorth, showTrend, showCategories, today, year, base]);
+  const noRateTotal = heavy
+    ? [...heavy.totalRet.noRate.accounts.map((a) => accountLabel(state, a)), ...heavy.totalRet.noRate.holdings.map((h) => h.name)]
+    : [];
   const severalCurrencies = useMemo(
     () => new Set([...state.accounts, ...state.holdings].map((x) => x.currency)).size > 1,
     [state.accounts, state.holdings],
@@ -367,6 +441,18 @@ export function Dashboard() {
         <div className="rounded-lg bg-amber-50 p-3 text-sm text-amber-800">
           No exchange rate for {unconvertible.join(", ")} — amounts in{" "}
           {unconvertible.length === 1 ? "it" : "them"} are counted as 0. Refresh rates in Settings.
+        </div>
+      )}
+
+      {older.length > 0 && (
+        <div className="rounded-lg bg-amber-50 p-3 text-sm text-amber-800">
+          <p>
+            The exchange {older.length === 1 ? "rate" : "rates"} for {older.join(", ")} couldn't be updated, so totals use the last good{" "}
+            {older.length === 1 ? "one" : "ones"}.
+          </p>
+          <button className="min-h-11 font-medium text-amber-900 underline" onClick={() => navigate("settings")}>
+            See exchange rates
+          </button>
         </div>
       )}
 
@@ -474,7 +560,12 @@ export function Dashboard() {
               <StatCard label="Assets" value={formatCompactMoney(heavy.nw.assets, base)} />
               <StatCard label="Liabilities" value={formatCompactMoney(heavy.nw.liabilities, base)} />
               <StatCard
-                label="This month"
+                label={
+                  <span className="flex items-center">
+                    This month
+                    <InfoTip large label="This month" text={`Income less expenses, from the entries dated in this month and the interest the app estimates as credited in it. Entries marked "not in reports", transfers and corrections aren't counted. ${OWN_DAY_HELP}`} />
+                  </span>
+                }
                 value={formatMoney(heavy.flow.net, base)}
                 sub={
                   <>
@@ -488,6 +579,7 @@ export function Dashboard() {
                 }
               />
             </div>
+            <LeftOutNote total="This month" currencies={heavy.flow.unrated} none={state.fxRates.length === 0} />
             {heavy.people.length > 0 && (
               <div>
                 <div className="mb-2 text-sm font-medium text-slate-600">By family member</div>
@@ -506,6 +598,23 @@ export function Dashboard() {
       </RevealCard>
 
       <RevealCard
+        title="Net worth over time"
+        subtitle="At the end of each month, beside the money you put in. Tap a month for its figures"
+        open={showHistory}
+        onToggle={() => toggle("history")}
+      >
+        {ends && line && (
+          <NetWorthHistory
+            points={line}
+            base={ends.base}
+            nameOf={(id) => holdings.find((h) => h.id === id)?.name ?? ""}
+            stopped={ends.stopped.length}
+            fetching={rateHistory.fetching}
+          />
+        )}
+      </RevealCard>
+
+      <RevealCard
         title="Portfolio return"
         subtitle="How your investments are actually growing (money-weighted)"
         open={isOpen("return")}
@@ -513,10 +622,14 @@ export function Dashboard() {
       >
         {heavy &&
           (heavy.ret.included === 0 ? (
-            <EmptyState>
-              Add holdings with a cost basis and a current value (via live prices or a valuation) to
-              see your return.
-            </EmptyState>
+            <>
+              <EmptyState>
+                {heavy.ret.noRate.length > 0
+                  ? "There is nothing else to work out a return from."
+                  : "Add holdings with a cost basis and a current value (via live prices or a valuation) to see your return."}
+              </EmptyState>
+              <NoRateNote names={heavy.ret.noRate.map((h) => h.name)} />
+            </>
           ) : (
             <div className="space-y-3">
               <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
@@ -537,12 +650,11 @@ export function Dashboard() {
                 Annualized money-weighted return since you started investing, in {base} — it includes
                 dividends and currency moves, and excludes your cash &amp; salary. Based on{" "}
                 {heavy.ret.included} of {heavy.ret.total} holdings
-                {heavy.ret.total - heavy.ret.included > 0
-                  ? ` (${heavy.ret.total - heavy.ret.included} skipped — no cost basis or no fresh value)`
-                  : ""}
+                {skippedText(heavy.ret)}
                 . Compare it to your expected inflation to see your real growth.
                 {heavy.ret.xirr === null && ` ${NO_RETURN_NOTE}`}
               </p>
+              <NoRateNote names={heavy.ret.noRate.map((h) => h.name)} />
               <ApproxRatesNote count={heavy.ret.approximate} what={["holding", "holdings"]} fetching={rateHistory.fetching} />
             </div>
           ))}
@@ -556,10 +668,14 @@ export function Dashboard() {
       >
         {heavy &&
           (heavy.totalRet.xirr === null ? (
-            <EmptyState>
-              Add assets with some history (holdings, or accounts with an opening balance / transactions)
-              to see your overall return.
-            </EmptyState>
+            <>
+              <EmptyState>
+                {noRateTotal.length > 0
+                  ? "There is nothing else to work out a return from."
+                  : "Add assets with some history (holdings, or accounts with an opening balance / transactions) to see your overall return."}
+              </EmptyState>
+              <NoRateNote names={noRateTotal} />
+            </>
           ) : (
             <div className="space-y-3">
               <div className="grid grid-cols-2 gap-3">
@@ -567,14 +683,19 @@ export function Dashboard() {
                 <StatCard
                   label={`Assets (${base})`}
                   value={formatCompactMoney(heavy.totalRet.value, base)}
-                  sub="excludes debt"
+                  sub={noRateTotal.length + heavy.costless.length > 0 ? "excludes debt and what is left out" : "excludes debt"}
                 />
               </div>
               <p className="text-xs text-slate-400">
-                Your money-weighted return across everything net worth counts except debt: investments plus cash,
+                Your money-weighted return across everything net worth counts except debt
+                {noRateTotal.length + heavy.costless.length > 0 && " and what is left out (below)"}: investments plus cash,
                 savings interest and deposits, in {base}. Idle cash drags this down, so it usually reads
                 lower than the investments-only figure above; that gap is the cost of uninvested cash.
               </p>
+              {heavy.costless.length > 0 && (
+                <p className="text-xs text-slate-400">Left out, with no cost on record or no fresh value: {listedNames(heavy.costless)}.</p>
+              )}
+              <NoRateNote names={noRateTotal} />
               <ApproxRatesNote
                 count={heavy.totalRet.approximate}
                 what={["holding or account", "holdings or accounts"]}
@@ -698,7 +819,16 @@ export function Dashboard() {
         open={isOpen("trend")}
         onToggle={() => toggle("trend")}
       >
-        {trend && <BarTrend data={trend} format={(v) => formatCompactMoney(v, base)} />}
+        {trend && (
+          <>
+            <div className="mb-1 flex items-center text-xs text-slate-500">
+              In {base}
+              <InfoTip large label="Monthly income vs expense" text={TREND_HELP} />
+            </div>
+            <BarTrend data={trend.data} format={(v) => formatCompactMoney(v, base)} />
+            <LeftOutNote total="these bars" currencies={trend.unrated} none={state.fxRates.length === 0} />
+          </>
+        )}
       </RevealCard>
 
       <RevealCard
@@ -707,7 +837,7 @@ export function Dashboard() {
         open={isOpen("categories")}
         onToggle={() => toggle("categories")}
       >
-        <CategoryBreakdown credits={credits} />
+        <CategoryBreakdown credits={credits} year={year} setYear={setYear} today={today} />
       </RevealCard>
 
       <RevealCard title="Holdings" subtitle="Value, return, and data quality" open={isOpen("holdings")} onToggle={() => toggle("holdings")}>
@@ -859,7 +989,7 @@ function OtherCurrency({ accountId, entries }: { accountId: string; entries: rea
 }
 
 const BY_CURRENCY_HELP =
-  "How much you hold in each currency, at the latest exchange rates. An account or an investment counts under the currency it " +
+  "How much you hold in each currency, at the latest exchange rates the app has. An account or an investment counts under the currency it " +
   "is recorded in, whatever it owns: an Indian fund that buys US shares counts as INR, though its value also moves with the " +
   "dollar. Money in a currency without an exchange rate is left out, and what you owe is in neither split. This changes only " +
   "what the card shows.";
@@ -925,15 +1055,24 @@ function AllocationSplit({ byType, byCurrency, base }: { byType: AllocationRow[]
 /** The category list's row for the interest the app estimates (no category holds it). */
 const INTEREST_ROW = "__interest-estimate";
 
-function CategoryBreakdown({ credits }: { credits: ReadonlyMap<string, readonly InterestCredit[]> | null }) {
-  const { state } = usePortfolio();
-  const [year, setYear] = useKeptState<string>("dashboard.categoryYear", () => todayIso().slice(0, 4));
+const TREND_HELP = `Income and expenses of the last ${TREND_MONTHS} months that have any. The interest the app estimates counts as income on the day it is credited. Entries marked "not in reports", transfers and corrections aren't counted. ${OWN_DAY_HELP}`;
+const CATEGORY_HELP = `Income and expenses of the year, by category. The monthly chart adds up the same money, and so do the totals in Transactions, except for the interest the app estimates, which has no entry there. Entries marked "not in reports", transfers and corrections aren't counted. ${OWN_DAY_HELP}`;
 
-  // The interest the app estimates as credited, at today's rate like the rows from entries.
+interface CategoryBreakdownProps {
+  credits: ReadonlyMap<string, readonly InterestCredit[]> | null;
+  year: string;
+  setYear: (y: string) => void;
+  today: string;
+}
+
+function CategoryBreakdown({ credits, year, setYear, today }: CategoryBreakdownProps) {
+  const { state } = usePortfolio();
+
+  // The interest the app estimates as credited, at the rate of its day like the rows from entries.
   const interest = useMemo(() => {
     const { fx, base: b } = displayFx(state);
-    return credits ? creditedInterest(credits, state.accounts, b, () => fx) : [];
-  }, [state, credits]);
+    return credits ? creditedInterest(credits, state.accounts, b, ownDayRates(state.fxRates, fx, today)) : [];
+  }, [state, credits, today]);
   // The years with something to list: entries, and interest.
   const years = useMemo(
     () => yearChoices([state.transactions], [todayIso().slice(0, 4), year, ...interestYears(interest)]),
@@ -945,7 +1084,9 @@ function CategoryBreakdown({ credits }: { credits: ReadonlyMap<string, readonly 
     const txns = year
       ? state.transactions.filter((t) => t.date.slice(0, 4) === year)
       : state.transactions;
-    const income = categoryTotals(txns, state.categories, "income", b, fx);
+    const fxAt = ownDayRates(state.fxRates, fx, today);
+    const unrated = new Set(interest.filter((i) => i.unrated && i.date.startsWith(year)).map((i) => i.unrated!));
+    const income = categoryTotals(txns, state.categories, "income", b, fxAt, (c) => unrated.add(c));
     // The interest the app estimates is income with no entry: one row of its own, for what is
     // credited in the year.
     const earned = interestInYear(interest, year);
@@ -955,25 +1096,30 @@ function CategoryBreakdown({ credits }: { credits: ReadonlyMap<string, readonly 
     }
     return {
       base: b,
-      expense: categoryTotals(txns, state.categories, "expense", b, fx),
+      expense: categoryTotals(txns, state.categories, "expense", b, fxAt, (c) => unrated.add(c)),
       income,
       estimated: income.some((r) => r.categoryId === INTEREST_ROW),
+      unrated,
     };
-  }, [state, year, interest]);
+  }, [state, year, interest, today]);
 
   return (
     <div className="space-y-4">
-      <div className="w-32">
-        <Select
-          value={year}
-          onChange={setYear}
-          options={[{ value: "", label: "All years" }, ...years.map((y) => ({ value: y, label: y }))]}
-        />
+      <div className="flex items-center">
+        <div className="w-32">
+          <Select
+            value={year}
+            onChange={setYear}
+            options={[{ value: "", label: "All years" }, ...years.map((y) => ({ value: y, label: y }))]}
+          />
+        </div>
+        <InfoTip large label="Spending and income by category" text={CATEGORY_HELP} />
       </div>
       <div className="grid gap-6 lg:grid-cols-2">
         <CategoryList title="Expenses" rows={data.expense} base={data.base} tone="bg-rose-400" />
         <CategoryList title="Income" rows={data.income} base={data.base} tone="bg-green-400" />
       </div>
+      <LeftOutNote total="these totals" currencies={data.unrated} none={state.fxRates.length === 0} />
       {data.estimated && (
         <p className="text-xs text-slate-400">
           Interest (estimated) is the interest the app works out for accounts that earn it, counted on the day each period is

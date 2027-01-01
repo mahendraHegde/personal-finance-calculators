@@ -9,7 +9,7 @@ import { yearlyReturn } from "../../../lib/money/xirr";
 import { tryConvert } from "../../../lib/money/currency";
 import type { CurrencyCode, FxTable } from "../../../lib/money/currency";
 import { compoundValue } from "../../../lib/money/interest";
-import { editTime } from "../../../lib/sync/merge";
+import { editTime, typedTime } from "../../../lib/sync/merge";
 import { daysBetweenIso, isValidIsoDate } from "../../../lib/util/date";
 import { readNumber } from "../../../lib/util/number";
 import type { AssetClass, DataQuality, FdTerms, Holding, HoldingEvent, ID } from "../model/types";
@@ -44,7 +44,7 @@ function isAfter(a: HoldingEvent, b: HoldingEvent): boolean {
   const bc = b.createdAt ?? "";
   if (ac !== bc) return ac > bc;
   if (a.type === "valuation" && b.type === "valuation") {
-    const [ae, be] = [a, b].map((e) => (typedAt(e) === e.editedAt ? editTime(e) : Date.parse(typedAt(e) ?? "")) || 0) as [number, number];
+    const [ae, be] = [a, b].map((e) => Date.parse(typedTime(e) ?? "") || 0) as [number, number];
     if (ae !== be) return ae > be;
   }
   return a.id > b.id;
@@ -196,28 +196,23 @@ export function overtakenBy(events: HoldingEvent[]): { value: HoldingEvent; trad
   return trade ? { value: v, trade } : undefined;
 }
 
-/** The edit time of an entry as the figures go by it: for a restored value the one it had in the backup, as
- *  noted next to the later one that it was given (`restoredValue`), until it is saved again. */
-function typedAt(e: HoldingEvent): string | undefined {
-  const [, at, before] = /^restored (\S+) ?(\S*)$/.exec(String((e as { author?: unknown }).author)) ?? [];
-  return at !== undefined && at === e.editedAt ? before || undefined : e.editedAt;
-}
-
 /** `value`, which a restore writes with a later edit time than `was`, the same one in the backup. The merge on
  *  another device needs that time to start on it, and the figures need the one from the backup: with the later
  *  one the value would seem to know of a trade that was entered after it. So that one is noted (BUG-155).
  *  Versions before this one don't read the note, and take the value for one of the later time. */
 export function restoredValue(value: HoldingEvent, was: HoldingEvent): HoldingEvent {
-  if (typedAt(value) === typedAt(was)) return value;
+  // One that the app wrote again gets the note too: versions up to 1.5.0 take its time for that of an edit.
+  const byApp = editTime(value) !== Date.parse(value.editedAt ?? "");
+  if (value.editedAt === was.editedAt || (typedTime(value) === typedTime(was) && !byApp)) return value;
   // Just after the time it has: that can be the one of a copy that says the same, without the note. No later, as
   // an edit made on another device after that copy counts for more.
   const editedAt = new Date(Date.parse(value.editedAt!) + 1).toISOString();
-  return { ...value, editedAt, author: `restored ${editedAt} ${typedAt(was) ?? ""}`.trim() } as HoldingEvent;
+  return { ...value, editedAt, author: `restored ${editedAt} ${typedTime(was) ?? ""}`.trim() } as HoldingEvent;
 }
 
 /** When an entry was last saved, as far as it is known. */
 export function lastSaved(e: HoldingEvent): string | undefined {
-  const edited = typedAt(e);
+  const edited = typedTime(e);
   return edited !== undefined && edited > (e.createdAt ?? "") ? edited : e.createdAt;
 }
 
@@ -274,12 +269,15 @@ export function netUnits(events: readonly HoldingEvent[]): number | null {
   return Math.abs(units) < 1e-9 ? 0 : units;
 }
 
+/** Whether an entry says how much money it was. Shares given for nothing say 0. */
+export const hasCost = (e: HoldingEvent): boolean => e.amount !== undefined || (e.units !== undefined && e.price !== undefined);
+
 /** What a holding's openings come to together, for the window that makes one of them ("Set quantity
  *  held"). `units`: missing when one has none, as the others alone would then pass for all of it.
  *  `cost`: missing when none has one, fees left out; `costMissing`: when any hasn't. */
 export function openingsTogether(openings: readonly HoldingEvent[]): { units?: number; cost?: number; costMissing: boolean; fee: number; date?: string } {
   const sum = (list: readonly number[]): number => (list.length === 1 ? list[0]! : Number(list.reduce((a, b) => a + b, 0).toPrecision(15)));
-  const costs = openings.filter((e) => e.amount !== undefined || (e.units !== undefined && e.price !== undefined)).map(grossAmount);
+  const costs = openings.filter(hasCost).map(grossAmount);
   return {
     units: openings.length > 0 && openings.every((e) => e.units !== undefined) ? sum(openings.map((e) => e.units!)) : undefined,
     cost: costs.length > 0 ? sum(costs) : undefined,
@@ -580,10 +578,10 @@ export function fdValue(principal: number, terms: FdTerms, startDate: string, as
   return compoundValue(principal, terms.ratePct, terms.compounding, startDate, asOf, terms.maturityDate);
 }
 
-/** A deposit made after a typed value, so the value can't include it (see fdAccrualValuation). */
-function depositAfterValue(deposit: HoldingEvent, value: HoldingEvent): boolean {
-  if (deposit.date !== value.date) return deposit.date > value.date;
-  return deposit.createdAt !== undefined && value.createdAt !== undefined && deposit.createdAt > value.createdAt;
+/** A deposit or trade made after a value was saved, so the value can't include it (see fdAccrualValuation). */
+export function isAfterValue(e: HoldingEvent, value: HoldingEvent): boolean {
+  if (e.date !== value.date) return e.date > value.date;
+  return e.createdAt !== undefined && value.createdAt !== undefined && e.createdAt > value.createdAt;
 }
 
 /** For an FD holding, a synthetic `valuation` at `asOf` equal to its accrued value.
@@ -617,7 +615,7 @@ export function fdAccrualValuation(
     // that value already stands for the opening (the id order, a coin toss, mustn't decide).
     amount = fdValue(manual.amount, holding.fd, manual.date, asOf);
     for (const e of events) {
-      if (isDepositEvent(e) && depositAfterValue(e, manual)) amount += fdValue(grossAmount(e), holding.fd, e.date, asOf);
+      if (isDepositEvent(e) && isAfterValue(e, manual)) amount += fdValue(grossAmount(e), holding.fd, e.date, asOf);
     }
   } else {
     // Accrue each deposit from ITS OWN date, then sum — correct for a laddered /
@@ -782,6 +780,8 @@ export interface PortfolioReturn {
   total: number; // holdings with any events
   /** Included holdings whose home-currency figures used a fallback rate somewhere. */
   approximate: number;
+  /** Those left out only for want of an exchange rate, today's or that of a day with a cashflow. */
+  noRate: Holding[];
 }
 
 /**
@@ -809,6 +809,8 @@ export interface HoldingReturnFlows {
   /** Included holdings with at least one cashflow converted at a FALLBACK rate (no real rate for
    *  its day), so the home-currency figures are approximate. 0 when `exact` isn't given. */
   approximate: number;
+  /** As in `PortfolioReturn`. */
+  noRate: Holding[];
 }
 
 /** Was a `currency` amount on `date` converted at that day's real rate? See fx-history. */
@@ -909,6 +911,7 @@ export function holdingReturnFlows(
   let gainKnown = false;
   let included = 0;
   let approximate = 0;
+  const noRate: Holding[] = [];
   const native = prebuilt ?? holdingNativeFlows(holdings, eventsByHolding, asOf);
 
   for (const { holding: h, events, flows: nativeFlows } of native.included) {
@@ -924,7 +927,10 @@ export function holdingReturnFlows(
       }
       holdingFlows.push({ date: cf.date, amount: b });
     }
-    if (!convertible) continue;
+    if (!convertible) {
+      noRate.push(h);
+      continue;
+    }
 
     included++;
     for (const f of holdingFlows) flows.push(f); // not push(...): too many arguments for a long history (BUG-84)
@@ -946,7 +952,7 @@ export function holdingReturnFlows(
     if (exact && usedFallbackRate(holdingFlows.map((cf) => ({ ...cf, currency: h.currency })), base, asOf, exact)) approximate++;
   }
 
-  return { flows, invested, value, gain, gainKnown, included, total: native.total, approximate };
+  return { flows, invested, value, gain, gainKnown, included, total: native.total, approximate, noRate };
 }
 
 export function portfolioReturn(
@@ -967,5 +973,6 @@ export function portfolioReturn(
     included: r.included,
     total: r.total,
     approximate: r.approximate,
+    noRate: r.noRate,
   };
 }

@@ -80,7 +80,7 @@ export function RecurringQuestions({ plan, onSaid }: { plan: RecurringPlan; onSa
           day: due,
           answers: [
             { label: "Yes, the same", act: answer("delete"), said: alikeText(stray, today, state.accounts) },
-            { label: "No, keep both", act: answer("keep"), said: `${rule.name}: both stay, and the app doesn't ask about these two again.` },
+            { label: "No, keep both", act: answer("keep"), said: `${rule.name}: both stay, as two payments.` },
           ],
         };
       }

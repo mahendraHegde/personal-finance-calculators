@@ -3,9 +3,10 @@
 
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { account, answers, Book, group, ruleOf, typedBy, type Row } from "./_book";
-import { itIsThisOne, lookAlikes, type ReviewState } from "../src/features/portfolio/domain/import/review";
+import { account, answers, Book, group, later, ruleOf, typedBy, type Row } from "./_book";
+import { alikeAgain, itIsThisOne, lookAlikes, reviewedPlan, type ReviewState } from "../src/features/portfolio/domain/import/review";
 import { PortfolioContext } from "../src/features/portfolio/state/context";
+import type { TxnImportPlan } from "../src/features/portfolio/domain/import/transactions";
 import type { RecurringRule } from "../src/features/portfolio/model/types";
 import { createPortfolioStore } from "../src/features/portfolio/state/store";
 import { ImportTransactionsReview } from "../src/features/portfolio/ui/ImportTransactionsReview";
@@ -604,6 +605,319 @@ section("[two of one amount] the name goes before the days");
   eq(`${b.entries()} | ${b.balance()} | ${b.asks()}`, "02-03 Music 649*, 02-06 Films 649*, 02-20 TEA 20 | 98682 | ", "100,000 - 2 x 649 - 20");
 }
 
+section("[two of one amount] an entry typed by hand beside the payment (BUG-181, BUG-188)");
+for (const typedFirst of [false, true]) {
+  const says = typedFirst ? "typed first" : "the payment first";
+  /** A rule and a typed entry of one amount, on one day or close, and the person said before that they are two. */
+  const two = async (day: string, today: string, rule: string, note: string, amount: number, typedOn = day): Promise<Book> => {
+    const b = await Book.on(today);
+    const type = (): Promise<void> => b.type(typedBy("typed", typedOn, amount, { note }));
+    if (typedFirst) await type();
+    await b.rule(ruleOf(rule, amount, day));
+    if (typedFirst) await b.store.answerRecurring(b.state.recurring[0]!.id, day, "add");
+    else {
+      await type();
+      await b.store.answerRecurringStray(own(day, b.state.recurring[0]!.id), "keep");
+    }
+    await b.look();
+    eq(`${b.balance()} | ${b.asks()}`, `${100_000 - 2 * amount} | `, `(${says}: both are there, and nothing is asked)`);
+    return b;
+  };
+  {
+    // Rent of 25,000 is due on March 1, and 25,000 went to the parents on that day. The bank took the rent on the 2nd.
+    const b = await two("2027-03-01", TODAY, "Rent", "Parents", 25_000);
+    const file: Row[] = [["2027-03-01", "NEFT PARENTS 7", -25_000], ["2027-03-02", "NEFT SHARMA 88", -25_000], ["2027-03-10", "TEA", -20]];
+    eq(b.alike(file), "NEFT PARENTS 7 03-01 = Parents 03-01, NEFT SHARMA 88 03-02 = Rent 03-01", `${says}: each row is asked about with its own entry`);
+    await b.brings(file, SAME);
+    eq(`${b.entries()} | ${b.balance()} | ${b.asks()}`, "03-01 Rent 25000*, 03-01 Parents 25000*, 03-10 TEA 20 | 49980 | ", "both are the same: 100,000 - 2 x 25,000 - 20");
+  }
+  {
+    // "SHOP 9" of 1,237 is typed on January 25, the day on which Netflix is due. The bank took Netflix on the 30th.
+    const b = await two("2027-01-25", "2027-01-31", "Netflix", "SHOP 9", 1237);
+    const file: Row[] = [["2027-01-24", "FUEL", -300], ["2027-01-25", "SHOP 9", -1237], ["2027-01-30", "CARD 5512", -1237]];
+    eq(b.alike(file), "SHOP 9 01-25 = SHOP 9 01-25, CARD 5512 01-30 = Netflix 01-25", `${says}: the shop is asked about with the shop, and Netflix with the row that is left`);
+    await b.brings(file, SAME);
+    eq(b.balance(), 97_226, "100,000 - 2 x 1,237 - 300");
+  }
+  {
+    // No words to go by.
+    const b = await two("2027-03-01", TODAY, "Rent", "Parents", 25_000);
+    eq(b.alike([["2027-03-01", "NEFT 7", -25_000], ["2027-03-03", "NEFT 88", -25_000], ["2027-03-10", "TEA", -20]]), typedFirst ? "NEFT 7 03-01 = Parents 03-01, NEFT 88 03-03 = Rent 03-01" : "NEFT 7 03-01 = Rent 03-01, NEFT 88 03-03 = Parents 03-01", `${says}: by the days alone, the one that is there longer first`);
+    eq(b.alike([["2027-02-26", "TEA", -20], ["2027-03-01", "NEFT RENT 7", -25_000], ["2027-03-03", "NEFT 88", -25_000]]), "NEFT RENT 7 03-01 = Rent 03-01, NEFT 88 03-03 = Parents 03-01", "a row with the name of the recurring payment is asked about with that one");
+    eq(b.alike([["2027-02-26", "TEA", -20], ["2027-03-01", "RENT PARENTS FLAT", -25_000]]), "RENT PARENTS FLAT 03-01 = Rent 03-01", "…also when it has the words of the typed one as well");
+    await b.type({ ...b.state.transactions.find((t) => t.note === "Rent")!, note: "Sharma" });
+    eq(b.alike([["2027-03-01", "NEFT 7", -25_000], ["2027-03-02", "NEFT SHARMA 88", -25_000]]), "NEFT SHARMA 88 03-02 = Sharma 03-01, NEFT 7 03-01 = Parents 03-01", "a payment whose note a person changed goes by that too");
+    await b.store.deleteTransaction("typed");
+    eq(b.alike([["2027-03-01", "NEFT 7", -25_000], ["2027-03-02", "NEFT SHARMA 88", -25_000]]), "NEFT SHARMA 88 03-02 = Sharma 03-01", "…and before the day");
+  }
+  {
+    // The parents are typed for the day before the rent is due, and the bank has both a day or two later. No words to go
+    // by, and by the days each row is nearer to the other one's entry.
+    const file: Row[] = [["2027-02-25", "TEA", -20], ["2027-03-01", "NEFT 7", -25_000], ["2027-03-02", "NEFT 88", -25_000], ["2027-03-10", "FUEL", -50]];
+    const start = (): Promise<Book> => two("2027-03-01", TODAY, "Rent", "Parents", 25_000, "2027-02-28");
+    const b = await start();
+    eq(b.alike(file), "NEFT 7 03-01 = Rent 03-01, NEFT 88 03-02 = Parents 02-28", `${says}: asked the wrong way round`);
+    await b.brings(file, { ...DIFFERENT, again: group("same") });
+    eq(`${b.entries()} | ${b.balance()} | ${b.asks()}`, "02-25 TEA 20, 02-28 Parents 25000*, 03-01 Rent 25000*, 03-10 FUEL 50 | 49930 | ", "a different payment, twice, and then the same: 100,000 - 2 x 25,000 - 70");
+    eq(b.settled(), `{"2027-03-01":"${own("2027-03-01", b.state.recurring[0]!.id)}"}`, "the rent stays the payment of its day");
+    const c = await start();
+    await c.brings(file, { ...DIFFERENT, again: group("different") });
+    eq(`${c.balance()} | ${c.asks()}`, "-70 | ", "other payments, both of them: 100,000 - 4 x 25,000 - 70, and Transactions doesn't ask it once more");
+    // Nobody has said yet that the rent is another payment than the parents.
+    const d = await Book.on(TODAY);
+    await d.rule(ruleOf("Rent", 25_000, "2027-03-01"));
+    await d.type(typedBy("typed", "2027-02-28", 25_000, { note: "Parents" }));
+    const missing = (over: Partial<ReviewState>, rows = file): string => d.missing(rows, over).map((m) => `${m.name}${m.row ? ` for ${m.row.note}` : ""}`).join();
+    eq([{}, { again: group("same") }, { again: group("same", 3) }, { again: group("different") }].map((over) => missing({ ...DIFFERENT, ...over })).join("|"), "||Rent|Rent", "the review names the rent as not in the file once no row is said to be it");
+  }
+  {
+    // The rent is due a day before its row, and the parents are typed for the day after that. No words to go by.
+    const b = await two("2027-03-01", TODAY, "Rent", "Parents", 25_000, "2027-03-03");
+    eq(b.alike([["2027-03-02", "NEFT SHARMA 88", -25_000], ["2027-03-04", "NEFT 12", -25_000]]), "NEFT SHARMA 88 03-02 = Rent 03-01, NEFT 12 03-04 = Parents 03-03", `${says}: of two that are as near, the earlier one, as the bank is late more often than early`);
+    eq(b.alike([["2027-02-28", "TEA", -20], ["2027-03-02", "NEFT SHARMA 88", -25_000]]), "NEFT SHARMA 88 03-02 = Rent 03-01", "…also when the file ends before the other one's row");
+  }
+}
+
+{
+  // Rent of March 1, and the parents typed for the 7th. No words to go by, and too far apart for a question by the app.
+  const start = async (): Promise<Book> => {
+    const b = await Book.on(TODAY);
+    await b.rule(ruleOf("Rent", 25_000, "2027-03-01"));
+    await b.type(typedBy("typed", "2027-03-07", 25_000, { note: "Parents" }));
+    eq(b.asks(), "", "(nothing is asked)");
+    return b;
+  };
+  const again = (b: Book, rows: Row[]): string => alikeAgain(b.plan(rows), answers(DIFFERENT)).map((m) => `${m.row.note} = ${m.stored.note}`).join();
+  const b = await start();
+  eq(again(b, [["2027-02-25", "TEA", -20], ["2027-03-07", "NEFT 88", -25_000]]), "NEFT 88 = Rent", "the bank can take a rent six days late: the second question goes as far");
+  const near: Row[] = [["2027-02-25", "TEA", -20], ["2027-03-05", "NEFT 7", -25_000]];
+  eq(`${b.alike(near)} | ${again(b, near)}`, "NEFT 7 03-05 = Parents 03-07 | NEFT 7 = Rent", "(asked about with the parents, and then with the rent)");
+  await b.brings(near, { ...DIFFERENT, again: group("different") });
+  eq(`${b.settled()} | ${b.asks()}`, `{"2027-03-01":"${own("2027-03-01", b.state.recurring[0]!.id)}"} | `, "another payment than both: the rule notes it, and Transactions doesn't ask it once more");
+  // A gym of another amount isn't in the file. The row with that name is the rent, by the second answer.
+  const c = await start();
+  await c.rule(ruleOf("Gym", 900, "2027-03-02"));
+  const lane: Row[] = [["2027-02-25", "TEA", -20], ["2027-03-05", "NEFT GYM LANE", -25_000], ["2027-03-12", "TEA", -21]];
+  const says = (over: Partial<ReviewState>): string => c.missing(lane, over).map((m) => `${m.name}${m.row ? ` for ${m.row.note}` : ""}`).join();
+  eq(`${says({ ...DIFFERENT, again: group("different") })}|${says({ ...DIFFERENT, again: group("same") })}`, "Gym for NEFT GYM LANE,Rent|Gym", "a row that is the rent isn't pointed at as the gym");
+}
+
+section("[another payment] while Transactions still asks about another entry (BUG-181)");
+{
+  // The app added the rent of March 3, and the person typed the same one. They haven't answered for the two yet, and a
+  // file comes that has another payment of that amount.
+  const start = async (note: string, day: string, ...more: RecurringRule[]): Promise<Book> => {
+    const b = await Book.on("2027-03-12");
+    for (const r of [ruleOf("Rent", 25_000, "2027-03-03"), ...more]) await b.rule(r);
+    later();
+    await b.type(typedBy("typed", day, 25_000, { note }));
+    later();
+    eq(b.asks(), "stray Rent 2027-03-03 alike", "(open)");
+    return b;
+  };
+  const sameOneOf = async (b: Book, what: string, left: number): Promise<void> => {
+    later();
+    eq(`${b.asks()} ${b.recurring().strays[0]?.other?.id}`, "stray Rent 2027-03-03 alike typed", `${what}: Transactions still asks, and about the one that was typed`);
+    await b.store.answerRecurringStray(b.recurring().strays[0]!.entry.id, "delete", "typed");
+    await b.look();
+    eq(`${b.balance()} | ${b.asks()}`, `${left} | `, "yes, the same: each counts once");
+  };
+  const sameOne = (b: Book, what: string): Promise<void> => sameOneOf(b, what, 100_000 - 2 * 25_000 - 41);
+  const file = (...rows: Row[]): Row[] => [["2027-02-20", "TEA", -20], ...rows, ["2027-03-11", "TEA", -21]];
+  const a = await start("Sharma", "2027-03-03");
+  const both = file(["2027-03-04", "NEFT SHARMA 88", -25_000], ["2027-03-04", "NEFT PARENTS 7", -25_000]);
+  eq(a.alike(both), "NEFT SHARMA 88 03-04 = Sharma 03-03, NEFT PARENTS 7 03-04 = Rent 03-03", "(the first is the same, the second isn't)");
+  await a.brings(both, { same: group("same", 3) });
+  await sameOne(a, "another payment than the rent");
+  // In the first and the last of these the bank's row is nearer to the rent than what was typed.
+  for (const [day, typed] of [["2027-03-04", "2027-03-05"], ["2027-03-06", "2027-03-05"], ["2027-03-05", "2027-03-06"]] as const) {
+    const b = await start("Flat", typed);
+    await b.brings(file([day, "NEFT PARENTS 7", -25_000]), { ...DIFFERENT, again: group("different") });
+    await sameOne(b, `another payment than both, of ${day}`);
+  }
+  {
+    // Two rows that are nearer to the rent than what was typed. The first question asks about one of them, the second about the other.
+    const b = await start("Flat", "2027-03-07");
+    const rows = file(["2027-03-04", "NEFT 7", -25_000], ["2027-03-05", "NEFT 8", -25_000]);
+    await b.brings(rows, { ...DIFFERENT, again: group("different") });
+    eq(`${b.asks()} ${b.recurring().strays[0]?.other?.id}`, "stray Rent 2027-03-03 alike typed", "two rows that aren't the rent: Transactions asks about neither");
+  }
+  {
+    // "No" there as well: then the rule notes it, and that ends it.
+    const b = await start("Flat", "2027-03-05");
+    await b.brings(file(["2027-03-04", "NEFT PARENTS 7", -25_000]), { ...DIFFERENT, again: group("different") });
+    await b.store.answerRecurringStray(b.recurring().strays[0]!.entry.id, "keep", "typed");
+    await b.look();
+    eq(`${b.balance()} | ${b.asks()}`, "24959 | ", "three payments: 100,000 - 3 x 25,000 - 41, and nothing more is asked");
+  }
+  {
+    // The bank's row is the nearer one, and a note is typed into the rent before the question is answered.
+    const b = await start("Sharma", "2027-03-06");
+    await b.brings(file(["2027-03-04", "NEFT PARENTS 7", -25_000]), { ...DIFFERENT, again: group("different") });
+    later();
+    await b.type({ ...b.state.transactions.find((t) => t.id.startsWith("recurring:"))!, note: "Rent, March" });
+    await sameOne(b, "a note is typed into the rent");
+  }
+  {
+    // The question that is open is about an entry that came after an answer. Only the time of the rule tells that.
+    const b = await Book.on("2027-03-12");
+    await b.rule(ruleOf("Rent", 25_000, "2027-02-03"));
+    later();
+    await b.type(typedBy("typed", "2027-02-03", 25_000, { note: "Flat" }));
+    await b.store.answerRecurringStray(b.recurring().strays[0]!.entry.id, "keep", "typed");
+    later();
+    await b.type(typedBy("late", "2027-02-05", 25_000, { note: "Sharma" }));
+    later();
+    const asks = (): string => b.recurring().strays.map((s) => `${s.due} ${s.other?.note}`).join(", ");
+    eq(asks(), "2027-02-03 Sharma", "(open)");
+    await b.brings(file(["2027-03-04", "NEFT PARENTS 7", -25_000]), { ...DIFFERENT, again: group("different") });
+    later();
+    eq(asks(), "2027-02-03 Sharma", "it stays open, and the row of March, which the review asked about, isn't asked about again");
+  }
+  {
+    // The app is closed before the question is answered. What the review heard isn't stored, so the bank's row comes first.
+    const b = await start("Flat", "2027-03-05");
+    await b.brings(file(["2027-03-04", "NEFT PARENTS 7", -25_000]), { ...DIFFERENT, again: group("different") });
+    const c = new Book(await createPortfolioStore(b.adapter!), b.day, b.adapter);
+    eq(`${c.asks()} ${c.recurring().strays[0]?.other?.note}`, "stray Rent 2027-03-03 alike NEFT PARENTS 7", "the app is opened again: a known limit, the row is asked about once more");
+  }
+  {
+    // A second file, while the question is still open: what the first one's review heard stays.
+    const b = await start("Flat", "2027-03-06");
+    await b.brings(file(["2027-03-03", "NEFT PARENTS 7", -25_000]), { ...DIFFERENT, again: group("different") });
+    later();
+    await b.brings(file(["2027-03-03", "NEFT PARENTS 7", -25_000], ["2027-03-04", "NEFT MUM 8", -25_000]), { ...DIFFERENT, again: group("different") });
+    later();
+    eq(`${b.recurring().strays[0]?.other?.id} ${b.balance()}`, "typed -41", "two files: still about the one that was typed. 100,000 - 4 x 25,000 - 41");
+  }
+  {
+    // The file has "Aunt", another payment, and not what was typed for the rent, which is less near.
+    const b = await start("Sharma", "2027-03-01");
+    await b.type(typedBy("aunt", "2027-03-03", 25_000, { note: "Aunt" }));
+    later();
+    const rows = file(["2027-03-04", "NEFT 104", -25_000]);
+    eq(b.alike(rows), "NEFT 104 03-04 = Rent 03-03", "(the row and the rent)");
+    await b.brings(rows, { ...DIFFERENT, again: group("same") });
+    later();
+    await b.undo(await b.brings([["2027-02-25", "TEA", -22]]));
+    await sameOneOf(b, "the row isn't the rent, and it is Aunt: so Aunt isn't the rent, also once another import is undone", 100_000 - 2 * 25_000 - 41);
+  }
+  {
+    // Two months of the rent, and a gym. Only the question about the rent of March is open.
+    const b = await Book.on("2027-03-12");
+    for (const r of [ruleOf("Rent", 25_000, "2027-02-03"), ruleOf("Gym", 900, "2027-03-04")]) await b.rule(r);
+    later();
+    await b.type(typedBy("typed", "2027-03-06", 25_000, { note: "Flat" }));
+    later();
+    await b.brings(file(["2027-03-05", "NEFT PARENTS 7", -25_000]), { ...DIFFERENT, again: group("different") });
+    later();
+    await b.brings([["2027-02-01", "TEA", -22], ["2027-02-04", "NEFT PARENTS 6", -25_000], ["2027-02-05", "TEA", -23]], DIFFERENT);
+    later();
+    await b.brings(file(["2027-03-05", "NEFT PARENTS 7", -25_000], ["2027-03-05", "POS 7", -900]), DIFFERENT);
+    eq(b.state.recurring.map((r) => `${r.name} ${Object.keys(r.settled ?? {}).join()}`).sort().join("; "), "Gym 2027-03-04; Rent 2027-02-03", "another payment than the one of February, and than the gym: both are noted");
+    await sameOneOf(b, "after two more files", 100_000 - 4 * 25_000 - 2 * 900 - 86);
+  }
+  {
+    // A question about an entry that was typed after an answer goes with any write of its rule, and of no other one.
+    const b = await start("Flat", "2027-03-05", ruleOf("Gym", 900, "2027-03-04"));
+    await b.store.answerRecurringStray(b.recurring().strays[0]!.entry.id, "keep", "typed");
+    later();
+    await b.type(typedBy("late", "2027-03-06", 25_000, { note: "Sharma" }));
+    later();
+    await b.brings(file(["2027-03-04", "NEFT PARENTS 7", -25_000], ["2027-03-05", "POS 7", -900]), { ...DIFFERENT, again: group("different") });
+    eq(`${b.state.recurring.map((r) => `${r.name} ${Object.keys(r.settled ?? {}).join()}`).sort().join("; ")} | ${b.recurring().strays[0]?.other?.id}`, "Gym 2027-03-04; Rent 2027-03-03 | late", "another payment than the gym and the rent: noted for the gym, and the question about the rent stays");
+  }
+  {
+    // The rent ended before that day, and the app asks whether to delete the payment. That is another question.
+    const b = await Book.on("2027-03-12");
+    await b.rule(ruleOf("Rent", 25_000, "2027-02-03"));
+    later();
+    await b.rule({ ...b.state.recurring[0]!, end: "2027-02-28" });
+    later();
+    eq(b.asks(), "stray Rent 2027-03-03 stopped", "(open)");
+    await b.brings(file(["2027-03-04", "NEFT PARENTS 7", -25_000]), DIFFERENT);
+    eq(Object.keys(b.state.recurring[0]!.settled ?? {}).join(), "2027-03-03", "another payment than one after the end: noted");
+  }
+  {
+    // The bank's row is the rent, and "different" twice was a mistake. The import is undone, and the file is read again.
+    const b = await start("Sharma", "2027-03-05");
+    const rows = file(["2027-03-04", "NEFT SHARMA 88", -25_000]);
+    const id = await b.brings(rows, { ...DIFFERENT, again: group("different") });
+    later();
+    await b.undo(id);
+    later();
+    eq(b.recurring().strays[0]?.other?.id, "typed", "(undone, and still open)");
+    await b.brings(rows, { same: group("same") });
+    await sameOneOf(b, "the row is what was typed: a wrong answer went with its import", 100_000 - 25_000 - 41);
+    // One that is undone leaves what another one heard.
+    const c = await start("Flat", "2027-03-06");
+    await c.brings(file(["2027-03-04", "NEFT PARENTS 7", -25_000]), { ...DIFFERENT, again: group("different") });
+    later();
+    await c.undo(await c.brings([["2027-02-25", "TEA", -22]]));
+    await sameOne(c, "another import is undone");
+  }
+  {
+    // The rent's row was said to be the one, by mistake, and the rule names it. The import is undone, and the file is read again.
+    const b = await Book.on("2027-03-12");
+    const rows = file(["2027-03-04", "NEFT PARENTS 7", -25_000]);
+    const id = await b.brings(rows);
+    later();
+    await b.rule(ruleOf("Rent", 25_000, "2027-03-03"));
+    await b.store.answerRecurring("recurring:rent", "2027-03-03", { same: b.recurring().asks[0]!.alike.id });
+    later();
+    await b.undo(id);
+    later();
+    await b.type(typedBy("typed", "2027-03-06", 25_000, { note: "Sharma" }));
+    later();
+    await b.brings(rows, { ...DIFFERENT, again: group("different") });
+    await sameOne(b, "the row that the rule had named is another payment");
+  }
+  {
+    // Two of one amount. What was typed is the one to the parents, and the app asks about the rent first.
+    const b = await start("Mum", "2027-03-03", ruleOf("Parents", 25_000, "2027-03-04"));
+    await b.brings(file(["2027-03-05", "NEFT 7", -25_000]), { ...DIFFERENT, again: group("different") });
+    later();
+    const says = async (answer: "keep" | "delete"): Promise<string> => {
+      const s = b.recurring().strays[0]!;
+      await b.store.answerRecurringStray(s.entry.id, answer, s.other!.id);
+      later();
+      await b.look();
+      return `${s.rule.name} = ${s.other!.note}`;
+    };
+    eq(`${await says("keep")}, ${await says("delete")} | ${b.balance()} | ${b.asks()}`, "Rent = Mum, Parents = Mum | 24959 | ", "no, and yes for the other: 100,000 - 3 x 25,000 - 41");
+    // Another rule has nothing to do with a question that is open.
+    const c = await start("Flat", "2027-03-05", ruleOf("Gym", 900, "2027-03-04"));
+    await c.brings(file(["2027-03-05", "POS 7", -900]), DIFFERENT);
+    eq(c.state.recurring.map((r) => `${r.name} ${Object.keys(r.settled ?? {}).join()}`).sort().join("; "), "Gym 2027-03-04; Rent ", "another payment than the gym: noted, while the rent is asked about");
+  }
+}
+{
+  // The review asks only about a payment that is there, and only of the same amount. So these rows still go first.
+  const c = await Book.on("2027-03-12");
+  await c.brings([["2027-02-20", "TEA", -20], ["2027-03-04", "NEFT 88", -25_000], ["2027-03-11", "TEA", -21]]);
+  later();
+  await c.rule(ruleOf("Rent", 25_000, "2027-03-03"));
+  await c.type(typedBy("typed", "2027-03-05", 25_000, { note: "Flat" }));
+  eq(c.recurring().asks.map((x) => x.alike.note).join(), "NEFT 88", "a file from before the rent was there: its row is the nearest");
+  const d = await Book.on("2027-03-12");
+  await d.rule(ruleOf("Netflix", 649, "2027-03-05"));
+  later();
+  await d.type(typedBy("typed", "2027-03-05", 649, { note: "TV" }));
+  await d.brings([["2027-02-20", "TEA", -20], ["2027-03-05", "SHOP 9", -649], ["2027-03-06", "NETFLIX.COM", -699], ["2027-03-11", "TEA", -21]], { ...DIFFERENT, again: group("different") });
+  eq(d.recurring().strays.map((x) => x.other?.note).join(), "NETFLIX.COM", "a row with the name and another amount: the review didn't ask about it");
+}
+{
+  // The second question asks about a row and the gym, and the answer is no.
+  const b = await Book.on("2027-03-20");
+  await b.rule(ruleOf("Gym", 500, "2027-03-12"));
+  await b.type(typedBy("typed", "2027-03-04", 500, { note: "Lunch" }));
+  const rows: Row[] = [["2027-02-25", "TEA", -20], ["2027-03-01", "CARD 1", -500], ["2027-03-05", "CARD 2", -500], ["2027-03-19", "FUEL", -50]];
+  const plan = b.plan(rows), first = lookAlikes(plan, answers({}))[0]!;
+  const picked = itIsThisOne(plan, answers({}), first.n, first.others[0]!);
+  const says = (again: ReviewState["again"]): string => `${alikeAgain(plan, picked).map((m) => `${m.row.note} = ${m.stored.note}`).join()}: ${b.missing(rows, { ...picked, again }).map((m) => `${m.name}${m.row ? ` for ${m.row.note}` : ""}`).join() || "nothing"}`;
+  eq(`${says(group("different"))}, ${says(group("same"))}`, "CARD 2 = Gym: Gym, CARD 2 = Gym: nothing", "the gym isn't in the file, and the row that it isn't isn't pointed at");
+}
+
 section("[every week] booked four days later, which is nearer to the next one");
 for (const note of ["GYM 24/7", "CARD 1234"]) {
   // Due on Tuesdays, March 2 to April 13, and taken on Saturdays: 7 payments of 250.
@@ -682,7 +996,7 @@ section("[another payment] said in the review, and not asked again");
   await at.adapter!.batch([{ collection: "recurring", op: "put", value: rule }]);
   const b = new Book(await createPortfolioStore(at.adapter!), TODAY, at.adapter);
   eq(b.asks(), "stray Netflix 2027-03-05 same", "(both are there)");
-  await b.brings([["2027-03-05", "TV", -649], ["2027-03-10", "TEA", -20]], DIFFERENT);
+  await b.brings([["2027-03-05", "TV", -649], ["2027-03-10", "TEA", -20]], { ...DIFFERENT, again: group("different") });
   eq(`${b.settled()} | ${b.asks()}`, '{"2027-03-05":"Films"} | stray Netflix 2027-03-05 same', "an answer about the TV says nothing about Films");
 }
 
@@ -709,9 +1023,17 @@ section("[whole words] a name inside another word isn't pointed at");
 }
 
 section("[the review's screen] goes by the person's answers");
+// The build puts this in each screen by itself; run without it, a screen looks for it here.
+Object.assign(globalThis, { React });
+const screen = (b: Book, plan: TxnImportPlan, over: Partial<ReviewState>): string =>
+  renderToStaticMarkup(
+    React.createElement(
+      PortfolioContext.Provider,
+      { value: { store: b.store } as never },
+      React.createElement(ImportTransactionsReview, { plan, proof: null, rows: [], canTurn: [], turned: new Map(), onTurn: () => undefined, answers: answers(over), onAnswers: () => undefined, covered: b.covered(plan, answers(over)) }),
+    ),
+  );
 {
-  // The build puts this in each screen by itself; run without it, a screen looks for it here.
-  Object.assign(globalThis, { React });
   const b = await Book.on(TODAY, [account("Bank"), account("Savings")]);
   await b.rule(ruleOf("Netflix", 649, "2027-03-05"));
   await b.rule(ruleOf("Rent", 900, "2027-03-04"));
@@ -720,13 +1042,7 @@ section("[the review's screen] goes by the person's answers");
   const other = b.plan([["2027-03-01", "SHOP", -500], ["2027-03-05", "FROM ASHA", 900], ["2027-03-10", "TEA", -20]], "Savings");
   const both = { ...plan, transactions: [...plan.transactions, ...other.transactions.filter((t) => t.note === "FROM ASHA")], pairs: other.pairs, rowOf: new Map([...plan.rowOf, ...other.rowOf]) };
   const shows = (over: Partial<ReviewState>): string => {
-    const html = renderToStaticMarkup(
-      React.createElement(
-        PortfolioContext.Provider,
-        { value: { store: b.store } as never },
-        React.createElement(ImportTransactionsReview, { plan: both, proof: null, rows: [], canTurn: [], turned: new Map(), onTurn: () => undefined, answers: answers(over), onAnswers: () => undefined, covered: b.covered(both, answers(over)) }),
-      ),
-    );
+    const html = screen(b, both, over);
     return ["Netflix", "Rent"].filter((name) => new RegExp(`(Not in this file: |>)${name}, \u20B9`).test(html)).join();
   };
   eq(shows({}), "", "both are still asked about");
@@ -734,6 +1050,25 @@ section("[the review's screen] goes by the person's answers");
   eq(shows({ same: group("different"), pairs: group("transfer") }), "Netflix", '"a different payment": Netflix is missing');
   eq(shows({ same: group("same"), pairs: group("separate") }), "Rent", '"two entries": the rent is');
   eq(shows({ same: group("different"), pairs: group("separate") }), "Netflix,Rent", "both are");
+}
+{
+  // The list of rows, with the second question. Typed: three of 88. The file has a tea, and two of 88.
+  const b = await Book.on(TODAY);
+  for (const [day, note] of [["2027-03-01", "Taxi"], ["2027-03-05", "Lunch"], ["2027-03-06", "Bus"]] as const) await b.type(typedBy(note, day, 88, { note }));
+  const plan = b.plan([["2027-02-25", "TEA", -20], ["2027-03-01", "SHOP X", -88], ["2027-03-06", "SHOP Y", -88]]);
+  const y = plan.rowOf.get(plan.transactions.find((t) => t.note === "SHOP Y")!.id)!;
+  const list = (over: Partial<ReviewState>): string => {
+    const r = { ...DIFFERENT, ...over };
+    const html = screen(b, plan, r);
+    const rows = [...html.slice(html.indexOf(" to import<")).matchAll(/<input type="checkbox"([^>]*)>(?:<[^>]*>)+([^<]+)</g)].map((m) => `${m[2]}${m[1]!.includes("checked") ? "" : " (unticked)"}`);
+    return `${rows.join(", ")} | ${alikeAgain(plan, answers(r)).map((m) => `${m.row.note} = ${m.stored.note}`).join(", ")} | ${reviewedPlan(plan, answers(r)).transactions.length}`;
+  };
+  eq(list({}), "TEA, SHOP X, SHOP Y | SHOP Y = Lunch | 3", "(other payments than Taxi and Bus: one of them can be the lunch)");
+  eq(list({ again: group("same") }), "TEA, SHOP X | SHOP Y = Lunch | 2", "it is: that row comes in no more");
+  eq(list({ again: group("different") }), "TEA, SHOP X, SHOP Y | SHOP Y = Lunch | 3", "it isn't: it comes in");
+  const off = new Set([y]);
+  eq(list({ leaveOut: off }), "TEA, SHOP X, SHOP Y (unticked) | SHOP X = Lunch | 2", "with SHOP Y unticked, the question is about SHOP X");
+  eq(list({ leaveOut: off, again: group("same") }), "TEA, SHOP Y (unticked) | SHOP X = Lunch | 1", "and so is the answer: the list has the row that can be ticked again, not the one that is the lunch");
 }
 
 done();

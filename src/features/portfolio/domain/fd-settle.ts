@@ -306,6 +306,12 @@ export interface PlanTools {
   author?: string;
 }
 
+/** The note on the closing sale of a deposit that was renewed. */
+const RENEWED = "Renewed";
+/** Whether a deposit's closing sale is of a renewal: an entry it names is then only the rest of its amount.
+ *  Every version that ties a sale to an entry writes this note, no form shows it, and an edit keeps both. */
+export const isRenewal = (sale: Pick<HoldingEvent, "note">): boolean => sale.note === RENEWED;
+
 /** The records to write for `req`. Throws with the first problem when it can't be applied. */
 export function planSettle(req: SettleRequest, ctx: SettleContext, tools: PlanTools): SettlePlan {
   const problem = firstSettleError(settleErrors(req, ctx));
@@ -361,7 +367,7 @@ export function planSettle(req: SettleRequest, ctx: SettleContext, tools: PlanTo
     }
   } else {
     sale.amount = req.payout;
-    sale.note = "Renewed";
+    sale.note = RENEWED;
     for (const [i, d] of req.deposits.entries()) {
       const h: Holding = {
         id: tools.newId(ids.deposits[i]!),

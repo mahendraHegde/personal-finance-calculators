@@ -4,10 +4,10 @@
 
 import { createMemoryStorage } from "../src/lib/storage/memory-adapter";
 import { SCHEMA } from "../src/features/portfolio/model/schema";
-import { createPortfolioStore, deletionsAfter, deletionsAfterCut, deletionsFor, madeAgain, marksMoved, type PortfolioStore } from "../src/features/portfolio/state/store";
+import { createPortfolioStore, deletionsAfter, deletionsAfterCut, deletionsFor, madeAgain, marksMoved, recurringIn, type PortfolioStore } from "../src/features/portfolio/state/store";
 import type { HoldingEvent, SnapshotDoc, Transaction } from "../src/features/portfolio/model/types";
 import { beforeForgotten, combineDeletions, combineDeletionsCut, DELETED_BEFORE, deletedBefore, DELETION_CAP, everDeleted, laterForgotten, MARK_ROOM, marksOff, presentIn, ROW_DELETED, ROW_MARK, rowsByHand, sent, type Deletion } from "../src/lib/sync/deletions";
-import { applyChoices, carriedOut, conflictKey, deleteAllChoices, deleteTheseChoices, deletionBatches, editTime, dialogDeletionChoices, findDeletions, forgottenInstant, mayBeForgotten, mergedCount, rowsBack, NO_DELETION_PICKS, pickDeletions, planMerge, restoredOver, revived, settleDeletions, stayAnyway, suggestFor, writtenByApp, type ConflictChoice, type DeletionChoice, type DeletionPicks, type MergeDeletion } from "../src/lib/sync/merge";
+import { applyChoices, carriedOut, conflictKey, deleteAllChoices, deleteTheseChoices, deletionBatches, editTime, dialogDeletionChoices, findDeletions, forgottenInstant, keptAt, mayBeForgotten, mergedCount, newerTimes, rowsBack, NO_DELETION_PICKS, pickDeletions, planMerge, restoredOver, revived, settleDeletions, stayAnyway, suggestFor, typedTime, writtenByApp, type ConflictChoice, type DeletionChoice, type DeletionPicks, type MergeDeletion } from "../src/lib/sync/merge";
 import { recordRefs, recordWhole } from "../src/features/portfolio/domain/references";
 import { deletedByHand } from "../src/features/portfolio/domain/import/common";
 import { AUTO_VALUATION_NOTE, WALLET_ANSWER_NOTE, WALLET_VALUATION_NOTE } from "../src/features/portfolio/domain/marks";
@@ -16,7 +16,7 @@ import { figuresOf } from "../src/features/portfolio/ui/merge-figures";
 import { firstEntryIds, settledIds } from "../src/features/portfolio/domain/fd-settle";
 import { batchNote, deletionNote } from "../src/features/portfolio/ui/merge-labels";
 import { diffDatasets, type Keyed } from "../src/lib/sync/diff";
-import { currentHoldingValue, netUnits } from "../src/features/portfolio/domain/holdings";
+import { currentHoldingValue, netUnits, restoredValue } from "../src/features/portfolio/domain/holdings";
 import { forgottenAddition } from "../src/features/portfolio/state/sync-controller";
 import { done, eq, ok, section } from "./_harness";
 
@@ -712,6 +712,23 @@ section("[deletions] what a restore changes back has the time of the restore, so
   eq(suggestFor(typed(300, T("03-01")), restoredOver(old, back, T("03-11")), Date.parse(now)).suggestion, "mine", "…also after the backup was restored again");
   eq(suggestFor(typed(300, T("03-01")), restoredOver(old, writtenByApp(typed(200, T("02-01")), T("02-02")), now), Date.parse(now)).suggestion, "theirs", "…but not when a person had changed it too");
   eq(suggestFor(typed(300, T("03-01")), restoredOver(old, typed(200, T("01-05")), now), Date.parse(now)).suggestion, "theirs", "…nor when it was changed by an older version, which leaves the time as it was");
+  // Kept by a merge since (BUG-174): that is the edit that the backup has, at a later time.
+  const kept = keptAt(old, T("02-10")) as Keyed & { updatedAt?: string };
+  eq(JSON.stringify(restoredOver(old, kept, now)), JSON.stringify(kept), "kept by a merge since, with the same content: the time of that stays, or a deletion from before it would count again");
+  const saved = writtenByApp(old, T("02-20"));
+  eq(restoredOver(saved, kept, now) === saved, true, "…unless the backup's was written later than that");
+  const wroteOver = restoredOver(old, writtenByApp({ ...typed(200, ""), updatedAt: kept.updatedAt, author: (kept as { author?: string }).author } as Keyed, T("02-12")), now);
+  eq([typed(300, T("03-01")), typed(300, T("01-04"))].map((r) => suggestFor(r, wroteOver, Date.parse(now)).suggestion).join(), "mine,theirs", "…and what the app wrote over that: still nobody's edit");
+  // The backup has a newer copy than the one that a merge kept here against a deletion: a merge starts on it, but it has
+  // the time from before the deletion. So it was deleted on all devices by the next merge, as if nobody had kept it.
+  const holds = (rec: Keyed, day = "02-05"): string => {
+    const r = restoredOver(rec, kept, now);
+    const { deletions } = planMerge({ transactions: [r] }, { transactions: [] }, { there: [del("x", T(day))], now });
+    return `${(r as unknown as Transaction).amount} ${deletions.map((d) => `${d.suggestion} ${d.reason}`).join()} ${editTime(r) === editTime(rec)}`;
+  };
+  eq([typed(150, T("01-20")), writtenByApp(typed(50, T("01-05")), T("01-20")), writtenByApp(old, T("01-20"))].map((x) => holds(x)).join(), "150 keep edited-after true,50 keep edited-after true,100 keep edited-after true", "a correction, an undone import, or the same content written later, over a copy that a merge kept: it stays, and is no edit");
+  eq(holds(typed(150, T("01-20")), "02-20"), "150 keep edited-after true", "…also when another device had deleted it once more before the restore: that is a decision made now");
+  eq((restoredOver(typed(150, T("01-20")), kept, "2026-02-09T12:00:00.000Z") as unknown as Transaction).updatedAt, kept.updatedAt!.replace(".000Z", ".001Z"), "…and just after the kept copy where this device's clock is behind");
 }
 
 section("[deletions] what a holding shows after a restore is what it showed when the backup was made (BUG-155)");
@@ -798,6 +815,243 @@ section("[deletions] a restore gives what the app fetches or works out no new ti
   const now = times();
   eq(was.map((t) => t.split(" ")[1]).join(), "281,281,281,281", "(the lunch, the card's payment of it, a live price and a wallet's value)");
   eq(now.filter((t, i) => t !== was[i]).map((t) => t.split(" ").slice(0, 2).join(" ")).join(), "c 281", "of the four that changed since, only the lunch has the time of the restore");
+}
+
+section("[deletions] what a merge keeps against a deletion wins over no edit that a person made meanwhile (BUG-148)");
+{
+  // "Old" was last edited on 1 January and deleted on the 5th. Another device renamed it on the 10th, and a merge
+  // keeps "Old" on 1 February. The next merge has both.
+  const named = (name: string, more: object = {}): Keyed => ({ id: "c", name, ...more }) as unknown as Keyed;
+  const old = named("Old", { editedAt: T("01-01") });
+  const newer = named("New", { editedAt: T("01-10") });
+  const now = T("02-01");
+  const both = (kept: Keyed): string => `${suggestFor(kept, newer, Date.parse(T("02-02"))).suggestion} ${suggestFor(newer, kept, Date.parse(T("02-02"))).suggestion}`;
+  /** Kept by a merge on the device that has it, for `reason`: what the next merge starts on, and what one with the
+   *  device that remembers the deletion does. */
+  const after = (reason: string, kept: Keyed | undefined, deleted: Deletion, more: Record<string, Keyed[]> = {}): string => {
+    const again = planMerge({ [deleted.collection]: [] }, { [deleted.collection]: [kept!], ...more }, { here: [deleted], now: T("02-02") }).deletions[0]!;
+    return `${reason}: ${both(kept!)}, ${again.suggestion} ${again.reason}`;
+  };
+  const want = (reason: string): string => `${reason}: theirs mine, keep edited-after`;
+  const gone = del("c", T("01-05"), "categories");
+  const uses = { transactions: [{ ...txn("t"), categoryId: "c" } as Keyed] };
+  const refs = { refs: recordRefs, now };
+  const byUse = planMerge({ categories: [old], ...uses }, { categories: [], transactions: [] }, { ...refs, there: [gone] });
+  eq(after(byUse.deletions[0]!.reason, byUse.merged.categories![0], gone), want("used"), "a category that an entry is in: the new name is chosen in advance, on both devices, and it isn't to be deleted again");
+  const joins = planMerge({ categories: [old] }, { categories: [] }, { there: [gone], joining: true, now });
+  eq(after(joins.deletions[0]!.reason, joins.merged.categories![0], gone), want("joining"), "one kept at the first merge in a folder: the same");
+  const tapped = planMerge({ categories: [old] }, { categories: [] }, { there: [gone], now });
+  eq(after(tapped.deletions[0]!.reason, applyChoices(tapped, {}, { "categories:c": "keep" }, now).categories![0], gone), want("deleted"), "one that a person keeps: that says nothing about its name");
+  const part = del("c", T("01-05"), "holdingEvents");
+  const whole = planMerge(
+    { holdings: [{ id: "H", personId: "shared", editedAt: T("01-01") } as Keyed], holdingEvents: [{ ...old, holdingId: "H" } as Keyed, { id: "e2", holdingId: "H", editedAt: T("01-08") } as Keyed] },
+    { holdings: [], holdingEvents: [] },
+    { ...refs, partOf: recordWhole, there: [del("H", T("01-05"), "holdings"), part] },
+  );
+  eq(after(whole.deletions.find((d) => d.id === "c")!.reason, whole.merged.holdingEvents!.find((e) => e.id === "c"), part), want("with"), "a trade that comes back with its investment");
+  const plain = planMerge({ categories: [named("Old")], ...uses }, { categories: [], transactions: [] }, { ...refs, there: [gone] });
+  eq(after("used", plain.merged.categories![0], gone), want("used"), "one from before edit times were kept");
+  // An edit from before the one that was kept still loses, and so does the same copy without the merge's time.
+  const kept = byUse.merged.categories![0]!;
+  eq(suggestFor(named("Oldest", { editedAt: "2025-12-01T00:00:00.000Z" }), kept, Date.parse(now)).suggestion, "theirs", "an older name isn't chosen over it");
+  eq([[old, kept], [kept, old]].map(([a, b]) => planMerge({ categories: [a!] }, { categories: [b!] }, { now }).merged.categories![0] === kept).join(), "true,true", "beside the same one without the time of the merge it stays as it is");
+  ok(JSON.stringify(kept).length - JSON.stringify(old).length <= 70, "it takes about 65 bytes");
+}
+{
+  // The same for a snapshot that is loaded with something this device had deleted. A restore is a decision on
+  // what the record says too (BUG-155).
+  const store = await createPortfolioStore(createMemoryStorage(SCHEMA));
+  await store.saveCategory({ id: "c", name: "Old" });
+  const file = await store.exportDocument();
+  const wait = (): Promise<void> => new Promise((r) => setTimeout(r, 5));
+  const now = async (how: Parameters<PortfolioStore["applyDocument"]>[1]): Promise<Keyed> => {
+    await wait();
+    await store.deleteCategory("c");
+    await wait();
+    const renamed = { id: "c", name: "New", editedAt: new Date().toISOString() } as Keyed;
+    await wait();
+    await store.applyDocument(structuredClone(file), how);
+    return renamed;
+  };
+  const chosen = (renamed: Keyed): string => suggestFor(store.getState().categories[0]!, renamed).suggestion;
+  eq(chosen(await now({})), "theirs", "loaded: a name given on another device before that is chosen over it");
+  // An import had changed "Old", and its undo put it back under another name.
+  const { editedAt } = file.data.categories.find((c) => c.id === "c")!;
+  await wait();
+  const undone = writtenByApp({ id: "c", name: "Undone", editedAt } as Keyed, new Date().toISOString());
+  await now({});
+  eq(chosen(undone), "theirs", "…and what the app made of the same edit later, as an undo does");
+  eq(chosen(await now({ dirty: true, recordRemoved: true })), "mine", "restored from a backup: the backup's is");
+  // An entry of a person's own counts as edited when it comes back, as in a merge (`keptAsEdit`).
+  const ofFile = "imptxn:A1:2026-01-20|expense|500|||SHOP#0";
+  const entry = async (id: string): Promise<boolean> => {
+    await store.saveTransaction(txn(id) as unknown as Transaction);
+    const doc = await store.exportDocument();
+    await wait();
+    await store.deleteTransaction(id);
+    await wait();
+    await store.applyDocument(structuredClone(doc), {});
+    const t = store.getState().transactions.find((x) => x.id === id)!;
+    return editTime(t) === Date.parse(t.updatedAt);
+  };
+  eq([await entry("t"), await entry(ofFile)].join(), "true,false", "loaded: an entry of a person's own counts as edited then, and a row of a file doesn't");
+  // Which ones a merge writes so: all that can stand for a row of a file, as a merge can have kept another copy for it.
+  const { keptAsEdit } = recurringIn({}, {}, []);
+  const event = (id: string, type: HoldingEvent["type"]): Keyed => ({ id, holdingId: "H", date: "2026-01-20", type }) as Keyed;
+  eq([
+    ["transactions", txn("t")], ["transactions", txn("rule:2026-01-20")], ["holdingEvents", event("e", "buy")], ["holdingEvents", event("e", "opening")],
+    ["transactions", txn(ofFile)], ["holdingEvents", event("import:H:x", "buy")], ["holdingEvents", event("e", "valuation")], ["categories", { id: "c" }], ["holdings", { id: "h" }],
+  ].map(([collection, record]) => keptAsEdit(collection as string, record as Keyed)).join(), "true,true,true,true,false,false,false,false,false", "typed entries, trades and payments of a rule; not rows of files, typed values, names or investments");
+}
+{
+  // 1,000 was typed for 10 units, and 5 more were bought after that: it says nothing of those (BUG-22). A merge that
+  // keeps the value against a deletion doesn't type it again.
+  const buy = (id: string, units: number, at: string): HoldingEvent => ({ id, holdingId: "H", date: "2026-01-01", type: "buy", units, price: 100, createdAt: at });
+  const value: HoldingEvent = { id: "v", holdingId: "H", date: "2026-01-02", type: "valuation", amount: 1000, createdAt: T("01-02"), editedAt: T("01-03") };
+  const bought = [buy("b1", 10, T("01-01")), buy("b2", 5, T("01-20"))];
+  const shows = (v: Keyed): number | null => currentHoldingValue([...bought, v as HoldingEvent]);
+  const keeps = (v: HoldingEvent, now: string): Keyed => {
+    const plan = planMerge({ holdingEvents: [...bought, v] }, { holdingEvents: bought }, { there: [del("v", T("01-25"), "holdingEvents")], now });
+    return applyChoices(plan, {}, { "holdingEvents:v": "keep" }, now).holdingEvents!.find((e) => e.id === "v")!;
+  };
+  eq(shows(value), null, "(a value from before a purchase says nothing of it)");
+  eq(shows(keeps(value, T("02-01"))), null, "kept by a merge after the purchase, it still doesn't");
+  eq(currentHoldingValue([bought[0]!, keeps(value, T("02-01")) as HoldingEvent]), 1000, "…and it is the value of the 10 without it");
+  // Units and their value that were typed in one go have one time.
+  const together = [buy("b1", 10, value.editedAt!), value];
+  eq([value, keeps(value, T("02-01")), keeps(keeps(value, T("02-01")) as HoldingEvent, T("02-05"))].map((v) => currentHoldingValue([together[0]!, v as HoldingEvent])).join(), "1000,1000,1000", "a purchase that was saved in the same moment as the value is in it, also when merges kept that");
+  eq(currentHoldingValue([buy("b1", 10, value.editedAt!.replace(".000Z", ".001Z")), value]), null, "…and one that was saved just after it isn't");
+  // One from before edit times were kept was typed when it was made.
+  const old = keeps({ ...value, editedAt: undefined }, T("02-01"));
+  eq(`${typedTime(old as HoldingEvent)} ${shows(old)}`, "undefined null", "the same for one without an edit time");
+  // Restored from a backup on the 15th, with the time from the backup noted.
+  const restored = restoredValue({ ...value, editedAt: T("01-22") }, value);
+  eq(shows(restored), null, "(nor does one that was restored after the purchase)");
+  const again = keeps(restored, T("02-01"));
+  eq(shows(again), null, "…also when a merge then keeps it");
+  eq(shows(keeps(again as HoldingEvent, T("02-05"))), null, "…and another one after that");
+  eq(editTime(again), Date.parse(restored.editedAt!), "…and in the next merge it counts as edited when it was restored");
+  eq(shows({ ...again, editedAt: T("02-10") } as Keyed), 1000, "saved once more by hand, it is the value of all 15");
+  // The backup had no edit time for it: it was typed when it was made.
+  const plain = keeps(restoredValue({ ...value, editedAt: T("01-22") }, { ...value, editedAt: undefined }), T("02-01"));
+  eq([plain, keeps(plain as HoldingEvent, T("02-05"))].map((v) => `${typedTime(v as HoldingEvent)} ${shows(v)}`).join(), "undefined null,undefined null", "restored from a backup without an edit time, then kept by one merge and by another: still not typed after the purchase");
+  // A restore over one that a merge kept, with the same edit in the backup.
+  const merged = keeps(value, T("02-01")) as HoldingEvent;
+  const time = T("02-01").replace(".000Z", ".001Z");
+  eq(JSON.stringify(restoredValue(merged, value)), JSON.stringify({ ...value, editedAt: time, author: `restored ${time} ${T("01-03")}` }), "restored over one that a merge kept: the note of a restore, which counts as an edit for every version");
+  eq([restoredValue(merged, merged) === merged, restoredValue(value, value) === value].join(), "true,true", "…and as it is when the backup has the same time");
+}
+
+section("[deletions] a note with a time that can't be read counts as one without it");
+{
+  const torn = { id: "x", amount: 1, updatedAt: T("01-01"), author: `app ${T("01-01")} not-a-time` } as unknown as Keyed;
+  const newer = { id: "x", amount: 1, updatedAt: T("01-09") } as unknown as Keyed;
+  eq(`${editTime(torn)} ${JSON.stringify(writtenByApp(torn, T("01-02")))}`, `undefined ${JSON.stringify({ ...torn, updatedAt: T("01-02"), author: `app ${T("01-02")}` })}`, "no edit is known of it");
+  const p = planMerge({ transactions: [torn] }, { transactions: [{ ...newer, amount: 2 } as Keyed] }, { now: T("02-01") });
+  eq(applyChoices(p, { "transactions:x": "mine" }, {}, T("02-01")).transactions!.map((r) => (r as unknown as Transaction).amount).join(), "1", "a merge goes through, whichever is picked");
+  eq(planMerge({ transactions: [torn] }, { transactions: [] }, { there: [del("x", T("01-05"))], joining: true, now: T("02-01") }).merged.transactions!.length, 1, "…and one that keeps it against a deletion");
+  const value = { ...torn, author: `app ${T("01-01")} not-a-time ${T("01-03")}` } as Keyed;
+  eq([value, writtenByApp(value, T("01-02")), keptAt(value, T("01-02"))].map((r) => `${editTime(r)} ${typedTime(r)}`).join(), Array(3).fill(`undefined ${T("01-03")}`).join(), "the time in a backup that is noted after it stays what it is");
+  // The first and the last time there are.
+  const [first, last] = [-8.64e15, 8.64e15].map((t) => new Date(t).toISOString()) as [string, string];
+  const edge = keptAt({ ...torn, updatedAt: first, author: undefined } as unknown as Keyed, T("01-02"));
+  eq([edge, { ...torn, author: `app ${T("01-01")} ${last.replace("Z", "0Z")}` } as Keyed].map((r) => typedTime(writtenByApp(r, T("01-02")))).join(), `${new Date(1 - 8.64e15).toISOString()},${last}`, "the first and the last time that there is go through");
+  const start = performance.now();
+  const long = editTime({ ...torn, author: `app ${"x".repeat(4000)} a b c d` } as unknown as Keyed);
+  eq(editTime({ ...torn, author: `app ${T("01-01")} 2025-12-01T00:00:00.000Z - x` } as unknown as Keyed), Date.parse(T("01-01")), "nor is one with something after it a note");
+  ok(long === Date.parse(T("01-01")) && performance.now() - start < 1000, "a very long text that is no note is read at once");
+}
+
+section("[deletions] of two copies a merge keeps the one that was written earlier: with a time after the other one's (BUG-174)");
+{
+  // Three devices. A person corrected a row to 122 on 1 January. It was deleted on the 5th on another device, and
+  // its file was imported again on the 7th on a third one. The correction wins over the row, the row over the
+  // deletion, and the deletion over the correction, so the three went round for ever.
+  const row = (amount: number, updatedAt = ""): Keyed => ({ id: "x", amount, updatedAt }) as unknown as Keyed;
+  const corrected = row(122, T("01-01"));
+  const imported = writtenByApp(row(69), T("01-07"));
+  const now = T("02-01");
+  const at = (r: Keyed): string => (r as unknown as Transaction).updatedAt;
+  const of = (a: Keyed, b: Keyed): Keyed => planMerge({ transactions: [a] }, { transactions: [b] }, { now }).merged.transactions![0]!;
+  const deletion = (r: Keyed, day: string): string => planMerge({ transactions: [r] }, { transactions: [] }, { there: [del("x", T(day))], now }).deletions.map((d) => `${d.suggestion} ${d.reason}`).join();
+  eq([deletion(corrected, "01-05"), deletion(imported, "01-05")].join(), "delete deleted,keep edited-after", "(the deletion wins over the one, and not over the other)");
+  const kept = of(corrected, imported);
+  eq(`${(kept as unknown as Transaction).amount} ${at(kept)} ${deletion(kept, "01-05")}`, `122 ${T("01-07").replace(".000Z", ".001Z")} keep edited-after`, "the correction is kept, as written just after the row: it wins over the deletion too");
+  eq(JSON.stringify(of(imported, corrected)), JSON.stringify(kept), "the other device writes the very same");
+  eq([of(kept, imported), of(imported, kept), of(kept, corrected), of(corrected, kept)].map((r) => JSON.stringify(r) === JSON.stringify(kept)).join(), "true,true,true,true", "…and merged with either of the two once more, it stays as it is");
+  eq(deletion(kept, "01-08"), "delete deleted", "deleted after both were written: that deletion holds, whenever the two met");
+  const day = (n: string): Keyed => row(200, T(n));
+  eq([suggestFor(kept, day("01-02"), Date.parse(now)).suggestion, suggestFor(kept, row(200, "2025-12-31T00:00:00.000Z"), Date.parse(now)).suggestion].join(), "theirs,mine", "it was corrected on the 1st: a later correction elsewhere is chosen over it, and an earlier one isn't");
+  ok(JSON.stringify(kept).length - JSON.stringify(corrected).length <= 70, "it takes about 65 bytes");
+  // What the app makes of the correction, as the undo of an import does, has the time of the same edit. It counts for
+  // more than the correction, whether a merge kept that one before the undo or after it.
+  const chosen = (x: Keyed, y: Keyed): boolean => suggestFor(x, y, Date.parse(now)).suggestion === "mine" && suggestFor(y, x, Date.parse(now)).suggestion === "theirs";
+  const back = planMerge({ transactions: [corrected] }, { transactions: [] }, { there: [del("x", T("01-05"))], joining: true, now }).merged.transactions![0]!;
+  const twice = of(kept, writtenByApp(row(70), T("01-20")));
+  const forms = [corrected, kept, twice, back];
+  /** As versions 1.2.0 to 1.5.0 do it: they take the noted time as it is written. */
+  const older = (r: Keyed, time: string): Keyed => {
+    const { author = "", updatedAt } = r as { author?: string; updatedAt?: string };
+    return { ...r, updatedAt: time, author: `app ${time} ${new Date(/^app (\S+) ?(\S*)$/.exec(author)?.[2] || updatedAt!).toISOString()}` } as Keyed;
+  };
+  const undo = (by: typeof older): string => forms.map((f, i) => forms.map((x) => chosen(by({ ...f, amount: 50 } as Keyed, T(["01-03", "01-08", "01-21", "02-02"][i]!)), x)).join()).join();
+  const always = Array(16).fill(true).join();
+  eq(undo(writtenByApp), always, "an undo of what was made of it is chosen over it, whichever of the two a merge kept, and when");
+  eq(undo(older), always, "…the same when a device on 1.5.0 did the undo");
+  const undone = writtenByApp({ ...corrected, amount: 50 } as Keyed, T("01-03"));
+  const undoneKept = of(undone, writtenByApp(row(70), T("01-20")));
+  eq(forms.map((x) => chosen(undoneKept, x)).join(), "true,true,true,true", "…and when a merge kept the undone one");
+  const olderKept = of(older({ ...kept, amount: 50 } as Keyed, T("01-08")), writtenByApp(row(70), T("01-20")));
+  eq(forms.map((x) => chosen(olderKept, x)).join(), "true,true,true,true", "…also one that 1.5.0 had undone");
+  ok(chosen(writtenByApp({ ...undone, amount: 55 } as Keyed, T("01-10")), undoneKept), "what the app made of that one later is chosen over it as well");
+  // The app made something else of the correction on another device, five minutes before the undo or after it.
+  const made = [writtenByApp({ ...corrected, amount: 60 } as Keyed, "2026-01-02T23:55:00.000Z"), undone, writtenByApp({ ...corrected, amount: 65 } as Keyed, "2026-01-03T00:05:00.000Z")];
+  const each = made.map((r, i) => {
+    const once = of(r, writtenByApp(row(70), T(["01-22", "01-20", "01-18"][i]!)));
+    return [r, once, of(once, writtenByApp(row(75), T(["01-28", "01-27", "01-26"][i]!)))];
+  });
+  eq([[1, 0], [2, 1], [2, 0]].flatMap(([x, y]) => each[x!]!.flatMap((r) => each[y!]!.map((s) => chosen(r, s)))).join(), Array(27).fill(true).join(), "of two that the app made the later one is chosen, whichever a merge kept, how often, and over what");
+  const years = writtenByApp({ ...undone, amount: 50 } as Keyed, "2096-01-01T00:00:00.000Z");
+  eq([undone, years].map((r) => Math.abs(newerTimes(keptAt(r, "2097-01-01T00:00:00.000Z"), corrected)[0]! / Date.parse((r as unknown as Transaction).updatedAt) - 1) < 0.001).join(), "true,true", "…also many years after the edit");
+  const [soon, behind] = ["2026-01-01T00:00:00.005Z", "2025-12-31T00:00:00.000Z"].map((time) => keptAt(writtenByApp(corrected, time), T("01-20")));
+  eq([soon!, behind!].map((r) => newerTimes(r, undone)[0]! - Date.parse(T("01-01"))).join(), "5,0", "…right after it, and before it by a clock that is behind, which counts as the time of the edit");
+  eq([of(undone, undoneKept), of(undoneKept, undone)].map((r) => r === undoneKept).join(), "true,true", "…and beside the one that it was kept from it stays as it is");
+  eq([kept, undoneKept].map((r) => `${editTime(r) === Date.parse(T("01-01"))} ${editTime(writtenByApp(r, now)) === Date.parse(T("01-01"))}`).join(), "true true,true true", "the time of the edit stays what it was");
+  // 1.5.0 compares the noted time, and then the time of the write.
+  const reads = (r: Keyed): number => Date.parse(/^app \S+ (\S+)$/.exec((r as { author?: string }).author ?? "")![1]!);
+  eq([kept, twice, undoneKept].map((r) => reads(r) - Date.parse(T("01-01"))).join(), "-1,-1,0", "for 1.5.0 the kept correction is a millisecond older, so an undo wins there too, and the kept undo still wins over the correction");
+  // Nobody is asked about two that say the same, and there too it is the time that counts.
+  const same = of(corrected, writtenByApp(row(122), T("01-07")));
+  eq(`${deletion(same, "01-05")} ${editTime(same) === Date.parse(T("01-01"))}`, "keep edited-after true", "the file has 122 as well: the same");
+  eq(JSON.stringify(of(writtenByApp(row(122), T("01-07")), corrected)), JSON.stringify(same), "…on the other device too");
+  eq([of(corrected, corrected), of(day("01-03"), corrected), of(corrected, day("01-03"))].map((r) => `${(r as unknown as Transaction).amount} ${at(r).slice(5, 10)} ${"author" in r}`).join(), "122 01-01 false,200 01-03 false,200 01-03 false", "kept as it is: the same twice, or the one that was written last");
+  // The other answer, picked by hand.
+  const plan = planMerge({ transactions: [day("01-09")] }, { transactions: [corrected] }, { now });
+  const picked = applyChoices(plan, { "transactions:x": "theirs" }, {}, now).transactions![0]!;
+  eq(`${(picked as unknown as Transaction).amount} ${deletion(picked, "01-08")}`, "122 keep edited-after", "the earlier one picked by hand: it isn't deleted for what was deleted before the other one was written");
+  eq(at(picked), T("01-09").replace(".000Z", ".001Z"), "…with a time just after the other one's, not that of the merge: a deletion made in between still holds");
+  const mine = planMerge({ transactions: [corrected] }, { transactions: [day("01-09")] }, { now });
+  eq(JSON.stringify(applyChoices(mine, { "transactions:x": "mine" }, {}, now).transactions![0]), JSON.stringify(picked), "…the same when it is this device's own");
+  const timeless = row(122);
+  eq(applyChoices(planMerge({ transactions: [timeless] }, { transactions: [day("01-09")] }, { now }), { "transactions:x": "mine" }, {}, now).transactions![0], timeless, "one without a time gets none: nothing says when it was edited");
+  // A clock that is years ahead: such a time isn't taken over.
+  const ahead = writtenByApp(row(69), "2926-01-01T00:00:00.000Z");
+  eq(of(corrected, ahead), corrected, "beside a copy that is dated centuries ahead it keeps its own time");
+  // The opening balance of an account, corrected on two devices.
+  const bank = (openingBalance: number, editedAt?: string): Keyed => ({ id: "A", name: "Bank", openingBalance, ...(editedAt ? { editedAt } : {}) }) as unknown as Keyed;
+  const first = planMerge({ accounts: [bank(1000, T("01-01"))] }, { accounts: [writtenByApp(bank(0), T("01-20"))] }, { now }).merged.accounts![0]!;
+  eq(suggestFor(first, bank(2000, T("01-10")), Date.parse(now)).suggestion, "theirs", "an opening balance that was corrected on the 10th is chosen over the one of the 1st, though a merge wrote that again");
+}
+{
+  // The same for the value of an investment: a purchase that was entered after it, and before the other copy was
+  // written, isn't in it (BUG-22).
+  const buy = (id: string, units: number, at: string): HoldingEvent => ({ id, holdingId: "H", date: "2026-01-01", type: "buy", units, price: 100, createdAt: at });
+  const bought = [buy("b1", 10, T("01-01")), buy("b2", 5, T("01-20"))];
+  const value: HoldingEvent = { id: "v", holdingId: "H", date: "2026-01-02", type: "valuation", amount: 1000, createdAt: T("01-02"), editedAt: T("01-03") };
+  const other = writtenByApp({ ...value, amount: 900, editedAt: undefined }, T("01-25"));
+  const kept = planMerge({ holdingEvents: [...bought, value] }, { holdingEvents: [...bought, other] }, { now: T("02-01") }).merged.holdingEvents!;
+  const v = kept.find((e) => e.id === "v") as HoldingEvent;
+  eq(`${v.amount} ${v.editedAt! > T("01-25")} ${currentHoldingValue(kept as HoldingEvent[])}`, "1000 true null", "the 1,000 was typed for the first 10 units, and says nothing of the 15");
 }
 
 section("[deletions] r17 LOW-1: a clock running ahead, or a deletion dated years ahead");
@@ -1003,6 +1257,44 @@ section("[deletions] an entry that stands for a row of a file: keep it when the 
   eq(asked([kept("t", X), txn(X)], [], [gone([X]), del(X, T("01-05"))]), "keep edited-after,delete deleted: t", "nor when that entry is to go itself");
   eq(asked([{ ...marked("t", X), updatedAt: T("01-07") } as Keyed, txn(X)], [txn(X)], [gone([X])]), `keep edited-after: ${X},t`, "nor when a person edited it since");
   eq(asked([kept(Y, X), txn(X)], [txn(X)], [{ ...del(Y, T("01-05")), rows: [X] }]), `keep edited-after: ${X},${Y}`, "nor when it is a row of a file itself");
+  // Kept once more, over a copy that the app wrote later (BUG-174). Its one time is that of the edit too, so it stays as
+  // it is: a later one would win over what a person corrected in between.
+  const later = writtenByApp({ ...marked("t", X), amount: 5 } as Keyed, T("01-09"));
+  const over = planMerge({ transactions: [kept("t", X)] }, { transactions: [later] }, { now: T("02-01") }).merged.transactions![0]!;
+  eq(JSON.stringify(over), JSON.stringify(kept("t", X)), "kept over a copy that was written later: it has the same time as before");
+  eq(suggestFor(over, { ...marked("t", X), amount: 700, updatedAt: T("01-08") } as Keyed, Date.parse(T("02-01"))).suggestion, "theirs", "…so a correction made between the two is chosen over it");
+  // And it doesn't give that time to another copy that a person picks instead: that one would say more than the
+  // deletion, and stay beside the row on a device that has both. The purchase counted twice then.
+  const own = { ...marked("t", X), amount: 105, updatedAt: T("01-03") } as Keyed;
+  const instead = (here: Keyed, there: Keyed, choice: "mine" | "theirs"): Keyed => applyChoices(planMerge({ transactions: [here] }, { transactions: [there] }, { now: T("02-01") }), { "transactions:t": choice }, {}, T("02-01")).transactions![0]!;
+  eq([instead(kept("t", X), own, "theirs"), instead(own, kept("t", X), "mine")].map((r) => `${(r as unknown as Transaction).amount} ${asked([txn(X)], [r], [], [gone()])}`).join(" | "), [1, 2].map(() => `105 delete deleted: ${X}`).join(" | "), "another copy picked by hand over it: with the row there as an entry it still goes, once is enough");
+  // Nothing says when an entry that was kept for a row was edited, so it counts as edited when it was kept. Another copy
+  // of it that is kept against a later deletion counts as edited then too (`MergeContext.keptAsEdit`). By its own edit it
+  // would lose to this one, the deletion holds against this one, and three devices went round, or lost the entry. The
+  // deletion doesn't say what was deleted: its import can have been undone before.
+  const old = (more: object = {}): Keyed => ({ ...marked("t", X), amount: 105, updatedAt: T("01-03"), ...more }) as Keyed;
+  const against = (r: Keyed, ctx: object = { keptAsEdit: () => true }): Keyed => {
+    const p = planMerge({ transactions: [r] }, { transactions: [] }, { there: [{ ...gone(), at: T("01-08") }], now: T("01-09"), ...ctx });
+    return applyChoices(p, {}, { "transactions:t": "keep" }, T("01-09")).transactions![0]!;
+  };
+  const both = (r: Keyed): string => {
+    const forRow = { ...kept("t", X), amount: 500 } as Keyed;
+    const plans = [planMerge({ transactions: [forRow] }, { transactions: [r] }, { now: T("02-01") }), planMerge({ transactions: [r] }, { transactions: [forRow] }, { now: T("02-01") })];
+    const said = plans.map((p) => `${(p.merged.transactions![0] as unknown as Transaction).amount} ${(p.merged.transactions![0] as unknown as Transaction).updatedAt.slice(5, 10)}`);
+    return said[0] === said[1] ? said[0]! : said.join(" / ");
+  };
+  const copies = [old({ importedAs: undefined }), old({ importedAs: undefined, updatedAt: "" }), writtenByApp(old({ importedAs: undefined }), T("01-04"))];
+  eq(copies.map((r) => both(against(r))).join(), Array(3).fill("105 01-09").join(), "kept against a later deletion: it is chosen, with its time, also when it had no edit time or the app had written it");
+  eq(copies.map((r) => editTime(against(r, {})) === editTime(r)).join(), "true,true,true", "(any other record is kept with its own last edit, BUG-148)");
+  // A row of a file that is an entry itself isn't one of those, and is no edit (BUG-148).
+  const itself = planMerge({ transactions: [txn(X)] }, { transactions: [] }, { there: [del(X, T("01-05"))], here: [given], now: T("01-07") });
+  eq(`${itself.deletions[0]!.reason} ${JSON.stringify(itself.merged.transactions![0]) === JSON.stringify(keptAt(txn(X), T("01-07")))}`, "in-file true", "an imported row that is kept as it was imported on the other device too: last edited when a person did");
+  // Kept by a person's tap, or as something uses it: that says more than its row does.
+  const tapped = (ctx: object, choice: Record<string, "keep">, more: Record<string, Keyed[]> = {}): Keyed => {
+    const p = planMerge({ transactions: [marked("t", X)], ...more }, { transactions: [] }, { there: [gone([X])], now: T("01-07"), ...ctx });
+    return applyChoices(p, {}, choice, T("01-07")).transactions![0]!;
+  };
+  eq([tapped({}, { "transactions:t": "keep" }), tapped({ joining: true }, {})].map((r) => asked([r, txn(X)], [txn(X)], [gone([X])])).join(" | "), [1, 2].map(() => `keep edited-after: ${X},t`).join(" | "), "one that a person kept, or the first merge in a folder: the next merge doesn't turn that round");
 
   // Delete chosen all the same: the list then has the row, so that no other device asks again.
   const plan = planMerge({ transactions: [marked("t", X), marked("t2", Y), txn(Y)] }, { transactions: [] }, { there: [gone(), del("t2", T("01-05"))] });

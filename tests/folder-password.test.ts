@@ -1078,23 +1078,23 @@ for (const phoneThere of [true, false]) for (const hasRead of [true, false]) {
 
 section("[BUG-62] a settings write that fails leaves the browser with the key it had");
 {
-  const { google, a, phone } = await family();
-  const stranger = await connected(google, a, "F2", "their password", "x1");
-  let theirs!: Uint8Array;
-  await inTab(stranger, async () => void (theirs = await stranger.app.sync.exportBackup()));
+  const { google, a, phone, tablet } = await family();
+  await lock(tablet);
+  eq(await said(tablet, (d) => d.sync.resetPassword("a new password")), "", "(the tablet resets the password, which makes a new key)");
   const { store } = phone.app;
   const real = store.saveSettings;
   store.saveSettings = async () => {
     throw new DOMException("disk full", "QuotaExceededError");
   };
   const { key, dekId } = kept(phone);
-  ok((await said(phone, async (d) => (await d.sync.previewBackup(theirs, "their password")).adopt!())) !== "", "(the restore of another folder's backup stops there)");
+  ok((await said(phone, (d) => d.sync.unlock("a new password"))) !== "", "(the phone can't take the new one)");
   store.saveSettings = real;
   ok(kept(phone).key === key && kept(phone).dekId === dekId, "the key is the one it had, with its id");
   const again = await opened(google, phone);
   await add(again, "p2");
-  eq(await sync(again), "", "…and the app, opened again, goes on syncing");
-  eq(await holds(google, a, "F1", PASSWORD), "p1,p2,t1", "…under the folder's password");
+  eq(await said(again, (d) => d.sync.unlock("a new password")), "", "…and the app, opened again, takes the new one");
+  eq(await mergeLatest(again), "", "…and goes on syncing");
+  eq(await holds(google, a, "F1", "a new password"), "p1,p2,t1", "…under the folder's password");
 }
 
 section("[BUG-37] a last upload that this device's password doesn't open is sent again, once");
@@ -1381,9 +1381,490 @@ section("[BUG-62] a backup is only made with the key that the password opens");
   }
 }
 
+const NO_PASSWORD_ANY_MORE =
+  "No backup was made: this device has no password any more. It was changed or reset somewhere else, or another folder was picked. " +
+  "Set or enter one under Backup password first. A backup made without one isn't protected.";
+const BACKUP_ASKS_CHANGED =
+  "This device's password was changed after this tab last used it. Enter the current one, and the backup is made with it. " +
+  "If you have forgotten it, close this and use “Change password” first.";
+const UNLOCK_FIRST = "Unlock with your password first to export an encrypted backup.";
+
+const SECOND = "the second password";
+/** One browser with two tabs and a password, and whether it has a folder. */
+const twoTabs = async (folder: boolean): Promise<{ google: FakeGoogle; a: GoogleAccount; one: Tab; two: Tab }> => {
+  const google = pretendGoogle();
+  const a = google.account("a@example.com");
+  google.folder("F1", "Family", a);
+  google.folder("F2", "Empty", a);
+  let one: Tab;
+  if (folder) one = await connected(google, a, "F1", PASSWORD, "p1");
+  else {
+    const own = { keys: keyStore(), memory: memoryStorage() };
+    one = { ...own, app: await inTab(own, () => device(google)) };
+    await inTab(one, () => one.app.sync.setupVault(PASSWORD));
+    await add(one, "p1");
+  }
+  return { google, a, one, two: await opened(google, one) };
+};
+/** `act` happens in another tab when `t` has just looked at what is stored, before it reads the data. */
+const halfway = (t: Tab, act: () => Promise<unknown>): void => {
+  const sync = t.app.sync as unknown as { caughtUp: () => Promise<void> };
+  const real = sync.caughtUp.bind(t.app.sync);
+  let left = 1;
+  sync.caughtUp = async () => {
+    await real();
+    if (left-- > 0) await act();
+  };
+};
+
+section("[BUG-30] a backup made in a tab that is behind another one: a file that the password on record opens, or none");
+{
+  /** What a new device gets from the file with this password. */
+  const opens = (google: FakeGoogle, file: Uint8Array, password?: string): Promise<string> => {
+    const own = { keys: keyStore(), memory: memoryStorage() };
+    return inTab(own, async () =>
+      (await device(google)).sync.previewBackup(file, password).then(
+        ({ doc }) => (doc.data.transactions as Transaction[]).map((x) => x.id).sort().join(),
+        () => "doesn't open",
+      ),
+    );
+  };
+  /** Download backup in `t`: which password opens the file, or why there is none. */
+  const backup = async (google: FakeGoogle, t: Tab, typed?: string): Promise<string> => {
+    let file = new Uint8Array();
+    const no = await said(t, async (d) => void (file = await d.sync.exportBackup(typed)));
+    if (no !== "") return no;
+    if ((await opens(google, file)) === "p1") return "a file without a password";
+    const by: string[] = [];
+    for (const p of [PASSWORD, SECOND, "their password"]) if ((await opens(google, file, p)) === "p1") by.push(p);
+    return by.join() || "a file nobody can open";
+  };
+  /** Another tab puts the password file of another key under the same id on record, as 1.1.0 could give two
+   *  keys one id. The browser keeps that key, or still this tab's: a change of password doesn't write it. */
+  const otherKeySameId = async (t: Tab, keeps: "that key" | "this tab's key"): Promise<void> => {
+    const { store } = t.app;
+    const [dek, kdf] = [await generateDek(), newSalt()];
+    const wrappedDEK = await wrapDek(await deriveKey(SECOND, kdf), dek);
+    if (keeps === "that key") t.keys.rows.set("vault", { ...kept(t), key: dek });
+    await store.saveSettings({ vaultKeyring: { ...store.getState().settings.vaultKeyring!, kdf, wrappedDEK } });
+  };
+
+  for (const folder of [true, false]) {
+    const name = folder ? "with a folder" : "without a folder";
+    const change = (t: Tab) => inTab(t, () => t.app.sync.changePassword(SECOND));
+    {
+      const { google, one, two } = await twoTabs(folder);
+      eq(await backup(google, two), PASSWORD, `${name}: (the second tab has the password)`);
+      await change(one);
+      eq(await backup(google, one), SECOND, `${name}, changed: the tab that changed it makes a file for the new password`);
+      eq(await backup(google, one, PASSWORD), NOT_THIS_DEVICES, `${name}: …and none when the old one is handed over, though it knows its key`);
+      eq(await backup(google, two), BACKUP_ASKS_CHANGED, `${name}: …the other one asks for it, and says why`);
+      eq(await backup(google, two, PASSWORD), NOT_THIS_DEVICES, `${name}: …the old one makes no file`);
+      eq(await backup(google, two, SECOND), SECOND, `${name}: …the new one does`);
+      eq(await backup(google, two), SECOND, `${name}: …and isn't asked for again`);
+    }
+    {
+      const { google, one, two } = await twoTabs(folder);
+      halfway(two, () => one.app.sync.changePassword(SECOND));
+      eq(await backup(google, two), BACKUP_ASKS_CHANGED, `${name}, changed while the backup is made: asked for as well`);
+      eq(await backup(google, two, SECOND), SECOND, `${name}: …and the new one makes the file`);
+    }
+    {
+      const { google, one, two } = await twoTabs(folder);
+      await change(one);
+      await lock(one);
+      eq(await backup(google, two), BACKUP_ASKS_CHANGED, `${name}, changed and locked in the other tab, and nobody remembers it: asked for`);
+      await inTab(two, () => two.app.sync.changePassword("their password"));
+      eq(await backup(google, two), "their password", `${name}: …and “Change password” in this tab leads to a file, as the question says`);
+    }
+    {
+      const { google, one, two } = await twoTabs(folder);
+      await change(one);
+      await lock(two);
+      eq(await backup(google, one), SECOND, `${name}, changed here and then locked in the other tab: this tab knows its key and doesn't ask`);
+    }
+    for (const when of ["before", "while"]) {
+      // "New password set" stays open in one tab, and hands over its password at the tap.
+      const { google, one, two } = await twoTabs(folder);
+      await change(one);
+      const third = () => two.app.sync.changePassword("their password");
+      if (when === "before") await inTab(two, third);
+      else halfway(one, third);
+      eq(await backup(google, one, SECOND), NOT_THIS_DEVICES, `${name}, a third password ${when} the backup is made for the second: no file that says otherwise`);
+      eq(await backup(google, one), BACKUP_ASKS_CHANGED, `${name}: …and Download backup asks for the third`);
+      eq(await backup(google, one, "their password"), "their password", `${name}: …which makes one`);
+    }
+    for (const keeps of ["that key", "this tab's key"] as const)
+      for (const when of ["before", "while"]) {
+        const { google, one, two } = await twoTabs(folder);
+        const other = () => otherKeySameId(one, keeps);
+        if (when === "before") await inTab(one, other);
+        else halfway(two, other);
+        eq(await backup(google, two), BACKUP_ASKS_CHANGED, `${name}, a password file for another key under the same id, ${when} the backup is made, and the browser keeps ${keeps}: no file nobody can open`);
+        for (const tap of ["first", "second"]) eq(await backup(google, two, SECOND), SECOND, `${name}: …its password makes one that opens, the ${tap} time`);
+        eq(await backup(google, two), BACKUP_ASKS_CHANGED, `${name}: …and this tab's own key never does`);
+      }
+    {
+      const { google, one, two } = await twoTabs(folder);
+      await inTab(one, () => one.app.store.saveSettings({ vaultKeyring: { ...one.app.store.getState().settings.vaultKeyring!, kdf: { salt: "", iterations: 0 } } }));
+      eq(await backup(google, two), BACKUP_ASKS_CHANGED, `${name}, a damaged password file on record: no file is made with it`);
+    }
+    for (const when of ["before", "while"]) {
+      const { google, one, two } = await twoTabs(folder);
+      const off = () => one.app.store.saveSettings({ vaultKeyring: undefined });
+      if (when === "before") await inTab(one, off);
+      else halfway(two, off);
+      eq(await backup(google, two), NO_PASSWORD_ANY_MORE, `${name}, no password on record any more, ${when} the backup is made: no open file behind the owner's back`);
+      eq(status(two).phase, "no-vault", `${name}: …and the screen says so`);
+      for (const tap of ["second", "third"]) eq(await backup(google, two, PASSWORD), NO_PASSWORD_ANY_MORE, `${name}: …and never one for a password that was handed over, at the ${tap} tap`);
+      eq(await backup(google, two), "a file without a password", `${name}: …so Download backup there makes one`);
+    }
+    {
+      const { google, one, two } = await twoTabs(folder);
+      const { database } = two.app;
+      const collection = database.collection.bind(database);
+      const broken = { yes: false };
+      database.collection = ((name: string) => {
+        if (broken.yes && name === "settings") throw new DOMException("can't be read", "UnknownError");
+        return collection(name);
+      }) as typeof database.collection;
+      halfway(two, async () => void (broken.yes = true));
+      ok(!["", PASSWORD, SECOND].includes(await backup(google, two)), `${name}, the stored password can't be read: no file`);
+      broken.yes = false;
+      eq(await backup(google, one), PASSWORD, `${name}: …until it can be read again`);
+    }
+  }
+  {
+    const { google, a, one, two } = await twoTabs(true);
+    google.folder("F3", "Another family", a);
+    await connected(google, a, "F3", "their password", "x1");
+    halfway(two, async () => {
+      // The key first and then the settings, as `adoptKeyring` writes them.
+      const theirs = await connected(google, a, "F3", "their password");
+      one.keys.rows.set("vault", kept(theirs));
+      await one.app.store.saveSettings({ vaultKeyring: theirs.app.store.getState().settings.vaultKeyring });
+      Object.defineProperty(globalThis, "indexedDB", { value: two.keys, configurable: true, writable: true });
+    });
+    eq(await backup(google, two), BACKUP_ASKS_CHANGED, "another folder's password file while the backup is made: this tab's key isn't put beside it");
+    eq(await backup(google, two), "their password", "…and the next tap has the right key");
+  }
+  {
+    const google = pretendGoogle();
+    const own = { keys: keyStore(), memory: memoryStorage() };
+    const one = { ...own, app: await inTab(own, () => device(google)) };
+    await add(one, "p1");
+    const [two, three, four] = [await opened(google, one), await opened(google, one), await opened(google, one)];
+    halfway(four, () => one.app.sync.setupVault(PASSWORD));
+    eq(await backup(google, four), PASSWORD, "the first password is set in another tab while the backup is made: the file is protected by it");
+    eq(await backup(google, two), PASSWORD, "…and so is one that is made after that");
+    await lock(one);
+    eq(await backup(google, three), UNLOCK_FIRST, "…and locked there since: no open file");
+    eq(status(three).phase, "locked", "…and the tab has the box for the password");
+  }
+}
+
 const NEW_PASSWORD_HERE =
   "The new password is saved on this device, but Google Drive didn't confirm it for the shared folder. The next sync that goes through puts it there. " +
-  "Until then, your other devices may still need the old one.";
+  "Until then, your other devices may still need the old one. Backup files you downloaded before go on needing it, so download a new one.";
+
+const SET_IN_ANOTHER_TAB = "That password wasn't taken. This browser already has another one, entered in another tab: use that one.";
+const PASSWORD_MOVED = "The password was set or changed in another tab just now, so the one you entered here wasn't taken. Try again.";
+
+/** Which passwords open the password file that the device has on record. */
+const onRecord = async (google: FakeGoogle, t: Tab): Promise<string> => {
+  const file = (await opened(google, t)).app.store.getState().settings.vaultKeyring;
+  const by: string[] = [];
+  for (const p of [PASSWORD, SECOND, "their password"])
+    if (file && (await deriveKey(p, file.kdf).then((key) => unwrapDek(key, file.wrappedDEK)).then(() => true, () => false))) by.push(p);
+  return by.join() || "none";
+};
+const offline = async <T>(act: () => Promise<T>): Promise<T> => {
+  const real = globalThis.fetch;
+  globalThis.fetch = (async () => Promise.reject(new TypeError("fetch failed"))) as typeof fetch;
+  try {
+    return await act();
+  } finally {
+    globalThis.fetch = real;
+  }
+};
+
+section("[BUG-203] a password step in a tab that is behind another one goes by the password on record, and never undoes it");
+{
+  /** Two tabs with a folder, and no password yet. */
+  const unprotected = async (): Promise<{ google: FakeGoogle; a: GoogleAccount; one: Tab; two: Tab }> => {
+    const google = pretendGoogle();
+    const a = google.account("a@example.com");
+    google.folder("F1", "Family", a);
+    const one = await joining(google, a, "F1");
+    return { google, a, one, two: await opened(google, one) };
+  };
+  const change = (t: Tab, to = SECOND): Promise<string> => said(t, (d) => d.sync.changePassword(to));
+  const unlock = (t: Tab, p: string): Promise<string> => said(t, (d) => d.sync.unlock(p));
+
+  for (const [name, folder, reach, wrong, open] of [
+    ["without a folder", false, <T>(act: () => Promise<T>) => act(), NOT_THIS_DEVICES, "no-folder"],
+    ["with a folder that can't be reached", true, offline, NOT_THE_LAST_KNOWN, "ready"],
+  ] as const) {
+    const { google, one, two } = await twoTabs(folder);
+    await lock(two);
+    eq(await change(one), "", `${name}: (the password is changed in one tab, and the other one is locked)`);
+    eq(await reach(() => unlock(two, PASSWORD)), wrong, `${name}: the locked tab refuses the old password`);
+    eq(status(two).phase, "locked", `${name}: …and stays locked`);
+    eq(await onRecord(google, two), SECOND, `${name}: …and the new password stays the one on record`);
+    eq(await reach(() => unlock(two, SECOND)), "", `${name}: …which opens the tab`);
+    eq(status(two).phase, open, `${name}: …and it goes on`);
+    eq(await onRecord(google, two), SECOND, `${name}: …with the same password on record`);
+  }
+  for (const [step, act] of [
+    ["Unlock with the old password", (t: Tab) => unlock(t, PASSWORD)],
+    ["Reset password", (t: Tab) => said(t, (d) => d.sync.resetPassword("their password"))],
+  ] as const) {
+    const { google, one, two } = await twoTabs(false);
+    await lock(two);
+    halfway(two, () => one.app.sync.changePassword(SECOND));
+    eq(await act(two), PASSWORD_MOVED, `${step} while the password is changed in the other tab: refused`);
+    eq(await onRecord(google, two), SECOND, "…and the new password stays");
+  }
+  for (const folder of [false, true]) {
+    const name = folder ? "with a folder" : "without a folder";
+    const { google, a, one, two } = await twoTabs(folder);
+    halfway(two, () => one.app.sync.changePassword(SECOND));
+    eq(await change(two, "their password"), PASSWORD_MOVED, `${name}, changed in both tabs at once: the second one is told`);
+    eq(await onRecord(google, two), SECOND, `${name}: …and the first one stays`);
+    eq(await change(two, "their password"), "", `${name}: …until it is changed once more`);
+    eq(await onRecord(google, one), "their password", `${name}: …which counts`);
+    eq((await opened(google, one)).app.store.getState().settings.vaultKeyring?.version, 3, `${name}: …as the third`);
+    if (folder) eq(await holds(google, a, "F1", "their password"), "p1", `${name}: …in the folder too`);
+  }
+  for (const when of ["before this one sets its own", "before this one saves an entry and then sets its own", "while this one sets its own"]) {
+    const google = pretendGoogle();
+    const own = { keys: keyStore(), memory: memoryStorage() };
+    const one = { ...own, app: await inTab(own, () => device(google)) };
+    await add(one, "p1");
+    const two = await opened(google, one);
+    const first = () => one.app.sync.setupVault(PASSWORD);
+    const second = (): Promise<string> => said(two, (d) => d.sync.setupVault(SECOND));
+    if (when.startsWith("before")) await inTab(one, first);
+    else {
+      halfway(two, first);
+      eq(await second(), PASSWORD_MOVED, `a first password in another tab ${when}: not set, and told to try again`);
+      eq(await onRecord(google, one), PASSWORD, "…and the one from the other tab stays");
+    }
+    if (when.includes("saves")) await add(two, "p2"); // which brings the other tab's settings into this one's memory
+    eq(await second(), SET_IN_ANOTHER_TAB, `a first password in another tab ${when}: told`);
+    eq(await onRecord(google, one), PASSWORD, "…and it stays");
+    eq(status(two).phase, "no-folder", "…and is in use in this tab too");
+    eq(await change(two), "", "…where it can be changed");
+    eq(await onRecord(google, one), SECOND, "…as always");
+  }
+  {
+    const { one, two } = await unprotected();
+    await inTab(one, () => one.app.sync.setupVault(PASSWORD));
+    eq(await unlock(two, SECOND), SET_IN_ANOTHER_TAB, "“I already have one”, after the other tab has set it, with a wrong one: told");
+    eq(status(two).phase, "ready", "…and the tab is open with the one from the other tab");
+  }
+  for (const typed of [PASSWORD, "a slip"]) {
+    const { google, a, one, two } = await unprotected();
+    await inTab(one, () => one.app.sync.setupVault(PASSWORD));
+    const other = await joining(google, a, "F1");
+    await unlock(other, PASSWORD);
+    await change(other);
+    eq(await unlock(two, typed), NOT_THE_FOLDERS, `set in the other tab and then changed on another device, ${typed === PASSWORD ? "with the one from the other tab" : "with a wrong one"}: told of the folder`);
+    eq(await unlock(two, SECOND), "", "…whose password is taken");
+  }
+  for (const typed of [PASSWORD, SECOND]) {
+    const { google, a, one, two } = await unprotected();
+    await inTab(one, () => one.app.sync.setupVault(PASSWORD));
+    await lock(one);
+    eq(await said(two, (d) => d.sync.setupVault(typed)), typed === PASSWORD ? "" : SET_IN_ANOTHER_TAB, `with a folder, set and locked in the other tab, ${typed === PASSWORD ? "and this one sets the same: it opens" : "and this one sets another: told"}`);
+    eq(status(two).phase, typed === PASSWORD ? "ready" : "locked", "…and the screen goes by that");
+    eq(await onRecord(google, two), PASSWORD, "…with the first one on record");
+    eq(await holds(google, a, "F1", PASSWORD), "", "…and in the folder");
+  }
+  /** `act` happens elsewhere when `t` asks Google something, the first time that `at` says so. */
+  const during = (t: Tab, at: (request: string) => boolean, act: () => Promise<unknown>): void => {
+    const real = globalThis.fetch;
+    let left = 1;
+    globalThis.fetch = (async (input, init) => {
+      if (left > 0 && at(`${init?.method ?? "GET"} ${String(input)}`)) {
+        left = 0;
+        globalThis.fetch = real;
+        await act();
+        (globalThis as { indexedDB?: unknown }).indexedDB = t.keys;
+        Object.defineProperty(globalThis, "sessionStorage", { value: t.memory, configurable: true });
+      }
+      return real(input, init);
+    }) as typeof fetch;
+  };
+  /** The look at the folder after this device has put its password file there: the `nth` request to read
+   *  (a clean-up of old password files can look as well, and nothing waits for that). */
+  const afterUpload = (nth: number): ((request: string) => boolean) => {
+    let reads = -1;
+    return (request) => {
+      if (request.startsWith("POST") && request.includes("/upload/")) reads = 0;
+      else if (reads >= 0 && request.startsWith("GET")) reads++;
+      return reads === nth;
+    };
+  };
+  for (const typed of [PASSWORD, SECOND]) {
+    // The other device's password file is the newer one, for another key.
+    const { google, a, one } = await unprotected();
+    const other = await joining(google, a, "F1");
+    during(one, afterUpload(2), () => inTab(other, () => other.app.sync.resetPassword(PASSWORD)));
+    const same = typed === PASSWORD;
+    const name = `two devices set ${same ? "the same first password" : "two first passwords"} at once`;
+    const told = await said(one, (d) => d.sync.setupVault(typed));
+    if (same) eq(told, "", `${name}: both go through`);
+    else {
+      ok(told.startsWith("This folder was just set up with a different password on another device"), `${name}: the one that was later is told ("${told.slice(0, 40)}…")`);
+      eq(await said(one, (d) => d.sync.setupVault("their password")), NOT_THE_FOLDERS, "…and told of the folder, not of another tab, when it types a wrong one after that");
+      eq(status(one).phase, "no-vault", "…with the box for it still there");
+      eq(await said(one, (d) => d.sync.setupVault(PASSWORD)), "", "…which takes the folder's");
+    }
+    eq(await onRecord(google, one), PASSWORD, "…and it has the folder's password on record");
+    eq(status(one).phase, "ready", "…and is open");
+    await add(one, "p1");
+    eq(await mergeLatest(one), "", "…and syncs");
+    await inTab(other, () => other.app.sync.startupCheck());
+    eq(rows(other), "p1", "…with the other device, which can read it");
+  }
+  {
+    const { google, phone, tablet } = await family();
+    during(phone, afterUpload(1), () => inTab(tablet, () => tablet.app.sync.changePassword("their password")));
+    ok((await change(phone)).startsWith("The password was also changed on another device at the same time"), "two devices change the password at once: the one that was overtaken says so");
+    eq(await onRecord(google, phone), "their password", "…and has the other one's on record");
+  }
+  {
+    const { google, a, one, two } = await twoTabs(true);
+    const other = await connected(google, a, "F1", PASSWORD);
+    await inTab(other, () => other.app.sync.changePassword(SECOND));
+    await lock(one);
+    await lock(two);
+    during(two, (request) => request.startsWith("GET"), () => unlock(one, SECOND));
+    eq(await unlock(two, SECOND), "", "both tabs are unlocked at once, with a password that was changed on another device: both open");
+    eq(`${status(one).phase}, ${status(two).phase}`, "ready, ready", "…and go on");
+  }
+}
+
+section("[BUG-212] a restored backup brings back data, and not the password that was in use then");
+{
+  const made = async (t: Tab): Promise<Uint8Array> => {
+    let file = new Uint8Array();
+    eq(await said(t, async (d) => void (file = await d.sync.exportBackup())), "", "(a backup is made)");
+    return file;
+  };
+  /** Restore a backup, as Settings does it: the password is asked for when this device's key doesn't open the file. */
+  const bring = (t: Tab, file: Uint8Array, password: string): Promise<string> =>
+    said(t, async ({ store, sync: s }) => {
+      const { doc, adopt } = await s.previewBackup(file).catch(() => s.previewBackup(file, password));
+      await (await reviewRestore(store, doc, adopt)).restore();
+    });
+  /** A backup from elsewhere, with the one row x1. */
+  const elsewhere = async (google: FakeGoogle, a: GoogleAccount): Promise<Uint8Array> => {
+    google.folder("F3", "Another family", a);
+    return made(await connected(google, a, "F3", "their password", "x1"));
+  };
+
+  for (const folder of [false, true]) {
+    const name = folder ? "with a folder" : "without a folder";
+    const { google, a, one } = await twoTabs(folder);
+    const old = await made(one);
+    await add(one, "p2");
+    eq(await said(one, (d) => d.sync.changePassword(SECOND)), "", `${name}: (the password is changed after the backup)`);
+    await lock(one);
+    eq(await bring(one, old, PASSWORD), "", `${name}: the older backup is restored on the locked device, with the password of then`);
+    eq(rows(one), "p1", `${name}: …and its data is there`);
+    eq(await onRecord(google, one), SECOND, `${name}: …but the password stays the one of now`);
+    eq(status(one).phase, "locked", `${name}: …and the device stays locked`);
+    eq(await said(one, (d) => d.sync.unlock(PASSWORD)), folder ? NOT_THE_FOLDERS : NOT_THIS_DEVICES, `${name}: the old password doesn't open it`);
+    eq(await said(one, (d) => d.sync.unlock(SECOND)), "", `${name}: …and the one of now does`);
+    eq(rows(one), "p1", `${name}: …with the data of the backup`);
+    if (!folder) continue;
+    eq(await sync(one), "", `${name}: …which the next sync sends`);
+    eq(await holds(google, a, "F1", SECOND), "p1", `${name}: …under the password of now`);
+  }
+  for (const folder of [false, true]) {
+    const name = folder ? "offline, with a folder" : "without a folder";
+    const reach = folder ? offline : <T>(act: () => Promise<T>) => act();
+    const { google, one } = await twoTabs(folder);
+    await inTab(one, () => one.app.sync.changePassword(SECOND));
+    const now = await made(one);
+    const onFile = (): string => JSON.stringify(one.app.store.getState().settings.vaultKeyring);
+    const file = onFile();
+    await add(one, "p2");
+    await lock(one);
+    const { store } = one.app;
+    const real = store.saveSettings;
+    store.saveSettings = async () => {
+      throw new DOMException("disk full", "QuotaExceededError");
+    };
+    eq(await reach(() => bring(one, now, SECOND)), NO_ROOM, `${name}: (when the disk is full in the last step, it says so`);
+    eq(`${rows(one)}, ${status(one).phase}`, "p1, locked", `${name}: …with the data restored and the device still locked)`);
+    store.saveSettings = real;
+    eq(await reach(() => bring(one, now, SECOND)), "", `${name}: a backup with the password of now is restored on the locked device`);
+    eq(status(one).phase, folder ? "ready" : "no-folder", `${name}: …which that password unlocks as well`);
+    eq(onFile(), file, `${name}: …with the same password file, also in its version`);
+    eq(await onRecord(google, one), SECOND, `${name}: (that is the password of now)`);
+  }
+  for (const folder of [false, true]) for (const state of ["locked", "open"]) {
+    const name = `${folder ? "with a folder" : "without a folder"}, ${state}`;
+    const { google, a, one } = await twoTabs(folder);
+    const theirs = await elsewhere(google, a);
+    if (state === "locked") await lock(one);
+    const before = status(one).phase;
+    eq(await bring(one, theirs, "their password"), "", `${name}: a backup from elsewhere, with a password of its own, is restored`);
+    eq(rows(one), "x1", `${name}: …with its data`);
+    eq(await onRecord(google, one), PASSWORD, `${name}: …and this device keeps its own password`);
+    eq(status(one).phase, before, `${name}: …and is as open as it was`);
+    if (state === "locked") eq(await said(one, (d) => d.sync.unlock(PASSWORD)), "", `${name}: …which opens it`);
+    eq(await made(one).then((file) => bring(one, file, PASSWORD)), "", `${name}: …and its backups`);
+    if (!folder) continue;
+    eq(await sync(one), "", `${name}: the next sync goes through`);
+    eq(await holds(google, a, "F1", PASSWORD), "x1", `${name}: …under the folder's password`);
+  }
+  {
+    // A reset makes a new key, so a backup from before it asks for its password on an open device too.
+    const { google, one } = await twoTabs(false);
+    const old = await made(one);
+    await lock(one);
+    eq(await said(one, (d) => d.sync.resetPassword(SECOND)), "", "(a forgotten password is reset after the backup)");
+    eq(await bring(one, old, PASSWORD), "", "a backup from before a reset is restored on the open device");
+    eq(await onRecord(google, one), SECOND, "…and the password stays the one from the reset");
+    eq(status(one).phase, "no-folder", "…and the device stays open");
+  }
+  for (const how of ["without a folder", "with a folder", "offline, with a folder"]) for (const typed of ["their password", PASSWORD]) {
+    // A device that was not unlocked since there are password files: what it has on record is how its password makes a key.
+    const name = `from before password files, ${how}, a backup with ${typed === PASSWORD ? "the same password" : "another password"}`;
+    const google = pretendGoogle();
+    const a = google.account("a@example.com");
+    google.folder("F1", "Family", a);
+    google.folder("F3", "Another family", a);
+    const file = await made(await connected(google, a, "F3", typed, "x1"));
+    const own = { keys: keyStore(), memory: memoryStorage() };
+    const kdf = newSalt();
+    const before = how === "without a folder" ? { ...own, app: await inTab(own, () => device(google)) } : await onTheOldFormat(google, a, kdf, 5, "p1");
+    const vaultCheck = await encryptJson(await deriveKey(PASSWORD, kdf), "pf-vault-check-v1");
+    await inTab(before, () => before.app.store.saveSettings({ vaultKdf: kdf, vaultCheck }));
+    const t = await opened(google, before);
+    eq(status(t).phase, "locked", `${name}: (it is locked)`);
+    eq(await (how.startsWith("offline") ? offline : <T>(act: () => Promise<T>) => act())(() => bring(t, file, typed)), "", `${name}: restored`);
+    eq(await said(t, (d) => d.sync.unlock(PASSWORD)), "", `${name}: …and its own password opens it`);
+    eq(rows(t), "x1", `${name}: …with the data of the backup`);
+    eq(await onRecord(google, t), PASSWORD, `${name}: …and is the one on record`);
+    if (how === "without a folder") continue;
+    eq(await sync(t), "", `${name}: the next sync goes through`);
+    eq(await holds(google, a, "F1", PASSWORD), "x1", `${name}: …under the folder's password`);
+  }
+  {
+    const { google, one } = await twoTabs(false);
+    const file = await made(one);
+    const own = { keys: keyStore(), memory: memoryStorage() };
+    const fresh = { ...own, app: await inTab(own, () => device(google)) };
+    eq(await bring(fresh, file, PASSWORD), "", "a new device, without a password");
+    eq(await onRecord(google, fresh), PASSWORD, "…takes the one of the backup, as before");
+    eq(status(fresh).phase, "no-folder", "…and is open");
+  }
+}
 
 section("[BUG-60] Change password says where the new password is when Google doesn't answer");
 {

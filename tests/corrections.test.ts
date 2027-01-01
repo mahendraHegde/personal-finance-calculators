@@ -129,9 +129,9 @@ const converted = txns.map((t) => (isOldCorrection(t, ctx) ? asCorrection(t) : t
 const figures = (list: Transaction[]): string => {
   const balances = accountBalances(accounts, list, inr);
   const nw = netWorth({ accounts, balances, holdings: [], holdingValues: new Map(), fx: inr });
-  const flow = flowSummary(list, "INR", inr);
+  const flow = flowSummary(list, "INR", () => inr);
   const months = monthlyTotals(list, "INR", () => inr).map((m) => `${m.month}:${m.income}/${m.expense}`).join(" ");
-  const cats = categoryTotals(list, [{ id: "food", name: "Food" }], "expense", "INR", inr).map((c) => `${c.name}:${c.total}`).join(" ");
+  const cats = categoryTotals(list, [{ id: "food", name: "Food" }], "expense", "INR", () => inr).map((c) => `${c.name}:${c.total}`).join(" ");
   const repaid = [...lastRepayments(["L"], list)].join(" ");
   return [balances.get("B"), balances.get("L"), `${nw.total}/${nw.owedToYou}`, flow.income, flow.expense, months, cats, repaid].join(" | ");
 };
@@ -156,9 +156,9 @@ section("[corrections] a correction with no out-of-reports mark (a hand edit) is
 {
   const bare = { ...asCorrection(txns[1]), excludeFromReports: undefined };
   const list = [txns[0], bare];
-  eq(flowSummary(list, "INR", inr).income, 0, "not income in the totals");
+  eq(flowSummary(list, "INR", () => inr).income, 0, "not income in the totals");
   eq(monthlyTotals(list, "INR", () => inr).map((m) => `${m.income}/${m.expense}`).join(" "), "0/1000", "not in the monthly chart");
-  eq(categoryTotals(list, [], "income", "INR", inr).length, 0, "nor in the categories");
+  eq(categoryTotals(list, [], "income", "INR", () => inr).length, 0, "nor in the categories");
 }
 
 section("[corrections] interest is the same after converting");

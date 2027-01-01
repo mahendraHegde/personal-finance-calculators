@@ -18,7 +18,7 @@ import { deletionNote } from "../src/features/portfolio/ui/merge-labels";
 import { toPutRight } from "../src/features/portfolio/ui/helpers";
 import type { FxTable } from "../src/lib/money/currency";
 import type { Keyed } from "../src/lib/sync/diff";
-import { newerHere, planMerge, writtenByApp, type ConflictChoice, type MergePlan } from "../src/lib/sync/merge";
+import { keptAt, newerHere, planMerge, writtenByApp, type ConflictChoice, type MergePlan } from "../src/lib/sync/merge";
 import { formatDate } from "../src/lib/util/format";
 import { API_KEY, device, openAgain, pretendGoogle, type Device } from "./_fake-google";
 import { done, eq, ok, section } from "./_harness";
@@ -380,6 +380,17 @@ section("[162] a copy that the app wrote, beside one that a person changed at th
   eq(conflicts({ ...old, note: "x" }), 1, "beside one with another note: asked, as before");
   const other = (more: Partial<Transaction>): string => planOf({ accounts, transactions: [mine] }, { accounts, transactions: [writtenByApp({ ...old, transferToAmount: 1300, ...more }, LATE)] }).conflicts.map((c) => c.changedFields.join("+")).join();
   eq(`${other({})}; ${other({ amount: 90_000 })}; ${other({ currency: "EUR" })}`, "; amount+transferToAmount; currency+transferToAmount", "two that the app wrote: nothing to ask, unless something else was sent too. Then both are asked about");
+  // A merge kept the other copy since, over one that was written later (BUG-174). That is no later rate.
+  const arrives = (a: Transaction, b: Transaction): string => {
+    const plan = planOf({ accounts, transactions: [a] }, { accounts, transactions: [b] });
+    return `${money((plan.merged.transactions as unknown as Transaction[])[0])} asked ${plan.conflicts.length}`;
+  };
+  const early = writtenByApp({ ...old, transferToAmount: 1250 }, "2026-12-20T09:00:00.000Z");
+  const kept = [old, { ...old, transferToAmount: 1200 }].map((t) => keptAt(t, LATE));
+  eq(kept.flatMap((k) => [arrives(early, k), arrives(k, early)]).join("; "), Array(4).fill("100000 INR, arrives 1250 asked 0").join("; "), "beside the entry it was made from, kept by a merge later: nothing to ask, and what the app worked out stays");
+  // A third device still has the kept copy. With one time for two amounts it was asked, and started on the older one.
+  const settled = planOf({ accounts, transactions: [early] }, { accounts, transactions: [kept[1]!] }).merged.transactions![0] as unknown as Transaction;
+  eq([arrives(kept[1]!, settled), arrives(settled, kept[1]!)].join("; "), Array(2).fill("100000 INR, arrives 1250 asked 0").join("; "), "…nor on a third device that has the kept one");
   // One row of a file, taken for a transfer here and for an expense there: nobody edited either.
   const row = { ...old, updatedAt: "" };
   const [asTransfer, asExpense] = [writtenByApp({ ...row, transferToAmount: 1250 }, EARLY), writtenByApp({ ...row, type: "expense", transferToAccountId: undefined }, LATE)] as [Transaction, Transaction];
@@ -516,7 +527,7 @@ section("a deletion that is older than what the app wrote by itself says so");
     return `${d!.suggestion}: ${deletionNote(d!, 0, false)}`;
   };
   const later = "2026-12-22T08:00:00.000Z";
-  const byApp = "keep: Suggested: keep it. The app saved it on the other device after it was deleted, and nobody changed it by hand since. If nobody needs it any more, delete it.";
+  const byApp = "keep: Suggested: keep it. The app saved it on the other device after it was deleted, for example as it was imported again or kept in a merge, and nobody edited it since. If nobody needs it any more, delete it.";
   eq(reason(writtenByApp(entry({}), later)), byApp, "nobody changed it since: it says that the app did");
   eq(reason(writtenByApp(entry({ updatedAt: "" }), later)), byApp, "the same for a row of a file");
   eq(reason(writtenByApp(entry({ type: "correction" }), later)), byApp, "and for a correction in the old form that the app gave its own type");

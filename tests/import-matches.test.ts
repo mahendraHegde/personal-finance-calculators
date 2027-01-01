@@ -11,7 +11,7 @@ import { alignMarks, balanceChecks, sureDoubles } from "../src/features/portfoli
 import { deletedByHand, isMadeFrom, NEW_ENTITY } from "../src/features/portfolio/domain/import/common";
 import { cantGo, doubledEvents, doubledTransactions, rowsPassedOn } from "../src/features/portfolio/domain/import/doubles";
 import { cardPayments } from "../src/features/portfolio/domain/import/matches";
-import { answeredPlan, answerSame, coveredByAutopay, type Covered, hintsOf, itIsThisOne, joinable, lookAlikes, lessPaid, NO_ANSWERS, olderAnswers, questions, reportingOnly, reviewedPlan, sameGroup, withPlan, type ReviewState } from "../src/features/portfolio/domain/import/review";
+import { alikeAgain, answeredPlan, answerSame, coveredByAutopay, type Covered, hintsOf, itIsThisOne, leavingOut, joinable, lookAlikes, lessPaid, NO_ANSWERS, olderAnswers, questions, reportingOnly, reviewedPlan, sameGroup, withPlan, type ReviewState } from "../src/features/portfolio/domain/import/review";
 import { importEffect } from "../src/features/portfolio/ui/import-figures";
 import { afterAutopay } from "../src/features/portfolio/ui/merge-figures";
 import { planTransactionImport, toCanonicalTxnRows, type TxnColumnMap, type TxnImportContext, type TxnImportPlan } from "../src/features/portfolio/domain/import/transactions";
@@ -19,7 +19,7 @@ import { lessPaidText } from "../src/features/portfolio/ui/import-figures";
 import { figuresOf } from "../src/features/portfolio/ui/merge-figures";
 import { combineDeletions, DELETION_CAP } from "../src/lib/sync/deletions";
 import type { Keyed } from "../src/lib/sync/diff";
-import { editTime, planMerge } from "../src/lib/sync/merge";
+import { editTime, keptAt, planMerge, writtenByApp } from "../src/lib/sync/merge";
 import { layoutKey, recallLayout, rememberLayout, skippedStatuses, statusesToKeep } from "../src/features/portfolio/ui/import-layouts";
 import type { Account, AccountType, Holding, HoldingEvent, Transaction } from "../src/features/portfolio/model/types";
 import { done, eq, ok, section } from "./_harness";
@@ -144,12 +144,169 @@ section("[same] how close is close: a few days for a typed entry, the same day f
   eq(pairs(at(["25"])), "none", "a balance correction is no payment");
 }
 
+section("[same] two typed by hand of one amount: a row with the words of one is asked about with that one (BUG-181)");
+for (const notes of [["Rent", "Parents"], ["Parents", "Rent"]]) {
+  // Typed for March 1: the rent, and 25,000 to the parents. The bank took the rent a day later.
+  const store = await newStore([account("Bank", "bank", { openingBalance: 100000, openingBalanceDate: "2026-01-01" })]);
+  for (const note of notes) await store.saveTransaction(typed(note, "2026-03-01", 25000, { note }));
+  const asked = (...rows: string[]): string => planOn(store, `Date,Note,Amount\n${rows.map((r) => `${r},-25000`).join("\n")}\n`).same.map((m) => `${m.row.note} = ${m.stored.note}`).sort().join(", ");
+  eq(asked("01/03/2026,NEFT PARENTS 7", "02/03/2026,NEFT SHARMA 88"), "NEFT PARENTS 7 = Parents, NEFT SHARMA 88 = Rent", `${notes.join()}: the words go before the order in which they are stored`);
+  eq(asked("01/03/2026,NEFT SHARMA 88", "05/03/2026,NEFT PARENTS 7"), "NEFT PARENTS 7 = Parents, NEFT SHARMA 88 = Rent", "…also four days off");
+  eq(asked("01/03/2026,NEFT 88", "06/03/2026,NEFT PARENTS 7"), `NEFT 88 = ${notes[0]}`, "five days are too many: the words of that row say nothing");
+  eq(asked("28/02/2026,NEFT RENT 9", "01/03/2026,NEFT 88"), "NEFT 88 = Parents, NEFT RENT 9 = Rent", "the row without words is asked about with the one that is left");
+}
+{
+  // The bank's row has less than what was typed.
+  const store = await newStore([account("Bank")]);
+  await store.saveTransaction(typed("a", "2026-03-01", 500, { note: "Tea" }));
+  await store.saveTransaction(typed("b", "2026-03-01", 500, { note: "Dinner at Swagat with Ravi" }));
+  eq(planOn(store, "Date,Note,Amount\n01/03/2026,SWAGAT,-500\n").same.map((m) => m.stored.id).join(), "b", "the entry has the words of the row");
+  // A metro ticket of the same amount on the day that was typed, and the dinner two days later.
+  await store.saveTransaction(typed("c", "2026-11-14", 700, { note: "Dinner" }));
+  eq(planOn(store, "Date,Note,Amount\n14/11/2026,METRO,-700\n16/11/2026,DINNER,-700\n").same.map((m) => `${m.row.note} = ${m.stored.note}, or ${m.also.map((t) => t.note).join()}`).join(), "DINNER = Dinner, or METRO", "the row with its words is asked about, and the one of the day is offered");
+}
+
+section("[again] two of one amount, and nothing says which row is which: each is asked about with the other too (BUG-181, BUG-188)");
+{
+  const DAYS = "Date,Note,Amount\n01/03/2026,NEFT 7,-25000\n02/03/2026,NEFT 88,-25000\n";
+  const two = async (over: Partial<Transaction> = {}): Promise<Store> => {
+    const store = await newStore([account("Bank", "bank", { openingBalance: 100000, openingBalanceDate: "2026-01-01" }), account("Other")]);
+    await store.saveTransaction(typed("rent", "2026-03-01", 25000, { note: "Rent" }));
+    await store.saveTransaction(typed("parents", "2026-03-01", 25000, { note: "Parents", ...over }));
+    return store;
+  };
+  const again = (p: TxnImportPlan, r: ReviewState): string => alikeAgain(p, r).map((m) => `${m.n}:${m.row.note} = ${m.stored.note}`).join(", ");
+  const open = (p: TxnImportPlan, r: ReviewState): string => [...questions(p, r)].join();
+  const NO = say({ same: all("different") });
+
+  // NEFT 7 of the 1st went to the parents, and NEFT 88 of the 2nd is the rent. The first question has them the other way round.
+  const store = await two();
+  const plan = planOn(store, DAYS);
+  eq(plan.same.map((m) => `${m.row.note} = ${m.stored.note}`).join(", "), "NEFT 7 = Rent, NEFT 88 = Parents", "asked first by the days alone");
+  eq(`${again(plan, say())}|${open(plan, say())}`, "|same,count", "nothing more is asked before that is answered");
+  eq(`${again(plan, say({ same: all("same") }))}|${open(plan, say({ same: all("same") }))}`, "|same", "nor after \"the same\"");
+  eq(`${again(plan, NO)}|${open(plan, NO)}|${answeredPlan(plan, NO)}`, "1:NEFT 7 = Parents, 2:NEFT 88 = Rent|same,again,count|null", "\"different\" is true of both: each is asked about with the other, and the import waits for it");
+  const yes = { ...NO, again: all("same") } as const;
+  eq(`${open(plan, yes)}|${[...reviewedPlan(plan, yes).apart!.keys()].join()}`, "same,again|", "the same: no row comes in, and no entry is said to be another payment");
+  await bring(store, DAYS, yes);
+  eq(`${balance(store)}|${store.getState().transactions.map((t) => `${t.note} ${t.importedAs?.length ?? 0}`).sort().join()}`, "50000|Parents 1,Rent 1", "each counts once: 100,000 - 2 x 25,000");
+  eq(found(planOn(store, DAYS)), "new 0, same 0, pairs 0, payments 0, left out 2", "and is remembered: the same file has nothing new");
+  for (const [r, is, says] of [
+    [{ again: all("different") }, "0|NEFT 7,NEFT 88|parents,rent", "two other payments: both come in"],
+    [{ again: { answer: "same", except: new Set([2]) } }, "25000|NEFT 88|rent", "unticked under \"the same\": that one comes in"],
+  ] as const) {
+    const s = await two();
+    const p = planOn(s, DAYS), a = { ...NO, ...r } as ReviewState;
+    const new_ = answeredPlan(p, a)!;
+    await bring(s, DAYS, a);
+    eq(`${balance(s)}|${new_.transactions.map((t) => t.note).join()}|${[...new_.apart!.keys()].sort().join()}`, is, says);
+  }
+
+  // BUG-188: "It is this one" leaves the row that was asked about first with nothing.
+  const late = await newStore([account("Bank", "bank", { openingBalance: 100000 })]);
+  await late.saveTransaction(typed("rent", "2026-03-01", 25000, { note: "Rent" }));
+  await late.saveTransaction(typed("parents", "2026-02-26", 25000, { note: "Parents" }));
+  // The rent's row is of the 3rd. The one of the 1st went to the parents, who were typed for February 26.
+  const rows = "Date,Note,Amount\n01/03/2026,NEFT 7,-25000\n03/03/2026,NEFT 88,-25000\n";
+  const asks = planOn(late, rows);
+  eq(asks.same.map((m) => `${m.row.note} = ${m.stored.note}, or ${m.also.map((t) => t.note).join()}`).join("; "), "NEFT 7 = Rent, or NEFT 88", "the parents are asked about with no row");
+  const pick = itIsThisOne(asks, say(), 1, asks.same[0]!.also[0]!);
+  eq(`${pick.same.answer}|${again(asks, pick)}|${open(asks, pick)}`, "same|1:NEFT 7 = Parents|same,again,count", "NEFT 88 is the rent: now NEFT 7 is asked about with them");
+  await bring(late, rows, { ...pick, again: all("same") });
+  eq(balance(late), 50000, "each counts once");
+
+  // Only once the whole first question is answered.
+  const phone = await newStore([account("Bank")]);
+  for (const [id, day, amount, note] of [["rent", "2026-03-01", 25000, "Rent"], ["parents", "2026-02-26", 25000, "Parents"], ["phone", "2026-03-01", 300, "Phone"]] as const) await phone.saveTransaction(typed(id, day, amount, { note }));
+  const bill = planOn(phone, `${rows}01/03/2026,PHONE,-300\n`);
+  const half = itIsThisOne(bill, say(), 1, bill.same.find((m) => m.also.length > 0)!.also[0]!);
+  eq(`${half.same.answer}|${again(bill, half)}|${again(bill, answerSame(bill, half, all("different")))}`, "null||1:NEFT 7 = Parents", "\"It is this one\" for one of them, and the phone is still open: not yet");
+
+  // Several of one amount: by the words first, and each row and entry once.
+  const many = await newStore([account("Bank")]);
+  for (const [id, day, note] of [["a", "2026-03-01", "Parents"], ["b", "2026-03-03", "Gift"], ["c", "2026-03-03", "Parents"]] as const) await many.saveTransaction(typed(id, day, 25000, { note }));
+  const three = planOn(many, "Date,Note,Amount\n01/03/2026,NEFT PARENTS 7,-25000\n03/03/2026,NEFT 88,-25000\n");
+  const days = (r: ReviewState): string => alikeAgain(three, r).map((m) => `${m.row.note} = ${m.stored.note} ${m.stored.date.slice(8)}`).join(", ");
+  eq(three.same.map((m) => `${m.row.note} = ${m.stored.note} ${m.stored.date.slice(8)}`).join(", "), "NEFT PARENTS 7 = Parents 01, NEFT 88 = Gift 03", "(asked first)");
+  eq(days(NO), "NEFT PARENTS 7 = Parents 03, NEFT 88 = Parents 01", "the words go before the days here too");
+  // A row that was picked with "It is this one", and is another payment after all.
+  const gift = await newStore([account("Bank")]);
+  await gift.saveTransaction(typed("rent", "2026-03-01", 25000, { note: "Rent" }));
+  await gift.saveTransaction(typed("gift", "2026-03-05", 25000, { note: "Gift" }));
+  const picks = planOn(gift, "Date,Note,Amount\n01/03/2026,NEFT 7,-25000\n03/03/2026,NEFT 88,-25000\n05/03/2026,NEFT 99,-25000\n");
+  const first = picks.same.find((m) => m.stored.id === "rent")!;
+  eq(again(picks, { ...itIsThisOne(picks, NO, 1, first.also[0]!), known: NONE }), "2:NEFT 88 = Gift, 3:NEFT 99 = Rent", "it is asked about with the entry that is left near it");
+
+  // A row or an entry that the question about transfers has isn't in this one.
+  const moves = await newStore([account("Bank"), account("Other")]);
+  await moves.saveTransaction(typed("mine", "2026-11-14", 500, { note: "Eating out" }));
+  await moves.saveTransaction(typed("in", "2026-11-16", 500, { type: "income", accountId: "Other" }));
+  const moved = planOn(moves, "Date,Note,Amount\n14/11/2026,METRO,-500\n16/11/2026,DINNER,-500\n");
+  eq(`${moved.pairs.map((x) => x.row.note).join()}|${again(moved, NO)}`, "DINNER|", "DINNER can be money moved to the other account: not asked about as Eating out as well");
+  const backs = await newStore([account("Bank"), account("Other")]);
+  await backs.saveTransaction(typed("in", "2026-11-16", 500, { type: "income", accountId: "Other" }));
+  await backs.saveTransaction(typed("in2", "2026-11-13", 500, { type: "income", accountId: "Other", note: "Refund" }));
+  const both = planOn(backs, "Date,Note,Amount,Account\n17/11/2026,OUT,-500,Bank\n13/11/2026,BACK,500,Other\n", {}, { account: "Account" });
+  eq(`${both.same.map((m) => `${m.row.note} = ${m.stored.id}`).join()}|${both.pairs.map((x) => `${x.row.note} = ${x.other.id}`).join()}|${again(both, NO)}`, "BACK = in2|OUT = in|", "and the entry on its other side isn't offered");
+  // A transfer in the app, and the file has both of its sides.
+  const sides = await newStore([account("Bank"), account("Other")]);
+  await sides.saveTransaction(typed("move", "2026-03-05", 500, { type: "transfer", transferToAccountId: "Other", personId: "shared", note: "To savings" }));
+  const xy = planOn(sides, "Date,Note,Amount,Account\n05/03/2026,X,-500,Bank\n05/03/2026,Y,500,Other\n", {}, { account: "Account" });
+  eq(`${xy.same.map((m) => `${m.row.note} = ${m.stored.id}`).join()}|${again(xy, NO)}|${answeredPlan(xy, NO)?.transactions.length}`, "X = move,Y = move||2", "said to be other payments, both sides: not asked once more");
+
+  // What takes it back, and what isn't asked.
+  const reset = (r: ReviewState): string => `${r.again.answer} ${r.again.except.size}`;
+  const said = { ...NO, again: { answer: "same", except: new Set([1]) } } as ReviewState;
+  eq(`${reset(answerSame(plan, said, all("same")))}|${reset(answerSame(plan, said, { answer: "different", except: new Set([1]) }))}`, "null 0|null 0", "another answer to the first question, or a row unticked in it: asked anew");
+  eq(reset(itIsThisOne(asks, { ...said, same: all("same") }, 1, asks.same[0]!.also[0]!)), "null 0", "…or \"It is this one\"");
+  eq(again(plan, { ...NO, leaveOut: new Set([1]) }), "2:NEFT 88 = Rent", "a row that is left out isn't asked about");
+  eq(again(plan, { ...NO, leaveOut: new Set([1, 2]) }), "", "nor when all of them are");
+  // One field of the answers after another, as the last result is kept.
+  const known = new Set([1]), same = all("different");
+  eq([say({ same }), say({ same, known })].map((r) => again(plan, r)).join(" | "), "1:NEFT 7 = Parents, 2:NEFT 88 = Rent | ", "each goes by the answers of now: NEFT 7 is the rent after all");
+  eq([say({ same, known }), say({ same, known, instead: new Map([[1, 2]]) })].map((r) => again(asks, r)).join(" | "), " | 1:NEFT 7 = Parents", "and then NEFT 88 is");
+  const saidSame: ReviewState = { ...NO, again: { answer: "same", except: new Set([1]) } };
+  const off = leavingOut(plan, saidSame, new Set([1]));
+  eq(`${reset(off)}, ${reset(leavingOut(plan, { ...off, again: all("same") }, new Set()))}`, "same 1, null 0", "a row of the question is left out: the answer for the other one stays. Ticked again: asked anew");
+  const tea = planOn(await two(), `${DAYS}05/03/2026,TEA,-20\n`);
+  eq(`${again(tea, saidSame)} | ${reset(leavingOut(tea, saidSame, new Set([3])))} | ${[...leavingOut(tea, saidSame, new Set([3])).leaveOut].join()}`, "1:NEFT 7 = Parents, 2:NEFT 88 = Rent | same 1 | 3", "another row is left out: the answer stays");
+  // Four rows, two of each amount, and one of them is another payment.
+  const four = await two();
+  for (const [id, day, note] of [["books", "2026-03-11", "Books"], ["maid", "2026-03-12", "Maid"]] as const) await four.saveTransaction(typed(id, day, 700, { note }));
+  const lines = planOn(four, `${DAYS}11/03/2026,CARD 3,-700\n12/03/2026,CARD 4,-700\n`);
+  const most: ReviewState = { ...NO, again: { answer: "same", except: new Set([1]) } };
+  const left = leavingOut(lines, most, new Set([1]));
+  eq(`${again(lines, most)} | ${again(lines, left)} | ${reset(left)}`, "1:NEFT 7 = Parents, 2:NEFT 88 = Rent, 3:CARD 3 = Maid, 4:CARD 4 = Books | 2:NEFT 88 = Rent, 3:CARD 3 = Maid, 4:CARD 4 = Books | same 1", "the row that is another payment is left out: the answers for the others stay");
+  eq(reset(leavingOut(lines, left, new Set())), "null 0", "ticked again: that one is asked about anew, and with it all");
+  // Without ALPHA, the lunch is left for BETA.
+  const swap = await newStore([account("Bank")]);
+  for (const [day, note] of [["2026-03-01", "Alpha"], ["2026-03-05", "Lunch"], ["2026-03-08", "Beta"], ["2026-03-10", "Gift"]] as const) await swap.saveTransaction(typed(note, day, 88, { note }));
+  const rides = planOn(swap, "Date,Note,Amount\n04/03/2026,ALPHA,-88\n07/03/2026,BETA,-88\n");
+  const swapped = leavingOut(rides, saidSame, new Set([1]));
+  eq(`${again(rides, NO)} | ${again(rides, swapped)} | ${reset(swapped)}`, "1:ALPHA = Lunch, 2:BETA = Gift | 2:BETA = Lunch | null 0", "a row that was asked about, and now with another entry: asked anew");
+  eq(again(plan, say({ same: { answer: "same", except: new Set([1]) } })), "", "unticked under \"the same\": the entry it could be is another row");
+  eq(again(plan, answerSame(plan, NO, { answer: "different", except: new Set([1]) })), "", "unticked under \"different\": the same");
+  const far = await two({ date: "2026-03-06" });
+  eq(again(planOn(far, DAYS), NO), "2:NEFT 88 = Rent", "five days apart: too far for NEFT 7 and the parents, as in the first question");
+  const other = await two({ accountId: "Other" });
+  eq(again(planOn(other, DAYS), NO), "", "nor an entry of another account");
+  // The other entry is a row of another file: only the same day is the same payment.
+  const row = async (date: string): Promise<string> => {
+    const s = await newStore([account("Bank")]);
+    await s.saveTransaction(typed("rent", "2026-03-01", 25000, { note: "Rent" }));
+    await s.saveTransaction(typed(`imptxn:Bank:${date}:9:-2500000`, date, 25000, { note: "Parents" }));
+    return again(planOn(s, "Date,Note,Amount\n01/03/2026,NEFT 7,-25000\n"), NO);
+  };
+  eq(`${await row("2026-03-02")}|${await row("2026-03-01")}`, "|1:NEFT 7 = Parents", "a row of another file: of the same day only");
+}
+
 section("[same] a row of the same amount that isn't the entry: the question names the one that could be (BUG-128)");
 {
-  // Dinner typed for the 14th. The bank has a metro ticket of the same 500 on the 14th, and the dinner on the 16th.
+  // Dinner typed for the 14th, not in the words of the bank. That has a metro ticket of the same 500 on the 14th, and the
+  // dinner on the 16th.
   const start = async (over: Partial<Transaction> = {}): Promise<Store> => {
     const store = await newStore([account("Bank", "bank", { openingBalance: 10000, openingBalanceDate: "2026-01-01" })]);
-    await store.saveTransaction(typed("mine", "2026-11-14", 500, { note: "Dinner", ...over }));
+    await store.saveTransaction(typed("mine", "2026-11-14", 500, { note: "Eating out", ...over }));
     return store;
   };
   const file = (...rows: string[]): string => `Date,Note,Amount\n${rows.join("\n")}\n`;
@@ -168,18 +325,18 @@ section("[same] a row of the same amount that isn't the entry: the question name
     const g = sameGroup(r);
     return answerSame(p, r, { ...g, except: new Set(g.except.has(n) ? [...g.except].filter((x) => x !== n) : [...g.except, n]) });
   };
-  eq(shown(say()), "1:METRO=Dinner(DINNER) null ", "as it is asked first");
+  eq(shown(say()), "1:METRO=Eating out(DINNER) null ", "as it is asked first");
   const it = itIsThisOne(plan, say(), 1, dinner);
-  eq(shown(it), "1:DINNER=Dinner(METRO) same ", "\"It is this one\" about the only row: that is the answer too, and the metro can be picked again");
-  eq(shown(itIsThisOne(plan, say({ same: all("different") }), 1, dinner)), "1:DINNER=Dinner(METRO) same ", "said after \"a different payment\": it is no other payment any more");
-  eq(shown(itIsThisOne(plan, it, 1, plan.same[0]!.row)), "1:METRO=Dinner(DINNER) same ", "and back");
-  eq(`${shown(tap(plan, it, "different"))}|${answeredPlan(plan, tap(plan, it, "different"))!.transactions.length}`, "1:DINNER=Dinner(METRO) different |2", "\"A different payment\" after it takes it back: both rows come in");
+  eq(shown(it), "1:DINNER=Eating out(METRO) same ", "\"It is this one\" about the only row: that is the answer too, and the metro can be picked again");
+  eq(shown(itIsThisOne(plan, say({ same: all("different") }), 1, dinner)), "1:DINNER=Eating out(METRO) same ", "said after \"a different payment\": it is no other payment any more");
+  eq(shown(itIsThisOne(plan, it, 1, plan.same[0]!.row)), "1:METRO=Eating out(DINNER) same ", "and back");
+  eq(`${shown(tap(plan, it, "different"))}|${answeredPlan(plan, tap(plan, it, "different"))!.transactions.length}`, "1:DINNER=Eating out(METRO) different |2", "\"A different payment\" after it takes it back: both rows come in");
   const q = (leaveOut: number): boolean => questions(plan, { ...it, leaveOut: new Set([leaveOut]) }).has("same");
   eq(`${q(1)}|${q(2)}`, "true|false", "it goes by the row that was picked, not the one asked about first");
-  eq(`${shown({ ...it, leaveOut: new Set([1]) })}|${shown({ ...it, leaveOut: new Set([2]) })}|${shown(say({ leaveOut: new Set([2]) }))}`, "1:DINNER=Dinner() same | same |1:METRO=Dinner() null ", "a row that is left out isn't offered, and isn't asked about");
+  eq(`${shown({ ...it, leaveOut: new Set([1]) })}|${shown({ ...it, leaveOut: new Set([2]) })}|${shown(say({ leaveOut: new Set([2]) }))}`, "1:DINNER=Eating out() same | same |1:METRO=Eating out() null ", "a row that is left out isn't offered, and isn't asked about");
   const res = await bring(store, nov, it);
   // 10,000 - 500 for the dinner - 500 for the metro.
-  eq(`${res.transactions}|${balance(store)}|${store.getState().transactions.map((t) => t.note).sort().join()}`, "1|9000|Dinner,METRO", "each counts once");
+  eq(`${res.transactions}|${balance(store)}|${store.getState().transactions.map((t) => t.note).sort().join()}`, "1|9000|Eating out,METRO", "each counts once");
   eq(found(planOn(store, nov)), "new 0, same 0, pairs 0, payments 0, left out 2", "and is remembered: the same file has nothing new");
   await store.undoImportBatch(res.batch!.id);
   eq(`${balance(store)}|${asked(store, nov)}`, "9500|METRO: DINNER", "undone: the typed dinner alone, and the file asks again");
@@ -195,7 +352,7 @@ section("[same] a row of the same amount that isn't the entry: the question name
   const [a, asks] = await many();
   const other = asks.same.find((m) => m.also.length > 0)!.also[0]!;
   const open = itIsThisOne(asks, say(), 3, other);
-  eq(shown(open, asks), "3:DINNER=Dinner(METRO) 1:RENT=Rent() 2:PHONE=Phone() null ", "with others in the question, it stays open for them");
+  eq(shown(open, asks), "3:DINNER=Eating out(METRO) 1:RENT=Rent() 2:PHONE=Phone() null ", "with others in the question, it stays open for them");
   await bring(a, bill, { ...open, same: all("same") });
   eq(balance(a), 7700, "the same, all three: 10,000 - 1,000 - 300 - 500 - 500");
   const [c4] = await many();
@@ -206,7 +363,7 @@ section("[same] a row of the same amount that isn't the entry: the question name
     const [b, again] = await many();
     const it3 = again.same.find((m) => m.also.length > 0)!.also[0]!;
     const r = order.split(", ").reduce((x, step) => (step === "pick" ? itIsThisOne(again, x, 3, it3) : tap(again, x, step as "same" | "different")), say());
-    eq(shown(r, again), "3:DINNER=Dinner(METRO) 1:RENT=Rent() 2:PHONE=Phone() different 3", `${order}: the dinner is unticked, as it is the entry`);
+    eq(shown(r, again), "3:DINNER=Eating out(METRO) 1:RENT=Rent() 2:PHONE=Phone() different 3", `${order}: the dinner is unticked, as it is the entry`);
     await bring(b, bill, r);
     eq(`${balance(b)}|${found(planOn(b, bill))}`, "6400|new 0, same 0, pairs 0, payments 0, left out 4", "it counts once and is remembered, the others come in");
   }
@@ -217,22 +374,22 @@ section("[same] a row of the same amount that isn't the entry: the question name
     eq(answeredPlan(again, flip(again, picked, 3))!.transactions.length, 4, "ticked again: all four rows come in");
     eq(shown(flip(again, flip(again, picked, 3), 3), again), shown(picked, again), "and unticked again");
     const rent = flip(again, picked, 1);
-    eq(`${shown(rent, again)}|${answeredPlan(again, rent)!.transactions.map((t) => t.note).join()}`, "3:DINNER=Dinner(METRO) 1:RENT=Rent() 2:PHONE=Phone() different 3,1|PHONE,METRO", "the rent unticked as well: it isn't added either");
+    eq(`${shown(rent, again)}|${answeredPlan(again, rent)!.transactions.map((t) => t.note).join()}`, "3:DINNER=Eating out(METRO) 1:RENT=Rent() 2:PHONE=Phone() different 3,1|PHONE,METRO", "the rent unticked as well: it isn't added either");
     const kept = flip(again, tap(again, say(), "same"), 1);
     eq(shown(tap(again, tap(again, kept, "different"), "same"), again), shown(kept, again), "unticked under \"the same\": still so after a tap on the other answer and back");
-    eq(shown(tap(again, flip(again, tap(again, itIsThisOne(again, say(), 3, it3), "same"), 3), "different"), again), "3:DINNER=Dinner(METRO) 1:RENT=Rent() 2:PHONE=Phone() different ", "a pick that was unticked again is no entry under \"different\"");
+    eq(shown(tap(again, flip(again, tap(again, itIsThisOne(again, say(), 3, it3), "same"), 3), "different"), again), "3:DINNER=Eating out(METRO) 1:RENT=Rent() 2:PHONE=Phone() different ", "a pick that was unticked again is no entry under \"different\"");
     const other = flip(again, tap(again, kept, "different"), 1);
-    eq(shown(tap(again, other, "same"), again), "3:METRO=Dinner(DINNER) 1:RENT=Rent() 2:PHONE=Phone() same ", "unticked under \"the same\", then said to be the entry under \"different\": it is the same under both");
+    eq(shown(tap(again, other, "same"), again), "3:METRO=Eating out(DINNER) 1:RENT=Rent() 2:PHONE=Phone() same ", "unticked under \"the same\", then said to be the entry under \"different\": it is the same under both");
     // The rent and the phone left out in the list of rows first: a pick is no answer for them.
     const alone = (answer: "different" | null): ReviewState => itIsThisOne(again, say({ leaveOut: new Set([1, 2]), same: { answer, except: NONE } }), 3, it3);
-    eq(`${shown(alone(null), again)}|${shown(alone("different"), again)}`, "3:DINNER=Dinner(METRO) null |3:DINNER=Dinner(METRO) different 3", "the answer stays open, or as it was");
-    eq(shown({ ...alone("different"), leaveOut: NONE }, again), "3:DINNER=Dinner(METRO) 1:RENT=Rent() 2:PHONE=Phone() different 3", "ticked again in the list: still different payments");
+    eq(`${shown(alone(null), again)}|${shown(alone("different"), again)}`, "3:DINNER=Eating out(METRO) null |3:DINNER=Eating out(METRO) different 3", "the answer stays open, or as it was");
+    eq(shown({ ...alone("different"), leaveOut: NONE }, again), "3:DINNER=Eating out(METRO) 1:RENT=Rent() 2:PHONE=Phone() different 3", "ticked again in the list: still different payments");
     const last = { ...picked, leaveOut: new Set([1, 2]) };
-    eq(`${shown(last, again)}|${answeredPlan(again, last)!.transactions.map((t) => t.note).join()}`, "3:DINNER=Dinner(METRO) different 3|METRO", "the last row left still shows what was said of it");
+    eq(`${shown(last, again)}|${answeredPlan(again, last)!.transactions.map((t) => t.note).join()}`, "3:DINNER=Eating out(METRO) different 3|METRO", "the last row left still shows what was said of it");
     await bring(b, bill, rent);
     eq(balance(b), 7400, "10,000 - 1,000 - 300 - 500 - 300 - 500");
   }
-  eq(shown(itIsThisOne(asks, say({ same: { answer: "same", except: new Set([2, 3]) } }), 3, other), asks), "3:DINNER=Dinner(METRO) 1:RENT=Rent() 2:PHONE=Phone() same 2", "unticked before: ticked with it, the others as they were");
+  eq(shown(itIsThisOne(asks, say({ same: { answer: "same", except: new Set([2, 3]) } }), 3, other), asks), "3:DINNER=Eating out(METRO) 1:RENT=Rent() 2:PHONE=Phone() same 2", "unticked before: ticked with it, the others as they were");
 
   // Two typed of 500 and three rows: one row can't be both.
   const pair = await start();
@@ -240,11 +397,11 @@ section("[same] a row of the same amount that isn't the entry: the question name
   const three = planOn(pair, file("14/11/2026,A,-500", "15/11/2026,B,-500", "16/11/2026,C,-500"));
   const c = three.same[0]!.also[0]!;
   const both = itIsThisOne(three, itIsThisOne(three, say(), 1, c), 2, three.same[1]!.row);
-  eq(shown(both, three), "1:C=Dinner(A) 2:B=Shoes() same ", "said of each of them: that is the answer");
-  eq(`${shown(say(), three)}|${shown(itIsThisOne(three, say(), 1, c), three)}`, "1:A=Dinner(C) 2:B=Shoes(C) null |1:C=Dinner(A) 2:B=Shoes() null ", "a row picked for one entry isn't offered for the other");
+  eq(shown(both, three), "1:C=Eating out(A) 2:B=Shoes() same ", "said of each of them: that is the answer");
+  eq(`${shown(say(), three)}|${shown(itIsThisOne(three, say(), 1, c), three)}`, "1:A=Eating out(C) 2:B=Shoes(C) null |1:C=Eating out(A) 2:B=Shoes() null ", "a row picked for one entry isn't offered for the other");
   // A row that is money moved to an account of your own: that question is about it already.
   const moves = await newStore([account("Bank"), account("Other")]);
-  await moves.saveTransaction(typed("mine", "2026-11-14", 500, { note: "Dinner" }));
+  await moves.saveTransaction(typed("mine", "2026-11-14", 500, { note: "Eating out" }));
   await moves.saveTransaction(typed("in", "2026-11-16", 500, { type: "income", accountId: "Other" }));
   eq(`${asked(moves, nov)}|${planOn(moves, nov).pairs.map((x) => x.row.note).join()}`, "METRO: -|DINNER", "a row of another question isn't offered here");
   const card = await newStore([account("Card", "creditcard")]);
@@ -1236,6 +1393,13 @@ section("[doubles] a sync keeps a holding's names in files, and the earlier time
   eq(withValues([], [value("0", { editedAt: "3" })]), "5,5 5,5", "a value corrected in between, by the time it was saved");
   eq(withValues([value("0")], [value("0", { editedAt: "3" })]), "5,5 5,5", "also when the other device has it as it was before");
   eq(withValues([value("0", { editedAt: "4" })], [value("0", { editedAt: "3" })]), "1,1 1,1", "not when it was corrected again there, where the entry already was");
+  // Of one edit, and the app wrote one of the two again: that is no later save (BUG-174).
+  const day = (n: number): string => `2026-01-0${n}T10:00:00.000Z`;
+  const typed = value(day(1), { editedAt: day(4) });
+  const again = (v: HoldingEvent): HoldingEvent[] => [v, keptAt(v as unknown as Keyed, day(8)) as unknown as HoldingEvent, writtenByApp(v as unknown as Keyed, day(8)) as unknown as HoldingEvent];
+  const dated = (x: HoldingEvent, y: HoldingEvent): string => withFirstTime(e(day(2)), e(day(5)), [x], [y]).map((v) => v.createdAt!.slice(9, 10)).join("");
+  eq(again(typed).flatMap((x) => again(typed).map((y) => dated(x, y))).join(), Array(9).fill("55").join(), "both have it, and a merge kept one of them, or the app wrote it again: still typed without it");
+  eq(again({ ...typed, editedAt: day(6) }).flatMap((x) => again(typed).map((y) => dated(x, y))).join(), Array(9).fill("22").join(), "corrected again there: counted, also after that");
   const auto = { type: "valuation", note: "auto: live price" } as const;
   const price = { ...auto, price: 9 };
   const amountOnly = { units: undefined };

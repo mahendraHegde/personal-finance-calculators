@@ -5,13 +5,17 @@ import { Collections, SCHEMA } from "../src/features/portfolio/model/schema";
 import { createPortfolioStore, isStaleReview, isWrittenButNotReloaded, stampEdits, SyncTargetChangedError, type PortfolioStore, type SyncStay } from "../src/features/portfolio/state/store";
 import type { Account, Holding, HoldingEvent, Person, SnapshotDoc, Transaction } from "../src/features/portfolio/model/types";
 import { cashMovements } from "../src/features/portfolio/domain/cash-link";
-import { accountBalances } from "../src/features/portfolio/domain/networth";
-import { netUnits } from "../src/features/portfolio/domain/holdings";
+import { accountBalances, totalReturn } from "../src/features/portfolio/domain/networth";
+import { creditedInterest } from "../src/features/portfolio/domain/account-view";
+import { netUnits, portfolioReturn } from "../src/features/portfolio/domain/holdings";
+import { neededRates, rateIsExact, snapshotDates } from "../src/features/portfolio/domain/fx-history";
+import { fetchPrices } from "../src/features/portfolio/services/price-service";
+import { CURRENCY_CHOICES, rebase } from "../src/lib/money/currency";
 import { AUTO_VALUATION_NOTE } from "../src/features/portfolio/domain/prices";
-import { displayFx, makeFxAt } from "../src/features/portfolio/ui/helpers";
+import { displayFx, keptRates, makeFxAt, rateDay } from "../src/features/portfolio/ui/helpers";
 import { addDaysIso } from "../src/lib/util/date";
 import { todayIso } from "../src/lib/util/format";
-import { applyChoices, conflictKey, planMerge } from "../src/lib/sync/merge";
+import { applyChoices, conflictKey, editTime, planMerge, writtenByApp } from "../src/lib/sync/merge";
 import { diffDatasets, type Keyed } from "../src/lib/sync/diff";
 import { reviewRestore } from "../src/features/portfolio/ui/restore-review";
 import { done, eq, ok, section } from "./_harness";
@@ -441,6 +445,10 @@ section("[store] stampEdits: the batch and the in-memory lists get the same stam
   eq((refreshed.ops[0] as { op: "put"; value: HoldingEvent }).value.editedAt, undefined, "a refreshed value isn't stamped");
   const byHand = { ...auto, amount: 1200, note: undefined };
   eq((stampEdits([{ collection: "holdingEvents", op: "put", value: byHand }], { holdingEvents: [byHand] }, now).ops[0] as { op: "put"; value: HoldingEvent }).value.editedAt, now, "corrected by hand, it is");
+  // Edited in the same millisecond as the app wrote it: an edit all the same, so the app's note goes.
+  const noted = writtenByApp({ ...other, name: "Wallet" } as unknown as Keyed, now) as unknown as Account;
+  const edited = stampEdits([{ collection: "accounts", op: "put", value: noted }], { accounts: [noted] }, now);
+  eq(editTime(edited.patch.accounts![0] as unknown as Keyed), Date.parse(now), "one that the app had just written is a person's from here on");
   // Same content, one copy stamped: the merge keeps the stamped one, so the two converge.
   const plain = { ...acc } as unknown as Keyed;
   const withStamp = { ...acc, editedAt: now } as unknown as Keyed;
@@ -1628,6 +1636,9 @@ section("[store] BUG-136: with a wrong date, rates that came by themselves chang
     await gap.store.cacheFxRates(answer(120, "2026-12-15T00:02:00Z"), unasked);
     eq(await stored(gap.db), "12-05:80 12-10:90 12-15:100", "three days behind on a day without a row: none is added, it would count for the days after it");
     eq(gap.store.getState().fx.rates.INR, 120, "and the new rates count on the screen");
+    clock("2026-12-15T10:00:00");
+    await gap.store.cacheFxRates(answer(121, "2026-12-15T00:02:00Z"), unasked);
+    eq(`${spent(gap.store, "2026-12-12")}|${await stored(gap.db)}`, "10|12-05:80 12-10:90 12-15:121", "once the date is right, the day it believed goes by the rate of the 10th again");
     clock("2026-11-01T10:00:00");
     const early = await withRows(...december);
     await early.store.cacheFxRates(answer(120, "2026-12-15T00:02:00Z"), unasked);
@@ -1683,6 +1694,380 @@ section("[store] BUG-136: with a wrong date, rates that came by themselves chang
   } finally {
     globalThis.Date = RealDate;
   }
+}
+
+section("[store] BUG-147: a rate that is missing or can't be right leaves the last known one in use");
+{
+  const day = (n: number): string => addDaysIso(todayIso(), n);
+  type Rates = Record<string, number>;
+  const row = (n: number, rates: Rates, base = "USD") => ({ id: `fx-${day(n)}`, date: day(n), base, rates });
+  const withRows = async (...rows: ReturnType<typeof row>[]) => {
+    const db = createMemoryStorage(SCHEMA);
+    await db.batch(rows.map((value) => ({ collection: Collections.fxRates, op: "put", value })));
+    return { db, store: await createPortfolioStore(db) };
+  };
+  type Db = Awaited<ReturnType<typeof withRows>>["db"];
+  const usd = (rates: Rates) => ({ base: "USD", rates: { USD: 1, ...rates } });
+  const inUse = (store: PortfolioStore, ...codes: string[]): string => codes.map((c) => store.getState().fx.rates[c] ?? "-").join("|");
+  /** The rates in the row of a day, by currency. */
+  const storedOn = async (db: Db, n: number): Promise<string> => {
+    const found = (await db.collection<ReturnType<typeof row>>(Collections.fxRates).getAll()).find((r) => r.date === day(n));
+    eq(Object.keys(found!).sort().join(), "base,date,id,rates", "a stored row has the form it always had");
+    return Object.entries(found!.rates).map(([code, rate]) => `${code} ${rate}`).sort().join(", ");
+  };
+  /** What Settings says, with days counted from today. */
+  const said = (store: PortfolioStore): string =>
+    keptRates(store.getState()).map((k) => `${k.code} ${k.rate} of ${[...Array(500).keys()].map((n) => -n + 1).find((n) => day(n) === k.since)}${k.refused === undefined ? "" : ` not ${k.refused}`}`).join(", ");
+
+  const { db, store } = await withRows(row(-3, { USD: 1, INR: 100, EUR: 0.8 }), row(-1, { USD: 1, INR: 120, EUR: 0.9 }));
+  await store.cacheFxRates(usd({ INR: 0.0103, GBP: 0.5 }));
+  eq(inUse(store, "INR", "EUR", "GBP"), "120|0.9|0.5", "the last known ones stay, and one that wasn't known before counts at once");
+  eq(said(store), "EUR 0.9 of -1, INR 120 of -1 not 0.0103", "said, with the day they are from");
+  eq(await storedOn(db, 0), "GBP 0.5, USD 1", "today's row has only what came today");
+  const again = await createPortfolioStore(db);
+  eq(`${inUse(again, "INR", "EUR", "GBP")} ${said(again)}`, "120|0.9|0.5 EUR 0.9 of -1, INR 120 of -1", "opened again: the same rates, from the same day");
+  const at = (s: PortfolioStore, n: number): number => makeFxAt(s.getState().fxRates, "USD", s.getState().fx)(day(n)).rates.INR!;
+  eq([-3, -2, -1, 0].map((n) => at(again, n)).join(), "100,100,120,120", "each day has the last one known by then");
+  await again.cacheFxRates(usd({ INR: 0.0104, EUR: 0.91, GBP: 0.5 }));
+  eq(`${inUse(again, "INR", "EUR")} ${said(again)}`, "120|0.91 INR 120 of -1 not 0.0104", "a good one takes its line away, and a bad one is compared with the one in use, not with the bad one before");
+
+  // The person takes the new one.
+  await again.acceptRate("INR", 0.0104);
+  eq(`${inUse(again, "INR", "EUR", "GBP")} ${said(again)}`, "0.0104|0.91|0.5 ", "taken: it counts, and there is nothing left to say");
+  eq(await storedOn(db, 0), "EUR 0.91, GBP 0.5, INR 0.0104, USD 1", "stored with today's");
+  eq(`${inUse(await createPortfolioStore(db), "INR")}|${at(await createPortfolioStore(db), -1)}`, "0.0104|120", "also after the app is opened again, and yesterday keeps its own");
+  await again.cacheFxRates(usd({ INR: 0.0105, EUR: 0.91, GBP: 0.5 }));
+  eq(`${inUse(again, "INR")} ${said(again)}`, "0.0105 ", "from then on it is the one to compare with");
+  await again.cacheFxRates(usd({ INR: 120, EUR: 0.91, GBP: 0.5 }));
+  eq(`${inUse(again, "INR")} ${said(again)}`, "0.0105 INR 0.0105 of 0 not 120", "taken by mistake: the next answer can be taken as well");
+  await again.acceptRate("INR", 120);
+  eq(`${inUse(again, "INR")} ${said(again)}`, "120 ", "and puts it right");
+  let bad = "";
+  await again.acceptRate("INR", 0).catch((e: unknown) => (bad = (e as Error).message));
+  eq(`${bad.length > 0}|${inUse(again, "INR")}`, "true|120", "0 is never taken");
+
+  // Another tab took the new rate meanwhile: this one must not put the old one back.
+  const two = await withRows(row(-1, { USD: 1, INR: 120 }));
+  const other = await createPortfolioStore(two.db);
+  for (const tab of [two.store, other]) await tab.cacheFxRates(usd({ INR: 1.2 }));
+  await other.acceptRate("INR", 1.2);
+  await two.store.cacheFxRates(usd({ INR: 1.21 }));
+  eq(`${inUse(two.store, "INR")} ${said(two.store)}`, "1.21 ", "another tab took it: compared with what is stored");
+  // The other tab took it yesterday, after this one had read yesterday's row.
+  const late = await withRows(row(-1, { USD: 1, INR: 120 }));
+  await late.db.batch([{ collection: Collections.fxRates, op: "put", value: row(-1, { USD: 1, INR: 1.2 }) }]);
+  await late.store.cacheFxRates(usd({ INR: 1.21 }));
+  eq(`${inUse(late.store, "INR")} ${said(late.store)}`, "1.21 ", "also when that was the day before");
+  // Taken in both, in the first one after the second had a newer row of today.
+  const both = await withRows(row(-1, { USD: 1, INR: 120, EUR: 0.9 }));
+  await both.store.cacheFxRates(usd({ INR: 1.2, EUR: 0.9 }));
+  await (await createPortfolioStore(both.db)).cacheFxRates(usd({ INR: 1.2, EUR: 0.95 }));
+  await both.store.acceptRate("INR", 1.2);
+  eq(await storedOn(both.db, 0), "EUR 0.95, INR 1.2, USD 1", "taking one leaves what another tab stored of the others");
+
+  // The first answer has nothing to compare with, and what was stored may be no rate.
+  const first = await withRows();
+  await first.store.cacheFxRates(usd({ INR: 0.0103 }));
+  eq(`${inUse(first.store, "INR")} ${said(first.store)}`, "0.0103 ", "the very first answer counts as it is");
+  await first.store.cacheFxRates(usd({ INR: 80 }));
+  eq(said(first.store), "INR 0.0103 of 0 not 80", "when that one was the mistake, the right one can be taken");
+  const junk = await withRows(row(-2, { USD: 1, INR: 80 }), row(-1, { USD: 1, INR: 0 }));
+  eq(`${inUse(junk.store, "INR")} ${said(junk.store)}`, "80 INR 80 of -2", "a 0 that an older version stored is passed over");
+  const zeros = await withRows(row(-3, { USD: 1, INR: 80 }), row(-2, { USD: 1, INR: 0 }), row(-1, { USD: 1 }));
+  eq(said(zeros.store), "INR 80 of -3", "also when the walk back meets it");
+
+  // How far off is too far: 3 times, either way.
+  const far = async (last: number, next: number): Promise<string> => {
+    const one = await withRows(row(-1, { USD: 1, INR: last }));
+    await one.store.cacheFxRates(usd({ INR: next }));
+    return inUse(one.store, "INR");
+  };
+  eq([await far(80, 240), await far(80, 241), await far(240, 80), await far(240, 79)].join(), "240,80,80,240", "3 times is believed, more isn't, up or down");
+
+  const mixed = { base: "USD", rates: {}, keptFrom: { INR: "2026-12-05", EUR: "2026-12-07" } };
+  eq([["INR", "EUR"], ["USD", "EUR"], ["USD", "GBP"]].map((c) => rateDay({ date: "2026-12-10" }, mixed, ...c)!.date.slice(8)).join(), "05,07,10", "a rate between two currencies is as old as the older of the two");
+
+  // More than one answer in a day, and days without one.
+  const same = await withRows();
+  await same.store.cacheFxRates(usd({ INR: 80, EUR: 0.8 }));
+  await same.store.cacheFxRates(usd({ INR: 800 }));
+  eq(said(same.store), "EUR 0.8 of 0, INR 80 of 0 not 800", "a bad answer after a good one of the same day");
+  eq(await storedOn(same.db, 0), "EUR 0.8, INR 80, USD 1", "today's good ones stay in today's row");
+  eq(makeFxAt(same.store.getState().fxRates, "USD", same.store.getState().fx, day(20))(day(10)).rates.INR, 80, "and are that day's own once it is over, as in any row");
+  // Another tab asked since, and the service said 80 again: 800 is no longer what it says.
+  const later = async (...of: PortfolioStore[]): Promise<void> => {
+    for (const s of of) while (new Date().toISOString() <= (s.getState().settings.fxUpdatedAt ?? "")) await new Promise((done) => setTimeout(done, 1));
+  };
+  await later(same.store);
+  const good = await createPortfolioStore(same.db);
+  await good.cacheFxRates(usd({ INR: 80, EUR: 0.8 }));
+  await same.store.acceptRate("INR", 800).catch(() => undefined);
+  eq(`${await storedOn(same.db, 0)}|${said(same.store)}`, "EUR 0.8, INR 80, USD 1|", "a tap doesn't take it then");
+  await later(same.store, good);
+  await same.store.cacheFxRates(usd({ INR: 800, EUR: 0.8 }));
+  await later(same.store);
+  await same.store.cacheFxRates(usd({ INR: 801, EUR: 0.8 }));
+  await same.store.acceptRate("INR", 801);
+  eq(inUse(same.store, "INR"), "801", "but it does when nobody asked in between, however many answers this tab had");
+  await same.store.cacheFxRates(usd({ INR: 80, EUR: 0.8 }));
+  await same.store.acceptRate("INR", 80);
+  await same.store.cacheFxRates(usd({ INR: 81, EUR: 0.8 }));
+  eq(`${inUse(same.store, "INR")} ${said(same.store)}`, "81 ", "a good answer later that day: nothing left to say");
+  await same.store.cacheFxRates(usd({ EUR: 0.8 }));
+  eq(said(same.store), "INR 81 of 0", "left out after that: what was refused before isn't brought up again");
+  const old = await withRows(row(-400, { USD: 1, INR: 50, SGD: 1.3 }), row(-2, { USD: 1, INR: 80 }), row(-1, { USD: 1, INR: 81 }));
+  await old.store.cacheFxRates(usd({ INR: 82 }));
+  eq(`${inUse(old.store, "SGD")} ${said(old.store)}`, "1.3 SGD 1.3 of -400", "a currency the service dropped long ago keeps its last rate, with its day");
+
+  // The dollar, a table of another currency, a rate typed by hand, and a currency nobody here uses.
+  const own = await withRows(row(-1, { USD: 1, INR: 80, VND: 25_000 }));
+  await own.store.cacheFxRates({ base: "USD", rates: { INR: 800 } });
+  eq(said(own.store), "INR 80 of -1 not 800", "a missing dollar is no news, and nobody here has dong");
+  await own.store.setFxOverride("INR", 85);
+  eq(`${inUse(own.store, "INR")} ${said(own.store)}`, "85 INR 80 of -1 not 800", "a rate typed by hand counts, and what the service says is still told");
+  await own.store.cacheFxRates(usd({ INR: 255 }));
+  eq(said(own.store), "INR 80 of -1 not 255", "compared with the service's own last rate, not with the typed one");
+  await own.store.setFxOverride("INR", null);
+  eq(inUse(own.store, "INR"), "80", "taken away it is the kept one again");
+  await own.store.savePerson({ id: "asha", name: "Asha" });
+  await own.store.saveAccount({ id: "a", name: "Hanoi Bank", type: "bank", currency: "VND", personId: "asha" } as Account);
+  eq(said(own.store), "INR 80 of -1 not 255, VND 25000 of -1", "a currency that is in use is named, also one without a field of its own");
+  const euro = await withRows(row(-1, { EUR: 1, USD: 1.1, INR: 96 }, "EUR"));
+  await euro.store.cacheFxRates(usd({ INR: 800 }));
+  eq(`${inUse(euro.store, "INR", "EUR")} ${said(euro.store)}`, "800|- ", "rates for one euro say nothing about those for one dollar");
+  eq(inUse(await createPortfolioStore(euro.db), "INR", "EUR"), "800|-", "nor after the app is opened again");
+
+  // Rows of days to come (BUG-136): what counted until now is what is compared and kept.
+  const west = await withRows(row(-90, { USD: 1, INR: 20, EUR: 0.7 }), row(1, { USD: 1, INR: 80, EUR: 0.8 }));
+  await west.store.cacheFxRates(usd({ INR: 85 }));
+  eq(`${inUse(west.store, "INR", "EUR")}|${inUse(await createPortfolioStore(west.db), "INR", "EUR")}`, "85|0.8|85|0.8", "flown west: compared with this morning's, and kept from it, also after the app is opened again");
+  const ahead = await withRows(row(-1, { USD: 1, INR: 80 }), row(365, { USD: 1, INR: 1000 }));
+  await ahead.store.cacheFxRates(usd({ INR: 82 }));
+  eq(`${inUse(ahead.store, "INR")} ${said(ahead.store)}`, "82 ", "a row from when the date was a year ahead is no measure");
+  await ahead.store.cacheFxRates({ ...usd({ INR: 8 }), madeAt: Date.now() / 1000 + 86_400 }, { unasked: true });
+  eq(`${await storedOn(ahead.db, 0)} ${said(ahead.store)}`, `INR 82, USD 1 INR 82 of 0 not 8`, "with a date that is behind, nothing stored changes");
+
+  // A kept rate is for now. A day that is over has a rate of at most 6 days before, or none: never an old one
+  // that passes for that day's.
+  const without = Array.from({ length: 100 }, (_, i) => row(i - 100, { USD: 1, EUR: 0.9 }));
+  const gap = await withRows(row(-200, { USD: 1, INR: 80, EUR: 0.9 }), ...without);
+  const rateOf = (s: PortfolioStore, n: number, c: string, base = "USD"): string => {
+    const { fx } = s.getState();
+    return String(makeFxAt(s.getState().fxRates, base, rebase(fx, base))(day(n)).rates[c] ?? "-");
+  };
+  eq([-200, -150, -50, -1, 0, 5].map((n) => rateOf(gap.store, n, "INR")).join("|"), "80|80|-|-|80|80", "kept for today: the days without a rate have none, also yesterday, whose row is the newest");
+  eq([-50, -1, 0].map((n) => rateOf(gap.store, n, "EUR")).join("|"), "0.9|0.9|0.9", "other currencies have theirs");
+  eq(`${rateOf(gap.store, -1, "EUR", "INR")}|${rateOf(gap.store, 0, "USD", "INR")}`, "-|0.0125", "the same with rupees as the display currency");
+  const holes = await withRows(row(-30, { USD: 1, INR: 80, EUR: 0.8 }), row(-3, { USD: 1 }), row(-1, { USD: 1, INR: 80 }));
+  eq(`${rateOf(holes.store, -3, "EUR", "INR")}|${rateOf(holes.store, 0, "EUR", "INR")}`, "-|0.01", "nor on a day without a rupee rate, which goes by today's others");
+  const few = await withRows(row(-8, { USD: 1, INR: 80 }), ...[-7, -6, -5, -4, -3].map((n) => row(n, { USD: 1, EUR: 0.9 })), row(0, { USD: 1, INR: 100 }));
+  eq([-2, -1].map((n) => rateOf(few.store, n, "USD", "INR")).join("|"), "0.0125|0.01", "a day without a rate for the display currency goes by today's, as before, once the last one is 7 days old");
+  eq(few.store.getState().fx.listed?.join(), CURRENCY_CHOICES.join(), "it is only looked for in the currencies in use, not in all 166");
+  // Asked in any order, each day has its own: 60 to 259, every other one missing.
+  const many = Array.from({ length: 200 }, (_, i) => row(i - 200, i % 2 ? { USD: 1, EUR: 0.9 } : { USD: 1, INR: 60 + i, EUR: 0.9 }));
+  const atMany = makeFxAt([...many, row(0, { USD: 1, INR: 300 })], "USD", { base: "USD", rates: { USD: 1, INR: 300 }, listed: ["INR"] }, day(0));
+  const order = Array.from({ length: 600 }, (_, i) => (i * 77) % 200);
+  eq(order.filter((i) => atMany(day(i - 200)).rates.INR !== 60 + i - (i % 2)).length, 0, "whatever day was asked before");
+  eq(JSON.stringify(many[1].rates), '{"USD":1,"EUR":0.9}', "and the rows stay as they were");
+  // With ten years of entries, the look at a day may be done once for the day, and not for each entry.
+  let reads = 0;
+  const counted = many.map((r) => ({ ...r, rates: new Proxy(r.rates, { get: (t, c) => (reads++, Reflect.get(t, c) as number) }) }));
+  const atCounted = makeFxAt([...counted, row(0, { USD: 1 })], "USD", { base: "USD", rates: { USD: 1 }, listed: ["INR", "GBP"] }, day(0));
+  for (let k = 0; k < 1000; k++) atCounted(day(-1));
+  eq(reads < 100, true, "a currency that is missing for good isn't looked for again and again");
+  const still = await withRows(row(-4, { USD: 1, INR: 80 }), row(-3, { USD: 1 }), row(-1, { USD: 1 }));
+  eq([-3, -2, -1, 0].map((n) => rateOf(still.store, n, "INR")).join("|"), "80|80|80|80", "also while it is still missing");
+  const euroRow = await withRows(row(-3, { EUR: 1, USD: 1.1, INR: 96 }, "EUR"), row(-2, { USD: 1, EUR: 0.9 }), row(0, { USD: 1, INR: 80 }));
+  eq(rateOf(euroRow.store, -2, "INR"), "-", "never from a row for one euro");
+  const euroRows = euroRow.store.getState().fxRates;
+  eq(rateIsExact({}, snapshotDates(euroRows), day(-2), "INR", euroRows), false, "and such a row doesn't make a return exact");
+  await gap.store.setFxOverride("INR", 85);
+  eq(`${rateOf(gap.store, -1, "INR")}|${rateOf(gap.store, 0, "INR")}`, "85|85", "a rate typed by hand counts since the newest row, as before");
+  await gap.store.setFxOverride("INR", null);
+  await gap.store.cacheFxRates(usd({ INR: 95, EUR: 0.9 }));
+  {
+    // 9,500 rupees bought on a day without a rate, still worth that. At 80 and then 95 it would be a loss.
+    const { fxRates, fx } = gap.store.getState();
+    const shares = { id: "h", name: "Shares", currency: "INR", assetClass: "equity", personId: "p" } as unknown as Holding;
+    const events = [{ id: "a", holdingId: "h", date: day(-50), type: "buy", units: 10, amount: 9500 }, { id: "b", holdingId: "h", date: day(-1), type: "valuation", amount: 9500 }] as HoldingEvent[];
+    const dates = snapshotDates(fxRates);
+    const r = portfolioReturn([shares], new Map([["h", events]]), "USD", makeFxAt(fxRates, "USD", fx), day(0), (d, c) => rateIsExact({}, dates, d, c));
+    eq(`${r.xirr}|${r.included} of ${r.total}`, "null|0 of 1", "its return is missing, not wrong");
+    eq(neededRates([{ date: day(-50), currency: "INR" }], "USD", {}, dates, day(0)).length, 0, "and nothing more is asked of the service for past rates");
+  }
+
+  // One day without a rupee rate mustn't take an account out of Total return: 80,000 rupees and 1,000 dollars at 80
+  // are 2,000, less a tea of 800 rupees, 10 dollars.
+  {
+    const accounts = [{ id: "r", name: "Rupee Bank", currency: "INR", openingBalance: 80_000 }, { id: "d", name: "Dollar Bank", currency: "USD", openingBalance: 1000 }].map((a) => ({ ...a, type: "bank", personId: "p", openingBalanceDate: day(-300) }) as Account);
+    const total = (s: PortfolioStore, on: number, base = "USD"): string => {
+      const { fxRates, fx } = s.getState();
+      const tea = { id: "t", date: day(on), type: "expense", amount: 800, currency: "INR", accountId: "r", personId: "p" } as Transaction;
+      const coffee = { ...tea, id: "u", amount: 1, currency: "USD", accountId: "d" } as Transaction;
+      const fxAt = makeFxAt(fxRates, base, rebase(fx, base));
+      const exact = (d: string, c: string): boolean => rateIsExact({}, snapshotDates(fxRates), d, c, fxRates);
+      const r = totalReturn([], new Map(), accounts, base === "USD" ? [tea] : [coffee], base, fxAt, day(0), undefined, { fxAt, exact });
+      return `${r.value} of ${r.included}, about ${r.approximate}, without ${r.noRate?.accounts.map((a) => a.name).join()}`;
+    };
+    const one = await withRows(row(-300, { USD: 1, INR: 80 }), row(-2, { USD: 1, INR: 80 }), row(-1, { USD: 1, EUR: 0.9 }), row(0, { USD: 1, INR: 80 }));
+    eq(total(one.store, -1), "1990 of 2, about 0, without ", "a day whose answer had no rupee goes by the day before");
+    const refused = await withRows(row(-300, { USD: 1, INR: 80 }), row(-1, { USD: 1, INR: 80 }));
+    await refused.store.cacheFxRates(usd({ INR: 250 }));
+    eq(total(refused.store, 0), "1990 of 2, about 0, without ", "on the day that a rate was refused");
+    await refused.db.batch([{ collection: Collections.fxRates, op: "put", value: row(-2, { USD: 1, INR: 80 }) }, { collection: Collections.fxRates, op: "put", value: row(-1, { USD: 1 }) }, { collection: Collections.fxRates, op: "put", value: row(0, { USD: 1, INR: 80 }) }]);
+    eq(total(await createPortfolioStore(refused.db), -1), "1990 of 2, about 0, without ", "and once that day is over");
+    const long = await withRows(row(-300, { USD: 1, INR: 80 }), row(-20, { USD: 1, INR: 80 }), ...without.slice(81), row(0, { USD: 1, INR: 80 }));
+    eq(total(long.store, -10), "1000 of 1, about 0, without Rupee Bank", "after ten days without a rate it is left out, and named");
+    // In rupees: 80,000 and 999 dollars at 80 are 159,920. The coffee goes by today's rate, and that is said.
+    eq(total(long.store, -10, "INR"), "159920 of 2, about 1, without ", "a later rate of the display currency never passes for that day's");
+    eq(total(long.store, -16, "INR"), "159920 of 2, about 0, without ", "4 days old it does");
+    // Interest of 8,000 rupees on such a day, at 80.
+    const interest = (n: number): string => {
+      const { fxRates, fx } = long.store.getState();
+      const [i] = creditedInterest(new Map([["r", [{ date: day(n), amount: 8000, credited: true }]]]), accounts, "USD", makeFxAt(fxRates, "USD", fx));
+      return `${i.amount} ${i.unrated ?? ""}`;
+    };
+    eq(`${interest(-16)}|${interest(-10)}`, "100 |0 INR", "interest that counts as 0 for want of a rate is told");
+    // 10 dollars moved to the rupee account, with no word of how many rupees came: 800 at 80.
+    const moved = (n: number): string => {
+      const { fxRates, fx } = long.store.getState();
+      const t = { id: "m", date: day(n), type: "transfer", amount: 10, currency: "USD", accountId: "d", transferToAccountId: "r", personId: "p" } as Transaction;
+      const b = accountBalances(accounts, [t], makeFxAt(fxRates, "USD", fx), day(0));
+      return `${b.get("d")} ${b.get("r")}`;
+    };
+    eq(`${moved(-16)}|${moved(-10)}`, "990 80800|1000 80000", "a transfer goes by the same rate, and is left out as a whole without one");
+  }
+
+  // A price can come in a currency that nothing here is in, and that Settings doesn't list. A rate the
+  // person can't see is never an old one, and heals by itself.
+  const holding = { id: "h", name: "H", currency: "USD", ticker: "X", priceSource: "s" } as unknown as Holding;
+  const bought = new Map([["h", [{ id: "e", holdingId: "h", date: day(-9), type: "buy", units: 10, amount: 100 } as HoldingEvent]]]);
+  /** What 10 units are worth when one costs so much, or why there is no price. */
+  const priced = async (s: PortfolioStore, price: number, currency: string): Promise<string> => {
+    const source = { id: "s", label: "S", quote: async () => [{ ticker: "X", price, currency }] };
+    const r = await fetchPrices([holding], bought, new Map([["s", source]]) as never, s.getState().fx, day(0));
+    return [...r.valuations.map((v) => String(v.amount)), ...r.skipped.map((x) => x.reason)].join();
+  };
+  const noRate = (c: string): string => `can't convert ${c} \u2192 USD (set an FX rate)`;
+  const lira = await withRows(row(-400, { USD: 1, INR: 80, TRY: 20 }), row(-1, { USD: 1, INR: 80 }));
+  await lira.store.cacheFxRates(usd({ INR: 81 }));
+  eq(await priced(lira.store, 400, "TRY"), noRate("TRY"), "a price in a currency dropped 400 days ago is left out, not converted at the rate of then");
+  eq(await priced(await createPortfolioStore(lira.db), 400, "TRY"), noRate("TRY"), "nor after the app is opened again");
+  const oldBase = await withRows(row(-2, { EUR: 1, USD: 1.1, HKD: 90 }, "EUR"), row(-1, { USD: 1, HKD: 7.8 }));
+  eq(await priced(oldBase.store, 78, "HKD"), "100", "a row for one euro says nothing about a jump either");
+  const hk = await withRows();
+  await hk.store.cacheFxRates(usd({ HKD: 78 }));
+  await hk.store.cacheFxRates(usd({ HKD: 7.8 }));
+  eq(await priced(hk.store, 78, "HKD"), "100", "a bad first answer: the next one puts it right. 78 / 7.8 = 10 dollars a unit");
+  const hk2 = await withRows(row(-2, { USD: 1, HKD: 7.8 }), row(-1, { USD: 1, HKD: 7.8 }));
+  await hk2.store.cacheFxRates(usd({ HKD: 78 }));
+  eq(`${await priced(hk2.store, 78, "HKD")}|${said(hk2.store)}`, `${noRate("HKD")}|`, "one that jumps isn't used either on that day");
+  eq(await priced(await createPortfolioStore(hk2.db), 78, "HKD"), noRate("HKD"), "also after the app is opened again");
+  const hk3 = await withRows(row(-2, { USD: 1, HKD: 78 }), row(-1, { USD: 1, HKD: 7.8 }));
+  await hk3.store.cacheFxRates(usd({ HKD: 7.81 }));
+  eq(await priced(hk3.store, 78.1, "HKD"), "100", "the next day it is believed");
+  // Once an account is in it, it is one the person can see.
+  await lira.store.savePerson({ id: "p", name: "Asha" });
+  await lira.store.saveAccount({ id: "a", name: "Izmir Bank", type: "bank", currency: "TRY", personId: "p" } as Account);
+  eq(`${said(lira.store)}|${await priced(lira.store, 400, "TRY")}`, "TRY 20 of -400|200", "with an account in it, Settings lists it at once, and it counts");
+  await lira.store.saveHolding({ id: "g", name: "Fund", currency: "SEK", assetClass: "equity", personId: "p" } as unknown as Holding);
+  await lira.store.cacheFxRates(usd({ INR: 81, TRY: 21, SEK: 10 }));
+  await lira.store.cacheFxRates(usd({ INR: 81, TRY: 21, SEK: 100 }));
+  eq(said(lira.store), "SEK 10 of 0 not 100", "the same for the currency of an investment");
+  const krona = await withRows(row(-3, { USD: 1, SEK: 10 }), row(-1, { USD: 1 }));
+  await krona.store.savePerson({ id: "p", name: "Asha" });
+  await krona.store.saveHolding({ id: "g", name: "Fund", currency: "SEK", assetClass: "equity", personId: "p" } as unknown as Holding);
+  eq(`${inUse(krona.store, "SEK")} ${said(krona.store)}`, "10 SEK 10 of -3", "at once, also when only an investment is in it");
+  // Its rate of now is there, but yesterday's row lacks it: that day goes by the one before at once too.
+  for (const what of ["account", "investment"]) {
+    const gap = await withRows(row(-3, { USD: 1, SEK: 10 }), row(-1, { USD: 1 }), row(0, { USD: 1, SEK: 11 }));
+    await gap.store.savePerson({ id: "p", name: "Asha" });
+    if (what === "account") await gap.store.saveAccount({ id: "a", name: "Malmo Bank", type: "bank", currency: "SEK", personId: "p" } as Account);
+    else await gap.store.saveHolding({ id: "g", name: "Fund", currency: "SEK", assetClass: "equity", personId: "p" } as unknown as Holding);
+    const yesterday = (store: PortfolioStore): string => {
+      const { fxRates, fx } = store.getState();
+      return `${makeFxAt(fxRates, "USD", fx)(day(-1)).rates.SEK} ${fx.rates.SEK} ${said(store)}`;
+    };
+    eq(`${yesterday(gap.store)}|${yesterday(await createPortfolioStore(gap.db))}`, "10 11 |10 11 ", `the first ${what} in a currency: a day without its rate goes by the days before, at once and after the app is opened again`);
+    const { fx } = gap.store.getState();
+    await gap.store.savePerson({ id: "q", name: "Ravi" });
+    await gap.store.saveAccount({ id: "b", name: "Lund Bank", type: "bank", currency: "SEK", personId: "q" } as Account);
+    ok(gap.store.getState().fx === fx, "one more in the same currency changes nothing about the rates");
+  }
+  {
+    // Refused on the day of the kept rate itself, which only the memory knows: a new currency leaves that there.
+    const rupee = await withRows(row(0, { USD: 1, INR: 80, SEK: 10 }));
+    await rupee.store.savePerson({ id: "p", name: "Asha" });
+    await rupee.store.cacheFxRates(usd({ INR: 800, SEK: 10 }));
+    const refusedNow = said(rupee.store);
+    await rupee.store.saveAccount({ id: "a", name: "Malmo Bank", type: "bank", currency: "SEK", personId: "p" } as Account);
+    eq(`${refusedNow}|${said(rupee.store)}`, "INR 80 of 0 not 800|INR 80 of 0 not 800", "a rate that was refused today is still said, and can still be taken, after the first account in another currency");
+  }
+
+  // A currency whose rate jumped just before an account came in it. It counts as it is, and once the person has
+  // taken it, nothing may put the old one back: not another tab, nor a new account after the first was deleted.
+  const yenRates = async (db: Db): Promise<string> =>
+    (await db.collection<ReturnType<typeof row>>(Collections.fxRates).getAll()).map((r) => r.rates.JPY).join();
+  const yenIn = async (store: PortfolioStore, id: string): Promise<void> => {
+    await store.saveAccount({ id, name: `Tokyo ${id}`, type: "bank", currency: "JPY", personId: "p" } as Account);
+  };
+  const settled = (): Promise<void> => new Promise((done) => setTimeout(done, 5));
+  for (const how of ["another tab", "a new account"]) {
+    const yen = await withRows(row(-1, { USD: 1, JPY: 150 }));
+    await yen.store.savePerson({ id: "p", name: "Asha" });
+    const second = await createPortfolioStore(yen.db);
+    await yenIn(yen.store, "a");
+    await yen.store.cacheFxRates(usd({ JPY: 1.5 }));
+    await yen.store.acceptRate("JPY", 1.5);
+    if (how === "another tab") await second.reloadIfChangedElsewhere();
+    else {
+      await yen.store.deleteAccount("a");
+      await yenIn(yen.store, "b");
+    }
+    await settled();
+    const open = how === "another tab" ? second : yen.store;
+    eq(`${inUse(open, "JPY")} ${said(open)}|${await yenRates(yen.db)}|${inUse(await createPortfolioStore(yen.db), "JPY")}`, "1.5 |150,1.5|1.5", `${how}: a rate that was taken stays, here, stored, and after the app is opened again`);
+  }
+  const early150 = await withRows(row(-1, { USD: 1, JPY: 1.5 }), row(0, { USD: 1, JPY: 150 }));
+  await early150.store.savePerson({ id: "p", name: "Asha" });
+  await yenIn(early150.store, "a");
+  await settled();
+  eq(`${inUse(early150.store, "JPY")}|${await yenRates(early150.db)}`, "150|1.5,150", "nor is a good rate taken away because the one before was bad");
+
+  // Two tabs. This one refused 0.8, and the other got a good 81 since.
+  const tab = await withRows(row(-1, { USD: 1, INR: 80 }));
+  const tab2 = await createPortfolioStore(tab.db);
+  await tab.store.cacheFxRates(usd({ INR: 0.8 }));
+  await tab2.savePerson({ id: "p", name: "Asha" });
+  await tab.store.reloadIfChangedElsewhere();
+  eq(said(tab.store), "INR 80 of -1 not 0.8", "the other tab saved something: what was refused can still be taken");
+  await tab2.cacheFxRates(usd({ INR: 81 }));
+  let why = "";
+  await tab.store.acceptRate("INR", 0.8).catch((e: unknown) => (why = (e as Error).message));
+  eq(`${/^Nothing was changed/.test(why)}|${await storedOn(tab.db, 0)}|${inUse(tab.store, "INR")} ${said(tab.store)}`, "true|INR 81, USD 1|81 ", "taking 0.8 now is refused, and this tab has the good rate");
+  await tab.store.cacheFxRates(usd({ INR: 0.8 }));
+  await tab2.cacheFxRates(usd({ INR: 82 }));
+  await tab2.savePerson({ id: "q", name: "Ravi" });
+  await tab.store.reloadIfChangedElsewhere();
+  eq(`${inUse(tab.store, "INR")} ${said(tab.store)}`, "82 ", "nor is it said any more once this tab has read what the other one stored");
+  // The other one had the same 82 again on a later day, and then an answer without it.
+  const early = await withRows(row(-3, { USD: 1, INR: 82 }));
+  const early2 = await createPortfolioStore(early.db);
+  await early.store.cacheFxRates(usd({ INR: 0.8 }));
+  await early.db.batch([{ collection: Collections.fxRates, op: "put", value: row(-1, { USD: 1, INR: 82 }) }]);
+  await early2.savePerson({ id: "p", name: "Asha" });
+  await early.store.reloadIfChangedElsewhere();
+  eq(said(early.store), "INR 82 of -1", "an 82 of another day isn't the one that 0.8 was compared with");
+  // A tap in the moment that a good answer lands.
+  await tab.store.cacheFxRates(usd({ INR: 0.8 }));
+  await Promise.allSettled([tab.store.cacheFxRates(usd({ INR: 83 })), tab.store.acceptRate("INR", 0.8)]);
+  eq(`${await storedOn(tab.db, 0)}|${inUse(tab.store, "INR")}`, "INR 83, USD 1|83", "a tap as a good answer lands doesn't undo it");
+
+  // A date far back, so that all rows are of days to come, and the newest one lacks the rupee.
+  const back = await withRows(row(20, { USD: 1, INR: 80 }), row(30, { USD: 1, EUR: 0.9 }));
+  eq(inUse(back.store, "INR"), "80", "the last known one counts, though its row doesn't");
+  await back.store.cacheFxRates({ ...usd({ INR: 0.0103, EUR: 0.9 }), madeAt: Date.now() / 1000 + 30 * 86_400 }, { unasked: true });
+  eq(inUse(back.store, "INR"), "80", "and a bad answer isn't taken for the first one");
 }
 
 done();

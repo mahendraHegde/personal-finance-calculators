@@ -1,6 +1,6 @@
 name: Test
 
-# Everything that has to pass before a change counts as done (see "Process" in CLAUDE.md). It runs
+# Everything that has to pass before a change counts as done (see "Process" in AGENTS.md). It runs
 # on every push to main, by hand on any branch, and as the first part of a release, unless main has
 # passed already (deploy.yml, .github/already-tested.mjs).
 on:

@@ -112,17 +112,28 @@ test("a bank's files: read, matched, imported again and undone", async ({ world 
 
   const paid: NonNullable<Book["recurring"]> = { Internet: { "2026-12-11": 1_180 }, "Phone plan": {} };
   before.recurring = paid;
-  await test.step("two recurring payments: the file has the one the app added, and the other one two days before it is due", async () => {
+  await test.step("two recurring payments: the file has the one the app added, beside one of that amount that was typed for the day before, and the other one two days before it is due", async () => {
     await rec.addRule(phone, { name: "Internet", amount: "1180", every: "Every month", first: "11/12/2026", account: "City Bank" });
     await rec.addRule(phone, { name: "Phone plan", amount: "399", every: "Every month", first: "17/12/2026", account: "City Bank" });
-    await app.startImport(phone, "City Bank", "bills.csv", app.statement(79_200, ["12/12/2026", "FIBRE NET", 1_180, 0], ["15/12/2026", "MOBILE CO", 399, 0]));
-    await app.answer(phone, /^The same: don't add it again/);
+    await app.addEntry(phone, { amount: "1180", date: "10/12/2026", account: "City Bank", note: "Parents" });
+    await rec.settle(phone, "Internet", "Dec 11, 2026", "No, keep both");
+    await app.startImport(phone, "City Bank", "bills.csv", app.statement(79_200, ["11/12/2026", "UPI 4471", 1_180, 0], ["12/12/2026", "FIBRE NET", 1_180, 0], ["15/12/2026", "MOBILE CO", 399, 0]));
+    // UPI 4471 went to the parents. By the days each row is nearer to the other one's entry, so both are different
+    // payments, and then each is asked about with its own (BUG-181, BUG-188).
+    const compared = (pairs: readonly (readonly [string, string])[]): Promise<void[]> =>
+      Promise.all(pairs.map(([row, entry]) => expect(app.dialog(phone).getByRole("listitem").filter({ hasText: `In the file: ${row}` }).filter({ hasText: `Already here: ${entry}, ` })).toHaveCount(1)));
+    const again = app.dialog(phone).getByRole("radiogroup", { name: "Are these 2 rows other entries you already have?" });
+    await compared([["UPI 4471", "Internet"], ["FIBRE NET", "Parents"]]);
+    await expect(again).toHaveCount(0);
+    await app.answer(phone, /^Different payments: import them too/);
+    await compared([["UPI 4471", "Parents"], ["FIBRE NET", "Internet"]]);
+    await again.getByRole("radio", { name: /^The same: don't add them again/ }).click();
     await app.answer(phone, /^Yes, count them in the balance/);
     expect(await app.doImport(phone)).toContain("Imported 1 transaction");
     await app.finish(phone, "Done");
   });
-  before.entries["MOBILE CO"] = 399;
-  before.balances["City Bank"] = 79_200 - 1_180 - 399; // as the bank says
+  Object.assign(before.entries, { Parents: 1_180, "MOBILE CO": 399 });
+  before.balances["City Bank"] = 79_200 - 2 * 1_180 - 399; // as the bank says
   await safe(before, phone);
   await test.step("on the day the app asks, and doesn't count it twice", async () => {
     await world.days(2);
@@ -133,7 +144,7 @@ test("a bank's files: read, matched, imported again and undone", async ({ world 
   });
   await safe(before, phone);
   await test.step("the file is undone: the app adds that payment itself, and keeps the other one", async () => {
-    expect(await app.undoLastImport(phone)).toBe("Import undone. Took out 1 transaction. Set 1 entry back as it was.");
+    expect(await app.undoLastImport(phone)).toBe("Import undone. Took out 1 transaction. Set 2 entries back as they were.");
   });
   delete before.entries["MOBILE CO"];
   paid["Phone plan"] = { "2026-12-17": 399 };

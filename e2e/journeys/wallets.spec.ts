@@ -176,6 +176,34 @@ test("two wallets over some days: coins come and go, and some are left out, take
   read(book, "2026-12-17", { [KAMINO]: 610 });
   book.netWorth.Asha += 610;
   await safe(book, phone);
+
+  await test.step("no wallet says what its coins cost, so they show no growth, and that is said", async () => {
+    await app.go(phone, "Dashboard");
+    await app.press(phone, /^Net worth over time/);
+    const main = phone.page.getByRole("main");
+    await expect(main.getByRole("term").filter({ hasText: /^Growth/ }).locator("xpath=following-sibling::dd")).toHaveText("$0.00");
+    // Seven of the nine: two of them are worth nothing.
+    await expect(main.getByText(/^Growth leaves out .+ and 2 more: the app doesn't know all you paid for them, so their value counts as money put in\.$/)).toBeVisible();
+  });
+
+  await test.step("a buy typed while the wallet can't be read leaves the growth open, and one of a day to come leaves a fund out", async () => {
+    await app.trade(phone, ETH, { type: "Buy", date: "15/12/2026", units: "0.5", price: "2000" });
+    // The browser itself notes such an answer in the console.
+    phone.mayComplain(/the server responded with a status of 503/);
+    wallets.allFail("down");
+    await app.trade(phone, ETH, { type: "Buy", units: "0.1", price: "2200" });
+    await app.addHolding(phone, { name: "Index fund", currency: "USD", kind: "Equity / ETF", cost: "300", since: "16/12/2026", value: "310" });
+    await app.trade(phone, "Index fund", { type: "Buy", date: "25/12/2026", units: "1", price: "50" });
+    await app.go(phone, "Dashboard");
+    const main = phone.page.getByRole("main");
+    await expect(main.getByRole("term").filter({ hasText: /^Growth/ }).locator("xpath=following-sibling::dd")).toHaveText("\u2014");
+    await expect(main.getByText(`No growth is shown: the value of ${ETH} is from before a record that you added. Growth comes back once the wallet is read, or you add a new value, on the day of that record or later.`)).toBeVisible();
+    await expect(main.getByText("Left out, as in your net worth: Index fund. It has a record dated after today, and no value counts before that day.")).toBeVisible();
+  });
+  // The wallet's last reading stays its value. The fund has none until the day of its last record.
+  Object.assign(holdings[ETH], { paid: 1_220, units: 0.6, history: ["2026-12-15 buy 0.5 x 2000", "2026-12-17 buy 0.1 x 2200"] });
+  holdings["Index fund"] = { value: null, paid: 350, units: null, history: ["2026-12-16 opening 300", "2026-12-25 buy 1 x 50"], values: ["2026-12-17 310"] };
+  await safe(book, phone);
 });
 
 test("the services fail in several ways, and two devices read the same wallets on one day", async ({ world }) => {

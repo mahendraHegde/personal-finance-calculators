@@ -1,12 +1,12 @@
 // What somebody types as a number (BUG-27), and the amount that arrives in a transfer between two
-// currencies (BUG-26). Every figure is worked out by hand.
+// currencies (BUG-26) or is charged for a price in another one (BUG-144). Every figure is worked out by hand.
 
 import { readdirSync, readFileSync } from "node:fs";
 import { signChanged, stepped } from "../src/components/retirement/format";
 import { hasNoDecimals } from "../src/lib/money/currency";
 import { createMemoryStorage } from "../src/lib/storage/memory-adapter";
 import { numberProblem, readNumber, unreadable } from "../src/lib/util/number";
-import { movedAmount, transferEntry, type StoredTransfer, type TransferEntryInput } from "../src/features/portfolio/domain/fx-entry";
+import { fxEntry, movedAmount, transferEntry, type FxEntryInput, type StoredTransfer, type TransferEntryInput } from "../src/features/portfolio/domain/fx-entry";
 import { validateFdInput } from "../src/features/portfolio/domain/holdings";
 import { parseBands } from "../src/features/portfolio/domain/interest-terms";
 import { SCHEMA } from "../src/features/portfolio/model/schema";
@@ -200,6 +200,52 @@ section("[132] moved to an account in another currency: the same money, not the 
   eq(movedAmount("1001", 0.0125), "12.51", "to the cent: 12.5125");
   eq(movedAmount("8000", null), "", "without a rate the amount has to be typed");
   eq(movedAmount("8,000", 0.0125) + "|" + movedAmount("", 0.0125), "8,000|", "what can't be read stays, for the field to say so");
+}
+
+// 80 EUR paid, 102.40 USD charged: 1.28 dollars for one euro, where today's rate is 1.25.
+const paidIn = (x: Partial<FxEntryInput>): ReturnType<typeof fxEntry> =>
+  fxEntry({ amount: "80", rateOverride: null, chargedOverride: null, stored: { paid: 80, charged: 102.4 }, liveRate: 1.25, ...x });
+
+section("[144] opened and saved without a change, what a price in another currency cost stays as it is");
+{
+  const same = paidIn({});
+  eq(`${same.charged}|${same.shownCharge}|${same.shownRate}|${same.stored}`, "102.4|102.4|1.28|true", "102.40, not 100 by today's rate");
+  // Figures a rate can't give back to the cent.
+  for (const [paid, charged] of [[3, 1], [7, 0.01], [1234.56, 9876.54], [99999.99, 0.33], [80, 12.3456]]) {
+    eq(paidIn({ amount: String(paid), stored: { paid, charged } }).charged, charged, `${paid} paid, ${charged} charged: the same after a save`);
+  }
+  eq(paidIn({ amount: "80.0" }).charged, 102.4, "typing the same price another way changes nothing");
+  eq(paidIn({ liveRate: null }).charged, 102.4, "nor does a rate that isn't known today");
+}
+
+section("[144] the charge follows the price, by the rate it was saved with");
+{
+  eq(paidIn({ amount: "96" }).charged, 122.88, "96 x 1.28 = 122.88");
+  eq(paidIn({ amount: "40" }).charged, 51.2, "half the price, half the charge");
+  eq(paidIn({ amount: "96", liveRate: null }).charged, 122.88, "also when no rate is known today");
+  eq(paidIn({ amount: "90", stored: { paid: 80, charged: 101.37 } }).charged, 114.04, "to the cent: 90 x 101.37 / 80 = 114.04125");
+  const empty = paidIn({ amount: "" });
+  eq(`${empty.charged}|${empty.shownCharge}|${empty.shownRate}`, "null||1.28", "without a price there is no charge to save, and the rate stays");
+  eq(paidIn({ amount: "0.001" }).charged, null, "nor is there when it comes to less than a cent");
+}
+
+section("[144] until the owner types the rate or the charge");
+{
+  const charge = paidIn({ amount: "96", chargedOverride: "121" });
+  eq(`${charge.charged}|${charge.shownRate}|${charge.stored}`, "121|1.2604167|false", "121 for 96: 1.26041666...");
+  eq(paidIn({ amount: "80", chargedOverride: "121" }).charged, 121, "and it stays 121 when the price changes after it, also back to the stored one");
+  const rate = paidIn({ amount: "96", rateOverride: "1.3" });
+  eq(`${rate.charged}|${rate.shownRate}|${rate.stored}`, "124.8|1.3|false", "96 x 1.3 = 124.80");
+  eq(paidIn({ rateOverride: "1.3" }).charged, 104, "a typed rate counts for the stored price too: 80 x 1.3 = 104");
+  ok(paidIn({ chargedOverride: "" }).charged === null && paidIn({ rateOverride: "" }).charged === null, "an emptied box is typed as well: nothing to save");
+}
+
+section("[144] without a usable stored charge, today's rate counts, as before");
+{
+  const fresh = paidIn({ stored: undefined });
+  eq(`${fresh.charged}|${fresh.stored}`, "100|false", "80 x 1.25 = 100");
+  eq(paidIn({ stored: { paid: 80, charged: 0 } }).charged, null, "a stored charge of 0 isn't replaced without a word");
+  eq(paidIn({ amount: "96", stored: { paid: 80, charged: 0 } }).charged, 120, "but no other price can follow from it: 96 x 1.25 = 120");
 }
 
 done();

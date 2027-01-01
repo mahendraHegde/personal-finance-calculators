@@ -47,11 +47,13 @@ export class Services {
       // Google Finance answers only inside a sheet, so the app makes one in the person's Drive. The one
       // played here knows no paper by its name, so no price comes.
       "sheets.googleapis.com": (asked) => this.sheet(asked),
-      // Rates of past days. Here a rate has always been what it is now.
+      // Rates of past days, but of none on a weekend. Here a rate has always been what it is now.
       "api.frankfurter.dev": up("GET /v2/rates", ({ url }) => {
         if (url.searchParams.get("base") !== "USD") throw new Error("only rates of the US dollar are played here");
-        const quotes = (url.searchParams.get("quotes") ?? "").split(",");
-        return json(quotes.filter((q) => q in this.rates).map((quote) => ({ date: url.searchParams.get("from"), base: "USD", quote, rate: this.rates[quote] })));
+        const [from, to] = ["from", "to"].map((day) => Date.parse(url.searchParams.get(day) ?? ""));
+        const days = Array.from({ length: (to - from) / 86_400_000 + 1 }, (_, i) => new Date(from + i * 86_400_000)).filter((day) => day.getUTCDay() % 6 !== 0).map((day) => day.toISOString().slice(0, 10));
+        const quotes = (url.searchParams.get("quotes") ?? "").split(",").filter((q) => q in this.rates);
+        return json(days.flatMap((date) => quotes.map((quote) => ({ date, base: "USD", quote, rate: this.rates[quote] }))));
       }),
     };
   }

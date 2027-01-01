@@ -276,21 +276,34 @@ export function ledgerView(
   return { counted, shown: ordered === byDate ? counted : ordered.filter(matches) };
 }
 
-function inBase(t: Transaction, base: CurrencyCode, fx: FxTable): number {
-  // Unknown currency → 0 rather than throwing mid-aggregation.
-  return tryConvert({ amount: t.amount, currency: t.currency }, base, fx) ?? 0;
+/** Told of the currency of an amount that a total counts as 0, as its day has no exchange rate: the screen
+ *  says so. */
+export type OnUnrated = (currency: CurrencyCode) => void;
+
+/** What an entry counts for in `base`, at the rate of its own day: refreshing rates today must not
+ *  retroactively re-price last January. The one rule for every total below (B07), so that the same
+ *  entries add up to the same figure in each. */
+function inBase(t: Transaction, base: CurrencyCode, fxAt: (date: string) => FxTable, unrated?: OnUnrated): number {
+  const v = tryConvert({ amount: t.amount, currency: t.currency }, base, fxAt(t.date));
+  if (v === null && t.amount !== 0) unrated?.(t.currency);
+  return v ?? 0;
 }
 
 export interface MonthlyPoint {
   month: string; // YYYY-MM
   income: number;
   expense: number;
+  /** The currencies of amounts that this month leaves out, as their day has no exchange rate. */
+  unrated?: CurrencyCode[];
 }
 
-/** Income & expense totals per month, in `base`, ascending by month. Takes a
- *  per-DATE FX resolver (`fxAt`) so each transaction is converted with the rate
- *  for its own date — refreshing rates today must not retroactively re-price
- *  last January's bar. */
+/** `point` leaves out an amount in this currency. */
+export function leavesOut(point: MonthlyPoint, currency: CurrencyCode): void {
+  if (!point.unrated?.includes(currency)) point.unrated = [...(point.unrated ?? []), currency];
+}
+
+/** Income & expense totals per month, in `base`, ascending by month. `fxAt` gives the rates of a
+ *  day (`ownDayRates`). */
 export function monthlyTotals(
   txns: Transaction[],
   base: CurrencyCode,
@@ -300,11 +313,11 @@ export function monthlyTotals(
   for (const t of txns) {
     if (t.type === "transfer" || t.type === "correction") continue;
     if (t.excludeFromReports) continue; // internal asset move (e.g. FD settlement) — not earnings/spend
-    const fx = fxAt(t.date);
     const m = monthKey(t.date);
     const point = map.get(m) ?? { month: m, income: 0, expense: 0 };
-    if (t.type === "income") point.income += inBase(t, base, fx);
-    else point.expense += inBase(t, base, fx);
+    const v = inBase(t, base, fxAt, (c) => leavesOut(point, c));
+    if (t.type === "income") point.income += v;
+    else point.expense += v;
     map.set(m, point);
   }
   return [...map.values()].sort((a, b) => (a.month < b.month ? -1 : 1));
@@ -316,13 +329,15 @@ export interface CategoryTotal {
   total: number;
 }
 
-/** Spend (or income) grouped by category, in `base`, largest first. */
+/** Spend (or income) grouped by category, in `base`, largest first. `fxAt` as in
+ *  `monthlyTotals`. */
 export function categoryTotals(
   txns: Transaction[],
   categories: Category[],
   type: "expense" | "income",
   base: CurrencyCode,
-  fx: FxTable,
+  fxAt: (date: string) => FxTable,
+  unrated?: OnUnrated,
 ): CategoryTotal[] {
   const names = new Map(categories.map((c) => [c.id, c.name]));
   const map = new Map<string, number>();
@@ -330,7 +345,7 @@ export function categoryTotals(
     if (t.type !== type) continue;
     if (t.excludeFromReports) continue; // internal asset move (e.g. FD settlement) — not earnings/spend
     const key = t.categoryId ?? "uncategorized";
-    map.set(key, (map.get(key) ?? 0) + inBase(t, base, fx));
+    map.set(key, (map.get(key) ?? 0) + inBase(t, base, fxAt, unrated));
   }
   return [...map.entries()]
     .map(([categoryId, total]) => ({
@@ -348,14 +363,20 @@ export interface FlowSummary {
 }
 
 /** `share` scales each transaction (an owner filter's equal split, see `ShareOf`); omit it to
- *  count every transaction in full. */
-export function flowSummary(txns: Transaction[], base: CurrencyCode, fx: FxTable, share?: ShareOf): FlowSummary {
+ *  count every transaction in full. `fxAt` as in `monthlyTotals`. */
+export function flowSummary(
+  txns: Transaction[],
+  base: CurrencyCode,
+  fxAt: (date: string) => FxTable,
+  share?: ShareOf,
+  unrated?: OnUnrated,
+): FlowSummary {
   let income = 0;
   let expense = 0;
   for (const t of txns) {
     if (t.excludeFromReports) continue; // internal asset move (e.g. FD settlement) — not earnings/spend
     if (t.type !== "income" && t.type !== "expense") continue;
-    const v = inBase(t, base, fx) * (share ? share(t) : 1);
+    const v = inBase(t, base, fxAt, unrated) * (share ? share(t) : 1);
     if (t.type === "income") income += v;
     else expense += v;
   }

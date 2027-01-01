@@ -26,7 +26,7 @@ export const UNUSABLE = {
     /** The key inside the backup doesn't open, or it is a backup from before password files
      *  (`pfdb-v1`): the two can't be told apart. */
     passwordOrContents:
-      "The password doesn't open this backup, or the file is damaged, so nothing on this device was changed: check the password, then try another copy of the file.",
+      "The password doesn't open this backup, or the file is damaged, so nothing on this device was changed: try the password in use when it was downloaded, then another copy of the file.",
   },
   snapshot: {
     newer:

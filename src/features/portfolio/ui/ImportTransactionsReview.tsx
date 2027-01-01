@@ -9,12 +9,12 @@ import { tradeTwins } from "../domain/balance-checks";
 import { cashMovements } from "../domain/cash-link";
 import type { BalanceProof } from "../domain/import/direction";
 import { notInFile } from "../domain/import/not-in-file";
-import { hintsOf, lessPaid, questions, reportingOnly, reviewedPlan, withPlan, type CountAnswer, type Covered, type ReviewState, type TurnedAnswer } from "../domain/import/review";
+import { alikeAgain, hintsOf, isApartAgain, leavingOut, lessPaid, NO_ANSWERS, questions, reportingOnly, reviewedPlan, withPlan, type CountAnswer, type Covered, type ReviewState, type TurnedAnswer } from "../domain/import/review";
 import type { ImportedTxnKind, TxnCanonicalRow, TxnImportPlan } from "../domain/import/transactions";
 import type { ID, ImportBatch, Transaction } from "../model/types";
 import { usePortfolio } from "../state/context";
 import { Badge, Button } from "./components";
-import { CoveredQuestion, NotInFileNotice, OlderQuestion, PairsQuestion, PaymentsQuestion, SameQuestion } from "./ImportMatches";
+import { AgainQuestion, CoveredQuestion, NotInFileNotice, OlderQuestion, PairsQuestion, PaymentsQuestion, SameQuestion } from "./ImportMatches";
 import { Question, SkippedRowsPanel } from "./ImportShared";
 import { categoryPath, ownerLabel, plural } from "./helpers";
 import { effectText, importEffect, lessPaidText, likelyAnswer, type ImportEffect } from "./import-figures";
@@ -157,7 +157,9 @@ export function ImportTransactionsReview({
 
   // The rows on offer, oldest first, and the ones still ticked.
   const rows = useMemo(() => {
-    const all = reviewedPlan(plan, { ...answers, leaveOut: new Set(), bring: new Set() }, covered).transactions;
+    // The second question is about the rows that are ticked, so its answer is taken from there.
+    const again = new Set(answers.again.answer === null ? [] : alikeAgain(plan, answers).flatMap((m) => (isApartAgain(answers, m.n) ? [] : [m.row.id])));
+    const all = reviewedPlan(plan, { ...answers, again: NO_ANSWERS.again, leaveOut: new Set(), bring: new Set() }, covered).transactions.filter((t) => !again.has(t.id));
     return all.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : plan.rowOf.get(a.id)! - plan.rowOf.get(b.id)!));
   }, [plan, answers, covered]);
   const each = useMemo(() => {
@@ -220,7 +222,7 @@ export function ImportTransactionsReview({
     const next = new Set(leaveOut);
     for (const n of numbers) if (on) next.delete(n);
     else next.add(n);
-    set({ leaveOut: next });
+    onAnswers(leavingOut(plan, answers, next));
   };
 
   const money = (kind: Transaction["type"]): Transaction[] => kept.filter((t) => t.type === kind);
@@ -401,6 +403,7 @@ export function ImportTransactionsReview({
       )}
 
       {asked.has("same") && <SameQuestion {...shared} />}
+      {asked.has("again") && <AgainQuestion {...shared} />}
 
       <NotInFileNotice list={missing} />
 

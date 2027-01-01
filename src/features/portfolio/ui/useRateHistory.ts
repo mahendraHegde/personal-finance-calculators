@@ -57,8 +57,8 @@ if (typeof window !== "undefined") {
   });
 }
 
-/** Past rates for the dated foreign amounts in `points` (from `holdingRatePoints` and
- *  `accountRatePoints`), fetching any that are missing. Null points: nothing is on screen. */
+/** Past rates for the dated foreign amounts in `points` (from `holdingRatePoints`,
+ *  `accountRatePoints` and `historyRatePoints`), fetching any that are missing. Null points: nothing is on screen. */
 export function useRateHistory(
   points: readonly RatePair[] | null,
   base: string,
@@ -111,7 +111,7 @@ export function useRateHistory(
   return { history: c.rates, fetching };
 }
 
-/** The rate lookup and exactness test that returns use, from the past rates and the live cache. */
+/** The rate lookup and exactness test that returns and net worth over time use, from the past rates and the live cache. */
 export function returnsFx(
   fxAt: (date: string) => FxTable,
   history: RateHistory,
@@ -122,6 +122,6 @@ export function returnsFx(
   const snaps = snapshotDates(fxRates);
   return {
     fxAt: withRateHistory(fxAt, history, base, snaps, asOf),
-    exact: (date, ccy) => rateIsExact(history, snaps, date, ccy),
+    exact: (date, ccy) => rateIsExact(history, snaps, date, ccy, fxRates),
   };
 }

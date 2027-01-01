@@ -229,14 +229,14 @@ function Shell({ onGating }: { onGating?: (gating: boolean) => void }) {
   const {
     sync,
     store,
-    state: { lost, recurring, accounts, transactions, people, categories, settings, fx },
+    state: { lost, recurring, accounts, transactions, people, categories, settings, fx, apart },
   } = usePortfolio();
   // One pass over the entries, and only when one of these changed.
   const today = todayIso();
   const { deletions } = settings;
   const plan = useMemo(
-    () => planRecurring(recurring, accounts, transactions, today, { people, categories, settings: { deletions }, fx }),
-    [recurring, accounts, transactions, today, people, categories, deletions, fx],
+    () => planRecurring(recurring, accounts, transactions, today, { people, categories, settings: { deletions }, fx, apart }),
+    [recurring, accounts, transactions, today, people, categories, deletions, fx, apart],
   );
   // Counted up to have Transactions come up afresh, with what `showEntries` picked.
   const [ledger, setLedger] = useState(0);

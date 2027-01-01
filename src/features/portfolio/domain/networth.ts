@@ -278,6 +278,8 @@ export interface NetWorthResult {
   base: CurrencyCode;
   total: number;
   assets: number;
+  /** The part of `assets` that is investments. The rest is in accounts. */
+  investments: number;
   liabilities: number;
   byPerson: Record<Owner, number>;
   byAssetClass: Partial<Record<AssetClass, number>>;
@@ -297,6 +299,7 @@ export function netWorth(input: NetWorthInput): NetWorthResult {
   const byCurrency = new Map<CurrencyCode, { amount: number; value: number }>();
   let owedToYou = 0;
   let assets = 0;
+  let investments = 0;
   let liabilities = 0;
 
   const addPerson = (who: Owner, v: number): void => {
@@ -357,6 +360,7 @@ export function netWorth(input: NetWorthInput): NetWorthResult {
     const v = tryConvert({ amount: native, currency: h.currency }, fx.base, fx);
     if (v === null || !Number.isFinite(v)) continue;
     classify(v);
+    if (v > 0) investments += v;
     addPerson(h.personId, v);
     byAssetClass[h.assetClass] = (byAssetClass[h.assetClass] ?? 0) + v;
     hold(h.currency, native, v);
@@ -366,6 +370,7 @@ export function netWorth(input: NetWorthInput): NetWorthResult {
     base: fx.base,
     total: assets - liabilities,
     assets,
+    investments,
     liabilities,
     byPerson,
     byAssetClass,
@@ -387,6 +392,9 @@ export interface TotalReturn {
   included: number;
   /** Of those, how many had a cashflow converted at a FALLBACK rate (no real rate for its day). */
   approximate: number;
+  /** The holdings and accounts left out only for want of an exchange rate, today's or that of a day
+   *  with a cashflow. */
+  noRate: { holdings: Holding[]; accounts: Account[] };
 }
 
 /** One cashflow of an account in the total return: in the account's currency, unless `via` gives
@@ -408,6 +416,14 @@ export interface AccountFlows {
 /** Whether an account counts in the total return: not a card or loan, and not money lent kept as a
  *  record only, so money moved to or from one of those leaves or comes into what is measured. */
 const inReturn = (a: Account): boolean => isAssetAccount(a) && !isRecordOnly(a);
+
+/** What a settled deposit paid out in its own currency, when entry `t` on account `a` is where the money arrived
+ *  in another one. Only while the entry still says what the sale recorded: an entry edited since then converts at
+ *  the day's rate like any other income, as it does in the same currency. */
+export function depositMoney(t: Transaction, a: Pick<Account, "id" | "currency">, settled: ReadonlyMap<ID, SettlementCredit> | undefined): SettlementCredit | undefined {
+  const credit = t.type === "income" && t.accountId === a.id ? settled?.get(t.id) : undefined;
+  return credit && credit.received.amount === t.amount && credit.received.currency === (t.currency ?? a.currency) ? credit : undefined;
+}
 
 /** Each included account's native cashflows, exactly as `totalReturn` converts them. The past-rate
  *  planner (fx-history `accountRatePoints`) reads the same flows, so the dates and currencies it
@@ -490,11 +506,7 @@ export function accountReturnFlows(
       // Only when the leaving side can be converted at all: a currency with no rate anywhere would
       // otherwise take this account out of the return with it.
       const table = fxAt(t.date);
-      // Only while the entry still says what the sale recorded: an entry edited since then
-      // converts at the day's rate like any other income, as it does in the same currency.
-      const credit = t.type === "income" && t.accountId === a.id ? settled?.get(t.id) : undefined;
-      const fromDeposit =
-        credit && credit.received.amount === t.amount && credit.received.currency === (t.currency ?? a.currency) ? credit : undefined;
+      const fromDeposit = depositMoney(t, a, settled);
       const via =
         src && inReturn(src)
           ? { amount: -t.amount, currency: src.currency }
@@ -563,6 +575,7 @@ export function totalReturn(
   let value = h.value;
   let included = h.included;
   let approximate = h.approximate;
+  const noRate: Account[] = [];
 
   const accFlowsList =
     prebuiltFlows ?? accountReturnFlows(accounts, transactions, fxAt, asOf, balances, settlementCredits(holdings, eventsByHolding), movements);
@@ -578,7 +591,10 @@ export function totalReturn(
       }
       accFlows.push({ date: cf.date, amount: b });
     }
-    if (!convertible) continue;
+    if (!convertible) {
+      noRate.push(a);
+      continue;
+    }
 
     for (const f of accFlows) flows.push(f); // not push(...accFlows): too many arguments for a long ledger (BUG-84)
     const termBase = tryConvert({ amount: terminal, currency: a.currency }, base, toBaseAt(asOf));
@@ -589,5 +605,5 @@ export function totalReturn(
     }
   }
 
-  return { xirr: flows.length >= 2 ? xirr(flows) : null, value, included, approximate };
+  return { xirr: flows.length >= 2 ? xirr(flows) : null, value, included, approximate, noRate: { holdings: h.noRate, accounts: noRate } };
 }

@@ -388,9 +388,10 @@ section("[account-view] the interest estimate in the reports");
   const months = withInterest([{ month: "2026-01", income: 500, expense: 200 }, { month: "2026-02", income: 0, expense: 40 }], inBase);
   eq(
     months.map((p) => `${p.month}:${p.income}:${p.expense}:${p.interest}`).join(","),
-    "2025-12:640:0:640,2026-01:600:200:100,2026-02:0:40:0",
-    "December gets a month of its own; January 500 + 100; the 0 from EUR adds no March",
+    "2025-12:640:0:640,2026-01:600:200:100,2026-02:0:40:0,2026-03:0:0:0",
+    "December gets a month of its own; January 500 + 100; March is there for the EUR that it can't count",
   );
+  eq(months.map((p) => p.unrated?.join() ?? "").join("|"), "|||EUR", "and it names them (B07)");
   // An emptied savings account goes on earning a fraction of a cent: no months or years of 0.00.
   const faint = [{ date: "2023-05-31", amount: 0.00002 }, { date: "2024-05-31", amount: 0.003 }, { date: "2024-05-31", amount: 0.003 }, { date: "2026-01-31", amount: 0.00002 }, { date: "2022-01-31", amount: 7 }];
   eq(
@@ -400,6 +401,7 @@ section("[account-view] the interest estimate in the reports");
   );
   eq([...interestYears(faint)].sort().join(","), "2022,2024", "the same for years: 2023 and 2026 have nothing to show");
   eq(interestYears(inBase).sort().join(","), "2025,2026", "each year with interest once");
+  eq(interestYears([{ date: "2025-12-10", amount: 0, unrated: "CLP" }, { date: "2024-12-10", amount: 0 }]).join(","), "2025", "a year whose interest has no rate is one too, as it is named there");
   eq(`${interestInYear(inBase, "2025")}|${interestInYear(inBase, "2026")}|${interestInYear(inBase, "")}|${interestInYear(inBase, "2024")}`, "640|100|740|0", "by year, and all years");
 }
 

@@ -37,6 +37,9 @@ function givenNewTimes(now: Stored, was: Stored): string[] {
   return given.sort();
 }
 
+/** What the page says after a restore that leaves the device locked. */
+const STILL_LOCKED = "The backup is restored. This device is still locked: unlock it with its own password.";
+
 test("backups taken, refused and restored", async ({ world }) => {
   const phone = await world.device("phone");
   await app.addPerson(phone, "Asha");
@@ -153,6 +156,8 @@ test("backups taken, refused and restored", async ({ world }) => {
       await expect(d.page.getByText(/password doesn't open this backup|wrong pass|incorrect pass/i).first()).toBeVisible();
       await app.unlockBackup(d, app.PASSWORD);
       await app.restore(d);
+      await app.unlocked(d);
+      await expect(d.page.getByText(STILL_LOCKED), "it has a password now, and is open").toHaveCount(0);
     }
     await safe(after, laptop, old);
     expect(records(await laptop.stored()), "every record as it was when the file was made").toEqual(lastRecords);
@@ -188,5 +193,43 @@ test("backups taken, refused and restored", async ({ world }) => {
       await app.restore(old);
       await safe(rent, old);
     });
+  });
+
+  await test.step("a backup from before a change of password brings its data to the locked phone, and not its password", async () => {
+    const now: Book = { balances: after.balances, entries: after.entries, investments };
+    await app.newPassword(phone, "change", "other words of mine");
+    await app.lock(phone);
+    await app.openBackup(phone, locked);
+    await expect(app.dialog(phone).getByText("The backup doesn't change this device's password.")).toBeVisible();
+    await app.unlockBackup(phone, app.PASSWORD);
+    await app.restore(phone);
+    for (const size of [{ width: 390, height: 844 }, { width: 1280, height: 800 }]) {
+      // On a computer the header is higher. The page is scrolled to the message, so that none of it is under it.
+      if (size.width > 390) {
+        await phone.page.setViewportSize(size);
+        await app.openBackup(phone, locked);
+        await app.unlockBackup(phone, app.PASSWORD);
+        await app.restore(phone);
+      }
+      const inFront = (): Promise<boolean> =>
+        phone.page.getByText(STILL_LOCKED).evaluate((el) => {
+          const { left, top, bottom } = el.getBoundingClientRect();
+          return [top + 1, bottom - 1].every((y) => el.contains(document.elementFromPoint(left + 20, y)));
+        });
+      await expect.poll(inFront, `all of the message can be read at ${size.width} px`).toBe(true);
+    }
+    await phone.page.setViewportSize({ width: 390, height: 844 });
+    for (const reload of [false, true]) {
+      if (reload) {
+        await app.lock(phone);
+        await phone.reload();
+      }
+      await app.unlock(phone, app.PASSWORD);
+      await expect(phone.page.getByText(/^Incorrect password\./)).toBeVisible();
+      await app.unlock(phone, "other words of mine");
+      await app.unlocked(phone);
+      await expect(phone.page.getByText(STILL_LOCKED)).toHaveCount(0);
+      await safe(now, phone);
+    }
   });
 });
