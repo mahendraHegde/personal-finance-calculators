@@ -6,7 +6,7 @@
 
 An audit of the Portfolio (investment) app at commit 3b065d6, the version that is deployed. The aim was to find and document problems, not to fix them. No source or test file was changed.
 
-There are 212 entries: 3 Critical, 44 High, 85 Medium and 80 Low. 144 are fixed and 67 are still open. 1 stays as it is, as the owner decided. BUG-80 and BUG-81 were added on 2026-12-18 by a later review of sync, BUG-82 and BUG-83 on 2026-12-19, and BUG-84 on 2026-12-19 while measuring B22 on the large test data. BUG-85 to BUG-107 were added on 2026-12-23 by a second check of the CSV import, which also ran every open import entry again on v1.1.0. All of them still happened there. `docs/BACKLOG.md` groups them into B30 to B38, which fixed them the same day. BUG-108 and BUG-109 were added on 2026-12-24 by the last review of what a deletion leaves behind. BUG-110 to BUG-125 were added on 2026-12-25 and 2026-12-26 by the reviews of the changes planned as v1.2.0, and are open. BUG-126 to BUG-129 were added on 2026-12-26 by the review before that release. BUG-130 to BUG-149 were added on 2026-12-26, after it, by a round of tests that use the app in a browser as a person does. All of them were seen there. BUG-130 to BUG-143 were fixed on 2026-12-26 and 2026-12-27. BUG-150 and BUG-151 were added the same day, each the cause of a journey that failed now and then: one in the browser, when the app is killed in the middle of a write, and one in the app, when "Review now" is tapped twice. BUG-152 was seen the same day, while testing what a lost answer from Drive does. BUG-153 to BUG-156 were found while the first 14 of them were fixed. BUG-157 to BUG-159 were found on 2026-12-27, while the journeys for broker files, bank files and wallets were written, and BUG-160 the same day, while checking what BUG-157 leaves behind. BUG-161 to BUG-174 were found the same day by the reviews of the fixes for BUG-150 to BUG-160. BUG-175 was found on 2026-12-28 by the first run of the journeys on GitHub, and fixed that day. BUG-176 to BUG-180 were found the same day by the reviews before the next release. BUG-176 was fixed that day, the others are open. BUG-181 to BUG-184 were found on 2026-12-29 by the last reviews of recurring payments. BUG-181 was fixed on 2026-12-31, the others are open. BUG-185 to BUG-197 were found the same day by two more reviews, GitHub's test run and the fixes for both, before recurring payments were released. BUG-185, BUG-186 and BUG-192 were fixed that day, BUG-187 and BUG-188 on 2026-12-31, and the others are open. BUG-198 was found on 2026-12-28, while a new feature was planned, and fixed that day. BUG-199 was found on 2026-12-29 and fixed that day. BUG-200 and BUG-201 were found at that time too, and are open. BUG-202 was found on 2026-12-30 by the review of B40, and fixed the day after. BUG-203 to BUG-211 were found on 2026-12-31 by the reviews of net worth over time (B05) and of the bug fixes of that day. BUG-203 was fixed that day, the others are open. BUG-212 was found by the last of those reviews, and fixed on 2027-01-01. What to fix first is in "Order of work" below the summary. Several entries are small and share one cause, so the number of separate fixes is lower than the number of entries.
+There are 214 entries: 3 Critical, 44 High, 87 Medium and 80 Low. 144 are fixed and 69 are still open. 1 stays as it is, as the owner decided. BUG-80 and BUG-81 were added on 2026-12-18 by a later review of sync, BUG-82 and BUG-83 on 2026-12-19, and BUG-84 on 2026-12-19 while measuring B22 on the large test data. BUG-85 to BUG-107 were added on 2026-12-23 by a second check of the CSV import, which also ran every open import entry again on v1.1.0. All of them still happened there. `docs/BACKLOG.md` groups them into B30 to B38, which fixed them the same day. BUG-108 and BUG-109 were added on 2026-12-24 by the last review of what a deletion leaves behind. BUG-110 to BUG-125 were added on 2026-12-25 and 2026-12-26 by the reviews of the changes planned as v1.2.0, and are open. BUG-126 to BUG-129 were added on 2026-12-26 by the review before that release. BUG-130 to BUG-149 were added on 2026-12-26, after it, by a round of tests that use the app in a browser as a person does. All of them were seen there. BUG-130 to BUG-143 were fixed on 2026-12-26 and 2026-12-27. BUG-150 and BUG-151 were added the same day, each the cause of a journey that failed now and then: one in the browser, when the app is killed in the middle of a write, and one in the app, when "Review now" is tapped twice. BUG-152 was seen the same day, while testing what a lost answer from Drive does. BUG-153 to BUG-156 were found while the first 14 of them were fixed. BUG-157 to BUG-159 were found on 2026-12-27, while the journeys for broker files, bank files and wallets were written, and BUG-160 the same day, while checking what BUG-157 leaves behind. BUG-161 to BUG-174 were found the same day by the reviews of the fixes for BUG-150 to BUG-160. BUG-175 was found on 2026-12-28 by the first run of the journeys on GitHub, and fixed that day. BUG-176 to BUG-180 were found the same day by the reviews before the next release. BUG-176 was fixed that day, the others are open. BUG-181 to BUG-184 were found on 2026-12-29 by the last reviews of recurring payments. BUG-181 was fixed on 2026-12-31, the others are open. BUG-185 to BUG-197 were found the same day by two more reviews, GitHub's test run and the fixes for both, before recurring payments were released. BUG-185, BUG-186 and BUG-192 were fixed that day, BUG-187 and BUG-188 on 2026-12-31, and the others are open. BUG-198 was found on 2026-12-28, while a new feature was planned, and fixed that day. BUG-199 was found on 2026-12-29 and fixed that day. BUG-200 and BUG-201 were found at that time too, and are open. BUG-202 was found on 2026-12-30 by the review of B40, and fixed the day after. BUG-203 to BUG-211 were found on 2026-12-31 by the reviews of net worth over time (B05) and of the bug fixes of that day. BUG-203 was fixed that day, the others are open. BUG-212 was found by the last of those reviews, and fixed on 2027-01-01. BUG-213 and BUG-214 were found that day by the review before v1.6.0, and are open. What to fix first is in "Order of work" below the summary. Several entries are small and share one cause, so the number of separate fixes is lower than the number of entries.
 
 **In scope.** Everything under `src/features/portfolio/` and the libraries it uses (`src/lib/money`, `fx`, `prices`, `sync`, `storage`, `crypto`, `google`, `solana`, `evm`, `util`), and how `src/App.tsx` mounts it. The retirement calculator was out of scope.
 
@@ -243,6 +243,8 @@ There are 212 entries: 3 Critical, 44 High, 85 Medium and 80 Low. 144 are fixed 
 | BUG-210 | An exchange rate typed in Settings doesn't reach another open tab | Settings, exchange rates, two tabs | Low | Confirmed by probe and in the browser | S | Low | Next to nothing (estimate) | Yes, small |
 | BUG-211 | A new password that Google Drive didn't confirm isn't put into the folder by the next sync of another tab | Sync, password, two tabs | Low | Confirmed by probe | S | Medium (which password file counts in a shared folder) | At most one small request more at a sync (estimate) | Yes, small |
 | BUG-212 | Restoring an older backup brings its old password back, without a word | Password, backup | Medium | Confirmed by probe and in the browser | S | Medium (what a restore does on a new, a locked and an open device) | About 0.1 s more at a restore. Storage: none | Fixed |
+| BUG-213 | A forgotten password can't be reset while Google has signed the app out, and the button to sign in again is hidden | Password, Google sign-in | Medium | Confirmed by probe, the hidden button by reading | S | Low | None (estimate) | Yes, small |
+| BUG-214 | After a password change on another device, a backup from this one still needs the old password | Password, backup, several devices | Medium | Confirmed by probe | S to M | Medium (which password file a device goes by) | None (estimate) | Yes |
 
 ## Order of work
 
@@ -262,59 +264,61 @@ Everything that is still open, first things first. Ordered by the harm it does i
 12. **BUG-115.** Rare ways to write an amount are read wrongly in an import.
 13. **BUG-196.** A reload can hang for a moment when a release comes out. Another reload helps, and no data is touched. A change to how updates arrive.
 14. **BUG-31.** After a restore, sync can only go on in a roundabout way. Needs OK and care.
-15. **BUG-165.** Nothing says that a restore is running, or that it is done. Small.
-16. **BUG-173.** Two presses on a bin in the retirement calculator remove two rows. One timer. Needs OK.
-17. **BUG-205.** Total return is off after a payout in another currency was corrected. Rare, and there is a way round it.
-18. **BUG-39.** One damaged file makes a device give up its key. Rare.
-19. **BUG-208.** A wrong rate of a past day would spoil the returns for good. Not seen in real use.
-20. **BUG-124.** Undoing an import can bring a card payment back for too much. Rare, and hard to fix.
-21. **BUG-125.** The same place as BUG-124, rarer.
-22. **BUG-121.** A payment can move between two paying accounts. Needs an unusual history.
-23. **BUG-184.** A question about a recurring payment comes back after each sync. Rare, and the money is right.
-24. **BUG-194.** Needs two tabs and two changes within a moment.
-25. **BUG-197.** Needs two tabs and a restore while a form is open.
-26. **BUG-210.** Needs two tabs and a rate typed by hand.
-27. **BUG-211.** Needs two tabs and a Google Drive that fails while the password is changed. No data is touched.
-28. **BUG-183.** A wrong amount typed by hand stays without a word about it. A change of text.
-29. **BUG-189.** A sentence in the help is missing.
-30. **BUG-190.** A total has something in it that isn't added at the moment. A change of text.
-31. **BUG-182.** The wrong one of two recurring payments of one amount is named. One condition.
-32. **BUG-207.** "Review" of a settled deposit misses some bank entries and suggests an amount that can be too high. Rare, and it can be typed over.
-33. **BUG-178.** A release can be held up by a test that depends on a font.
-34. **BUG-195.** Tests only, but the whole run fails on such a computer.
-35. **BUG-159.** Money at Kamino is missing from a new wallet without a word, until the next good refresh. Whether the real service ever answers that way isn't known.
-36. **BUG-122.** One kind of card file can't be imported.
-37. **BUG-120.** A wrong figure on the review, next to an answer that wasn't chosen.
-38. **BUG-170.** Small points on screens: a wrong word, small buttons, where the keyboard goes on.
-39. **BUG-177.** Help that stays on the screen after scrolling with a mouse, until Escape or a click.
-40. **BUG-123.** A small change of estimated interest isn't explained.
-41. **BUG-110.** A damaged backup is accepted. Files that the app wrote are fine.
-42. **BUG-191.** Only a file that somebody edited by hand.
-43. **BUG-193.** Only a file that somebody edited by hand, and nothing is changed.
-44. **BUG-112.** Only after a password reset that was cut short.
-45. **BUG-111.** Only with a full list of 3,000 deletions.
-46. **BUG-179.** A folder in the bin, picked on a new device. Whether Google offers one isn't known.
-47. **BUG-109.** Only for folders from July 2026 or before.
-48. **BUG-180.** Needs three devices, a deleted payout and a restore. The money is right.
-49. **BUG-117.** No harm today. To be fixed before the next new field on an entry.
-50. **BUG-149.** The same for categories; together with BUG-117.
-51. **BUG-114.** Typing is slow in two forms with very large data.
-52. **BUG-151.** A question that comes twice. Its answer is refused, so nothing is lost.
-53. **BUG-118.** One kind of old entry can't be edited.
-54. **BUG-209.** One kind of old transfer, on a day without a rate. Net worth is right.
-55. **BUG-56.** The amount of a deposit is corrected in a form that asks for a quantity. A detour.
-56. **BUG-54.** A fee that is typed and not used.
-57. **BUG-53.** Rare cases of the yearly return: a total loss, tiny amounts, and the huge figure in the total return.
-58. **BUG-72.** A review that shows 50 rows of each kind only.
-59. **BUG-75.** Needs an unusual choice in a merge.
-60. **BUG-78.** A mistyped address shows an empty wallet.
-61. **BUG-79.** Small points about wallets.
-62. **BUG-77.** Not seen in real use.
-63. **BUG-55.** Needs two price refreshes at the same moment.
-64. **BUG-76.** Not seen in real use.
-65. **BUG-119.** Tests only; nothing a person can notice.
-66. **BUG-200.** The Manage screen with a name that is one very long word. Rare, and one line of code.
-67. **BUG-201.** The search and accents that are stored in two ways. Rare, and two lines of code.
+15. **BUG-214.** After the password was changed on another device, a backup from this one still needs the old one. Nothing says so, and it shows when the backup is needed.
+16. **BUG-165.** Nothing says that a restore is running, or that it is done. Small.
+17. **BUG-173.** Two presses on a bin in the retirement calculator remove two rows. One timer. Needs OK.
+18. **BUG-205.** Total return is off after a payout in another currency was corrected. Rare, and there is a way round it.
+19. **BUG-213.** A forgotten password can't be reset until Google is signed in again, and the button for that is hidden. There is a way round it that nothing names.
+20. **BUG-39.** One damaged file makes a device give up its key. Rare.
+21. **BUG-208.** A wrong rate of a past day would spoil the returns for good. Not seen in real use.
+22. **BUG-124.** Undoing an import can bring a card payment back for too much. Rare, and hard to fix.
+23. **BUG-125.** The same place as BUG-124, rarer.
+24. **BUG-121.** A payment can move between two paying accounts. Needs an unusual history.
+25. **BUG-184.** A question about a recurring payment comes back after each sync. Rare, and the money is right.
+26. **BUG-194.** Needs two tabs and two changes within a moment.
+27. **BUG-197.** Needs two tabs and a restore while a form is open.
+28. **BUG-210.** Needs two tabs and a rate typed by hand.
+29. **BUG-211.** Needs two tabs and a Google Drive that fails while the password is changed. No data is touched.
+30. **BUG-183.** A wrong amount typed by hand stays without a word about it. A change of text.
+31. **BUG-189.** A sentence in the help is missing.
+32. **BUG-190.** A total has something in it that isn't added at the moment. A change of text.
+33. **BUG-182.** The wrong one of two recurring payments of one amount is named. One condition.
+34. **BUG-207.** "Review" of a settled deposit misses some bank entries and suggests an amount that can be too high. Rare, and it can be typed over.
+35. **BUG-178.** A release can be held up by a test that depends on a font.
+36. **BUG-195.** Tests only, but the whole run fails on such a computer.
+37. **BUG-159.** Money at Kamino is missing from a new wallet without a word, until the next good refresh. Whether the real service ever answers that way isn't known.
+38. **BUG-122.** One kind of card file can't be imported.
+39. **BUG-120.** A wrong figure on the review, next to an answer that wasn't chosen.
+40. **BUG-170.** Small points on screens: a wrong word, small buttons, where the keyboard goes on.
+41. **BUG-177.** Help that stays on the screen after scrolling with a mouse, until Escape or a click.
+42. **BUG-123.** A small change of estimated interest isn't explained.
+43. **BUG-110.** A damaged backup is accepted. Files that the app wrote are fine.
+44. **BUG-191.** Only a file that somebody edited by hand.
+45. **BUG-193.** Only a file that somebody edited by hand, and nothing is changed.
+46. **BUG-112.** Only after a password reset that was cut short.
+47. **BUG-111.** Only with a full list of 3,000 deletions.
+48. **BUG-179.** A folder in the bin, picked on a new device. Whether Google offers one isn't known.
+49. **BUG-109.** Only for folders from July 2026 or before.
+50. **BUG-180.** Needs three devices, a deleted payout and a restore. The money is right.
+51. **BUG-117.** No harm today. To be fixed before the next new field on an entry.
+52. **BUG-149.** The same for categories; together with BUG-117.
+53. **BUG-114.** Typing is slow in two forms with very large data.
+54. **BUG-151.** A question that comes twice. Its answer is refused, so nothing is lost.
+55. **BUG-118.** One kind of old entry can't be edited.
+56. **BUG-209.** One kind of old transfer, on a day without a rate. Net worth is right.
+57. **BUG-56.** The amount of a deposit is corrected in a form that asks for a quantity. A detour.
+58. **BUG-54.** A fee that is typed and not used.
+59. **BUG-53.** Rare cases of the yearly return: a total loss, tiny amounts, and the huge figure in the total return.
+60. **BUG-72.** A review that shows 50 rows of each kind only.
+61. **BUG-75.** Needs an unusual choice in a merge.
+62. **BUG-78.** A mistyped address shows an empty wallet.
+63. **BUG-79.** Small points about wallets.
+64. **BUG-77.** Not seen in real use.
+65. **BUG-55.** Needs two price refreshes at the same moment.
+66. **BUG-76.** Not seen in real use.
+67. **BUG-119.** Tests only; nothing a person can notice.
+68. **BUG-200.** The Manage screen with a name that is one very long word. Rare, and one line of code.
+69. **BUG-201.** The search and accents that are stored in two ways. Rare, and two lines of code.
 
 ## The bugs in detail
 
@@ -1283,7 +1287,7 @@ Area: Backup, password. Severity: Medium. Confidence: Confirmed by probe. Effort
 
 **Status. Fixed** (2026-12-31), approved by the owner. The texts about a new password (`P/ui/Settings.tsx`) now say that what is synced stays readable, and that a backup file from before opens on another device only with the password in use when it was downloaded. So does the message for a password that doesn't open a backup. After a change or a reset that went through, the app offers a new backup. When Google doesn't confirm a change, the message says to download one instead; after other errors nothing is offered. The offered file opens with the password that was just set, or there is none: when the password was changed or reset somewhere else meanwhile, or another folder was picked, the dialog says so.
 
-`exportBackup` takes the password file on record, read in the same lock as the data (`exportForBackup` in `P/state/store.ts`), not the one in the tab's memory. A tab seals with its own key only when it opened or wrote that very file itself (`keyIsIn` in `P/state/sync-controller.ts`). Otherwise it asks for the password, says why, and seals with the key that the password opens, so a file always opens with the password it was made with. The key that the browser keeps proves nothing here: 1.1.0 could give two keys one id, and a change of password writes the password file, not the key. So a tab that was open before a change asks once for the new password at its next backup. The tab that made the change doesn't ask. Someone who has forgotten the new password can use "Change password" in that tab, as the question says.
+`exportBackup` takes the password file on record, read in the same lock as the data (`exportForBackup` in `P/state/store.ts`), not the one in the tab's memory. A tab seals with its own key only when it opened or wrote that very file itself (`keyIsIn` in `P/state/sync-controller.ts`). Otherwise it asks for the password, says why, and seals with the key that the password opens, so a file always opens with the password it was made with. The key that the browser keeps proves nothing here: 1.1.0 could give two keys one id, and a change of password writes the password file, not the key. So a tab that was open before a change asks once for the new password at its next backup. Another device doesn't (BUG-214). The tab that made the change doesn't ask. Someone who has forgotten the new password can use "Change password" in that tab, as the question says.
 
 Handing over a password never makes an open file. Two more cases of the same cause: a tab that hadn't heard of the first password made an open file, and is sealed now, or says that it is locked. In a tab whose password was taken off since, by another tab or by its own sync after a reset on another device, the first tap on Download backup makes no file and says why; the next one makes an open file, as the card says by then.
 
@@ -5541,8 +5545,66 @@ The same happened with a backup from somebody else or from another set of device
 - The window that asks for the backup's password says: "The backup doesn't change this device's password." When the device stays locked, the page then says: "The backup is restored. This device is still locked: unlock it with its own password."
 - A device without a password still takes the folder's password when that is the one typed, and the backup's otherwise, as before. That is how a new phone is set up from a backup.
 - Left: a device that is connected to a folder and has no password yet takes the one of an older backup, without a word. After a reset, or with a backup from elsewhere, the next sync asks for the folder's password. After a change of password it goes on: the old one still opens this device while Google Drive can't be reached, until the new one is typed here.
-- Left: somebody who forgot the password of now can't open a locked device with an older backup and its password any more. "Forgot your password? Reset it." is the way for that. It refuses when the folder has newer changes than this device. If no other device is open either, those changes can still be reached when the password was changed and not reset: connect a browser that has no data of this app yet to the folder, and restore the older backup there.
+- Left: somebody who forgot the password of now can't open a locked device with an older backup and its password any more. "Forgot your password? Reset it." is the way for that. It refuses when the folder has newer changes than this device, and while Google has signed the app out (BUG-213). If no other device is open either, those changes can still be reached when the password was changed and not reset: connect a browser that has no data of this app yet to the folder, and restore the older backup there.
 - Tests: "[BUG-212]" in `tests/folder-password.test.ts`, and the step "a backup from before a change of password brings its data to the locked phone, and not its password" in `e2e/journeys/backup.spec.ts`.
+
+### BUG-213. A forgotten password can't be reset while Google has signed the app out, and the button to sign in again is hidden
+
+Area: Password, Google sign-in. Severity: Medium. Confidence: Confirmed by probe, the hidden button by reading. Effort: S (estimate). Fix risk: Low. Worth fixing: Yes, small.
+
+- **Performance and storage.** Estimate: none.
+
+**What happens.** Somebody who forgot the password is told to use "Forgot your password? Reset it." For a device with a Google Drive folder that needs Google, and Google signs the app out about every hour. So a locked device is usually signed out. The reset then says to reconnect Google, but Settings shows no Reconnect button while the device is locked, and the line at the top of the page says to unlock first. The two send the person to each other.
+
+Steps, with a pretend Google:
+1. Connect a folder, set the password "one", add an entry and sync.
+2. Tap "Require password again".
+3. Wait two hours, and open the app again.
+4. Tap "Forgot your password? Reset it." and enter "two" as the new password.
+
+What should happen: the password is reset, or the app says how to sign in to Google and has a button for it.
+
+What happens instead: "Google sign-in expired. Reconnect Google to resume syncing." There is no Reconnect button on the page.
+
+There is a way round it: tap "Re-pick folder" in Settings, pick the same folder, and reset after that. It was tried: the entry is there, and a new device gets in with "two". Nothing in the app says so.
+
+Seen in v1.6.0. v1.5.0 does the same, but there an older backup and its password also opened the device. Since BUG-212 was fixed they don't.
+
+**How likely.** Rare: the password has to be forgotten. But then it happens nearly every time.
+
+**What is right.** No data is lost. The data on the device stays there, and the app shows it.
+
+**Decided.** Nothing yet.
+
+### BUG-214. After a password change on another device, a backup from this one still needs the old password
+
+Area: Password, backup, several devices. Severity: Medium. Confidence: Confirmed by probe. Effort: S to M (estimate). Fix risk: Medium (which password file a device goes by). Worth fixing: Yes.
+
+- **Performance and storage.** Estimate: none.
+
+**What happens.** The password is changed on one device. Another device that is open goes on syncing, and doesn't ask for the new password. A backup that is downloaded there is still sealed for the old one, and nothing says so.
+
+Steps, with a pretend Google:
+1. Connect a phone and a laptop to one folder, with the password "one". Sync both.
+2. On the phone, change the password to "two".
+3. On the laptop, add an entry and sync. Open the app again, and sync once more.
+4. Tap "Download backup" on the laptop, and restore the file on a new device.
+
+What should happen: the file opens with "two", or the laptop asks for the new password first, as a second tab does since BUG-30 was fixed.
+
+What happens instead: the file opens with "one" only. A backup from the phone opens with "two".
+
+It ends when the new password is typed on the laptop: tap "Require password again" and unlock with "two". The next backup opens with "two".
+
+So these texts aren't true on such a laptop: the ⓘ of "Backup & restore" and the window that asks for a backup's password both say that a file opens with the password that was in use when it was downloaded.
+
+Seen in v1.6.0 and in v1.5.0.
+
+**How likely.** It happens each time that somebody with two devices changes the password on one and makes a backup on the other. It does harm when the backup is needed and the old password is forgotten, which can be why it was changed.
+
+**What is right.** No data is lost. What is synced opens with the new password, and the old one doesn't unlock the laptop any more once it is locked.
+
+**Decided.** Nothing yet.
 
 ## Already in the backlog, not repeated as bugs
 
